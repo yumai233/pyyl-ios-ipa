@@ -218,7 +218,10 @@ export class BleTransport {
       const sub = mgr.onStateChange((s) => {
         if (s && s !== 'Unknown' && s !== 'Resetting') finish(String(s));
       }, true);
-      off = () => sub.remove();
+      /* onStateChange(…, true) 会同步回调当前状态：那一刻 off 还没赋值，
+         已经结束时必须自己把订阅摘掉，否则每扫一次漏一个监听。 */
+      if (settled) sub.remove();
+      else off = () => sub.remove();
     } catch {
       /* 老版本没有 onStateChange：退回一次性 state() */
       void mgr
