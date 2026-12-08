@@ -1,4 +1,4 @@
-﻿name: ios-build
+name: ios-build
 
 # Build an unsigned iOS IPA on GitHub's macOS runner.
 # The IPA must be signed with Sideloadly / AltStore / TrollStore before installing.
@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-13
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -74,3 +74,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: app-rn/ios/build/PyylApp-unsigned.ipa
+
