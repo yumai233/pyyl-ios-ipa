@@ -46,7 +46,11 @@ export function CreateTabScreen() {
   const [sort, setSort] = useState<'recent' | 'name'>('recent');
   const toast = useToast();
   const [modeOpen, setModeOpen] = useState(false);
-  const [simpleOpen, setSimpleOpen] = useState(false);
+  /* 关掉抽屉再进下一屏/开下一个抽屉：iOS 上连续 present 两个 Modal 时，
+     第二个会被第一个的 dismiss 吞掉（表现就是「点了没反应」）。 */
+  const afterClose = useCallback((fn: () => void) => {
+    setTimeout(fn, 240);
+  }, []);
   const [galleryOpen, setGalleryOpen] = useState(false);
   const [catalog, setCatalog] = useState<'editable' | 'official'>('editable');
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
@@ -72,7 +76,6 @@ export function CreateTabScreen() {
 
   const openGallery = useCallback(
     async (kind: 'editable' | 'official') => {
-      setSimpleOpen(false);
       setCatalog(kind);
       setGalleryOpen(true);
       setGalleryLoading(true);
@@ -137,7 +140,7 @@ export function CreateTabScreen() {
         });
         setGalleryOpen(false);
         setModeOpen(false);
-        nav.navigate('Wizard', {designId: imported.id});
+        afterClose(() => nav.navigate('Wizard', {designId: imported.id}));
       } catch (e) {
         toast.show(e instanceof Error ? e.message : '导入失败', 'err');
       } finally {
@@ -151,10 +154,10 @@ export function CreateTabScreen() {
   const previewSize = Math.max(96, Math.round(cardWidth - space.l));
 
   return (
-    <Animated.View style={[{flex: 1}]}>
+    <Animated.View style={[{flex: 1}, {paddingTop: insets.top}]}>
       <ScrollView
         style={styles.root}
-        contentContainerStyle={[styles.body, {paddingTop: insets.top + 8, paddingBottom: insets.bottom + 84}]}
+        contentContainerStyle={[styles.body, {paddingTop: 8, paddingBottom: insets.bottom + 84}]}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
         <View style={styles.headRow}>
@@ -280,7 +283,7 @@ export function CreateTabScreen() {
 
       </ScrollView>
 
-      <Sheet visible={modeOpen} onClose={() => setModeOpen(false)} heightRatio={0.44}>
+      <Sheet visible={modeOpen} onClose={() => setModeOpen(false)} heightRatio={0.62}>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">
             新建表盘
@@ -291,7 +294,7 @@ export function CreateTabScreen() {
           <Pressable
             onPress={() => {
               setModeOpen(false);
-              setSimpleOpen(true);
+              afterClose(() => nav.navigate('Wizard'));
             }}
             scaleTo={0.98}
             style={styles.modeRow}>
@@ -300,7 +303,7 @@ export function CreateTabScreen() {
             </View>
             <View style={styles.modeMeta}>
               <Text variant="secondary" weight="700">
-                简易模式
+                从空白开始
               </Text>
               <Text variant="label" color="muted2" style={styles.modeDesc}>
                 一页一页跟着走，走完就有一块表盘。
@@ -309,43 +312,18 @@ export function CreateTabScreen() {
             <Icon name="chevronRight" size={16} color="muted2" />
           </Pressable>
           <Pressable
-            onPress={() => toast.show('完整模式即将开放，先用简易模式', 'normal')}
+            onPress={() => {
+              setModeOpen(false);
+              afterClose(() => void openGallery('editable'));
+            }}
             scaleTo={0.98}
-            style={[styles.modeRow, styles.modeRowMuted]}>
-            <View style={[styles.modeIcon, styles.modeIconMuted]}>
-              <Icon name="sliders" size={22} color="muted2" />
-            </View>
-            <View style={styles.modeMeta}>
-              <Text variant="secondary" weight="700" color="muted">
-                完整模式
-              </Text>
-              <Text variant="label" color="muted2" style={styles.modeDesc}>
-                完整功能，适合有经验的用户。
-              </Text>
-            </View>
-            <Text variant="label" color="muted2">
-              即将开放
-            </Text>
-          </Pressable>
-          <Button label="取消" variant="ghost" onPress={() => setModeOpen(false)} full style={styles.sheetGap} />
-        </View>
-      </Sheet>
-
-      <Sheet visible={simpleOpen} onClose={() => setSimpleOpen(false)} heightRatio={0.42}>
-        <View style={styles.sheetBody}>
-          <Text variant="headline" weight="700">
-            简易模式
-          </Text>
-          <Text variant="caption" color="muted" style={styles.sheetHint}>
-            从哪开始？
-          </Text>
-          <Pressable onPress={() => void openGallery('editable')} scaleTo={0.98} style={styles.modeRow}>
+            style={styles.modeRow}>
             <View style={styles.modeIcon}>
               <Icon name="layers" size={22} color="accent" />
             </View>
             <View style={styles.modeMeta}>
               <Text variant="secondary" weight="700">
-                通过模板开始
+                从模板开始
               </Text>
               <Text variant="label" color="muted2" style={styles.modeDesc}>
                 从官方可编辑模板里挑一款，直接改。
@@ -353,7 +331,13 @@ export function CreateTabScreen() {
             </View>
             <Icon name="chevronRight" size={16} color="muted2" />
           </Pressable>
-          <Pressable onPress={() => void openGallery('official')} scaleTo={0.98} style={styles.modeRow}>
+          <Pressable
+            onPress={() => {
+              setModeOpen(false);
+              afterClose(() => void openGallery('official'));
+            }}
+            scaleTo={0.98}
+            style={styles.modeRow}>
             <View style={styles.modeIcon}>
               <Icon name="dial" size={22} color="accent" />
             </View>
@@ -367,7 +351,27 @@ export function CreateTabScreen() {
             </View>
             <Icon name="chevronRight" size={16} color="muted2" />
           </Pressable>
-          <Button label="返回" variant="ghost" onPress={() => setSimpleOpen(false)} full style={styles.sheetGap} />
+          <Pressable
+            onPress={() => {
+              setModeOpen(false);
+              afterClose(() => nav.navigate('Editor'));
+            }}
+            scaleTo={0.98}
+            style={styles.modeRow}>
+            <View style={styles.modeIcon}>
+              <Icon name="sliders" size={22} color="accent" />
+            </View>
+            <View style={styles.modeMeta}>
+              <Text variant="secondary" weight="700">
+                完整编辑器
+              </Text>
+              <Text variant="label" color="muted2" style={styles.modeDesc}>
+                所有元素自己摆，适合有经验的人。
+              </Text>
+            </View>
+            <Icon name="chevronRight" size={16} color="muted2" />
+          </Pressable>
+          <Button label="取消" variant="ghost" onPress={() => setModeOpen(false)} full style={styles.sheetGap} />
         </View>
       </Sheet>
 
