@@ -19,6 +19,7 @@ import {DraftsScreen} from '../../features/drafts/DraftsScreen';
 import {FavoritesScreen} from '../../features/profile/FavoritesScreen';
 import {OfflineCenterScreen} from '../../features/profile/OfflineCenterScreen';
 import {SettingsScreen} from '../../features/profile/SettingsScreen';
+import {DiagnosticsScreen} from '../../features/profile/DiagnosticsScreen';
 import {MeCenterScreen} from '../../features/profile/MeCenterScreen';
 import {AuthorHomeScreen} from '../../features/profile/AuthorHomeScreen';
 import {SubmissionsScreen} from '../../features/profile/SubmissionsScreen';
@@ -115,6 +116,7 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
       <Stack.Screen name="Register" component={RegisterScreen} />
       <Stack.Screen name="Forgot" component={ForgotScreen} />
       <Stack.Screen name="Settings">{() => <SettingsScreen version={appVersion} />}</Stack.Screen>
+      <Stack.Screen name="Diagnostics" component={DiagnosticsScreen} />
     </Stack.Navigator>
   );
 }

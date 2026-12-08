@@ -1,5 +1,7 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
+  FlatList,
+  Platform,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -8,24 +10,15 @@ import {
   Linking,
   useWindowDimensions,
 } from 'react-native';
-import Animated, {
-  Easing,
-  interpolate,
-  useAnimatedScrollHandler,
-  useAnimatedStyle,
-  useSharedValue,
-  withRepeat,
-  withTiming,
-  FadeIn,
-} from 'react-native-reanimated';
+import Animated, {FadeIn} from 'react-native-reanimated';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
-import {dur, easing, enterDelay, motionMs} from '../../design/motion';
+import {dur, easing, motionMs} from '../../design/motion';
 import type {Design, MarketGroup} from '../../domain/types';
-import {FadeUp, TabPanel} from '../../ui/Motion';
+import {TabPanel} from '../../ui/Motion';
 import {Cover} from '../../ui/Cover';
 import {Avatar} from '../../ui/Avatar';
 import {Chip} from '../../ui/Chip';
@@ -91,7 +84,7 @@ export function HomeScreen() {
   const nav = useNavigation<Nav>();
   const {repo, offline, firstPage, setFirstPage, refreshSource} = useDataSource();
   const site = useSiteConfig();
-  const {isFavorite, toggle} = useFavorites();
+  const {favorites, isFavorite, toggle} = useFavorites();
 
   const [items, setItems] = useState<Design[]>([]);
   const [loading, setLoading] = useState(true);
@@ -241,22 +234,9 @@ export function HomeScreen() {
 
   const openDetail = (id: string) => nav.navigate('Detail', {designId: id});
 
-  const designGrid = (list: Design[], rank = false) => (
-    <View style={styles.grid}>
-      {list.map((d, i) => (
-        <DesignCard
-          key={d.id}
-          design={d}
-          index={i}
-          rank={rank ? i + 1 : undefined}
-          width={cardWidth}
-          favorite={isFavorite(d.id)}
-          onPress={() => openDetail(d.id)}
-          onToggleFavorite={() => void toggle(d.id)}
-        />
-      ))}
-    </View>
-  );
+  /* 只有「精选 / 全部表盘」是无限网格，其余三个 Tab 是少量块，直接放进表头。 */
+  const gridItems = tab === 'featured' ? featured : tab === 'all' ? sorted : [];
+  const gridKey = `${tab}:${sort}:${rankBy}:${author || ''}`;
 
   return (
     <Animated.View style={[styles.root, {paddingTop: insets.top}]}>
@@ -278,21 +258,26 @@ export function HomeScreen() {
         </Animated.View>
       ) : null}
 
-      <Animated.ScrollView
-        contentContainerStyle={{paddingBottom: insets.bottom + 40}}
-        showsVerticalScrollIndicator={false}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => {
-              void refreshSource();
-              void load(true);
-            }}
-            tintColor="transparent"
-            colors={[colors.accent]}
-            progressBackgroundColor={colors.panel}
-          />
-        }>
+      <TabPanel activeKey={gridKey} style={styles.fill}>
+        <FlatList
+          key={gridKey}
+          data={gridItems}
+          numColumns={2}
+          keyExtractor={d => d.id}
+          extraData={favorites}
+          renderItem={({item, index}) => (
+            <DesignCard
+              design={item}
+              index={index}
+              width={cardWidth}
+              favorite={isFavorite(item.id)}
+              onPress={() => openDetail(item.id)}
+              onToggleFavorite={() => void toggle(item.id)}
+            />
+          )}
+          columnWrapperStyle={gridItems.length ? styles.gridRow : undefined}
+          ListHeaderComponent={
+            <>
         {/* Banner 与网页一致：首页浏览区顶部的普通内容，跟着页面一起滚走（不是固定挂件）。 */}
         <BannerCarousel banners={site.banners} width={width} onOpenWork={openDetail} />
 
@@ -366,7 +351,6 @@ export function HomeScreen() {
           </View>
         ) : null}
 
-        <TabPanel activeKey={tab + ':' + sort + ':' + rankBy + ':' + (author || '')}>
         {loading ? (
           <View style={styles.loading}>
             <View style={styles.skeletonRow}>
@@ -388,10 +372,15 @@ export function HomeScreen() {
             onAction={() => nav.navigate('Tabs', {screen: 'Create'})}
           />
         ) : tab === 'featured' ? (
-          featured.length ? (
-            designGrid(featured)
-          ) : (
+          featured.length ? null : (
             <EmptyState title="还没有精选" body="等站长挑出精选后，这里就会出现。" />
+          )
+        ) : tab === 'all' ? (
+          sorted.length ? null : (
+            <EmptyState
+              title="没有符合条件的表盘"
+              body={author ? `「${author}」还没有上架表盘` : '换一个筛选看看'}
+            />
           )
         ) : tab === 'collections' ? (
           groups.length ? (
@@ -498,11 +487,30 @@ export function HomeScreen() {
               <EmptyState title="还没有优质作者" body="作者登记并上架作品后，这里就会出现。" />
             ) : null}
           </View>
-        ) : (
-          designGrid(sorted)
-        )}
-        </TabPanel>
-      </Animated.ScrollView>
+        ) : null}
+            {gridItems.length ? <View style={styles.gridPad} /> : null}
+            </>
+          }
+          contentContainerStyle={{paddingBottom: insets.bottom + 40}}
+          showsVerticalScrollIndicator={false}
+          initialNumToRender={8}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          removeClippedSubviews={Platform.OS === 'android'}
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => {
+                void refreshSource();
+                void load(true);
+              }}
+              tintColor="transparent"
+              colors={[colors.accent]}
+              progressBackgroundColor={colors.panel}
+            />
+          }
+        />
+      </TabPanel>
     </Animated.View>
   );
 }
@@ -804,6 +812,14 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     rowGap: space.l,
   },
+  /* 虚拟化列表（FlatList）版本：一行两列，列距 = space.m，与卡片宽度算法一致。 */
+  fill: {flex: 1},
+  gridRow: {
+    paddingHorizontal: space.screenPadding,
+    justifyContent: 'space-between',
+    marginBottom: space.l,
+  },
+  gridPad: {height: space.l},
   explore: {marginTop: space.xl},
   example: {alignItems: 'center', paddingVertical: space.l},
 });

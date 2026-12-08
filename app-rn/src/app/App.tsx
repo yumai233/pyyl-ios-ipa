@@ -11,10 +11,11 @@ import {AccountProvider} from './providers/AccountProvider';
 import {SiteConfigProvider} from './providers/SiteConfigProvider';
 import {ToastProvider} from '../ui/Toast';
 import {AppGate} from './AppGate';
+import {ErrorBoundary} from './ErrorBoundary';
 import {EngineHost} from '../engine/host/EngineHost';
 
-export const APP_VERSION = '3.21.1';
-export const APP_VERSION_CODE = 70;
+export const APP_VERSION = '3.22.0';
+export const APP_VERSION_CODE = 71;
 
 /**
  * App 根：GestureHandlerRootView → SafeAreaProvider → 数据/收藏/Toast → AppGate。
@@ -36,7 +37,9 @@ export default function App() {
             <FavoritesProvider>
               <AccountProvider>
                 <ToastProvider>
-                  <AppGate appVersion={APP_VERSION} appVersionCode={APP_VERSION_CODE} />
+                  <ErrorBoundary>
+                    <AppGate appVersion={APP_VERSION} appVersionCode={APP_VERSION_CODE} />
+                  </ErrorBoundary>
                   <EngineHost />
                 </ToastProvider>
               </AccountProvider>

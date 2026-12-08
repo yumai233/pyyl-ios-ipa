@@ -245,6 +245,12 @@ export function SettingsScreen({version}: {version: string}) {
           <Row label="版本" value={version} />
           <Row label="构建时间" value="内置" />
           <Row label="包名" value="club.pyyl.watchface" />
+          <Pressable onPress={() => nav.navigate('Diagnostics')} scaleTo={0.98} style={styles.linkRow}>
+            <Text variant="caption" color="accent">
+              诊断日志
+            </Text>
+            <Icon name="chevronRight" size={16} color="muted2" />
+          </Pressable>
           <Text variant="label" color="muted2" style={styles.note}>
             账号信息只保存在这台手机上。
           </Text>
@@ -272,6 +278,12 @@ const styles = StyleSheet.create({
   body: {padding: space.screenPadding, gap: space.m},
   card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l},
   cardTitle: {marginBottom: space.m},
+  linkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: space.s,
+  },
   themeRow: {flexDirection: 'row', alignItems: 'center'},
   themeRowDisabled: {flexDirection: 'row', justifyContent: 'space-between', opacity: 0.7},
   swatch: {width: 32, height: 32, borderRadius: 16, borderWidth: 1, borderColor: colors.line2},

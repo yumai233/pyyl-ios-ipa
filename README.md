@@ -1,13 +1,13 @@
-# 跑有引力 · iOS IPA 构建仓
+﻿# 跑有引力 · iOS IPA 构建仓
 
 这是一个**只用来出 IPA** 的最小仓库：`app-rn/` 是 React Native 源码与 iOS 工程，
-`.github/workflows/ios-ipa.yml` 在 GitHub 的 macOS runner 上编译，产出**未签名 IPA**。
+`.github/workflows/ios-build.yml` 在 GitHub 的 macOS runner 上编译，产出**未签名 IPA**。
 
 ## 三步出包
 
 1. 在 GitHub 新建一个 **public** 仓库（private 的 macOS runner 按 10 倍分钟计费）。
 2. 把本目录的全部文件传上去（GitHub Desktop：Add existing repository → 选这个文件夹 → Publish repository）。
-3. 打开仓库的 **Actions** → 左侧 **ios-ipa** → **Run workflow**。
+3. 打开仓库的 **Actions** → 左侧 **ios-build** → **Run workflow**。
 
 跑完后：
 

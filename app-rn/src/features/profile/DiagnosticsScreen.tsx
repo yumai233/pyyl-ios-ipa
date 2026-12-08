@@ -1,0 +1,129 @@
+import React, {useCallback, useEffect, useState} from 'react';
+import {Alert, ScrollView, StyleSheet, View} from 'react-native';
+import {useNavigation} from '@react-navigation/native';
+import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import {colors, radius, space} from '../../design/tokens';
+import {Text} from '../../ui/Text';
+import {Pressable} from '../../ui/Pressable';
+import {Icon} from '../../ui/Icon';
+import {Button} from '../../ui/Button';
+import {EmptyState} from '../../ui/EmptyState';
+import type {RootStackParamList} from '../../app/navigation/types';
+import {clearCrashLog, readCrashLog, type CrashEntry} from '../../app/crashLog';
+
+type Nav = NativeStackNavigationProp<RootStackParamList>;
+
+const KIND_LABEL: Record<CrashEntry['kind'], string> = {
+  error: 'JS 异常',
+  promise: '未处理的 Promise',
+  render: '渲染异常',
+};
+
+/**
+ * 诊断日志：只读本机留痕（`diag:errors`）。
+ * 用途是给 iOS 闪退提供上下文 —— 原生的 SIGSEGV / 内存杀进程抓不到，那种要看 `.ips`。
+ */
+export function DiagnosticsScreen() {
+  const nav = useNavigation<Nav>();
+  const [list, setList] = useState<CrashEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const reload = useCallback(() => {
+    setLoading(true);
+    void readCrashLog()
+      .then(setList)
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(reload, [reload]);
+
+  const clear = () => {
+    Alert.alert('清空诊断日志', '只会删掉本机这几条错误记录，不影响任何数据。', [
+      {text: '取消', style: 'cancel'},
+      {
+        text: '清空',
+        style: 'destructive',
+        onPress: () => {
+          void clearCrashLog().then(reload);
+        },
+      },
+    ]);
+  };
+
+  return (
+    <View style={styles.root}>
+      <View style={styles.topbar}>
+        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
+          <Icon name="back" size={20} color="text" />
+        </Pressable>
+        <Text variant="headline" weight="700">
+          诊断日志
+        </Text>
+        <View style={styles.back} />
+      </View>
+
+      <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+        <Text variant="label" color="muted" style={styles.hint}>
+          只记本机的 JS 异常与未处理的 Promise，不上传。原生闪退（内存被杀等）要看 iOS 的 .ips 文件。
+        </Text>
+
+        {!loading && !list.length ? (
+          <EmptyState title="还没有记录" body="如果 App 出过错，这里会出现最近 20 条。" />
+        ) : null}
+
+        {list.map((e, i) => (
+          <View key={`${e.at}-${i}`} style={styles.card}>
+            <View style={styles.row}>
+              <Text variant="label" weight="700" color="accent">
+                {KIND_LABEL[e.kind] || e.kind}
+              </Text>
+              <Text variant="label" color="muted2">
+                {e.at.replace('T', ' ').slice(0, 19)}
+              </Text>
+            </View>
+            <Text variant="secondary" style={styles.msg} selectable>
+              {e.message}
+            </Text>
+            {e.stack ? (
+              <Text variant="label" color="muted2" style={styles.stack} selectable numberOfLines={8}>
+                {e.stack}
+              </Text>
+            ) : null}
+          </View>
+        ))}
+
+        {list.length ? (
+          <View style={styles.actions}>
+            <Button label="清空日志" variant="secondary" onPress={clear} />
+          </View>
+        ) : null}
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {flex: 1, backgroundColor: colors.bg},
+  topbar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.screenPadding,
+    paddingVertical: space.s,
+  },
+  back: {width: 40, height: 40, alignItems: 'center', justifyContent: 'center'},
+  body: {paddingHorizontal: space.screenPadding, paddingBottom: 40, gap: space.m},
+  hint: {lineHeight: 17},
+  card: {
+    padding: space.m,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    gap: 6,
+  },
+  row: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+  msg: {lineHeight: 20},
+  stack: {lineHeight: 15},
+  actions: {marginTop: space.s},
+});
