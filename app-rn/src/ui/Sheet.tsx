@@ -1,5 +1,13 @@
 import React, {useEffect} from 'react';
-import {Modal, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
+import {
+  Modal,
+  Platform,
+  Pressable as RNPressable,
+  StyleSheet,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {colors, radius, space} from '../design/tokens';
@@ -9,18 +17,21 @@ type Props = {
   visible: boolean;
   onClose: () => void;
   children: React.ReactNode;
-  /** 高度比例，0~1。 */
+  /** 高度比例（0~1）。iOS 用系统 sheet，此值不生效。 */
   heightRatio?: number;
-  /** 顶部是否显示拖拽把手。 */
+  /** 顶部是否显示拖拽把手（仅 Android 自绘时用）。 */
   grabber?: boolean;
 };
 
 /**
- * 底部抽屉：动效与网页 `sheetUp` 一致 ——
- * translateY(26px) + 淡入，200ms 弹簧；关闭 180ms 减速。
- * 背景遮罩 180ms 标准曲线淡入淡出。
+ * 底部面板。
+ *   · iOS：用系统 sheet（`presentationStyle="pageSheet"` → UISheetPresentationController），
+ *     系统自己的圆角、把手、下拉关闭、背景缩放和 iOS 26 的新材质都由系统给；
+ *   · Android：保持原来的自绘底部抽屉（Android 没有等价的系统 sheet）。
+ * 内容组件不感知平台差异：两边都只负责渲染 children。
  */
 export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = true}: Props) {
+  const insets = useSafeAreaInsets();
   const {height} = useWindowDimensions();
   const sheetHeight = Math.round(height * heightRatio);
   const translateY = useSharedValue<number>(distance.sheet);
@@ -29,6 +40,7 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
   const [mounted, setMounted] = React.useState(visible);
 
   useEffect(() => {
+    if (Platform.OS === 'ios') return;
     if (!motionEnabled()) {
       translateY.value = 0;
       opacity.value = 1;
@@ -71,6 +83,18 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
   }));
   const backdropStyle = useAnimatedStyle(() => ({opacity: backdrop.value}));
 
+  if (Platform.OS === 'ios') {
+    return (
+      <Modal
+        visible={visible}
+        animationType="slide"
+        presentationStyle="pageSheet"
+        onRequestClose={onClose}>
+        <View style={[styles.nativeSheet, {paddingBottom: insets.bottom}]}>{children}</View>
+      </Modal>
+    );
+  }
+
   if (!visible && !mounted) return null;
 
   return (
@@ -92,6 +116,7 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
 
 const styles = StyleSheet.create({
   root: {flex: 1, justifyContent: 'flex-end'},
+  nativeSheet: {flex: 1, backgroundColor: colors.panel},
   backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(26,26,26,0.28)'},
   sheet: {
     backgroundColor: colors.panel,
