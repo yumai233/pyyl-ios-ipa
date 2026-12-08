@@ -1,0 +1,23 @@
+﻿name: t3
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: CocoaPods
+        working-directory: app-rn/ios
+        env:
+          RCT_NEW_ARCH_ENABLED: "0"
+        run: echo pod install
+      - name: Point Xcode at Node
+        working-directory: app-rn/ios
+        run: echo "export NODE_BINARY=$(which node)" > .xcode.env.local
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x
+          path: app-rn/ios/build/x
+          if-no-files-found: error
