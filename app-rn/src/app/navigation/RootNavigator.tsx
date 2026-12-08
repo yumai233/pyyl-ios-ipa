@@ -1,5 +1,6 @@
 import React from 'react';
-import {StyleSheet, View} from 'react-native';
+import {Platform, StyleSheet, View} from 'react-native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator} from '@react-navigation/bottom-tabs';
 import {colors} from '../../design/tokens';
@@ -41,6 +42,7 @@ const TAB_META: Record<keyof TabParamList, {label: string; icon: IconName; studi
 };
 
 function Tabs() {
+  const insets = useSafeAreaInsets();
   return (
     <Tab.Navigator
       screenOptions={({route}) => {
@@ -54,13 +56,21 @@ function Tabs() {
           tabBarInactiveTintColor: colors.muted2,
           tabBarLabelStyle: styles.tabLabel,
           tabBarItemStyle: styles.tabItem,
-          tabBarStyle: styles.tabBar,
+          /* 原生规范的底栏高度：iOS 49pt + 安全区，Android 58dp + 手势条；
+             图标 24、标签 10.5、底部把安全区让出来（之前没有，所以显得又低又小）。 */
+          tabBarStyle: [
+            styles.tabBar,
+            {
+              height: (Platform.OS === 'ios' ? 49 : 58) + insets.bottom,
+              paddingBottom: insets.bottom,
+            },
+          ],
           tabBarLabel: meta.label,
           tabBarIcon: ({color}) => (
             <View style={meta.studio ? styles.studioIcon : undefined}>
               <Icon
                 name={meta.icon}
-                size={meta.studio ? 20 : 22}
+                size={meta.studio ? 20 : 24}
                 color={meta.studio ? colors.onAccent : color}
               />
             </View>
@@ -83,9 +93,10 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
     <Stack.Navigator
       screenOptions={{
         headerShown: false,
-        /* 网页的详情/子页是「浮起 + 淡入」（sheetUp 26px / 200ms），不是桌面式整页横滑。 */
-        animation: 'slide_from_right',
-        animationDuration: 220,
+        /* 转场交给系统：iOS 用原生 push（右滑），Android 用系统的「淡入上浮」，
+           不再两端都硬塞 slide_from_right。 */
+        animation: Platform.OS === 'ios' ? 'default' : 'fade_from_bottom',
+        animationDuration: Platform.OS === 'ios' ? 220 : 180,
         gestureEnabled: true,
         contentStyle: {backgroundColor: colors.bg},
       }}>
@@ -123,13 +134,14 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
 
 const styles = StyleSheet.create({
   tabBar: {
-    backgroundColor: colors.panel,
+    backgroundColor: colors.surface,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: colors.line,
     elevation: 0,
+    paddingTop: 6,
   },
-  tabItem: {paddingVertical: 2},
-  tabLabel: {fontSize: 10.5, fontWeight: '600', marginTop: 1},
+  tabItem: {paddingVertical: 0},
+  tabLabel: {fontSize: 10.5, fontWeight: '600', marginTop: 3},
   studioIcon: {
     width: 34,
     height: 34,

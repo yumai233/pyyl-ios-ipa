@@ -34,7 +34,7 @@ import {
 import {assertWatchfaceBin} from '../engine/bridge';
 import {friendlyScanError, isCorosDevice} from './scanMatch';
 
-export type ScannedDevice = {id: string; name: string; rssi: number | null};
+export type ScannedDevice = {id: string; name: string; rssi: number | null; coros?: boolean};
 
 export type InstallStage = 'prepare' | 'compile' | 'auth' | 'encode' | 'slot' | 'chunks' | 'verify';
 export type InstallProgress = {stage: InstallStage; ratio: number; message: string};
@@ -53,6 +53,16 @@ const CHAR_FIRMWARE = '00002a26-0000-1000-8000-00805f9b34fb';
 const CHAR_SOFTWARE = '00002a28-0000-1000-8000-00805f9b34fb';
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+/** ble-plx 的 State 值 → 用户能懂的一句话（别把 Unauthorized 说成「没打开」）。 */
+const BLE_STATE_MESSAGE: Record<string, string> = {
+  PoweredOff: '手机蓝牙没打开，打开后再点一次扫描',
+  Unauthorized: '系统里还没允许本 App 使用蓝牙，请到「设置」里打开',
+  Unsupported: '这台手机不支持蓝牙',
+  Unknown: '蓝牙还在启动，请两秒后再点一次扫描',
+  Resetting: '蓝牙正在重启，请两秒后再点一次扫描',
+};
+
 const BLOCK = 4096;
 const VERIFY_ATTEMPTS = 8;
 const VERIFY_INTERVAL = 500;
@@ -146,9 +156,16 @@ export class BleTransport {
           }
           if (!device) return;
           const name = (device.localName || device.name || '').trim();
-          if (!isCorosDevice(name, device.serviceUUIDs)) return;
+          /* 不再只放行 COROS：先按名字/服务 UUID 认，但所有有名字的设备都交给 UI，
+             UI 把 COROS 排最前并打标 —— 否则一旦广播里没有服务 UUID，
+             用户会看到「一台设备都扫不出来」，连下一步都进不去。 */
           try {
-            onDevice({id: device.id, name: name || 'COROS 手表', rssi: device.rssi ?? null});
+            onDevice({
+              id: device.id,
+              name: name || '未命名设备',
+              rssi: device.rssi ?? null,
+              coros: isCorosDevice(name, device.serviceUUIDs),
+            });
           } catch {
             /* UI 已卸载：吞掉，绝不让异常穿回原生回调 */
           }
@@ -168,23 +185,47 @@ export class BleTransport {
       }
     };
 
-    // 蓝牙没开就调 startDeviceScan 在部分机型上会直接抛到原生层 —— 先问状态。
-    this.mgr()
-      .state()
-      .then(state => {
-        if (token !== this.scanToken || !this.scanning) return;
-        if (state !== 'PoweredOn') {
-          this.scanning = false;
-          onError('蓝牙未打开，请先打开手机蓝牙');
-          return;
-        }
+    /* 蓝牙状态不是一下子就有的：iOS 新建 CBCentralManager 的前几拍是 Unknown，
+       Android 也要等 Adapter 服务绑定。原来只读一次 state()，读到 Unknown
+       就报「蓝牙未打开」—— 这就是「明明开了蓝牙却扫不了」的根因。
+       改成等第一个确定状态（PoweredOn / PoweredOff / Unauthorized / Unsupported），
+       超过 5 秒才按「还在初始化」处理。 */
+    const mgr = this.mgr();
+    let settled = false;
+    let off: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (state: string) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try {
+        off?.();
+      } catch {
+        /* 已移除 */
+      }
+      if (token !== this.scanToken || !this.scanning) return;
+      if (state === 'PoweredOn') {
         void start();
-      })
-      .catch(e => {
-        if (token !== this.scanToken) return;
-        this.scanning = false;
-        onError(e instanceof Error ? e.message : '读不到蓝牙状态');
-      });
+        return;
+      }
+      this.scanning = false;
+      this.scanStarted = false;
+      onError(BLE_STATE_MESSAGE[state] || '蓝牙状态异常，请再点一次扫描');
+    };
+
+    timer = setTimeout(() => finish('Unknown'), 5000);
+    try {
+      const sub = mgr.onStateChange((s) => {
+        if (s && s !== 'Unknown' && s !== 'Resetting') finish(String(s));
+      }, true);
+      off = () => sub.remove();
+    } catch {
+      /* 老版本没有 onStateChange：退回一次性 state() */
+      void mgr
+        .state()
+        .then((s) => finish(String(s || 'Unknown')))
+        .catch(() => finish('Unknown'));
+    }
   }
 
   stopScan(): void {

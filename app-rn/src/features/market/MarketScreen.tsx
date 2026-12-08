@@ -1,4 +1,4 @@
-import React, {useCallback, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   FlatList,
   ScrollView,
@@ -8,7 +8,7 @@ import {
   useWindowDimensions,
   type ListRenderItem,
 } from 'react-native';
-import Animated, {FadeIn, FadeOut, Layout} from 'react-native-reanimated';
+import Animated, {FadeIn, FadeOut} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -95,6 +95,13 @@ export function MarketScreen() {
   const blank = emptyMode !== 'off';
   const showLoading = list.loading && !blank;
   const modelLabel = WATCH_TARGETS.find(t => t.id === modelId)?.label;
+
+  /* 搜索词 / 筛选 / 机型一变就把列表拉回顶部：
+     否则列表会保留上一次的滚动位置，看起来就是「上面空一大块」。 */
+  const listRef = useRef<FlatList<Design>>(null);
+  useEffect(() => {
+    listRef.current?.scrollToOffset({offset: 0, animated: false});
+  }, [q, filter, modelId]);
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
@@ -231,15 +238,18 @@ export function MarketScreen() {
           onSecondary={list.reload}
         />
       ) : (
-        <Animated.View layout={Layout.duration(180)} style={styles.listWrap}>
+        <View style={styles.listWrap}>
           <FlatList
+            ref={listRef}
             data={items}
             keyExtractor={item => item.id}
             renderItem={renderItem}
             numColumns={2}
             columnWrapperStyle={styles.column}
-            contentContainerStyle={{paddingBottom: insets.bottom + 96}}
+            contentContainerStyle={{flexGrow: 1, paddingBottom: insets.bottom + 96}}
             showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
             onEndReachedThreshold={0.4}
             onEndReached={list.loadMore}
             ListFooterComponent={
@@ -259,7 +269,7 @@ export function MarketScreen() {
               </View>
             }
           />
-        </Animated.View>
+        </View>
       )}
 
       <Sheet visible={modelSheet} onClose={() => setModelSheet(false)} heightRatio={0.6}>

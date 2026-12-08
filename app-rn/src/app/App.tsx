@@ -14,8 +14,8 @@ import {AppGate} from './AppGate';
 import {ErrorBoundary} from './ErrorBoundary';
 import {EngineHost} from '../engine/host/EngineHost';
 
-export const APP_VERSION = '3.23.1';
-export const APP_VERSION_CODE = 75;
+export const APP_VERSION = '3.24.0';
+export const APP_VERSION_CODE = 76;
 
 /**
  * App 根：GestureHandlerRootView → SafeAreaProvider → 数据/收藏/Toast → AppGate。

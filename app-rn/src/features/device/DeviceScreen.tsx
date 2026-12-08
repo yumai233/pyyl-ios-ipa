@@ -105,7 +105,11 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         d => {
           setDevices(prev => {
             if (prev.some(x => x.id === d.id)) return prev;
-            return [...prev, d].sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999));
+            const next = [...prev, d];
+            next.sort(
+              (a, b) => Number(Boolean(b.coros)) - Number(Boolean(a.coros)) || (b.rssi ?? -999) - (a.rssi ?? -999),
+            );
+            return next;
           });
         },
         msg => {
@@ -640,9 +644,14 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                     <Icon name="device" size={20} color="accent" />
                   </View>
                   <View style={styles.linkMeta}>
-                    <Text variant="caption" weight="700">
-                      {d.name}
-                    </Text>
+                    <View style={styles.scanNameRow}>
+                      <Text variant="caption" weight="700" numberOfLines={1} style={styles.scanName}>
+                        {d.name}
+                      </Text>
+                      <Text variant="label" color={d.coros ? 'cocoa' : 'muted2'}>
+                        {d.coros ? 'COROS' : '其他'}
+                      </Text>
+                    </View>
                     <Text variant="label" color="muted2">
                       {d.rssi !== null ? d.rssi + ' dBm' : '信号未知'}
                     </Text>
@@ -658,7 +667,12 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               ))}
               {!devices.length ? (
                 <Text variant="caption" color="muted2" align="center" style={styles.scanHint}>
-                  {scanning ? '正在扫描…' : '没有发现手表，点「取消」后重试。'}
+                  {scanning ? '正在扫描…' : '没有发现设备，点「重新扫描」再试一次。'}
+                </Text>
+              ) : null}
+              {devices.length && !devices.some(d => d.coros) ? (
+                <Text variant="label" color="warn" align="center" style={styles.scanHint}>
+                  没识别到 COROS 手表，下面是附近的其他蓝牙设备。
                 </Text>
               ) : null}
             </View>
@@ -904,6 +918,8 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   linkMeta: {flex: 1, minWidth: 0},
+  scanNameRow: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  scanName: {flexShrink: 1},
   linkIcon: {
     width: 42,
     height: 42,

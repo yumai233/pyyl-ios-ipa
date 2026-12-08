@@ -50,25 +50,28 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
 
       <View style={[styles.thumb, {width: coverSize, height: coverSize}]}>
         <Cover coverUrl={design.coverUrl} palette={design.palette} seed={design.id} size={coverSize} rounded />
-        <Pressable
-          onPress={onToggleFavorite}
-          scaleTo={0.9}
-          style={styles.heartPill}
-          accessibilityLabel={favorite ? '取消收藏' : '收藏'}>
-          <Icon name="heart" size={11} color="onAccent" filled={favorite} />
-          <Text variant="label" weight="700" color="onAccent" style={styles.heartText}>
-            {likes}
-          </Text>
-        </Pressable>
       </View>
 
       <View style={styles.footer}>
-        <Text variant="caption" color="secondary" numberOfLines={1}>
-          {design.author || '未署名'}
-        </Text>
-        <Text variant="secondary" weight="700" color="ink" numberOfLines={1} style={styles.name}>
-          {design.name}
-        </Text>
+        <View style={styles.footerText}>
+          <Text variant="caption" color="secondary" numberOfLines={1}>
+            {design.author || '未署名'}
+          </Text>
+          <Text variant="secondary" weight="700" color="ink" numberOfLines={1} style={styles.name}>
+            {design.name}
+          </Text>
+        </View>
+        <Pressable
+          onPress={onToggleFavorite}
+          scaleTo={0.9}
+          hitSlop={10}
+          style={styles.like}
+          accessibilityLabel={favorite ? '取消收藏' : '收藏'}>
+          <Icon name="heart" size={15} color={favorite ? 'accent' : 'muted2'} filled={favorite} />
+          <Text variant="label" weight="600" color={favorite ? 'accent' : 'muted2'} style={styles.likeText}>
+            {likes}
+          </Text>
+        </Pressable>
       </View>
     </Pressable>
   );
@@ -112,19 +115,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  heartPill: {
-    position: 'absolute',
-    top: -2,
-    right: -6,
+  /* 收藏数放回卡片底部右侧（不悬浮在封面上）。 */
+  footer: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
-    height: 22,
-    paddingHorizontal: 8,
-    borderRadius: radius.pill,
-    backgroundColor: colors.ink,
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingTop: 10,
+    paddingBottom: 12,
   },
-  heartText: {lineHeight: 13},
-  footer: {paddingHorizontal: 10, paddingTop: 10, paddingBottom: 12},
+  footerText: {flex: 1, minWidth: 0},
+  like: {flexDirection: 'row', alignItems: 'center', gap: 3},
+  likeText: {},
   name: {marginTop: 1},
 });
