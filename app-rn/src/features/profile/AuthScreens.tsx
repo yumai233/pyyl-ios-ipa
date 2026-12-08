@@ -150,6 +150,11 @@ function Field({
         placeholderTextColor={colors.muted2}
         secureTextEntry={secure}
         autoCapitalize="none"
+        /* iOS 26 的密码 AutoFill 会在 TextInput 上走 SafariServices，
+           已知会在手势阶段抛 NSException 直接 abort（RN #54658）。
+           这里按 OTP 处理 = 不弹密码填充/保存 UI，登录照常工作。 */
+        textContentType={secure ? 'oneTimeCode' : 'none'}
+        autoComplete={secure ? 'off' : 'off'}
         style={styles.input}
       />
     </View>

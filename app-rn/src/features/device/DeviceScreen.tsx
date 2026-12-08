@@ -718,6 +718,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             placeholder="COROS 账号（手机号或邮箱）"
             placeholderTextColor={colors.muted2}
             autoCapitalize="none"
+            textContentType="none"
+            autoComplete="off"
             style={styles.input}
             accessibilityLabel="COROS 账号"
           />
@@ -727,6 +729,9 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             placeholder="密码"
             placeholderTextColor={colors.muted2}
             secureTextEntry
+            /* 见 AuthScreens：iOS 26 的密码 AutoFill 会走 SafariServices 并在手势阶段崩溃。 */
+            textContentType="oneTimeCode"
+            autoComplete="off"
             style={styles.input}
             accessibilityLabel="COROS 密码"
           />

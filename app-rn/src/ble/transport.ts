@@ -134,7 +134,9 @@ export class BleTransport {
       if (token !== this.scanToken || !this.scanning) return;
       this.lastScanAt = Date.now();
       try {
-        const starting = this.mgr().startDeviceScan(null, {allowDuplicates: false}, (error, device) => {
+        /* iOS 26：null 会穿过 Fabric interop 变成 nil 参数（ble-plx #1278 的崩溃路径），
+           空数组 = 扫全部，语义完全一致。 */
+        const starting = this.mgr().startDeviceScan([], {allowDuplicates: false}, (error, device) => {
           if (token !== this.scanToken) return;
           if (error) {
             this.scanning = false;

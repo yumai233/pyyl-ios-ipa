@@ -85,6 +85,7 @@ export function MeCenterScreen() {
   const [name, setName] = useState('');
   const [oldPwd, setOldPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
+  const [pwdStep, setPwdStep] = useState<'old' | 'new'>('old');
   const [changingPwd, setChangingPwd] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -236,28 +237,57 @@ export function MeCenterScreen() {
               <Text variant="caption" weight="600">
                 修改密码
               </Text>
-              <TextInput
-                value={oldPwd}
-                onChangeText={setOldPwd}
-                placeholder="当前密码"
-                placeholderTextColor={colors.muted2}
-                secureTextEntry
-                style={[styles.input, styles.gapTop]}
-              />
-              <TextInput
-                value={newPwd}
-                onChangeText={setNewPwd}
-                placeholder="新密码（至少 8 位）"
-                placeholderTextColor={colors.muted2}
-                secureTextEntry
-                style={[styles.input, styles.gapTop]}
-              />
+              {/* iOS 26：同一个屏幕挂两个 secureTextEntry，点非密码输入框会崩（RN #54658）。
+                  这里做成两步，屏幕上永远只有一个密码框。 */}
+              {pwdStep === 'old' ? (
+                <TextInput
+                  value={oldPwd}
+                  onChangeText={setOldPwd}
+                  placeholder="当前密码"
+                  placeholderTextColor={colors.muted2}
+                  secureTextEntry
+                  textContentType="oneTimeCode"
+                  autoComplete="off"
+                  style={[styles.input, styles.gapTop]}
+                />
+              ) : (
+                <>
+                  <TextInput
+                    value={newPwd}
+                    onChangeText={setNewPwd}
+                    placeholder="新密码（至少 8 位）"
+                    placeholderTextColor={colors.muted2}
+                    secureTextEntry
+                    textContentType="oneTimeCode"
+                    autoComplete="off"
+                    style={[styles.input, styles.gapTop]}
+                  />
+                  <Pressable
+                    onPress={() => {
+                      setPwdStep('old');
+                      setOldPwd('');
+                      setNewPwd('');
+                    }}
+                    scaleTo={0.97}
+                    style={styles.gapTop}>
+                    <Text variant="label" color="muted2">
+                      重新输入当前密码
+                    </Text>
+                  </Pressable>
+                </>
+              )}
               <Button
-                label={changingPwd ? '提交中…' : '更新密码（其他设备会退出）'}
+                label={
+                  pwdStep === 'old' ? '下一步' : changingPwd ? '提交中…' : '更新密码（其他设备会退出）'
+                }
                 variant="secondary"
                 size="small"
-                disabled={!oldPwd || newPwd.length < 8 || changingPwd}
+                disabled={changingPwd || (pwdStep === 'old' ? !oldPwd : newPwd.length < 8)}
                 onPress={() => {
+                  if (pwdStep === 'old') {
+                    setPwdStep('new');
+                    return;
+                  }
                   setChangingPwd(true);
                   accountCall('POST', '/api/account/password', {oldPassword: oldPwd, newPassword: newPwd})
                     .then(res => {
@@ -267,6 +297,7 @@ export function MeCenterScreen() {
                       toast.show(String(res.body?.message || '密码已更新'), 'ok');
                       setOldPwd('');
                       setNewPwd('');
+                      setPwdStep('old');
                     })
                     .catch(e => toast.show(e instanceof Error ? e.message : '修改失败', 'err'))
                     .finally(() => setChangingPwd(false));

@@ -206,6 +206,8 @@ export function ProfileScreen() {
             placeholder="账号或邮箱"
             placeholderTextColor={colors.muted2}
             autoCapitalize="none"
+            textContentType="none"
+            autoComplete="off"
             style={styles.input}
           />
           <TextInput
@@ -214,6 +216,9 @@ export function ProfileScreen() {
             placeholder="密码"
             placeholderTextColor={colors.muted2}
             secureTextEntry
+            /* iOS 26 的密码 AutoFill 走 SafariServices，已知会在手势阶段崩（RN #54658）。 */
+            textContentType="oneTimeCode"
+            autoComplete="off"
             style={styles.input}
           />
           <Button
