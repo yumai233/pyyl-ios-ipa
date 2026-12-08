@@ -7,9 +7,12 @@ export type Banner = {
   title: string;
   text: string;
   notice: string;
+  /** 点击行为：work=打开作品 / notice=弹窗 / link=外链 / none=不跳转 */
+  action: 'work' | 'notice' | 'link' | 'none';
+  workKey: string;
+  noticeText: string;
   linkUrl: string;
   imageUrl: string;
-  workKey: string;
   noJump?: boolean;
 };
 
@@ -122,9 +125,18 @@ export function SiteConfigProvider({children}: {children: React.ReactNode}) {
               title: String(x.title || ''),
               text: String(x.text || ''),
               notice: String(x.notice || ''),
-              linkUrl: absolute(String(x.linkUrl || '')),
-              imageUrl: absolute(String(x.imageUrl || '')),
+              /* 点击行为由 App 后台配置；没有就按老字段推断，绝不再把相对链接当网页打开。 */
+              action: ['work', 'notice', 'link', 'none'].includes(String(x.action))
+                ? String(x.action)
+                : x.workKey
+                  ? 'work'
+                  : /^https?:\/\//i.test(String(x.linkUrl || ''))
+                    ? 'link'
+                    : 'none',
               workKey: String(x.workKey || ''),
+              noticeText: String(x.noticeText || x.text || ''),
+              linkUrl: /^https?:\/\//i.test(String(x.linkUrl || '')) ? String(x.linkUrl) : '',
+              imageUrl: absolute(String(x.imageUrl || '')),
               noJump: x.noJump === true,
             })),
         );

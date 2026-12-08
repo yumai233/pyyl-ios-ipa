@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
+  Alert,
   FlatList,
   Platform,
   RefreshControl,
@@ -585,8 +586,23 @@ function BannerCarousel({
         {list.map(banner => {
           const caption = banner.title || banner.text || banner.notice;
           const open = () => {
-            if (banner.kind === 'official' && banner.workKey) onOpenWork(banner.workKey);
-            else if (banner.linkUrl) void Linking.openURL(banner.linkUrl);
+            /* 点击行为只看 App 后台配的 action：
+               work=打开作品、notice=弹窗、link=外链（先确认）、none=不跳转。
+               旧数据里那些 "#pick" / 相对路径不会再被当成网页打开。 */
+            if (banner.action === 'work' && banner.workKey) {
+              onOpenWork(banner.workKey);
+              return;
+            }
+            if (banner.action === 'notice') {
+              Alert.alert(banner.title || '公告', banner.noticeText || banner.text || '');
+              return;
+            }
+            if (banner.action === 'link' && /^https?:\/\//i.test(banner.linkUrl)) {
+              Alert.alert(banner.title || '打开外部链接', banner.linkUrl, [
+                {text: '取消', style: 'cancel'},
+                {text: '打开', onPress: () => void Linking.openURL(banner.linkUrl)},
+              ]);
+            }
           };
           return (
             <View key={banner.id} style={{width: pageWidth}}>
