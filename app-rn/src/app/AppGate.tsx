@@ -12,7 +12,7 @@ const API = 'https://pyyl.club';
 
 type Policy = {
   mustUpdate: boolean;
-  latest: {version: string; versionCode: number; size: number} | null;
+  latest: {version: string; versionCode: number; size: number; notes?: string[]} | null;
   policy: {forceUpdate: boolean; minVersionCode: number; note: string};
   message: string;
 };
@@ -97,6 +97,18 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
             最新版 v{latest.version}（versionCode {latest.versionCode}）
           </Text>
         ) : null}
+        {latest?.notes?.length ? (
+          <View style={styles.notes}>
+            <Text variant="caption" weight="600" style={styles.notesTitle}>
+              这次改了什么
+            </Text>
+            {latest.notes.slice(0, 6).map((n, i) => (
+              <Text key={`${i}-${n}`} variant="label" color="muted" style={styles.noteItem}>
+                · {n}
+              </Text>
+            ))}
+          </View>
+        ) : null}
         <Button
           label="去下载更新"
           full
@@ -129,6 +141,16 @@ const styles = StyleSheet.create({
   },
   blockedText: {marginTop: space.m, lineHeight: 22},
   blockedMeta: {marginTop: space.s},
+  notes: {
+    marginTop: space.l,
+    alignSelf: 'stretch',
+    padding: space.m,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel,
+    gap: 4,
+  },
+  notesTitle: {marginBottom: 2},
+  noteItem: {lineHeight: 18},
   blockedBtn: {marginTop: space.xl},
   blockedHint: {marginTop: space.m},
 });

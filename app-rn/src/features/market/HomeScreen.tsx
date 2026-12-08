@@ -280,22 +280,27 @@ export function HomeScreen() {
         {/* Banner 与网页一致：首页浏览区顶部的普通内容，跟着页面一起滚走（不是固定挂件）。 */}
         <BannerCarousel banners={site.banners} width={width} onOpenWork={openDetail} />
 
-        <View style={styles.tabs}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.chipRow}
+          style={styles.chipScroll}>
           {HOME_TABS.map(t => {
             const on = tab === t.id;
             return (
-              <Pressable key={t.id} onPress={() => setTab(t.id)} scaleTo={0.97} style={styles.tab}>
-                <View style={styles.tabLabelRow}>
-                  <Icon name={t.icon} size={15} color={on ? 'accent' : 'muted'} />
-                  <Text variant="label" weight="600" color={on ? 'accent' : 'muted'} style={styles.tabText}>
-                    {t.label}
-                  </Text>
-                </View>
-                {on ? <View style={styles.tabLine} /> : null}
+              <Pressable
+                key={t.id}
+                onPress={() => setTab(t.id)}
+                scaleTo={0.97}
+                style={[styles.chip, on && styles.chipOn]}>
+                <Icon name={t.icon} size={13} color={on ? 'onAccent' : 'cocoa'} />
+                <Text variant="label" weight="700" color={on ? 'onAccent' : 'cocoa'}>
+                  {t.label}
+                </Text>
               </Pressable>
             );
           })}
-        </View>
+        </ScrollView>
 
         {tab === 'all' ? (
           <View style={styles.sortBar}>
@@ -303,9 +308,13 @@ export function HomeScreen() {
               {HOME_SORTS.map(s => {
                 const on = sort === s.id;
                 return (
-                  <Pressable key={s.id} onPress={() => setSort(s.id)} scaleTo={0.97} style={styles.sortItem}>
-                    <Icon name={s.icon} size={14} color={on ? 'text' : 'muted2'} />
-                    <Text variant="label" weight={on ? '700' : '500'} color={on ? 'text' : 'muted'} style={styles.sortText}>
+                  <Pressable
+                    key={s.id}
+                    onPress={() => setSort(s.id)}
+                    scaleTo={0.97}
+                    style={[styles.sortItem, on && styles.sortItemOn]}>
+                    <Icon name={s.icon} size={13} color={on ? 'ink' : 'tertiary'} />
+                    <Text variant="label" weight={on ? '700' : '500'} color={on ? 'ink' : 'secondary'} style={styles.sortText}>
                       {s.label}
                     </Text>
                   </Pressable>
@@ -327,8 +336,8 @@ export function HomeScreen() {
               const on = rankBy === id;
               return (
                 <Pressable key={id} onPress={() => setRankBy(id)} scaleTo={0.97} style={[styles.rankTab, on && styles.rankTabOn]}>
-                  <Icon name={icon} size={14} color={on ? 'onAccent' : 'muted'} />
-                  <Text variant="label" weight="600" color={on ? 'onAccent' : 'muted'} style={styles.rankTabText}>
+                  <Icon name={icon} size={13} color={on ? 'onAccent' : 'cocoa'} />
+                  <Text variant="label" weight="700" color={on ? 'onAccent' : 'cocoa'} style={styles.rankTabText}>
                     {label}
                   </Text>
                 </Pressable>
@@ -339,14 +348,16 @@ export function HomeScreen() {
 
         {author ? (
           <View style={styles.authorFilter}>
-            <Text variant="label" color="muted">
-              作者：{author}
-            </Text>
-            <Pressable onPress={() => setAuthor(null)} scaleTo={0.94}>
-              <Text variant="label" color="accent">
-                清除
+            <View style={styles.authorChip}>
+              <Text variant="label" color="cocoa" weight="700">
+                作者：{author}
               </Text>
-            </Pressable>
+              <Pressable onPress={() => setAuthor(null)} scaleTo={0.94} hitSlop={8}>
+                <Text variant="label" color="accent" weight="700">
+                  清除
+                </Text>
+              </Pressable>
+            </View>
           </View>
         ) : null}
 
@@ -631,87 +642,84 @@ function BannerCarousel({
 
 const styles = StyleSheet.create({
   searchBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.panel,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
+    backgroundColor: colors.surface,
+    ...shadow.card,
   },
-  tabs: {
+  chipScroll: {marginTop: space.s},
+  chipRow: {flexDirection: 'row', gap: 8, paddingHorizontal: space.screenPadding, paddingBottom: 2},
+  chip: {
     flexDirection: 'row',
-    paddingHorizontal: space.screenPadding,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.line,
-    marginTop: space.s,
+    alignItems: 'center',
+    gap: 5,
+    height: 34,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.sand,
   },
-  tab: {flex: 1, alignItems: 'center', paddingTop: 10, paddingBottom: 12},
-  tabLabelRow: {flexDirection: 'row', alignItems: 'center'},
-  tabText: {marginLeft: 5},
-  tabLine: {
-    position: 'absolute',
-    bottom: -1,
-    height: 2.5,
-    width: 28,
-    borderRadius: 2,
-    backgroundColor: colors.accent,
-  },
+  chipOn: {backgroundColor: colors.cocoa},
   sortBar: {paddingHorizontal: space.screenPadding, paddingTop: space.m, paddingBottom: space.s},
   sortPill: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: colors.panel,
+    backgroundColor: colors.surface,
     borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
     padding: 4,
+    ...shadow.card,
   },
-  sortItem: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 6},
-  sortText: {marginLeft: 3},
+  sortItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+  },
+  sortItemOn: {backgroundColor: colors.sand},
+  sortText: {marginLeft: 4},
   rankTabs: {flexDirection: 'row', gap: space.s, paddingHorizontal: space.screenPadding, paddingTop: space.m},
   rankTab: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: space.m,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderRadius: radius.pill,
-    backgroundColor: colors.panel2,
+    backgroundColor: colors.sand,
   },
-  rankTabOn: {backgroundColor: colors.accent},
+  rankTabOn: {backgroundColor: colors.cocoa},
   rankTabText: {marginLeft: 4},
-  rankList: {paddingHorizontal: space.screenPadding, paddingTop: space.m, gap: space.s},
+  rankList: {paddingHorizontal: space.screenPadding, paddingTop: space.m, gap: space.m},
   rankRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.panel,
-    borderRadius: radius.lg,
-    padding: space.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
+    backgroundColor: colors.surface,
+    borderRadius: radius.card,
+    padding: 14,
+    ...shadow.card,
   },
   rankNo: {width: 26, alignItems: 'center'},
   rankNoTop: {
     width: 26,
     height: 26,
     borderRadius: 13,
-    backgroundColor: colors.accent,
+    backgroundColor: colors.cocoa,
     justifyContent: 'center',
   },
   rankMeta: {flex: 1, marginHorizontal: space.m, minWidth: 0},
-  rankBarTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, marginTop: 4, marginBottom: 3},
-  rankBar: {height: 4, borderRadius: 2, backgroundColor: colors.accent},
+  rankBarTrack: {height: 4, borderRadius: 2, backgroundColor: colors.sandDeep, marginTop: 4, marginBottom: 3},
+  rankBar: {height: 4, borderRadius: 2, backgroundColor: colors.caramel},
   groupCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.panel,
-    borderRadius: radius.lg,
-    padding: space.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    marginBottom: space.s,
+    backgroundColor: colors.surface,
+    borderRadius: radius.card,
+    padding: 14,
+    marginBottom: space.m,
+    ...shadow.card,
   },
   groupCovers: {flexDirection: 'row', width: 92},
   groupCover: {marginRight: -26},
@@ -720,10 +728,18 @@ const styles = StyleSheet.create({
   authorNameRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
   authorFilter: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
     paddingHorizontal: space.screenPadding,
     paddingBottom: space.s,
+  },
+  authorChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    height: 34,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.sand,
   },
   collections: {paddingHorizontal: space.screenPadding},
   collectionBlock: {marginBottom: space.l},
@@ -731,15 +747,14 @@ const styles = StyleSheet.create({
   collectionRow: {gap: space.s, paddingRight: space.screenPadding},
   collectionCard: {width: 104, alignItems: 'center'},
   collectionName: {marginTop: 6, maxWidth: 100},
-  authorList: {paddingHorizontal: space.screenPadding, gap: space.s},
+  authorList: {paddingHorizontal: space.screenPadding, gap: space.m},
   authorRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: colors.panel,
-    borderRadius: radius.lg,
-    padding: space.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
+    backgroundColor: colors.surface,
+    borderRadius: radius.card,
+    padding: 14,
+    ...shadow.card,
   },
   authorMeta: {flex: 1, marginLeft: space.m},
 
@@ -774,8 +789,6 @@ const styles = StyleSheet.create({
   header: {paddingHorizontal: space.screenPadding, paddingTop: space.s, paddingBottom: space.l},
   title: {fontWeight: '700', color: colors.text, letterSpacing: 0},
   subtitle: {marginTop: space.xs, fontSize: 13, lineHeight: 19, color: colors.muted},
-  chips: {paddingHorizontal: space.screenPadding, paddingBottom: space.l},
-  chip: {marginRight: space.s},
   loading: {paddingHorizontal: space.screenPadding},
   skeletonRow: {flexDirection: 'row', justifyContent: 'space-between', marginTop: space.l},
   featured: {marginHorizontal: space.screenPadding, borderRadius: radius.xl, overflow: 'hidden'},

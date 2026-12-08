@@ -4,14 +4,14 @@
  * 业务代码里不许出现 `#` 开头的一次性颜色，只能从这里取。
  */
 export const colors = {
-  bg: '#FBF8F2',
-  bg2: '#F3EEE3',
+  bg: '#FFF8EF',
+  bg2: '#F7EBDD',
   panel: '#FFFFFF',
-  panel2: '#F7F2E9',
-  panel3: '#EFE8DA',
-  text: '#1A1A1A',
-  muted: '#6E675C',
-  muted2: '#90897C',
+  panel2: '#F3E7D8',
+  panel3: '#EBD5C2',
+  text: '#171311',
+  muted: '#7A6B60',
+  muted2: '#8B7F77',
   accent: '#FF5A1F',
   accent2: '#FF8A4D',
   accentSoft: 'rgba(255,90,31,0.10)',
@@ -23,7 +23,19 @@ export const colors = {
   err: '#B3261E',
   heroRing: '#EFE6D6',
   line: 'rgba(26,26,26,0.08)',
-  line2: 'rgba(26,26,26,0.14)',
+  line2: 'rgba(138,100,80,0.18)',
+  /* Caramel Drawer：表面 / 文字 / 光晕（DESIGN.md） */
+  canvas: '#FFF8EF',
+  surface: '#FFFFFF',
+  sand: '#F3E7D8',
+  sandDeep: '#EBD5C2',
+  cocoa: '#8A6450',
+  cocoaDeep: '#6F4E3D',
+  caramel: '#C9844F',
+  ink: '#171311',
+  secondary: '#8B7F77',
+  tertiary: '#BDB2A9',
+  glow: '#E8B79A',
 } as const;
 
 export type ColorName = keyof typeof colors;
@@ -33,6 +45,8 @@ export const radius = {
   md: 14,
   lg: 20,
   xl: 28,
+  card: 22,
+  thumb: 16,
   pill: 999,
 } as const;
 
@@ -64,6 +78,14 @@ export const shadow = {
     shadowRadius: 2,
     shadowOffset: { width: 0, height: 1 },
     elevation: 1,
+  },
+  /* Caramel Drawer：卡片不是灰影，是被桃色光「从里面照亮」。 */
+  card: {
+    shadowColor: '#E8B79A',
+    shadowOpacity: 0.38,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 5 },
+    elevation: 3,
   },
   float: {
     shadowColor: '#000000',
