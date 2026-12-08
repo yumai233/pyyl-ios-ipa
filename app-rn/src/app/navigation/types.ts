@@ -1,0 +1,38 @@
+import type {NavigatorScreenParams} from '@react-navigation/native';
+
+export type TabParamList = {
+  Home: undefined;
+  Device: undefined;
+  Engage: undefined;
+  Profile: undefined;
+  Create: undefined;
+};
+
+export type RootStackParamList = {
+  Web: undefined;
+  Tabs: NavigatorScreenParams<TabParamList> | undefined;
+  Detail: {designId: string};
+  Market: {groupId?: string; q?: string} | undefined;
+  Editor: {designId?: string; startStep?: number; openSheet?: string} | undefined;
+  Wizard: {designId?: string; startStep?: string} | undefined;
+  Device: {designId?: string; useSavedBin?: boolean} | undefined;
+  Battery: undefined;
+  Drafts: undefined;
+  Favorites: undefined;
+  OfflineCenter: undefined;
+  Settings: undefined;
+  MeCenter: undefined;
+  AuthorHome: undefined;
+  Submissions: undefined;
+  Collections: undefined;
+  CollectionDetail: {id: string; title: string};
+  GroupDetail: {id: string; title: string};
+  Register: undefined;
+  Forgot: undefined;
+};
+
+declare global {
+  namespace ReactNavigation {
+    interface RootParamList extends RootStackParamList {}
+  }
+}

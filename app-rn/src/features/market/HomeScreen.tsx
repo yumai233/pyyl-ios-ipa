@@ -1,0 +1,809 @@
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  View,
+  Image,
+  Linking,
+  useWindowDimensions,
+} from 'react-native';
+import Animated, {
+  Easing,
+  interpolate,
+  useAnimatedScrollHandler,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+  FadeIn,
+} from 'react-native-reanimated';
+import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import {useFocusEffect, useNavigation} from '@react-navigation/native';
+import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import {colors, radius, shadow, space} from '../../design/tokens';
+import {dur, easing, enterDelay, motionMs} from '../../design/motion';
+import type {Design, MarketGroup} from '../../domain/types';
+import {FadeUp, TabPanel} from '../../ui/Motion';
+import {Cover} from '../../ui/Cover';
+import {Avatar} from '../../ui/Avatar';
+import {Chip} from '../../ui/Chip';
+import {Skeleton} from '../../ui/Skeleton';
+import {EmptyState} from '../../ui/EmptyState';
+import {ErrorState} from '../../ui/ErrorState';
+import {OfflineBanner} from '../../ui/OfflineBanner';
+import {DynamicBrand} from '../../ui/DynamicBrand';
+import {Text} from '../../ui/Text';
+import {Pressable} from '../../ui/Pressable';
+import {Button} from '../../ui/Button';
+import {Icon} from '../../ui/Icon';
+import {useDataSource} from '../../app/providers/DataSourceProvider';
+import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
+import {useFavorites} from '../../app/providers/FavoritesProvider';
+import {DesignCard} from './DesignCard';
+import {API_BASE} from '../../data/remote/RemoteMarketRepository';
+import type {RootStackParamList} from '../../app/navigation/types';
+
+const GROUPS = [
+  {id: undefined, label: '全部'},
+  {id: 'new', label: '新品'},
+  {id: 'minimal', label: '简约'},
+  {id: 'data', label: '数据流'},
+  {id: 'race', label: '赛事'},
+] as const;
+
+type Nav = NativeStackNavigationProp<RootStackParamList>;
+
+type HomeTab = 'featured' | 'collections' | 'ranking' | 'all' | 'authors';
+type HomeSort = 'recommend' | 'likes' | 'installs' | 'updated';
+type RankBy = 'likes' | 'favs' | 'installs';
+
+type AuthorRow = {
+  slug: string;
+  name: string;
+  avatarUrl: string;
+  bio: string;
+  verified: boolean;
+  works: number;
+  totalWorks: number;
+  likes: number;
+};
+
+const HOME_TABS: {id: HomeTab; label: string; icon: 'star' | 'folder' | 'dial' | 'clock' | 'profile'}[] = [
+  {id: 'featured', label: '精选', icon: 'star'},
+  {id: 'collections', label: '合集', icon: 'folder'},
+  {id: 'ranking', label: '排行榜', icon: 'dial'},
+  {id: 'all', label: '全部表盘', icon: 'clock'},
+  {id: 'authors', label: '优质作者', icon: 'profile'},
+];
+
+const HOME_SORTS: {id: HomeSort; label: string; icon: 'star' | 'heart' | 'download' | 'refresh'}[] = [
+  {id: 'recommend', label: '推荐最新', icon: 'star'},
+  {id: 'likes', label: '最多点赞', icon: 'heart'},
+  {id: 'installs', label: '最多安装', icon: 'download'},
+  {id: 'updated', label: '最近更新', icon: 'refresh'},
+];
+
+export function HomeScreen() {
+  const {width} = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const nav = useNavigation<Nav>();
+  const {repo, offline, firstPage, setFirstPage, refreshSource} = useDataSource();
+  const site = useSiteConfig();
+  const {isFavorite, toggle} = useFavorites();
+
+  const [items, setItems] = useState<Design[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [tab, setTab] = useState<HomeTab>('featured');
+  const [sort, setSort] = useState<HomeSort>('recommend');
+  const [author, setAuthor] = useState<string | null>(null);
+  const [groups, setGroups] = useState<MarketGroup[]>([]);
+  const [authors, setAuthors] = useState<AuthorRow[]>([]);
+  const [rankBy, setRankBy] = useState<RankBy>('likes');
+  const [favMap, setFavMap] = useState<Record<string, number>>({});
+  const [installMap, setInstallMap] = useState<Record<string, number>>({});
+
+  const firstPageRef = useRef(firstPage);
+  const itemsRef = useRef<Design[]>([]);
+  useEffect(() => {
+    firstPageRef.current = firstPage;
+  }, [firstPage]);
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+
+  const load = useCallback(
+    async (refresh = false) => {
+      if (refresh) setRefreshing(true);
+      else if (!itemsRef.current.length) setLoading(true);
+      setError(null);
+      try {
+        const page = await repo.listDesigns({offset: 0, limit: 500});
+        setItems(page.items);
+        setFirstPage(page.items);
+        const gs = await repo.getGroups().catch(() => []);
+        setGroups(gs);
+        const ar = await fetch(`${API_BASE}/api/public/authors`, {headers: {Accept: 'application/json'}})
+          .then(r => (r.ok ? r.json() : null))
+          .catch(() => null);
+        const list = ar && Array.isArray(ar.authors) ? (ar.authors as Record<string, unknown>[]) : [];
+        setAuthors(
+          list
+            .map(a => ({
+              slug: String(a.slug || ''),
+              name: String(a.name || a.slug || ''),
+              avatarUrl: String(a.avatarUrl || '').startsWith('/')
+                ? `${API_BASE}${String(a.avatarUrl)}`
+                : String(a.avatarUrl || ''),
+              bio: String(a.bio || ''),
+              verified: a.verified === true,
+              works: Number(a.works || 0),
+              totalWorks: Number(a.totalWorks || 0),
+              likes: Number(a.likes || 0),
+            }))
+            .filter(a => a.name)
+            .sort((a, b) => b.works - a.works),
+        );
+      } catch (e) {
+        if (firstPageRef.current.length) setItems(firstPageRef.current);
+        else setError(e instanceof Error ? e.message : '请求失败');
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [repo, setFirstPage],
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      /* 从后台上架/改资料回来时强制重取，不吃 60s 内存缓存。 */
+      (repo as unknown as {clearCache?: () => void}).clearCache?.();
+      void load();
+    }, [repo, load]),
+  );
+
+  useEffect(() => {
+    if (tab !== 'ranking') return;
+    const keys = items.map(d => d.key || d.id).filter(Boolean);
+    if (rankBy === 'installs' && !Object.keys(installMap).length) {
+      void fetch(`${API_BASE}/api/public/installcounts`)
+        .then(r => (r.ok ? r.json() : null))
+        .then(j => setInstallMap((j && j.counts) || {}))
+        .catch(() => {});
+    }
+    if (rankBy === 'favs' && !Object.keys(favMap).length) {
+      const batches: string[][] = [];
+      for (let i = 0; i < keys.length; i += 60) batches.push(keys.slice(i, i + 60));
+      void Promise.all(
+        batches.map(batch =>
+          fetch(`${API_BASE}/api/public/favcounts?keys=${encodeURIComponent(batch.join(','))}`)
+            .then(r => (r.ok ? r.json() : null))
+            .then(j => (j && j.counts) || {})
+            .catch(() => ({})),
+        ),
+      ).then(parts => setFavMap(Object.assign({}, ...parts)));
+    }
+  }, [tab, rankBy, items, favMap, installMap]);
+
+  const cardWidth = Math.floor((width - space.screenPadding * 2 - space.m) / 2);
+
+  const sorted = useMemo(() => {
+    const arr = items.filter(d => !author || (d.author || '未署名') === author);
+    const effectiveSort = tab === 'ranking' && sort === 'recommend' ? 'installs' : sort;
+    const bySort = (list: Design[]) => {
+      if (effectiveSort === 'likes') return list.slice().sort((a, b) => (b.stats?.likes || 0) - (a.stats?.likes || 0));
+      if (effectiveSort === 'installs') return list.slice().sort((a, b) => (b.stats?.installs || 0) - (a.stats?.installs || 0));
+      if (effectiveSort === 'updated') {
+        return list.slice().sort((a, b) => String(b.listedAt || b.createdAt || '').localeCompare(String(a.listedAt || a.createdAt || '')));
+      }
+      return list;
+    };
+    return bySort(arr);
+  }, [items, sort, author, tab]);
+
+  const featured = useMemo(() => {
+    const marked = items.filter(d => d.featured);
+    const list = marked.length
+      ? marked.slice().sort(
+          (a, b) =>
+            String(b.featuredAt || '').localeCompare(String(a.featuredAt || '')) ||
+            (b.stats?.likes || 0) - (a.stats?.likes || 0),
+        )
+      : items.slice().sort((a, b) => (b.stats?.likes || 0) - (a.stats?.likes || 0)).slice(0, 12);
+    return list;
+  }, [items]);
+
+  const rankMetric = useCallback(
+    (d: Design) => {
+      const key = d.key || d.id;
+      if (rankBy === 'favs') return Number(favMap[key] || 0);
+      if (rankBy === 'installs') return Number(installMap[key] || 0);
+      return Number(d.stats?.likes || 0);
+    },
+    [rankBy, favMap, installMap],
+  );
+
+  const ranked = useMemo(
+    () =>
+      items
+        .slice()
+        .sort((a, b) => rankMetric(b) - rankMetric(a))
+        .filter(d => rankMetric(d) > 0)
+        .slice(0, 10),
+    [items, rankMetric],
+  );
+
+  const rankMax = ranked.length ? rankMetric(ranked[0]) : 0;
+
+  const openDetail = (id: string) => nav.navigate('Detail', {designId: id});
+
+  const designGrid = (list: Design[], rank = false) => (
+    <View style={styles.grid}>
+      {list.map((d, i) => (
+        <DesignCard
+          key={d.id}
+          design={d}
+          index={i}
+          rank={rank ? i + 1 : undefined}
+          width={cardWidth}
+          favorite={isFavorite(d.id)}
+          onPress={() => openDetail(d.id)}
+          onToggleFavorite={() => void toggle(d.id)}
+        />
+      ))}
+    </View>
+  );
+
+  return (
+    <Animated.View style={[styles.root, {paddingTop: insets.top}]}>
+      <OfflineBanner visible={offline} />
+      <View style={styles.topbar}>
+        <BrandMark />
+        <Pressable
+          onPress={() => nav.navigate('Market')}
+          scaleTo={0.94}
+          style={styles.searchBtn}
+          accessibilityLabel="搜索表盘">
+          <Icon name="search" size={20} color="text" />
+        </Pressable>
+      </View>
+
+      {refreshing ? (
+        <Animated.View entering={FadeIn.duration(motionMs(dur.normal)).easing(easing.standard)} style={styles.progress}>
+          <View style={styles.progressBar} />
+        </Animated.View>
+      ) : null}
+
+      <Animated.ScrollView
+        contentContainerStyle={{paddingBottom: insets.bottom + 40}}
+        showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => {
+              void refreshSource();
+              void load(true);
+            }}
+            tintColor="transparent"
+            colors={[colors.accent]}
+            progressBackgroundColor={colors.panel}
+          />
+        }>
+        {/* Banner 与网页一致：首页浏览区顶部的普通内容，跟着页面一起滚走（不是固定挂件）。 */}
+        <BannerCarousel banners={site.banners} width={width} onOpenWork={openDetail} />
+
+        <View style={styles.tabs}>
+          {HOME_TABS.map(t => {
+            const on = tab === t.id;
+            return (
+              <Pressable key={t.id} onPress={() => setTab(t.id)} scaleTo={0.97} style={styles.tab}>
+                <View style={styles.tabLabelRow}>
+                  <Icon name={t.icon} size={15} color={on ? 'accent' : 'muted'} />
+                  <Text variant="label" weight="600" color={on ? 'accent' : 'muted'} style={styles.tabText}>
+                    {t.label}
+                  </Text>
+                </View>
+                {on ? <View style={styles.tabLine} /> : null}
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {tab === 'all' ? (
+          <View style={styles.sortBar}>
+            <View style={styles.sortPill}>
+              {HOME_SORTS.map(s => {
+                const on = sort === s.id;
+                return (
+                  <Pressable key={s.id} onPress={() => setSort(s.id)} scaleTo={0.97} style={styles.sortItem}>
+                    <Icon name={s.icon} size={14} color={on ? 'text' : 'muted2'} />
+                    <Text variant="label" weight={on ? '700' : '500'} color={on ? 'text' : 'muted'} style={styles.sortText}>
+                      {s.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
+
+        {tab === 'ranking' ? (
+          <View style={styles.rankTabs}>
+            {(
+              [
+                ['likes', '点赞', 'heart'],
+                ['favs', '收藏', 'star'],
+                ['installs', '热度', 'dial'],
+              ] as const
+            ).map(([id, label, icon]) => {
+              const on = rankBy === id;
+              return (
+                <Pressable key={id} onPress={() => setRankBy(id)} scaleTo={0.97} style={[styles.rankTab, on && styles.rankTabOn]}>
+                  <Icon name={icon} size={14} color={on ? 'onAccent' : 'muted'} />
+                  <Text variant="label" weight="600" color={on ? 'onAccent' : 'muted'} style={styles.rankTabText}>
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+
+        {author ? (
+          <View style={styles.authorFilter}>
+            <Text variant="label" color="muted">
+              作者：{author}
+            </Text>
+            <Pressable onPress={() => setAuthor(null)} scaleTo={0.94}>
+              <Text variant="label" color="accent">
+                清除
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        <TabPanel activeKey={tab + ':' + sort + ':' + rankBy + ':' + (author || '')}>
+        {loading ? (
+          <View style={styles.loading}>
+            <View style={styles.skeletonRow}>
+              <Skeleton width={cardWidth} height={cardWidth + 74} style={{borderRadius: radius.xl}} />
+              <Skeleton width={cardWidth} height={cardWidth + 74} style={{borderRadius: radius.xl}} />
+            </View>
+            <View style={styles.skeletonRow}>
+              <Skeleton width={cardWidth} height={cardWidth + 74} style={{borderRadius: radius.xl}} />
+              <Skeleton width={cardWidth} height={cardWidth + 74} style={{borderRadius: radius.xl}} />
+            </View>
+          </View>
+        ) : error ? (
+          <ErrorState reason={`请求失败：${error}`} onRetry={() => void load(true)} />
+        ) : !items.length ? (
+          <EmptyState
+            title="还没有表盘"
+            body="第一款表盘，等你来做"
+            actionLabel="去创作"
+            onAction={() => nav.navigate('Tabs', {screen: 'Create'})}
+          />
+        ) : tab === 'featured' ? (
+          featured.length ? (
+            designGrid(featured)
+          ) : (
+            <EmptyState title="还没有精选" body="等站长挑出精选后，这里就会出现。" />
+          )
+        ) : tab === 'collections' ? (
+          groups.length ? (
+            <View style={styles.collections}>
+              {groups.map(group => {
+                const keys = new Set(group.keys ?? []);
+                const members = items.filter(d => keys.has(d.key || d.id));
+                return (
+                  <Pressable
+                    key={group.id}
+                    onPress={() => nav.navigate('GroupDetail', {id: group.id, title: group.name})}
+                    scaleTo={0.985}
+                    style={styles.groupCard}>
+                    <View style={styles.groupCovers}>
+                      {(members.length ? members : items).slice(0, 3).map((d, i) => (
+                        <View key={d.id} style={[styles.groupCover, i > 0 && styles.groupCoverOverlap]}>
+                          <Cover coverUrl={d.coverUrl} palette={d.palette} seed={d.id} size={64} rounded />
+                        </View>
+                      ))}
+                    </View>
+                    <View style={styles.groupMeta}>
+                      <Text variant="secondary" weight="700" numberOfLines={1}>
+                        {group.name}
+                      </Text>
+                      <Text variant="label" color="muted2" numberOfLines={1}>
+                        {group.count || members.length} 款 · {group.description || '合集'}
+                      </Text>
+                    </View>
+                    <Icon name="chevronRight" size={16} color="muted2" />
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : (
+            <EmptyState title="还没有合集" body="后台把作品归入合集后，这里就会出现。" />
+          )
+        ) : tab === 'ranking' ? (
+          ranked.length ? (
+            <View style={styles.rankList}>
+              {ranked.map((d, i) => {
+                const value = rankMetric(d);
+                const pct = rankMax > 0 ? Math.max(0.04, value / rankMax) : 0;
+                const top = i < 3;
+                return (
+                  <Pressable
+                    key={d.id}
+                    onPress={() => openDetail(d.key || d.id)}
+                    scaleTo={0.985}
+                    style={styles.rankRow}>
+                    <View style={[styles.rankNo, top && styles.rankNoTop]}>
+                      <Text variant="label" weight="700" color={top ? 'onAccent' : 'muted2'}>
+                        {i + 1}
+                      </Text>
+                    </View>
+                    <Cover coverUrl={d.coverUrl} palette={d.palette} seed={d.id} size={44} rounded />
+                    <View style={styles.rankMeta}>
+                      <Text variant="caption" weight="600" numberOfLines={1}>
+                        {d.name}
+                      </Text>
+                      <View style={styles.rankBarTrack}>
+                        <View style={[styles.rankBar, {width: `${Math.round(pct * 100)}%`}]} />
+                      </View>
+                      <Text variant="label" color="muted2" numberOfLines={1}>
+                        {d.author || '未署名'}
+                      </Text>
+                    </View>
+                    <Text variant="label" weight="700" color={top ? 'accent' : 'muted'}>
+                      {rankBy === 'installs' ? `${Math.round(pct * 100)}%` : value.toLocaleString('zh-CN')}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : (
+            <EmptyState title="这一档还没有数据" body="换一个维度看看，或者等作品多起来。" />
+          )
+        ) : tab === 'authors' ? (
+          <View style={styles.authorList}>
+            {authors.map(a => (
+              <Pressable
+                key={a.slug || a.name}
+                onPress={() => {
+                  setAuthor(a.name);
+                  setTab('all');
+                }}
+                scaleTo={0.985}
+                style={styles.authorRow}>
+                <Avatar name={a.name} size={44} uri={a.avatarUrl} />
+                <View style={styles.authorMeta}>
+                  <View style={styles.authorNameRow}>
+                    <Text variant="secondary" weight="600" numberOfLines={1}>
+                      {a.name}
+                    </Text>
+                    {a.verified ? <Icon name="check" size={13} color="accent" /> : null}
+                  </View>
+                  <Text variant="label" color="muted2" numberOfLines={1}>
+                    {a.works || a.totalWorks} 款表盘{a.bio ? ` · ${a.bio}` : ''}
+                  </Text>
+                </View>
+                <Icon name="chevronRight" size={16} color="muted2" />
+              </Pressable>
+            ))}
+            {!authors.length ? (
+              <EmptyState title="还没有优质作者" body="作者登记并上架作品后，这里就会出现。" />
+            ) : null}
+          </View>
+        ) : (
+          designGrid(sorted)
+        )}
+        </TabPanel>
+      </Animated.ScrollView>
+    </Animated.View>
+  );
+}
+
+function BrandMark() {
+  const site = useSiteConfig();
+  /* 网页左上角是动态 logo（brand.dynamic.mode=dynamic）：同一张上传图 + 流光。 */
+  return <DynamicBrand brand={site.brand} height={36} />;
+}
+
+function BannerCarousel({
+  banners,
+  width,
+  onOpenWork,
+}: {
+  banners: ReturnType<typeof useSiteConfig>['banners'];
+  width: number;
+  onOpenWork: (designKey: string) => void;
+}) {
+  const scRef = useRef<ScrollView | null>(null);
+  const [index, setIndex] = useState(0);
+  const list = banners.slice(0, 8);
+  const pageWidth = width;
+  const cardWidth = width - space.screenPadding * 2;
+  /* 网页 Banner 比例全站唯一：23.5 : 10（2.35）。 */
+  const cardHeight = Math.round((cardWidth * 10) / 23.5);
+
+  useEffect(() => {
+    if (list.length < 2) return;
+    const timer = setInterval(() => {
+      setIndex(prev => {
+        const next = (prev + 1) % list.length;
+        scRef.current?.scrollTo({x: next * pageWidth, animated: true});
+        return next;
+      });
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [list.length, pageWidth]);
+
+  if (!list.length) return null;
+
+  return (
+    <View style={styles.bannerBlock}>
+      <ScrollView
+        ref={scRef}
+        horizontal
+        pagingEnabled
+        showsHorizontalScrollIndicator={false}
+        decelerationRate="fast"
+        onMomentumScrollEnd={e => {
+          const x = e.nativeEvent.contentOffset.x;
+          setIndex(Math.max(0, Math.min(list.length - 1, Math.round(x / pageWidth))));
+        }}>
+        {list.map(banner => {
+          const caption = banner.title || banner.text || banner.notice;
+          const open = () => {
+            if (banner.kind === 'official' && banner.workKey) onOpenWork(banner.workKey);
+            else if (banner.linkUrl) void Linking.openURL(banner.linkUrl);
+          };
+          return (
+            <View key={banner.id} style={{width: pageWidth}}>
+              <Pressable
+                onPress={open}
+                scaleTo={0.995}
+                style={[styles.bannerCard, {marginHorizontal: space.screenPadding}]}
+                accessibilityLabel={caption || '公告'}>
+                {banner.imageUrl ? (
+                  <View style={[styles.bannerImageWrap, {height: cardHeight}]}>
+                    <Image
+                      source={{uri: banner.imageUrl}}
+                      style={{width: cardWidth, height: cardHeight}}
+                      resizeMode="cover"
+                    />
+                    {caption ? (
+                      <>
+                        <Svg style={StyleSheet.absoluteFill} width="100%" height="100%">
+                          <Defs>
+                            <LinearGradient id="bannerScrim" x1="0" y1="0" x2="0" y2="1">
+                              <Stop offset="0" stopColor="#000000" stopOpacity="0" />
+                              <Stop offset="1" stopColor="#000000" stopOpacity="0.62" />
+                            </LinearGradient>
+                          </Defs>
+                          <Rect width="100%" height="100%" fill="url(#bannerScrim)" />
+                        </Svg>
+                        <View style={styles.bannerCaption}>
+                          <Text variant="caption" color="onAccent" weight="600" numberOfLines={2}>
+                            {caption}
+                          </Text>
+                        </View>
+                      </>
+                    ) : null}
+                  </View>
+                ) : (
+                  <View style={[styles.bannerTextCard, {height: cardHeight}]}>
+                    <Text variant="secondary" weight="700" numberOfLines={2}>
+                      {banner.title || '公告'}
+                    </Text>
+                    {banner.text || banner.notice ? (
+                      <Text variant="caption" color="muted" numberOfLines={4} style={styles.bannerNotice}>
+                        {banner.text || banner.notice}
+                      </Text>
+                    ) : null}
+                  </View>
+                )}
+              </Pressable>
+            </View>
+          );
+        })}
+      </ScrollView>
+      {list.length > 1 ? (
+        <View style={styles.dots}>
+          {list.map((banner, i) => (
+            <View key={banner.id} style={[styles.dot, i === index && styles.dotOn]} />
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  searchBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  tabs: {
+    flexDirection: 'row',
+    paddingHorizontal: space.screenPadding,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+    marginTop: space.s,
+  },
+  tab: {flex: 1, alignItems: 'center', paddingTop: 10, paddingBottom: 12},
+  tabLabelRow: {flexDirection: 'row', alignItems: 'center'},
+  tabText: {marginLeft: 5},
+  tabLine: {
+    position: 'absolute',
+    bottom: -1,
+    height: 2.5,
+    width: 28,
+    borderRadius: 2,
+    backgroundColor: colors.accent,
+  },
+  sortBar: {paddingHorizontal: space.screenPadding, paddingTop: space.m, paddingBottom: space.s},
+  sortPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: colors.panel,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    padding: 4,
+  },
+  sortItem: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, paddingVertical: 6},
+  sortText: {marginLeft: 3},
+  rankTabs: {flexDirection: 'row', gap: space.s, paddingHorizontal: space.screenPadding, paddingTop: space.m},
+  rankTab: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: space.m,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel2,
+  },
+  rankTabOn: {backgroundColor: colors.accent},
+  rankTabText: {marginLeft: 4},
+  rankList: {paddingHorizontal: space.screenPadding, paddingTop: space.m, gap: space.s},
+  rankRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    padding: space.m,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  rankNo: {width: 26, alignItems: 'center'},
+  rankNoTop: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: colors.accent,
+    justifyContent: 'center',
+  },
+  rankMeta: {flex: 1, marginHorizontal: space.m, minWidth: 0},
+  rankBarTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, marginTop: 4, marginBottom: 3},
+  rankBar: {height: 4, borderRadius: 2, backgroundColor: colors.accent},
+  groupCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    padding: space.m,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    marginBottom: space.s,
+  },
+  groupCovers: {flexDirection: 'row', width: 92},
+  groupCover: {marginRight: -26},
+  groupCoverOverlap: {marginLeft: 0},
+  groupMeta: {flex: 1, marginHorizontal: space.m, minWidth: 0},
+  authorNameRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  authorFilter: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: space.screenPadding,
+    paddingBottom: space.s,
+  },
+  collections: {paddingHorizontal: space.screenPadding},
+  collectionBlock: {marginBottom: space.l},
+  collectionHead: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: space.s},
+  collectionRow: {gap: space.s, paddingRight: space.screenPadding},
+  collectionCard: {width: 104, alignItems: 'center'},
+  collectionName: {marginTop: 6, maxWidth: 100},
+  authorList: {paddingHorizontal: space.screenPadding, gap: space.s},
+  authorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    padding: space.m,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  authorMeta: {flex: 1, marginLeft: space.m},
+
+  root: {flex: 1, backgroundColor: colors.bg},
+  topbar: {
+    paddingHorizontal: space.screenPadding,
+    height: 52,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  brandClip: {width: 118, height: 34, overflow: 'hidden', borderRadius: radius.sm, backgroundColor: colors.panel2},
+  brandImage: {width: 120, height: 34},
+  bannerBlock: {marginTop: space.s, marginBottom: space.l},
+  bannerCard: {borderRadius: radius.lg, overflow: 'hidden'},
+  bannerImageWrap: {borderRadius: radius.lg, overflow: 'hidden', backgroundColor: colors.panel2},
+  bannerCaption: {position: 'absolute', left: 0, right: 0, bottom: 0, padding: space.m},
+  bannerTextCard: {
+    borderRadius: radius.lg,
+    backgroundColor: colors.panel2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    padding: space.l,
+    justifyContent: 'center',
+  },
+  bannerNotice: {marginTop: space.xs},
+  dots: {flexDirection: 'row', justifyContent: 'center', paddingTop: space.s, gap: 6},
+  dot: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.line2},
+  dotOn: {backgroundColor: colors.accent, width: 16},
+  progress: {height: 2, backgroundColor: colors.bg2},
+  progressBar: {height: 2, width: '45%', backgroundColor: colors.accent},
+  header: {paddingHorizontal: space.screenPadding, paddingTop: space.s, paddingBottom: space.l},
+  title: {fontWeight: '700', color: colors.text, letterSpacing: 0},
+  subtitle: {marginTop: space.xs, fontSize: 13, lineHeight: 19, color: colors.muted},
+  chips: {paddingHorizontal: space.screenPadding, paddingBottom: space.l},
+  chip: {marginRight: space.s},
+  loading: {paddingHorizontal: space.screenPadding},
+  skeletonRow: {flexDirection: 'row', justifyContent: 'space-between', marginTop: space.l},
+  featured: {marginHorizontal: space.screenPadding, borderRadius: radius.xl, overflow: 'hidden'},
+  scrim: {position: 'absolute', left: 0, right: 0, bottom: 0, height: 120},
+  featuredMeta: {position: 'absolute', left: space.l, bottom: space.l},
+  featuredAuthor: {opacity: 0.85, marginTop: 2},
+  featuredGo: {
+    position: 'absolute',
+    right: space.l,
+    bottom: space.l,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: colors.panel,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...shadow.sm,
+  },
+  sectionRow: {
+    marginTop: space.xxl,
+    paddingHorizontal: space.screenPadding,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  viewAll: {paddingHorizontal: space.m, height: 32},
+  grid: {
+    marginTop: space.l,
+    paddingHorizontal: space.screenPadding,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    rowGap: space.l,
+  },
+  explore: {marginTop: space.xl},
+  example: {alignItems: 'center', paddingVertical: space.l},
+});

@@ -1,0 +1,118 @@
+/**
+ * client.ts —— RN ↔ 隐藏 WebView 引擎舱的请求代理。
+ * 请求带 id；回复走 postMessage；超时统一报中文原因。
+ */
+export type EngineKind =
+  | 'compile'
+  | 'compilePackage'
+  | 'compileCover'
+  | 'parsePackage'
+  | 'registerFont'
+  | 'login'
+  | 'sign'
+  | 'bindProfile';
+
+type Pending = {
+  resolve: (value: Record<string, unknown>) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+let inject: ((js: string) => void) | null = null;
+let hostReady = false;
+let seq = 0;
+const pending = new Map<string, Pending>();
+
+export function registerEngineInject(fn: ((js: string) => void) | null): void {
+  inject = fn;
+}
+
+export function markEngineReady(ready: boolean): void {
+  hostReady = ready;
+}
+
+export function isEngineReady(): boolean {
+  return hostReady;
+}
+
+/** 仅测试用：清掉注入与挂起请求。 */
+export function __resetEngineHostForTests(): void {
+  pending.forEach(p => clearTimeout(p.timer));
+  pending.clear();
+  inject = null;
+  hostReady = false;
+  seq = 0;
+}
+
+function nextId(): string {
+  seq += 1;
+  return `e${Date.now().toString(36)}-${seq}`;
+}
+
+const FN: Record<EngineKind, string> = {
+  compile: '__pyylCompile',
+  compilePackage: '__pyylCompilePackage',
+  compileCover: '__pyylCompileCover',
+  parsePackage: '__pyylParsePackage',
+  registerFont: '__pyylRegisterFont',
+  login: '__pyylLogin',
+  sign: '__pyylSign',
+  bindProfile: '__pyylBindProfile',
+};
+
+/** 发一个请求；timeoutMs 到了就 reject（编译 90KB 级 BIN 本机约 1~3 秒，留 60 秒）。 */
+export function callEngine(
+  kind: EngineKind,
+  payload: Record<string, unknown>,
+  timeoutMs = 60000,
+): Promise<Record<string, unknown>> {
+  if (!inject) {
+    return Promise.reject(new Error('引擎舱还没挂上：请重启 App（EngineHost 未注册）'));
+  }
+  const send = inject;
+  if (!hostReady) {
+    return Promise.reject(new Error('引擎舱还在加载，请稍后再试'));
+  }
+  const id = nextId();
+  const body = JSON.stringify({...payload, id});
+  // 用字符串再包一层 JSON.stringify，避免 payload 里的引号破坏注入脚本。
+  const js = `window.${FN[kind]}(${JSON.stringify(body)}); true;`;
+
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`引擎舱超时（${Math.round(timeoutMs / 1000)} 秒没有响应）`));
+    }, timeoutMs);
+    pending.set(id, {resolve, reject, timer});
+    try {
+      send(js);
+    } catch (e) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(e instanceof Error ? e : new Error(String(e)));
+    }
+  });
+}
+
+/** EngineHost 收到 postMessage 时调用；返回 true 表示这条消息属于引擎舱。 */
+export function handleEngineMessage(raw: string): boolean {
+  let msg: Record<string, unknown>;
+  try {
+    msg = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return false;
+  }
+  if (msg.type === 'ready') {
+    hostReady = true;
+    return true;
+  }
+  if (msg.type !== 'result') return false;
+  const id = String(msg.id ?? '');
+  const entry = pending.get(id);
+  if (!entry) return false;
+  pending.delete(id);
+  clearTimeout(entry.timer);
+  if (msg.ok) entry.resolve(msg);
+  else entry.reject(new Error(String(msg.message || '引擎返回失败')));
+  return true;
+}

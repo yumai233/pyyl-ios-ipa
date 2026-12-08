@@ -1,0 +1,30 @@
+import React from 'react';
+import {StyleSheet, View} from 'react-native';
+import {colors, radius, shadow, space} from '../design/tokens';
+import type {ViewStyle} from 'react-native';
+
+type Props = {
+  children?: React.ReactNode;
+  style?: ViewStyle | ViewStyle[];
+  /** 一层面板，不许卡片里套卡片（契约 §3）。 */
+  padded?: boolean;
+  raised?: boolean;
+};
+
+export function Card({children, style, padded = true, raised = false}: Props) {
+  return (
+    <View style={[styles.card, padded && styles.padded, raised && shadow.float, style]}>
+      {children}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  padded: {padding: space.l},
+});

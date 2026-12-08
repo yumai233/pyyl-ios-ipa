@@ -1,0 +1,183 @@
+import React, {useCallback, useState} from 'react';
+import {ScrollView, StyleSheet, View} from 'react-native';
+import {useFocusEffect, useNavigation} from '@react-navigation/native';
+import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import {colors, radius, space} from '../../design/tokens';
+import {Text} from '../../ui/Text';
+import {Pressable} from '../../ui/Pressable';
+import {Icon} from '../../ui/Icon';
+import {Skeleton} from '../../ui/Skeleton';
+import {EmptyState} from '../../ui/EmptyState';
+import {accountCall} from '../../web/account/client';
+import {useAccount} from '../../app/providers/AccountProvider';
+import type {RootStackParamList} from '../../app/navigation/types';
+
+type Nav = NativeStackNavigationProp<RootStackParamList>;
+
+type Submission = {
+  id: string;
+  title: string;
+  status: string;
+  sourceKind: string;
+  bytes: number;
+  reviewNote: string;
+  createdAt: string;
+  reviewedAt: string;
+  designKey: string | null;
+};
+
+const STATUS_LABEL: Record<string, string> = {
+  pending: '审核中',
+  approved: '已通过',
+  imported: '已上架',
+  rejected: '已退回',
+  deleted: '已删除',
+};
+
+function statusTone(status: string): 'ok' | 'err' | 'warn' | 'muted' {
+  if (status === 'approved' || status === 'imported') return 'ok';
+  if (status === 'rejected' || status === 'deleted') return 'err';
+  if (status === 'pending') return 'warn';
+  return 'muted';
+}
+
+function fmtDate(value: string): string {
+  if (!value) return '';
+  return value.slice(0, 10);
+}
+
+/** 我的投稿：每一条独立成卡，点进对应作品详情（不再一律跳个人中心）。 */
+export function SubmissionsScreen() {
+  const nav = useNavigation<Nav>();
+  const account = useAccount();
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [items, setItems] = useState<Submission[]>([]);
+
+  const load = useCallback(async () => {
+    if (!account.user) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await accountCall('GET', '/api/account/submissions');
+      if (res.status !== 200 || res.body?.ok !== true) {
+        throw new Error(String(res.body?.message || '读取投稿失败'));
+      }
+      setItems(Array.isArray(res.body.submissions) ? (res.body.submissions as Submission[]) : []);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '读取失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [account.user]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void load();
+    }, [load]),
+  );
+
+  return (
+    <View style={styles.root}>
+      <View style={styles.header}>
+        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
+          <Icon name="back" size={20} color="text" />
+        </Pressable>
+        <Text variant="headline" weight="700">
+          我的投稿
+        </Text>
+        <View style={styles.back} />
+      </View>
+
+      {!account.user ? (
+        <EmptyState title="还没有登录" body="登录网页账号后才能查看投稿记录。" actionLabel="返回" onAction={() => nav.goBack()} />
+      ) : loading ? (
+        <View style={styles.list}>
+          {[0, 1, 2].map(i => (
+            <Skeleton key={i} height={84} style={{borderRadius: radius.lg}} />
+          ))}
+        </View>
+      ) : error ? (
+        <EmptyState title="读取失败" body={error} actionLabel="重试" onAction={() => void load()} />
+      ) : !items.length ? (
+        <EmptyState
+          title="还没有投稿记录"
+          body="在创作页完成并提交表盘后，审核状态会出现在这里。"
+          actionLabel="去创作"
+          onAction={() => nav.navigate('Tabs', {screen: 'Create'})}
+        />
+      ) : (
+        <ScrollView contentContainerStyle={styles.list} showsVerticalScrollIndicator={false}>
+          {items.map(item => {
+            const tone = statusTone(item.status);
+            const canOpen = !!item.designKey;
+            return (
+              <Pressable
+                key={item.id}
+                scaleTo={0.99}
+                disabled={!canOpen}
+                onPress={() => {
+                  if (item.designKey) nav.navigate('Detail', {designId: item.designKey});
+                }}
+                style={styles.card}>
+                <View style={styles.cardHead}>
+                  <Text variant="secondary" weight="700" numberOfLines={2} style={styles.title}>
+                    {item.title || '未命名投稿'}
+                  </Text>
+                  <View style={[styles.pill, tone === 'ok' ? styles.pillOk : tone === 'err' ? styles.pillErr : styles.pillWarn]}>
+                    <Text variant="label" weight="700" color={tone === 'ok' ? 'ok' : tone === 'err' ? 'err' : 'warn'}>
+                      {STATUS_LABEL[item.status] || item.status || '未知'}
+                    </Text>
+                  </View>
+                </View>
+                <Text variant="label" color="muted2" style={styles.meta}>
+                  {fmtDate(item.createdAt)}
+                  {item.bytes ? ` · ${Math.max(1, Math.round(item.bytes / 1024))} KB` : ''}
+                  {item.sourceKind ? ` · ${item.sourceKind}` : ''}
+                </Text>
+                {item.reviewNote ? (
+                  <Text variant="label" color={tone === 'err' ? 'err' : 'muted'} style={styles.note}>
+                    {tone === 'err' ? '退回原因：' : '审核备注：'}
+                    {item.reviewNote}
+                  </Text>
+                ) : null}
+                <View style={styles.footer}>
+                  <Text variant="label" color={canOpen ? 'accent' : 'muted2'} weight="600">
+                    {canOpen ? '查看作品' : '作品还未生成公开详情'}
+                  </Text>
+                  {canOpen ? <Icon name="chevronRight" size={15} color="accent" /> : null}
+                </View>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {flex: 1, backgroundColor: colors.bg},
+  header: {height: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.l},
+  back: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
+  list: {padding: space.screenPadding, gap: space.m, paddingBottom: 48},
+  card: {
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    padding: space.l,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  cardHead: {flexDirection: 'row', alignItems: 'flex-start', gap: space.s},
+  title: {flex: 1},
+  pill: {paddingHorizontal: space.s, paddingVertical: 3, borderRadius: radius.pill},
+  pillOk: {backgroundColor: 'rgba(31,122,77,0.12)'},
+  pillErr: {backgroundColor: 'rgba(179,38,30,0.10)'},
+  pillWarn: {backgroundColor: 'rgba(138,90,0,0.12)'},
+  meta: {marginTop: space.s},
+  note: {marginTop: space.xs, lineHeight: 17},
+  footer: {flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2, marginTop: space.m},
+});

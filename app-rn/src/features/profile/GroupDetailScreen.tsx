@@ -1,0 +1,110 @@
+import React, {useCallback, useState} from 'react';
+import {ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
+import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
+import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import {colors, space} from '../../design/tokens';
+import type {Design, MarketGroup} from '../../domain/types';
+import {Text} from '../../ui/Text';
+import {Pressable} from '../../ui/Pressable';
+import {Icon} from '../../ui/Icon';
+import {Skeleton} from '../../ui/Skeleton';
+import {EmptyState} from '../../ui/EmptyState';
+import {useDataSource} from '../../app/providers/DataSourceProvider';
+import {useFavorites} from '../../app/providers/FavoritesProvider';
+import {DesignCard} from '../market/DesignCard';
+import type {RootStackParamList} from '../../app/navigation/types';
+
+type Nav = NativeStackNavigationProp<RootStackParamList>;
+type Route = RouteProp<RootStackParamList, 'GroupDetail'>;
+
+/** 公开合集：与网页 group 卡片同一个数据源（/api/public/designs 的 groups）。 */
+export function GroupDetailScreen() {
+  const nav = useNavigation<Nav>();
+  const route = useRoute<Route>();
+  const {width} = useWindowDimensions();
+  const {repo} = useDataSource();
+  const {isFavorite, toggle} = useFavorites();
+  const [group, setGroup] = useState<MarketGroup | null>(null);
+  const [items, setItems] = useState<Design[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const groups = await repo.getGroups();
+      const found = groups.find(g => g.id === route.params.id) ?? null;
+      setGroup(found);
+      const page = await repo.listDesigns({offset: 0, limit: 500});
+      const keys = new Set(found?.keys ?? []);
+      setItems(keys.size ? page.items.filter(d => keys.has(d.key || d.id)) : page.items);
+    } finally {
+      setLoading(false);
+    }
+  }, [repo, route.params.id]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void load();
+    }, [load]),
+  );
+
+  const cardWidth = Math.floor((width - space.screenPadding * 2 - space.m) / 2);
+
+  return (
+    <View style={styles.root}>
+      <View style={styles.header}>
+        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
+          <Icon name="back" size={20} color="text" />
+        </Pressable>
+        <Text variant="headline" weight="700" numberOfLines={1} style={styles.headTitle}>
+          {group?.name || route.params.title || '合集'}
+        </Text>
+        <View style={styles.back} />
+      </View>
+      <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+        {group?.description ? (
+          <Text variant="caption" color="muted" style={styles.desc}>
+            {group.description}
+          </Text>
+        ) : null}
+        <Text variant="label" color="muted2" style={styles.count}>
+          {items.length} 款表盘
+        </Text>
+        {loading ? (
+          <View style={styles.grid}>
+            {[0, 1, 2, 3].map(i => (
+              <Skeleton key={i} width={cardWidth} height={cardWidth + 74} />
+            ))}
+          </View>
+        ) : !items.length ? (
+          <EmptyState title="这个合集还是空的" body="等作者加作品后会出现在这里。" />
+        ) : (
+          <View style={styles.grid}>
+            {items.map((d, i) => (
+              <DesignCard
+                key={d.id}
+                design={d}
+                index={i}
+                width={cardWidth}
+                favorite={isFavorite(d.id)}
+                onPress={() => nav.navigate('Detail', {designId: d.key || d.id})}
+                onToggleFavorite={() => void toggle(d.id)}
+              />
+            ))}
+          </View>
+        )}
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {flex: 1, backgroundColor: colors.bg},
+  header: {height: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.l},
+  back: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
+  headTitle: {flex: 1, textAlign: 'center'},
+  body: {padding: space.screenPadding, paddingBottom: 40},
+  desc: {lineHeight: 19, marginBottom: space.s},
+  count: {marginBottom: space.m},
+  grid: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: space.l},
+});

@@ -1,0 +1,134 @@
+import React, {useEffect, useState} from 'react';
+import {Linking, StyleSheet, View} from 'react-native';
+import {NavigationContainer, DefaultTheme} from '@react-navigation/native';
+import {colors, radius, space} from '../design/tokens';
+import {Text} from '../ui/Text';
+import {Button} from '../ui/Button';
+import {kv} from '../data/local/kv';
+import {RootNavigator} from './navigation/RootNavigator';
+
+const POLICY_KEY = 'app:version-policy';
+const API = 'https://pyyl.club';
+
+type Policy = {
+  mustUpdate: boolean;
+  latest: {version: string; versionCode: number; size: number} | null;
+  policy: {forceUpdate: boolean; minVersionCode: number; note: string};
+  message: string;
+};
+
+const navTheme = {
+  ...DefaultTheme,
+  colors: {
+    ...DefaultTheme.colors,
+    background: colors.bg,
+    card: colors.bg,
+    text: colors.text,
+    border: colors.line,
+    primary: colors.accent,
+  },
+};
+
+/**
+ * 启动只做一件事：联网读版本策略。
+ * - 默认允许多个版本同时用；
+ * - 后台点了「强制最新」/ 设了最低 versionCode，低于它的 App 锁在更新页；
+ * - 不做开屏动画；检查期间只有一块纯色底。
+ */
+export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVersionCode: number}) {
+  const [state, setState] = useState<'checking' | 'ok' | 'blocked'>('checking');
+  const [policy, setPolicy] = useState<Policy | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const timer = setTimeout(() => {
+      if (alive) setState('ok');
+    }, 5000);
+    (async () => {
+      try {
+        const res = await fetch(`${API}/api/public/app/version?versionCode=${appVersionCode}`, {
+          headers: {Accept: 'application/json'},
+        });
+        const body = (await res.json()) as Policy & {ok?: boolean};
+        if (!res.ok || body?.ok !== true) throw new Error(`HTTP ${res.status}`);
+        await kv.set(POLICY_KEY, {at: Date.now(), ...body}).catch(() => {});
+        if (!alive) return;
+        clearTimeout(timer);
+        setPolicy(body);
+        setState(body.mustUpdate ? 'blocked' : 'ok');
+      } catch {
+        /* 断网：用上次缓存的策略；没有缓存就放行，不能把离线用户锁死。 */
+        const cached = await kv.get<Policy & {at?: number}>(POLICY_KEY).catch(() => null);
+        if (!alive) return;
+        clearTimeout(timer);
+        const required = Number(cached?.policy?.minVersionCode) || 0;
+        const must = Boolean(cached?.latest && appVersionCode > 0 && appVersionCode < required);
+        if (must) {
+          setPolicy(cached);
+          setState('blocked');
+        } else {
+          setState('ok');
+        }
+      }
+    })();
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [appVersionCode]);
+
+  if (state === 'checking') {
+    return <View style={styles.checking} />;
+  }
+
+  if (state === 'blocked') {
+    const latest = policy?.latest;
+    return (
+      <View style={styles.blocked}>
+        <Text variant="headline" weight="700" align="center">
+          需要更新
+        </Text>
+        <Text variant="caption" color="muted" align="center" style={styles.blockedText}>
+          {policy?.message ||
+            `当前版本 v${appVersion} 已停止服务，请更新到最新版后继续使用。`}
+        </Text>
+        {latest ? (
+          <Text variant="label" color="muted2" align="center" style={styles.blockedMeta}>
+            最新版 v{latest.version}（versionCode {latest.versionCode}）
+          </Text>
+        ) : null}
+        <Button
+          label="去下载更新"
+          full
+          onPress={() => {
+            void Linking.openURL(`${API}/download`);
+          }}
+          style={styles.blockedBtn}
+        />
+        <Text variant="label" color="muted2" align="center" style={styles.blockedHint}>
+          更新后覆盖安装，不会丢数据。
+        </Text>
+      </View>
+    );
+  }
+
+  return (
+    <NavigationContainer theme={navTheme}>
+      <RootNavigator appVersion={appVersion} />
+    </NavigationContainer>
+  );
+}
+
+const styles = StyleSheet.create({
+  checking: {flex: 1, backgroundColor: colors.bg},
+  blocked: {
+    flex: 1,
+    backgroundColor: colors.bg,
+    paddingHorizontal: space.xxl,
+    paddingTop: 160,
+  },
+  blockedText: {marginTop: space.m, lineHeight: 22},
+  blockedMeta: {marginTop: space.s},
+  blockedBtn: {marginTop: space.xl},
+  blockedHint: {marginTop: space.m},
+});

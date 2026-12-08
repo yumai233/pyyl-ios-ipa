@@ -1,0 +1,140 @@
+import React from 'react';
+import {StyleSheet, View} from 'react-native';
+import {createNativeStackNavigator} from '@react-navigation/native-stack';
+import {createBottomTabNavigator} from '@react-navigation/bottom-tabs';
+import {colors} from '../../design/tokens';
+import {Icon, type IconName} from '../../ui/Icon';
+import type {RootStackParamList, TabParamList} from './types';
+import {HomeScreen} from '../../features/market/HomeScreen';
+import {MarketScreen} from '../../features/market/MarketScreen';
+import {EngageScreen} from '../../features/engage/EngageScreen';
+import {DetailScreen} from '../../features/detail/DetailScreen';
+import {EditorScreen} from '../../features/editor/EditorScreen';
+import {WizardScreen} from '../../features/editor/WizardScreen';
+import {DeviceScreen} from '../../features/device/DeviceScreen';
+import {BatteryScreen} from '../../features/device/BatteryScreen';
+import {ProfileScreen} from '../../features/profile/ProfileScreen';
+import {CreateTabScreen} from '../../features/create/CreateTabScreen';
+import {DraftsScreen} from '../../features/drafts/DraftsScreen';
+import {FavoritesScreen} from '../../features/profile/FavoritesScreen';
+import {OfflineCenterScreen} from '../../features/profile/OfflineCenterScreen';
+import {SettingsScreen} from '../../features/profile/SettingsScreen';
+import {MeCenterScreen} from '../../features/profile/MeCenterScreen';
+import {AuthorHomeScreen} from '../../features/profile/AuthorHomeScreen';
+import {SubmissionsScreen} from '../../features/profile/SubmissionsScreen';
+import {CollectionsScreen} from '../../features/profile/CollectionsScreen';
+import {CollectionDetailScreen} from '../../features/profile/CollectionDetailScreen';
+import {GroupDetailScreen} from '../../features/profile/GroupDetailScreen';
+import {RegisterScreen, ForgotScreen} from '../../features/profile/AuthScreens';
+
+const Stack = createNativeStackNavigator<RootStackParamList>();
+const Tab = createBottomTabNavigator<TabParamList>();
+
+/** 用系统 tab 形态（iOS UITabBar / Android BottomNavigationView 的视觉惯例），不再自绘悬浮胶囊。 */
+const TAB_META: Record<keyof TabParamList, {label: string; icon: IconName; studio?: boolean}> = {
+  Home: {label: '表盘', icon: 'dial'},
+  Device: {label: '设备', icon: 'device'},
+  Engage: {label: '共创中心', icon: 'compass'},
+  Profile: {label: '我的', icon: 'profile'},
+  Create: {label: '创作', icon: 'pen', studio: true},
+};
+
+function Tabs() {
+  return (
+    <Tab.Navigator
+      screenOptions={({route}) => {
+        const meta = TAB_META[route.name as keyof TabParamList];
+        return {
+          headerShown: false,
+          lazy: true,
+          freezeOnBlur: true,
+          tabBarHideOnKeyboard: true,
+          tabBarActiveTintColor: colors.accent,
+          tabBarInactiveTintColor: colors.muted2,
+          tabBarLabelStyle: styles.tabLabel,
+          tabBarItemStyle: styles.tabItem,
+          tabBarStyle: styles.tabBar,
+          tabBarLabel: meta.label,
+          tabBarIcon: ({color}) => (
+            <View style={meta.studio ? styles.studioIcon : undefined}>
+              <Icon
+                name={meta.icon}
+                size={meta.studio ? 20 : 22}
+                color={meta.studio ? colors.onAccent : color}
+              />
+            </View>
+          ),
+        };
+      }}>
+      <Tab.Screen name="Home" component={HomeScreen} options={{title: '表盘'}} />
+      <Tab.Screen name="Device" options={{title: '设备'}}>
+        {() => <DeviceScreen asTab />}
+      </Tab.Screen>
+      <Tab.Screen name="Engage" component={EngageScreen} options={{title: '共创中心'}} />
+      <Tab.Screen name="Profile" component={ProfileScreen} options={{title: '我的'}} />
+      <Tab.Screen name="Create" component={CreateTabScreen} options={{title: '创作'}} />
+    </Tab.Navigator>
+  );
+}
+
+export function RootNavigator({appVersion}: {appVersion: string}) {
+  return (
+    <Stack.Navigator
+      screenOptions={{
+        headerShown: false,
+        /* 网页的详情/子页是「浮起 + 淡入」（sheetUp 26px / 200ms），不是桌面式整页横滑。 */
+        animation: 'slide_from_right',
+        animationDuration: 220,
+        gestureEnabled: true,
+        contentStyle: {backgroundColor: colors.bg},
+      }}>
+      <Stack.Screen name="Tabs" component={Tabs} />
+      <Stack.Screen name="Detail" component={DetailScreen} />
+      <Stack.Screen name="Market" component={MarketScreen} />
+      <Stack.Screen
+        name="Wizard"
+        component={WizardScreen}
+        options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}}
+      />
+      <Stack.Screen
+        name="Editor"
+        component={EditorScreen}
+        options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}}
+      />
+      <Stack.Screen name="Device" component={DeviceScreen} />
+      <Stack.Screen name="Battery" component={BatteryScreen} />
+      <Stack.Screen name="Drafts" component={DraftsScreen} />
+      <Stack.Screen name="Favorites" component={FavoritesScreen} />
+      <Stack.Screen name="OfflineCenter" component={OfflineCenterScreen} />
+      <Stack.Screen name="MeCenter" component={MeCenterScreen} />
+      <Stack.Screen name="AuthorHome" component={AuthorHomeScreen} />
+      <Stack.Screen name="Submissions" component={SubmissionsScreen} />
+      <Stack.Screen name="Collections" component={CollectionsScreen} />
+      <Stack.Screen name="CollectionDetail" component={CollectionDetailScreen} />
+      <Stack.Screen name="GroupDetail" component={GroupDetailScreen} />
+      <Stack.Screen name="Register" component={RegisterScreen} />
+      <Stack.Screen name="Forgot" component={ForgotScreen} />
+      <Stack.Screen name="Settings">{() => <SettingsScreen version={appVersion} />}</Stack.Screen>
+    </Stack.Navigator>
+  );
+}
+
+const styles = StyleSheet.create({
+  tabBar: {
+    backgroundColor: colors.panel,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.line,
+    elevation: 0,
+  },
+  tabItem: {paddingVertical: 2},
+  tabLabel: {fontSize: 10.5, fontWeight: '600', marginTop: 1},
+  studioIcon: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: -6,
+  },
+});

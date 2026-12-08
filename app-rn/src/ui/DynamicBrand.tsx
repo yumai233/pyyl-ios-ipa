@@ -1,0 +1,260 @@
+import React, {useEffect, useMemo, useState} from 'react';
+import {Image, StyleSheet, View, type ImageStyle, type StyleProp, type ViewStyle} from 'react-native';
+import Animated, {
+  interpolate,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+  type SharedValue,
+} from 'react-native-reanimated';
+import type {BrandConfig} from '../app/providers/SiteConfigProvider';
+import {colors, radius} from '../design/tokens';
+import {easing, motionEnabled, motionMs} from '../design/motion';
+import {Text} from './Text';
+import contract from '../shared/ui-contract';
+
+type Props = {
+  brand: BrandConfig | null;
+  /** 顶栏可用高度；网页默认 brand.dynamic.height（24–120） */
+  height?: number;
+  align?: 'left' | 'center' | 'right';
+  style?: StyleProp<ViewStyle>;
+};
+
+const FALLBACK_RATIO = 1659 / 395;
+
+/** 上传图是白字 + alpha（与网页 mask 同一张），底色与扫光都靠 tintColor 上色。 */
+const FLOW_COLORS: readonly string[] = contract.BRAND_FLOW_COLORS;
+
+/**
+ * 动态 Logo —— 与网页 `dynamic-logo.js` / `brand-loader.js` 同一形态：
+ *   · 字形完全不动（上传图只当遮罩用，一个字都不挪）；
+ *   · 底层是品牌色（流光）或灰色（扫光）；
+ *   · 一条亮带从左扫到右，裁在字形内部 —— 扫到哪里，哪里才亮起来。
+ *
+ * RN 没有 CSS mask，这里用「裁窗 + 反向位移」实现同一效果：
+ *   外层 View 只开一个窗口（overflow hidden），里面放整张 tinted 图；
+ *   窗口向右走，里面那张图反向走同样距离 ⇒ 窗口里永远是logo的同一段像素。
+ *   窗口彼此叠起来 = 一条扫光带，字形本身静止。
+ *
+ * 红线：图片加载失败 / 动效关闭 / reduced-motion ⇒ 退回静态图或文字，绝不白屏。
+ */
+export function DynamicBrand({brand, height, align = 'left', style}: Props) {
+  const dynamic = brand?.dynamic;
+  const enabled = dynamic?.enabled === true && !!dynamic.image;
+  const effect = enabled ? String(dynamic?.effect || 'flow') : 'static';
+  const duration = Math.min(6000, Math.max(1200, Number(dynamic?.duration) || 3500));
+  const intensity = dynamic?.intensity === 'soft' ? 'soft' : 'strong';
+  const image = enabled ? String(dynamic?.image || '') : '';
+  const h = Math.max(20, Math.min(120, Number(height) || Number(dynamic?.height) || 44));
+
+  const [ratio, setRatio] = useState(FALLBACK_RATIO);
+  const [failed, setFailed] = useState(false);
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+    setReady(false);
+    if (!image) return;
+    let alive = true;
+    Image.getSize(
+      image,
+      (w, ih) => {
+        if (!alive) return;
+        if (w > 0 && ih > 0) setRatio(w / ih);
+        setReady(true);
+      },
+      () => {
+        if (!alive) return;
+        /* 探测失败不代表图一定挂（data URI 在部分 Android 上受限）；
+           先按默认比例显示，真正渲染失败再由 <Image onError> 退回文字。 */
+        setReady(true);
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [image]);
+
+  const t = useSharedValue(0);
+  const animate = enabled && !failed && motionEnabled() && effect !== 'static';
+  const sweeps = effect === 'flow' || effect === 'sweep';
+
+  useEffect(() => {
+    if (!animate) {
+      t.value = 0;
+      return;
+    }
+    t.value = 0;
+    /* 首尾都在字形之外 ⇒ 无缝循环，不会看到「跳回左边」 */
+    t.value = withRepeat(withTiming(1, {duration: motionMs(duration), easing: easing.linear}), -1, false);
+  }, [animate, duration, effect, t]);
+
+  const amp = intensity === 'soft' ? 0.05 : 0.13;
+
+  const bodyStyle = useAnimatedStyle(() => {
+    if (effect === 'breathe') {
+      return {
+        opacity: interpolate(t.value, [0, 1], [1, 1 - amp]),
+        transform: [{scale: interpolate(t.value, [0, 1], [1, 1 - amp])}],
+      };
+    }
+    if (effect === 'pulse') {
+      return {transform: [{scale: interpolate(t.value, [0, 1], [1, 1 + amp])}]};
+    }
+    if (effect === 'fade') {
+      return {opacity: interpolate(t.value, [0, 1], [1, 1 - amp * 2])};
+    }
+    return {};
+  });
+
+  const width = Math.round(h * (ratio > 0 ? ratio : FALLBACK_RATIO));
+
+  const fallbackText = useMemo(
+    () => (
+      <Text variant="headline" weight="700" color={brand?.title ? 'text' : 'accent'} numberOfLines={1}>
+        {brand?.title || '跑有引力'}
+      </Text>
+    ),
+    [brand?.title],
+  );
+
+  if (!enabled || failed) {
+    if (brand?.logoImage && !failed) {
+      return <Image source={{uri: brand.logoImage}} style={{width, height: h} as ImageStyle} resizeMode="contain" />;
+    }
+    return <View style={style}>{fallbackText}</View>;
+  }
+
+  const sliceWidth = width / FLOW_COLORS.length;
+
+  return (
+    <View
+      style={[
+        styles.wrap,
+        {width, height: h, justifyContent: align === 'left' ? 'flex-start' : align === 'right' ? 'flex-end' : 'center'},
+        style,
+      ]}
+      accessibilityRole="image"
+      accessibilityLabel={brand?.title || '跑有引力'}>
+      <Animated.View style={[{width, height: h, opacity: ready ? 1 : 0}, bodyStyle]}>
+        {sweeps ? (
+          <>
+            {/* 底：流光用品牌渐变（分段 tint 拼出来，不依赖第三方渐变库）；
+                扫光用灰色，扫到哪里才恢复品牌色。 */}
+            {effect === 'sweep' ? (
+              <Image
+                source={{uri: image}}
+                tintColor="#d7d5d0"
+                style={[styles.image, styles.fill]}
+                resizeMode="contain"
+              />
+            ) : (
+              FLOW_COLORS.map((color, i) => (
+                <View
+                  key={color}
+                  style={[styles.slice, {left: Math.round(i * sliceWidth), width: sliceWidth, height: h}]}>
+                  <Image
+                    source={{uri: image}}
+                    tintColor={color}
+                    style={[styles.image, {position: 'absolute', left: -Math.round(i * sliceWidth), top: 0, width, height: h}]}
+                    resizeMode="contain"
+                  />
+                </View>
+              ))
+            )}
+
+            {/* 扫光：宽的一层做柔边，窄的一层做核心亮带；两层同一个相位。 */}
+            <SweepSlice
+              progress={t}
+              width={width}
+              height={h}
+              image={image}
+              bandWidth={Math.max(28, width * 0.34)}
+              offset={0}
+              color={effect === 'sweep' ? colors.accent : '#ffd9a8'}
+              opacity={effect === 'sweep' ? 0.85 : 0.16}
+            />
+            <SweepSlice
+              progress={t}
+              width={width}
+              height={h}
+              image={image}
+              bandWidth={Math.max(14, width * 0.14)}
+              offset={(Math.max(28, width * 0.34) - Math.max(14, width * 0.14)) / 2}
+              color={effect === 'sweep' ? colors.brandGold : '#ffffff'}
+              opacity={effect === 'sweep' ? 0.95 : 0.55}
+            />
+          </>
+        ) : (
+          <Image
+            source={{uri: image}}
+            tintColor={colors.accent}
+            style={styles.image}
+            resizeMode="contain"
+            onError={() => setFailed(true)}
+          />
+        )}
+        {/* 加载失败探测：sweeps 分支里任意一张失败都退回静态。 */}
+        {sweeps ? (
+          <Image
+            source={{uri: image}}
+            style={styles.probe}
+            resizeMode="contain"
+            onError={() => setFailed(true)}
+          />
+        ) : null}
+      </Animated.View>
+    </View>
+  );
+}
+
+/** 一条裁在字形内部的扫光带：窗口向右走，图反向走，字形不动。 */
+function SweepSlice({
+  progress,
+  width,
+  height,
+  image,
+  bandWidth,
+  offset,
+  color,
+  opacity,
+}: {
+  progress: SharedValue<number>;
+  width: number;
+  height: number;
+  image: string;
+  bandWidth: number;
+  offset: number;
+  color: string;
+  opacity: number;
+}) {
+  const travel = width + bandWidth * 2;
+  const outer = useAnimatedStyle(() => ({
+    transform: [{translateX: -bandWidth + interpolate(progress.value, [0, 1], [0, travel]) + offset}],
+  }));
+  const inner = useAnimatedStyle(() => ({
+    transform: [{translateX: bandWidth - interpolate(progress.value, [0, 1], [0, travel]) - offset}],
+  }));
+  return (
+    <Animated.View
+      pointerEvents="none"
+      style={[styles.slice, {width: bandWidth, height, opacity}, outer]}>
+      <Animated.Image
+        source={{uri: image}}
+        tintColor={color}
+        style={[styles.image, {position: 'absolute', left: 0, top: 0, width, height}, inner]}
+        resizeMode="contain"
+      />
+    </Animated.View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: {flexDirection: 'row', alignItems: 'center', overflow: 'hidden', borderRadius: radius.sm},
+  image: {width: '100%', height: '100%'},
+  fill: {position: 'absolute', left: 0, top: 0},
+  slice: {position: 'absolute', top: 0, left: 0, overflow: 'hidden'},
+  probe: {position: 'absolute', left: 0, top: 0, width: 1, height: 1, opacity: 0},
+});

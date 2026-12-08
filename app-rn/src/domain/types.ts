@@ -1,0 +1,237 @@
+/**
+ * types.ts —— 领域模型（唯一真源：docs/NIGHT-RUN-PROMPTS.md PROMPT 02）。
+ * 统计字段全部可选：未来后台迁移的接口位，允许现在没有值，但类型与展示位必须存在。
+ */
+
+export type DesignModel = {
+  id: string;
+  targetId: string;
+  label: string;
+  width: number;
+  height: number;
+  installable?: boolean;
+  /** MIP 机型没有息屏。UNKNOWN 时按 true 处理并在 UI 标注待确认。 */
+  hasAod?: boolean;
+};
+
+export type DesignStats = {
+  users?: number;
+  likes?: number;
+  downloads?: number;
+  installs?: number;
+};
+
+export type Design = {
+  id: string;
+  key?: string;
+  name: string;
+  author?: string;
+  authorSlug?: string;
+  authorSlugs?: string[];
+  authors?: {name: string; slug?: string; avatarUrl?: string; verified?: boolean}[];
+  authorVerified?: boolean;
+  featured?: boolean;
+  featuredAt?: string;
+  coverUrl?: string;
+  animationUrl?: string;
+  /** 程序化封面配色（零图片资源）。 */
+  palette?: [string, string];
+  summary?: string;
+  models?: DesignModel[];
+  stats?: DesignStats;
+  tags?: string[];
+  groupIds?: string[];
+  createdAt?: string;
+  listedAt?: string;
+  hasPackage?: boolean;
+  packageBytes?: number;
+  packageSha256?: string;
+  /** 新后台的 BIN 表盘：按机型提供成品 BIN，不走设计包。 */
+  binTargets?: string[];
+};
+
+export type DesignPackage = {
+  designId: string;
+  filePath: string;
+  bytes: number;
+  sha256: string;
+};
+
+export type MarketGroup = {
+  id: string;
+  name: string;
+  coverUrl?: string;
+  count: number;
+  description?: string;
+  keys?: string[];
+};
+
+/** 编辑器图层（与网页 design.json 同形的最小集合）。 */
+export type LayerKind =
+  | 'time'
+  | 'hours'
+  | 'minutes'
+  | 'date'
+  | 'steps'
+  | 'calories'
+  | 'weekday'
+  | 'heart'
+  | 'battery'
+  | 'progress'
+  | 'slot'
+  | 'text'
+  | 'shape'
+  | 'image'
+  | 'bgImage';
+
+export type Layer = {
+  id: string;
+  kind: LayerKind;
+  name: string;
+  x: number;
+  y: number;
+  scale: number;
+  rotation: number;
+  opacity: number;
+  visible: boolean;
+  /** 锁定后不能拖动 / 删除（网页端的「锁定」）。 */
+  locked?: boolean;
+  fontSize: number;
+  color: string;
+  align: 'left' | 'center' | 'right';
+  strokeWidth: number;
+  /** 描边颜色（网页 `style.strokeColor`）。 */
+  strokeColor?: string;
+  /** 字距（网页 `style.letterSpacing`，单位 em，-0.35..0.25）。 */
+  letterSpacing?: number;
+  /** 阴影 / 发光（网页 `style.shadow*` / `style.glow*`）。 */
+  shadowBlur?: number;
+  shadowColor?: string;
+  shadowAlpha?: number;
+  glow?: number;
+  glowColor?: string;
+  glowAlpha?: number;
+  /** 形状：rect / circle + 圆角 + 填充 + 独立描边（网页 `binding.*`）。 */
+  shape?: 'rect' | 'circle';
+  radius?: number;
+  fillColor?: string;
+  shapeStrokeWidth?: number;
+  shapeStrokeColor?: string;
+  /** 自定义字体（网页字体库的 family 名）；只有文字层会被栅格化，动态组件固件仍用内置字体。 */
+  fontFamily?: string;
+  /** 字体文件（网页字体库 index.json 的 file 字段，如 open/anton.woff2）。 */
+  fontFile?: string;
+  fontWeight?: number;
+  /** 分组 id（多选成组用）。 */
+  group?: string;
+  /** 时间层：是否显示秒。 */
+  showSeconds?: boolean;
+  /** 图片层内容；图片层为空，等真实素材接入（UNKNOWN）。 */
+  text?: string;
+  /** 图片层的 data URL（本地选图）与稳定 id（编译时作为资源 id）。 */
+  imageData?: string;
+  imageId?: string;
+  /** 图片层：后景图 / 前景图（网页 binding.layer）。 */
+  imageLayer?: 'background' | 'foreground';
+  /** 图标颜色 / 大小 / 偏移（网页 style.iconColor / iconScale / iconOffsetX / iconOffsetY）。 */
+  iconColor?: string;
+  iconScale?: number;
+  iconOffsetX?: number;
+  iconOffsetY?: number;
+  /** 文字 / 图标 / 形状渐变（网页 style.gradient / style.iconGradient / binding.gradient）。 */
+  textGradient?: {enabled: boolean; from: string; to: string; angle: number};
+  iconGradient?: {enabled: boolean; from: string; to: string; angle: number};
+  shapeGradient?: {enabled: boolean; from: string; to: string; angle: number};
+  /** 倾斜 / 斜体（网页 style.skewX / skewY / italicAngle）。 */
+  skewX?: number;
+  skewY?: number;
+  italicAngle?: number;
+  /** 控件槽（网页 binding.controlMetrics / controlPreview / showIcon / controlIcons）。 */
+  slotMetrics?: string[];
+  slotPreview?: string;
+  slotShowIcon?: boolean;
+  slotIcons?: Record<string, {icon?: string; color?: string}>;
+  /** 时间 / 日期格式（网页 binding.timeFormat / dateFormat / showWeekday）。 */
+  timeFormat?: '24' | '12';
+  timeGrouped?: boolean;
+  dateFormat?: string;
+  showWeekday?: boolean;
+  /** 字体来源（网页 style.fontSource）。 */
+  fontSource?: 'official' | 'open' | 'upload' | 'template';
+  /** 相对画布的比例尺寸（0~1），渲染时乘以画布边长。 */
+  w?: number;
+  h?: number;
+};
+
+export type WatchTarget = {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  mip: boolean;
+  /** 编译目标屏宽（watchfaceTargets.previewSize）。 */
+  screen?: number;
+  /** 固件硬件码（W336 / B19S…），用于从型号串认机型。 */
+  hardware?: string;
+};
+
+export type EditorDesign = {
+  id: string;
+  name: string;
+  targetId: string;
+  palette: [string, string];
+  layers: Layer[];
+  /** 固件 14 行主题色（仅 MIP；`watchface_default_theme_color`）。 */
+  watchThemeColor?: number;
+  aod: {
+    mode: 'follow' | 'custom';
+    backgroundColor: string;
+    layers: Layer[];
+  };
+  updatedAt: string;
+  /** 壁纸照片（data URL）。没有就用 palette 渐变。 */
+  backgroundImage?: string;
+  /** 照片缩放 1–2.25 与归一化偏移（-0.3..0.3），与网页背景调整同一套。 */
+  backgroundZoom?: number;
+  backgroundX?: number;
+  backgroundY?: number;
+  /** 背景渐变（与网页 background.gradient 同义）：纯色关闭时用 palette/. */
+  backgroundGradient?: {
+    enabled: boolean;
+    from: string;
+    to: string;
+    angle: number;
+    type: 'linear' | 'radial' | 'mirror';
+  };
+  /** 来源市场作品（用这个做底稿时记录）。 */
+  sourceDesignId?: string;
+};
+
+export type Draft = {
+  id: string;
+  name: string;
+  targetId: string;
+  updatedAt: string;
+  design: EditorDesign;
+  /** 与网页 draft 同字段：简易模式 / 完整模式。 */
+  editorMode?: 'wizard' | 'advanced';
+  /** 简易模式停在哪一步（与网页 wizardStep 同名）。 */
+  wizardStep?: string;
+};
+
+export type OutboxItem = {
+  id: string;
+  kind: 'publish' | 'install';
+  label: string;
+  status: 'pending' | 'failed' | 'done';
+  reason?: string;
+  createdAt: string;
+};
+
+export type InstalledRecord = {
+  designId: string;
+  designName: string;
+  targetId: string;
+  at: string;
+  bytes: number;
+};

@@ -1,0 +1,154 @@
+import React from 'react';
+import {StyleSheet, View} from 'react-native';
+import {colors, radius, space} from '../../../design/tokens';
+import type {EditorDesign, LayerKind} from '../../../domain/types';
+import {Text} from '../../../ui/Text';
+import {Pressable} from '../../../ui/Pressable';
+import {Icon} from '../../../ui/Icon';
+
+type Props = {
+  design: EditorDesign;
+  selectedId?: string | null;
+  onChange: (patch: Partial<EditorDesign['aod']>) => void;
+  onAddAodLayer: (kind: LayerKind) => void;
+  onSelect?: (id: string) => void;
+  onDelete?: (id: string) => void;
+  mip: boolean;
+};
+
+const AOD_KINDS: {kind: LayerKind; label: string; hint: string}[] = [
+  {kind: 'steps', label: '步数', hint: '实时'},
+  {kind: 'heart', label: '心率', hint: '实时'},
+  {kind: 'battery', label: '电量', hint: '百分比'},
+  {kind: 'slot', label: '控件槽', hint: '可切换'},
+];
+
+export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, onDelete, mip}: Props) {
+  const current = design.aod.layers.find(l => l.id === selectedId) ?? null;
+
+  return (
+    <View style={styles.root}>
+      <View style={styles.aodBadge}>
+        <Text variant="label" weight="700" color="onAccent">
+          息屏
+        </Text>
+      </View>
+      {mip ? (
+        <View style={styles.mipNote}>
+          <Icon name="info" size={16} color="warn" />
+          <Text variant="caption" color="warn" style={styles.mipText}>
+            这台没有息屏，这一步会跳过。
+          </Text>
+        </View>
+      ) : null}
+
+      {current ? (
+        <View style={styles.currentRow}>
+          <Text variant="caption" color="muted2" numberOfLines={1} style={styles.currentName}>
+            正在改：{current.name}
+          </Text>
+          {onDelete ? (
+            <Pressable onPress={() => onDelete(current.id)} scaleTo={0.94} style={styles.currentDel}>
+              <Text variant="label" color="err">
+                删掉
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      <View style={styles.grid}>
+        {AOD_KINDS.map(k => {
+          const existing = design.aod.layers.find(l => l.kind === k.kind);
+          const exists = Boolean(existing);
+          return (
+            <Pressable
+              key={k.kind}
+              onPress={() => (existing && onSelect ? onSelect(existing.id) : onAddAodLayer(k.kind))}
+              scaleTo={0.97}
+              accessibilityLabel={exists ? `${k.label}，已添加` : `添加息屏${k.label}`}
+              style={[styles.chip, exists && styles.chipOn]}>
+              <View style={styles.chipMain}>
+                <View style={[styles.chipIcon, exists && styles.chipIconOn]}>
+                  <Icon name={exists ? 'check' : 'plus'} size={14} color={exists ? 'onAccent' : 'accent'} />
+                </View>
+                <Text variant="caption" weight="600" style={[styles.chipLabel, exists && styles.chipLabelOn]}>
+                  {k.label}
+                </Text>
+              </View>
+              <Text variant="label" color={exists ? 'text' : 'muted2'} style={styles.chipHint}>
+                {exists ? '已添加' : k.hint}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
+      <Pressable
+        onPress={() => onChange({mode: 'follow'})}
+        scaleTo={0.98}
+        style={[styles.follow, design.aod.mode === 'follow' && styles.followOn]}>
+        <Text variant="caption" weight="600" color={design.aod.mode === 'follow' ? 'accent' : 'muted'}>
+          整个息屏跟随亮屏
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
+  aodBadge: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: space.m,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: '#000000',
+    marginBottom: space.m,
+  },
+  mipNote: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.panel2,
+    borderRadius: radius.md,
+    padding: space.m,
+    marginBottom: space.l,
+  },
+  mipText: {marginLeft: space.s, flex: 1},
+  currentRow: {flexDirection: 'row', alignItems: 'center', marginBottom: space.s},
+  currentName: {flex: 1, minWidth: 0},
+  currentDel: {paddingHorizontal: space.s, paddingVertical: 4},
+  grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
+  chip: {
+    width: '48%',
+    paddingHorizontal: space.m,
+    paddingVertical: space.m,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.line2,
+    backgroundColor: colors.panel2,
+  },
+  chipOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  chipMain: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  chipIcon: {
+    width: 26,
+    height: 26,
+    borderRadius: radius.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.accentSoft,
+  },
+  chipIconOn: {backgroundColor: colors.accent},
+  chipLabel: {flex: 1},
+  chipLabelOn: {color: colors.accent},
+  chipHint: {marginTop: 4},
+  follow: {
+    marginTop: space.l,
+    paddingVertical: space.m,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line2,
+    alignItems: 'center',
+  },
+  followOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+});

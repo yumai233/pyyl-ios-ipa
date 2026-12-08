@@ -1,0 +1,818 @@
+import React, {useState} from 'react';
+import {StyleSheet, Switch, TextInput, View} from 'react-native';
+import {colors, radius, space} from '../../../design/tokens';
+import type {Layer} from '../../../domain/types';
+import {Text} from '../../../ui/Text';
+import {Pressable} from '../../../ui/Pressable';
+import {Icon, type IconName} from '../../../ui/Icon';
+import {Slider} from '../../../ui/Slider';
+import {Button} from '../../../ui/Button';
+import {Sheet} from '../../../ui/Sheet';
+import {launchImageLibrary} from 'react-native-image-picker';
+import {ColorField} from './ColorField';
+
+type Props = {
+  layer: Layer | null;
+  /** 拖动时实时改、不写历史。 */
+  onLive: (patch: Partial<Layer>) => void;
+  /** 松手 / 点击时提交一次。 */
+  onCommit: (patch: Partial<Layer>) => void;
+  aod?: boolean;
+  onOpenFonts?: (kind: 'official' | 'open' | 'upload') => void;
+  onDelete?: () => void;
+  layoutProblems?: number;
+  onFixLayout?: () => void;
+};
+
+const TEXT_KINDS = new Set<Layer['kind']>([
+  'time',
+  'hours',
+  'minutes',
+  'date',
+  'weekday',
+  'steps',
+  'calories',
+  'heart',
+  'battery',
+  'progress',
+  'slot',
+  'text',
+]);
+
+const ICONS: IconName[] = [
+  'heart', 'battery', 'clock', 'dial', 'text', 'shape', 'image',
+  'sliders', 'cloud', 'star', 'compass', 'device', 'profile', 'settings', 'lock',
+  'plus', 'minus', 'check', 'close', 'search', 'pen', 'copy', 'trash',
+];
+
+const SLOT_METRICS: {id: string; label: string}[] = [
+  {id: 'steps', label: '步数'},
+  {id: 'heartRate', label: '心率'},
+  {id: 'calories', label: '卡路里'},
+  {id: 'distance', label: '距离'},
+  {id: 'floors', label: '爬楼'},
+  {id: 'temperature', label: '温度'},
+  {id: 'stress', label: '压力'},
+  {id: 'stamina', label: '体力'},
+  {id: 'sleep_score', label: '睡眠'},
+  {id: 'barometer', label: '气压'},
+  {id: 'battery', label: '电量'},
+  {id: 'exercise', label: '运动时间'},
+];
+
+function isTextLike(layer: Layer): boolean {
+  return TEXT_KINDS.has(layer.kind);
+}
+
+function Section({title, children}: {title: string; children: React.ReactNode}) {
+  return (
+    <View style={styles.section}>
+      <Text variant="caption" weight="700" style={styles.sectionTitle}>
+        {title}
+      </Text>
+      {children}
+    </View>
+  );
+}
+
+function RangeRow({
+  label,
+  value,
+  min,
+  max,
+  step = 1,
+  unit = '',
+  onCommit,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  unit?: string;
+  onCommit: (v: number) => void;
+}) {
+  return (
+    <View style={styles.rangeRow}>
+      <Text variant="caption" style={styles.rangeLabel}>
+        {label}
+      </Text>
+      <View style={styles.rangeSlider}>
+        <Slider value={value} min={min} max={max} step={step} onCommit={onCommit} accessibilityLabel={label} />
+      </View>
+      <Text variant="label" color="muted2" style={styles.rangeValue}>
+        {Number.isInteger(value) ? Math.round(value) : value.toFixed(2)}
+        {unit}
+      </Text>
+    </View>
+  );
+}
+
+function Toggle({
+  label,
+  on,
+  onPress,
+}: {
+  label: string;
+  on: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      scaleTo={0.96}
+      accessibilityState={{selected: on}}
+      style={[styles.toggle, on && styles.toggleOn]}>
+      <Text variant="label" weight="600" color={on ? 'accent' : 'muted'}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+/** 样式面板：第 3 步与第 6 步共用同一套（同一形态原则）。 */
+export function StyleControls({
+  layer,
+  onLive,
+  onCommit,
+  aod = false,
+  onOpenFonts,
+  onDelete,
+  layoutProblems = 0,
+  onFixLayout,
+}: Props) {
+  const [more, setMore] = useState(false);
+  const [iconOpen, setIconOpen] = useState(false);
+  const [iconMetric, setIconMetric] = useState<string | null>(null);
+
+  if (!layer) {
+    return (
+      <View style={styles.empty}>
+        <Text variant="caption" color="muted2" align="center">
+          先在画布上点一个元素，这里才能改它的样式。
+        </Text>
+      </View>
+    );
+  }
+
+  const isText = isTextLike(layer);
+  const isImage = layer.kind === 'image' || layer.kind === 'bgImage';
+  const isShape = layer.kind === 'shape';
+  const isSlot = layer.kind === 'slot';
+  const shadowOn = (layer.shadowBlur ?? 0) > 0;
+  const glowOn = (layer.glow ?? 0) > 0;
+  const strokeOn = (layer.strokeWidth ?? 0) > 0;
+  const bold = (layer.fontWeight ?? 600) >= 700;
+  const italic = (layer.italicAngle ?? 0) !== 0;
+  const textGrad = layer.textGradient ?? {enabled: false, from: layer.color, to: '#000000', angle: 0};
+  const iconGrad = layer.iconGradient ?? {enabled: false, from: layer.iconColor || layer.color, to: '#000000', angle: 0};
+  const shapeGrad = layer.shapeGradient ?? {enabled: false, from: layer.fillColor || layer.color, to: '#000000', angle: 0};
+
+  const slotMetrics = layer.slotMetrics ?? ['steps', 'heartRate', 'calories'];
+  const slotPreview = layer.slotPreview || slotMetrics[0] || 'steps';
+
+  const setSlot = (patch: Partial<Layer>) => onCommit(patch);
+
+  const pickImage = () =>
+    launchImageLibrary(
+      {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
+      res => {
+        const asset = res.assets?.[0];
+        if (!asset?.base64) return;
+        onCommit({
+          imageData: `data:${asset.type || 'image/jpeg'};base64,${asset.base64}`,
+          imageId: `img-${Date.now()}`,
+        });
+      },
+    );
+
+  return (
+    <View>
+      {layoutProblems > 0 && onFixLayout ? (
+        <View style={styles.fix}>
+          <Text variant="caption" weight="700">
+            {layoutProblems} 处排版问题（越界 / 重叠）
+          </Text>
+          <Button label="一键修复（可撤销）" onPress={onFixLayout} full style={styles.fixBtn} />
+        </View>
+      ) : null}
+
+      <Text variant="caption" color="muted2" style={styles.current}>
+        正在改：<Text variant="caption" weight="700">{layer.name}</Text>
+      </Text>
+
+      {isImage ? (
+        <Section title="图片">
+          <Button label={layer.imageData ? '换一张图片' : '选一张图片'} onPress={pickImage} full />
+          <Text variant="label" color="muted2" style={styles.note}>
+            拖四角改大小；拖图片本身是移动位置。
+          </Text>
+        </Section>
+      ) : null}
+
+      {isShape ? (
+        <>
+          <Section title="形状">
+            <View style={styles.segRow}>
+              {(['rect', 'circle'] as const).map(v => (
+                <Pressable
+                  key={v}
+                  onPress={() => onCommit({shape: v})}
+                  scaleTo={0.94}
+                  style={[styles.seg, (layer.shape ?? 'rect') === v && styles.segOn]}>
+                  <Text variant="label" weight="600" color={(layer.shape ?? 'rect') === v ? 'accent' : 'muted'}>
+                    {v === 'rect' ? '方块' : '圆形'}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+            <ColorField label="填充颜色" value={layer.fillColor ?? layer.color} onChange={c => onCommit({fillColor: c})} />
+          </Section>
+          <Section title="描边与圆角">
+            <RangeRow label="圆角" value={layer.radius ?? 0} min={0} max={200} onCommit={v => onCommit({radius: v})} />
+            <RangeRow
+              label="描边粗细"
+              value={layer.shapeStrokeWidth ?? 0}
+              min={0}
+              max={64}
+              onCommit={v => onCommit({shapeStrokeWidth: v})}
+            />
+            <ColorField
+              label="描边颜色"
+              value={layer.shapeStrokeColor ?? '#000000'}
+              onChange={c => onCommit({shapeStrokeColor: c})}
+            />
+          </Section>
+        </>
+      ) : null}
+
+      {layer.kind === 'text' ? (
+        <Section title="文字内容">
+          <TextInput
+            defaultValue={layer.text || ''}
+            onChangeText={text => onLive({text})}
+            onBlur={() => onCommit({text: layer.text})}
+            placeholder="输入文字"
+            placeholderTextColor={colors.muted2}
+            style={styles.input}
+          />
+        </Section>
+      ) : null}
+
+      {isText ? (
+        <>
+          <Section title="颜色">
+            <ColorField label="文字颜色" value={layer.color} onChange={c => onCommit({color: c})} />
+            {isSlot ? (
+              <ColorField
+                label="图标颜色"
+                value={layer.iconColor ?? layer.color}
+                onChange={c => onCommit({iconColor: c})}
+              />
+            ) : null}
+            {isSlot ? (
+              <Pressable onPress={() => onCommit({iconColor: undefined})} scaleTo={0.98} style={styles.linkRow}>
+                <Text variant="label" color="accent">
+                  图标跟随文字颜色
+                </Text>
+              </Pressable>
+            ) : null}
+            {layer.kind === 'text' ? (
+              <>
+                <Pressable
+                  onPress={() =>
+                    onCommit({
+                      textGradient: {...textGrad, enabled: !textGrad.enabled},
+                    })
+                  }
+                  scaleTo={0.98}
+                  style={styles.linkRow}>
+                  <Text variant="label" color="accent">
+                    {textGrad.enabled ? '关闭文字渐变' : '高级：文字渐变'}
+                  </Text>
+                </Pressable>
+                {textGrad.enabled ? (
+                  <>
+                    <ColorField
+                      label="起始色"
+                      value={textGrad.from}
+                      onChange={c => onCommit({textGradient: {...textGrad, from: c, enabled: true}})}
+                    />
+                    <ColorField
+                      label="结束色"
+                      value={textGrad.to}
+                      onChange={c => onCommit({textGradient: {...textGrad, to: c, enabled: true}})}
+                    />
+                    <RangeRow
+                      label="角度"
+                      value={textGrad.angle}
+                      min={0}
+                      max={360}
+                      unit="°"
+                      onCommit={v => onCommit({textGradient: {...textGrad, angle: v, enabled: true}})}
+                    />
+                  </>
+                ) : null}
+              </>
+            ) : null}
+          </Section>
+
+          <Section title="字号与字体">
+            <RangeRow label="字号" value={layer.fontSize} min={8} max={200} unit="px" onCommit={v => onCommit({fontSize: v})} />
+            {onOpenFonts ? (
+              <View style={styles.fontRow}>
+                {(
+                  [
+                    ['official', '官方字库'],
+                    ['open', '开源字体'],
+                    ['upload', '上传字体'],
+                  ] as const
+                ).map(([kind, label]) => (
+                  <Pressable key={kind} onPress={() => onOpenFonts(kind)} scaleTo={0.96} style={styles.fontBtn}>
+                    <Text variant="label" weight="600" color="muted">
+                      {label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
+            <RangeRow
+              label="字重"
+              value={layer.fontWeight ?? 600}
+              min={100}
+              max={900}
+              step={100}
+              onCommit={v => onCommit({fontWeight: v})}
+            />
+            {layer.kind === 'time' || (layer.kind === 'text' && (layer.text || '').trim().length > 1) ? (
+              <RangeRow
+                label="字距"
+                value={layer.letterSpacing ?? 0}
+                min={-0.35}
+                max={0.25}
+                step={0.01}
+                onCommit={v => onCommit({letterSpacing: v})}
+              />
+            ) : null}
+          </Section>
+        </>
+      ) : null}
+
+      <Section title="位置">
+        <View style={styles.posRow}>
+          {(
+            [
+              ['上面', 0.18],
+              ['中间', 0.5],
+              ['下面', 0.82],
+            ] as const
+          ).map(([label, y]) => (
+            <Pressable key={label} onPress={() => onCommit({y})} scaleTo={0.95} style={styles.posBtn}>
+              <Text variant="label" color="muted">
+                {label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+        {isText ? (
+          <View style={styles.segRow}>
+            {(['left', 'center', 'right'] as const).map(a => (
+              <Pressable
+                key={a}
+                onPress={() => onCommit({align: a})}
+                scaleTo={0.94}
+                style={[styles.seg, layer.align === a && styles.segOn]}>
+                <Text variant="label" weight="600" color={layer.align === a ? 'accent' : 'muted'}>
+                  {a === 'left' ? '靠左' : a === 'center' ? '居中' : '靠右'}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+      </Section>
+
+      {isText ? (
+        <Section title="效果">
+          <View style={styles.segRow}>
+            <Toggle label={strokeOn ? '已描边' : '描边'} on={strokeOn} onPress={() => onCommit({strokeWidth: strokeOn ? 0 : 2})} />
+            <Toggle label="加粗" on={bold} onPress={() => onCommit({fontWeight: bold ? 400 : 700})} />
+            <Toggle label="斜体" on={italic} onPress={() => onCommit({italicAngle: italic ? 0 : 12})} />
+          </View>
+          <RangeRow
+            label="倾斜"
+            value={layer.italicAngle ?? 0}
+            min={-45}
+            max={45}
+            unit="°"
+            onCommit={v => onCommit({italicAngle: v})}
+          />
+          {strokeOn ? (
+            <>
+              <RangeRow
+                label="描边粗细"
+                value={layer.strokeWidth}
+                min={0}
+                max={8}
+                step={0.5}
+                onCommit={v => onCommit({strokeWidth: v})}
+              />
+              <ColorField label="描边色" value={layer.strokeColor ?? '#000000'} onChange={c => onCommit({strokeColor: c})} />
+            </>
+          ) : null}
+        </Section>
+      ) : null}
+
+      {layer.kind === 'text' ? (
+        <Section title="文字变换">
+          <RangeRow label="倾斜 X" value={layer.skewX ?? 0} min={-30} max={30} unit="°" onCommit={v => onCommit({skewX: v})} />
+          <RangeRow label="倾斜 Y" value={layer.skewY ?? 0} min={-30} max={30} unit="°" onCommit={v => onCommit({skewY: v})} />
+          <RangeRow label="旋转" value={layer.rotation} min={-180} max={180} unit="°" onCommit={v => onCommit({rotation: v})} />
+          <RangeRow
+            label="不透明度"
+            value={Math.round(layer.opacity * 100)}
+            min={0}
+            max={100}
+            unit="%"
+            onCommit={v => onCommit({opacity: v / 100})}
+          />
+        </Section>
+      ) : null}
+
+      {isSlot ? (
+        <>
+          <Section title="图标">
+            <Button label="换图标" onPress={() => { setIconMetric(null); setIconOpen(true); }} full />
+            <RangeRow
+              label="大小"
+              value={layer.iconScale ?? 1}
+              min={0.5}
+              max={3}
+              step={0.05}
+              onCommit={v => onCommit({iconScale: v})}
+            />
+            <RangeRow
+              label="左右"
+              value={layer.iconOffsetX ?? 0}
+              min={-300}
+              max={300}
+              onCommit={v => onCommit({iconOffsetX: v})}
+            />
+            <RangeRow
+              label="上下"
+              value={layer.iconOffsetY ?? 0}
+              min={-300}
+              max={300}
+              onCommit={v => onCommit({iconOffsetY: v})}
+            />
+          </Section>
+
+          <Section title="控件槽">
+            <Text variant="label" color="muted2" style={styles.note}>
+              勾选这块表盘上能切换的指标。
+            </Text>
+            <View style={styles.slotGrid}>
+              {SLOT_METRICS.map(m => {
+                const on = slotMetrics.includes(m.id);
+                return (
+                  <Pressable
+                    key={m.id}
+                    onPress={() => {
+                      const next = on ? slotMetrics.filter(x => x !== m.id) : [...slotMetrics, m.id];
+                      const list = next.length ? next : ['steps'];
+                      setSlot({slotMetrics: list, slotPreview: list.includes(slotPreview) ? slotPreview : list[0]});
+                    }}
+                    scaleTo={0.95}
+                    style={[styles.slotChip, on && styles.slotChipOn]}>
+                    <Text variant="label" weight="600" color={on ? 'accent' : 'muted'}>
+                      {m.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Text variant="label" color="muted2" style={styles.note}>
+              预览哪个指标
+            </Text>
+            <View style={styles.slotGrid}>
+              {slotMetrics.map(id => (
+                <Pressable
+                  key={id}
+                  onPress={() => setSlot({slotPreview: id})}
+                  scaleTo={0.95}
+                  style={[styles.slotChip, slotPreview === id && styles.slotChipOn]}>
+                  <Text variant="label" weight="600" color={slotPreview === id ? 'accent' : 'muted'}>
+                    {SLOT_METRICS.find(m => m.id === id)?.label || id}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+            <View style={styles.switchRow}>
+              <Text variant="caption">显示图标</Text>
+              <Switch
+                value={layer.slotShowIcon !== false}
+                onValueChange={v => setSlot({slotShowIcon: v})}
+                trackColor={{false: colors.panel3, true: colors.accent2}}
+                thumbColor={layer.slotShowIcon !== false ? colors.accent : colors.panel}
+              />
+            </View>
+            <View style={styles.slotGrid}>
+              {slotMetrics.map(id => (
+                <Pressable
+                  key={`icon-${id}`}
+                  onPress={() => {
+                    setIconMetric(id);
+                    setIconOpen(true);
+                  }}
+                  scaleTo={0.95}
+                  style={styles.slotChip}>
+                  <Text variant="label" color="muted">
+                    {SLOT_METRICS.find(m => m.id === id)?.label || id} · 换图标
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </Section>
+        </>
+      ) : null}
+
+      {(layer.kind === 'text' || isShape || isSlot) ? (
+        <>
+          <Pressable onPress={() => setMore(v => !v)} scaleTo={0.98} style={styles.moreBtn}>
+            <Text variant="label" weight="600" color="muted">
+              {more ? '收起更多效果' : '更多效果：渐变 / 阴影 / 发光'}
+            </Text>
+          </Pressable>
+          {more ? (
+            <>
+              {isSlot ? (
+                <Section title="图标渐变">
+                  <Toggle
+                    label={iconGrad.enabled ? '已开启渐变' : '开启渐变'}
+                    on={iconGrad.enabled}
+                    onPress={() => onCommit({iconGradient: {...iconGrad, enabled: !iconGrad.enabled}})}
+                  />
+                  {iconGrad.enabled ? (
+                    <>
+                      <ColorField
+                        label="起始色"
+                        value={iconGrad.from}
+                        onChange={c => onCommit({iconGradient: {...iconGrad, from: c, enabled: true}})}
+                      />
+                      <ColorField
+                        label="结束色"
+                        value={iconGrad.to}
+                        onChange={c => onCommit({iconGradient: {...iconGrad, to: c, enabled: true}})}
+                      />
+                      <RangeRow
+                        label="角度"
+                        value={iconGrad.angle}
+                        min={0}
+                        max={360}
+                        unit="°"
+                        onCommit={v => onCommit({iconGradient: {...iconGrad, angle: v, enabled: true}})}
+                      />
+                    </>
+                  ) : null}
+                </Section>
+              ) : null}
+              {isShape ? (
+                <Section title="形状渐变">
+                  <Toggle
+                    label={shapeGrad.enabled ? '已开启渐变' : '开启渐变'}
+                    on={shapeGrad.enabled}
+                    onPress={() => onCommit({shapeGradient: {...shapeGrad, enabled: !shapeGrad.enabled}})}
+                  />
+                  {shapeGrad.enabled ? (
+                    <>
+                      <ColorField
+                        label="起始色"
+                        value={shapeGrad.from}
+                        onChange={c => onCommit({shapeGradient: {...shapeGrad, from: c, enabled: true}})}
+                      />
+                      <ColorField
+                        label="结束色"
+                        value={shapeGrad.to}
+                        onChange={c => onCommit({shapeGradient: {...shapeGrad, to: c, enabled: true}})}
+                      />
+                      <RangeRow
+                        label="角度"
+                        value={shapeGrad.angle}
+                        min={0}
+                        max={360}
+                        unit="°"
+                        onCommit={v => onCommit({shapeGradient: {...shapeGrad, angle: v, enabled: true}})}
+                      />
+                    </>
+                  ) : null}
+                </Section>
+              ) : null}
+              {isText ? (
+                <>
+                  <Section title="阴影">
+                    <RangeRow
+                      label="模糊"
+                      value={layer.shadowBlur ?? 0}
+                      min={0}
+                      max={20}
+                      unit="px"
+                      onCommit={v => onCommit({shadowBlur: v, shadowAlpha: layer.shadowAlpha ?? 60})}
+                    />
+                    <RangeRow
+                      label="强度"
+                      value={layer.shadowAlpha ?? 0}
+                      min={0}
+                      max={100}
+                      unit="%"
+                      onCommit={v => onCommit({shadowAlpha: v})}
+                    />
+                    <ColorField
+                      label="阴影颜色"
+                      value={layer.shadowColor ?? '#000000'}
+                      onChange={c => onCommit({shadowColor: c})}
+                    />
+                  </Section>
+                  <Section title="发光">
+                    <RangeRow
+                      label="模糊"
+                      value={layer.glow ?? 0}
+                      min={0}
+                      max={20}
+                      unit="px"
+                      onCommit={v => onCommit({glow: v, glowAlpha: layer.glowAlpha ?? 60})}
+                    />
+                    <RangeRow
+                      label="强度"
+                      value={layer.glowAlpha ?? 0}
+                      min={0}
+                      max={100}
+                      unit="%"
+                      onCommit={v => onCommit({glowAlpha: v})}
+                    />
+                    <ColorField
+                      label="发光颜色"
+                      value={layer.glowColor ?? '#FFFFFF'}
+                      onChange={c => onCommit({glowColor: c})}
+                    />
+                  </Section>
+                </>
+              ) : null}
+            </>
+          ) : null}
+        </>
+      ) : null}
+
+      <View style={styles.row}>
+        <Text variant="caption" weight="600" style={styles.rowLabel}>
+          名称
+        </Text>
+        <TextInput
+          defaultValue={layer.name}
+          onChangeText={name => onLive({name})}
+          onBlur={() => onCommit({name: layer.name})}
+          placeholder="图层名称"
+          placeholderTextColor={colors.muted2}
+          style={styles.input}
+        />
+      </View>
+
+      {onDelete ? (
+        <Button label="删掉" variant="ghost" full onPress={onDelete} style={styles.deleteBtn} />
+      ) : null}
+
+      {aod ? (
+        <Text variant="label" color="muted2" style={styles.hint}>
+          息屏样式与亮屏同一套参数；改的是息屏图层。
+        </Text>
+      ) : null}
+
+      <Sheet visible={iconOpen} onClose={() => setIconOpen(false)} heightRatio={0.5}>
+        <View style={styles.iconSheet}>
+          <Text variant="headline" weight="700">
+            换图标
+          </Text>
+          <Text variant="caption" color="muted2" style={styles.note}>
+            选一个图标。
+          </Text>
+          <View style={styles.iconGrid}>
+            {ICONS.map(name => (
+              <Pressable
+                key={name}
+                onPress={() => {
+                  if (iconMetric) {
+                    onCommit({
+                      slotIcons: {
+                        ...(layer.slotIcons || {}),
+                        [iconMetric]: {...(layer.slotIcons?.[iconMetric] || {}), icon: name},
+                      },
+                    });
+                  } else {
+                    onCommit({
+                      slotIcons: {
+                        ...(layer.slotIcons || {}),
+                        [slotPreview]: {...(layer.slotIcons?.[slotPreview] || {}), icon: name},
+                      },
+                    });
+                  }
+                  setIconOpen(false);
+                }}
+                scaleTo={0.92}
+                style={styles.iconCell}>
+                <Icon name={name} size={20} color="text" />
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      </Sheet>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  empty: {paddingVertical: space.xl, paddingHorizontal: space.l},
+  section: {marginTop: space.l},
+  sectionTitle: {marginBottom: space.s},
+  rangeRow: {flexDirection: 'row', alignItems: 'center', marginBottom: space.m},
+  rangeLabel: {width: 64},
+  rangeSlider: {flex: 1, marginHorizontal: space.s},
+  rangeValue: {width: 48, textAlign: 'right'},
+  segRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginBottom: space.m},
+  seg: {
+    paddingHorizontal: space.m,
+    paddingVertical: 6,
+    borderRadius: radius.sm,
+    backgroundColor: colors.panel2,
+  },
+  segOn: {backgroundColor: colors.panel3, borderWidth: 1, borderColor: colors.accent},
+  toggle: {
+    paddingHorizontal: space.m,
+    paddingVertical: 6,
+    borderRadius: radius.sm,
+    backgroundColor: colors.panel2,
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  toggleOn: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
+  fontRow: {flexDirection: 'row', gap: space.s, marginBottom: space.m},
+  fontBtn: {
+    flex: 1,
+    height: 38,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  posRow: {flexDirection: 'row', gap: space.s, marginBottom: space.m},
+  posBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: radius.sm,
+    backgroundColor: colors.panel2,
+    alignItems: 'center',
+  },
+  switchRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: space.s},
+  slotGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.s},
+  slotChip: {
+    paddingHorizontal: space.m,
+    paddingVertical: 6,
+    borderRadius: radius.sm,
+    backgroundColor: colors.panel2,
+  },
+  slotChipOn: {backgroundColor: colors.accentSoft, borderWidth: 1, borderColor: colors.accent},
+  moreBtn: {marginTop: space.l, paddingVertical: space.s},
+  row: {flexDirection: 'row', alignItems: 'center', marginTop: space.l},
+  rowLabel: {width: 44},
+  input: {
+    flex: 1,
+    height: 36,
+    borderRadius: radius.sm,
+    backgroundColor: colors.panel2,
+    paddingHorizontal: space.m,
+    color: colors.text,
+    borderWidth: 1,
+    borderColor: colors.line2,
+  },
+  note: {marginTop: space.xs, lineHeight: 18},
+  linkRow: {paddingVertical: 6},
+  fix: {
+    marginTop: space.l,
+    padding: space.m,
+    borderRadius: radius.md,
+    backgroundColor: colors.accentSoft,
+    borderWidth: 1,
+    borderColor: colors.accent,
+  },
+  fixBtn: {marginTop: space.s},
+  deleteBtn: {marginTop: space.l},
+  hint: {marginTop: space.s},
+  current: {marginTop: space.l},
+  iconSheet: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
+  iconGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.m},
+  iconCell: {
+    width: 48,
+    height: 48,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});

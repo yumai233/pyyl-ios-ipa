@@ -1,0 +1,56 @@
+import React, {useCallback, useRef} from 'react';
+import {Platform, StyleSheet, View} from 'react-native';
+import {WebView} from 'react-native-webview';
+import {handleEngineMessage, markEngineReady, registerEngineInject} from './client';
+import {ENGINE_HTML} from './engine-inline.generated';
+
+/**
+ * 隐藏引擎舱：1×1、不可点、常驻在 App 根部。
+ * 只做编译 BIN / 登录 COROS / 挑战签名；不渲染任何 UI。
+ *
+ * Android：读 file:///android_asset/engine/engine.html（快，不占 JS 堆）。
+ * iOS：WKWebView 读不到 android_asset，用脚本生成的 ENGINE_HTML（bundle 已内联）。
+ */
+export function EngineHost() {
+  const ref = useRef<WebView | null>(null);
+
+  const onMessage = useCallback((event: {nativeEvent: {data: string}}) => {
+    handleEngineMessage(event.nativeEvent.data);
+  }, []);
+
+  const source =
+    Platform.OS === 'android'
+      ? {uri: 'file:///android_asset/engine/engine.html'}
+      : {html: ENGINE_HTML};
+
+  return (
+    <View style={styles.host} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+      <WebView
+        ref={ref}
+        source={source}
+        originWhitelist={['*']}
+        javaScriptEnabled
+        domStorageEnabled={false}
+        allowFileAccess
+        allowFileAccessFromFileURLs
+        allowUniversalAccessFromFileURLs
+        mixedContentMode="always"
+        cacheEnabled={false}
+        onMessage={onMessage}
+        onLoadEnd={() => {
+          registerEngineInject(js => ref.current?.injectJavaScript(js));
+          markEngineReady(true);
+        }}
+        onError={() => {
+          markEngineReady(false);
+        }}
+        style={styles.web}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  host: {position: 'absolute', left: -2, bottom: -2, width: 1, height: 1, opacity: 0.01},
+  web: {width: 1, height: 1, backgroundColor: 'transparent'},
+});

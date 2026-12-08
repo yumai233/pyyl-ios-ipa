@@ -1,0 +1,510 @@
+import React from 'react';
+import {StyleSheet, View, Image, type TextStyle} from 'react-native';
+import Svg, {Circle, ClipPath, Defs, G, Image as SvgImage, LinearGradient, Path, RadialGradient, Rect, Stop, Text as SvgText} from 'react-native-svg';
+import {colors, radius} from '../../../design/tokens';
+import {withAlpha} from '../../../design/colors';
+import type {EditorDesign, Layer} from '../../../domain/types';
+import {Text} from '../../../ui/Text';
+import {Icon, type IconName} from '../../../ui/Icon';
+import {CANVAS_SIZE} from '../../../design/tokens';
+import {previewFontFamily} from '../../../data/local/fonts';
+
+type Props = {
+  design: EditorDesign;
+  size: number;
+  /** 息屏预览：压暗 0.55，只画 AOD 图层（或跟随亮屏）。 */
+  aod?: boolean;
+  selectedId?: string | null;
+  onSelect?: (id: string | null) => void;
+  showSelection?: boolean;
+  /** 动态时间（第 7 步模拟器拖动用）。 */
+  time?: string;
+  /** 画布缩略：不画外圈阴影。 */
+  flat?: boolean;
+};
+
+const DEFAULT_TEXT: Record<string, string> = {
+  time: '10:24',
+  hours: '10',
+  minutes: '24',
+  date: '12月07日',
+  steps: '8,420',
+  calories: '620',
+  weekday: '周日',
+  heart: '142',
+  battery: '86%',
+  progress: '60%',
+  slot: '8,432',
+  text: '文字',
+};
+
+const SLOT_SAMPLE: Record<string, string> = {
+  steps: '8,432',
+  heartRate: '142',
+  calories: '620',
+  distance: '5.2',
+  floors: '12',
+  temperature: '24°',
+  stress: '38',
+  stamina: '72%',
+  sleep_score: '86',
+  barometer: '1013',
+  battery: '86%',
+  exercise: '42:10',
+};
+
+const SLOT_ICON: Record<string, IconName> = {
+  steps: 'dial',
+  heartRate: 'heart',
+  calories: 'shape',
+  distance: 'compass',
+  battery: 'battery',
+  exercise: 'clock',
+};
+
+export function WatchCanvas({
+  design,
+  size,
+  aod = false,
+  selectedId = null,
+  onSelect,
+  showSelection = false,
+  time,
+  flat = false,
+}: Props) {
+  const scale = size / CANVAS_SIZE;
+  const layers = aod
+    ? design.aod.mode === 'custom' && design.aod.layers.length
+      ? design.aod.layers
+      : design.layers
+    : design.layers;
+  const ordered = [...layers].sort((a, b) => {
+    const rank = (l: Layer) =>
+      l.imageLayer === 'background' || l.kind === 'bgImage' ? 0 : l.imageLayer === 'foreground' ? 2 : 1;
+    return rank(a) - rank(b);
+  });
+  const dim = aod ? 0.55 : 1;
+
+  const dial = (
+    <View
+      style={[
+        styles.root,
+        {width: size, height: size, borderRadius: size / 2},
+        !flat && styles.ring,
+      ]}>
+      <Svg width={size} height={size} viewBox={`0 0 ${CANVAS_SIZE} ${CANVAS_SIZE}`}>
+        <Defs>
+          <ClipPath id="dialClip">
+            <Circle cx={CANVAS_SIZE / 2} cy={CANVAS_SIZE / 2} r={CANVAS_SIZE / 2} />
+          </ClipPath>
+          {(() => {
+            const g = design.backgroundGradient;
+            if (!g?.enabled) {
+              return (
+                <LinearGradient id="dialBg" x1="0" y1="0" x2="1" y2="1">
+                  <Stop offset="0" stopColor={design.palette[0]} />
+                  <Stop offset="1" stopColor={design.palette[1]} />
+                </LinearGradient>
+              );
+            }
+            if (g.type === 'radial') {
+              return (
+                <RadialGradient id="dialBg" cx="0.5" cy="0.5" r="0.72">
+                  <Stop offset="0" stopColor={g.from} />
+                  <Stop offset="1" stopColor={g.to} />
+                </RadialGradient>
+              );
+            }
+            const rad = ((g.angle ?? 45) * Math.PI) / 180;
+            const dx = Math.cos(rad) / 2;
+            const dy = Math.sin(rad) / 2;
+            return (
+              <LinearGradient
+                id="dialBg"
+                x1={0.5 - dx}
+                y1={0.5 - dy}
+                x2={0.5 + dx}
+                y2={0.5 + dy}>
+                {[
+                  <Stop key="from" offset="0" stopColor={g.from} />,
+                  ...(g.type === 'mirror' ? [<Stop key="mid" offset="0.5" stopColor={g.to} />] : []),
+                  <Stop key="to" offset="1" stopColor={g.type === 'mirror' ? g.from : g.to} />,
+                ]}
+              </LinearGradient>
+            );
+          })()}
+        </Defs>
+        <G clipPath="url(#dialClip)">
+          {!aod && design.backgroundImage ? (
+            (() => {
+              const zoom = Math.max(1, Math.min(2.25, design.backgroundZoom ?? 1));
+              const w = CANVAS_SIZE * zoom;
+              const h = CANVAS_SIZE * zoom;
+              const x = (CANVAS_SIZE - w) / 2 + (design.backgroundX ?? 0) * CANVAS_SIZE;
+              const y = (CANVAS_SIZE - h) / 2 + (design.backgroundY ?? 0) * CANVAS_SIZE;
+              return (
+                <SvgImage
+                  href={{uri: design.backgroundImage}}
+                  x={x}
+                  y={y}
+                  width={w}
+                  height={h}
+                  preserveAspectRatio="xMidYMid slice"
+                />
+              );
+            })()
+          ) : (
+            <Rect
+              x={0}
+              y={0}
+              width={CANVAS_SIZE}
+              height={CANVAS_SIZE}
+              fill={aod ? design.aod.backgroundColor : 'url(#dialBg)'}
+            />
+          )}
+          {!aod ? (
+            <>
+              <Circle
+                cx={CANVAS_SIZE / 2}
+                cy={CANVAS_SIZE / 2}
+                r={CANVAS_SIZE / 2 - 16}
+                stroke={colors.line2}
+                strokeWidth={1}
+                fill="none"
+              />
+              <Circle
+                cx={CANVAS_SIZE / 2}
+                cy={CANVAS_SIZE / 2}
+                r={CANVAS_SIZE / 2 - 30}
+                stroke={colors.line}
+                strokeWidth={1}
+                strokeDasharray="2 10"
+                fill="none"
+              />
+            </>
+          ) : null}
+          <Path
+            d={`M${CANVAS_SIZE / 2} ${CANVAS_SIZE / 2 - CANVAS_SIZE / 2 + 8} A ${
+              CANVAS_SIZE / 2 - 8
+            } ${CANVAS_SIZE / 2 - 8} 0 0 1 ${CANVAS_SIZE / 2} ${CANVAS_SIZE - 8}`}
+            stroke={colors.text}
+            strokeOpacity={0.06}
+            strokeWidth={2}
+            fill="none"
+          />
+        </G>
+      </Svg>
+
+      {ordered.map(layer => (
+        <LayerView
+          key={layer.id}
+          layer={layer}
+          size={size}
+          scale={scale}
+          dim={dim}
+          selected={showSelection && selectedId === layer.id}
+          onSelect={onSelect}
+          time={time}
+        />
+      ))}
+
+      {aod ? <View pointerEvents="none" style={[styles.aodDim, {borderRadius: size / 2}]} /> : null}
+    </View>
+  );
+  if (flat) return dial;
+  return (
+    <View style={[styles.bezel, {borderRadius: (size + 18) / 2, padding: 5}]}>
+      <View style={[styles.bezelInner, {borderRadius: (size + 8) / 2, padding: 4}]}>{dial}</View>
+    </View>
+  );
+}
+
+function LayerView({
+  layer,
+  size,
+  scale,
+  dim,
+  selected,
+  onSelect,
+  time,
+}: {
+  layer: Layer;
+  size: number;
+  scale: number;
+  dim: number;
+  selected: boolean;
+  onSelect?: (id: string | null) => void;
+  time?: string;
+}) {
+  if (!layer.visible) return null;
+  const left = layer.x * size;
+  const top = layer.y * size;
+
+  return (
+    <View
+      pointerEvents={onSelect ? 'auto' : 'none'}
+      onTouchEnd={onSelect ? () => onSelect(layer.id) : undefined}
+      style={[
+        styles.layer,
+        {
+          left,
+          top,
+          transform: [
+            {scale: layer.scale},
+            {rotate: `${layer.rotation}deg`},
+            ...(layer.skewX ? [{skewX: `${layer.skewX}deg`}] : []),
+            ...(layer.skewY ? [{skewY: `${layer.skewY}deg`}] : []),
+          ],
+        },
+        selected && styles.selected,
+      ]}>
+      <LayerVisual layer={layer} size={size} scale={scale} dim={dim} time={time} />
+    </View>
+  );
+}
+
+/** 单个图层的可见内容（画布 / 编辑器 / 缩略图共用这一份）。 */
+export function LayerVisual({
+  layer,
+  size,
+  scale,
+  dim = 1,
+  time,
+}: {
+  layer: Layer;
+  size: number;
+  scale: number;
+  dim?: number;
+  time?: string;
+}) {
+  const fontSize = layer.fontSize * scale;
+  const content =
+    layer.kind === 'slot'
+      ? SLOT_SAMPLE[layer.slotPreview || 'steps'] || SLOT_SAMPLE.steps
+      : layer.kind === 'time'
+      ? (() => {
+          const base = time ?? DEFAULT_TEXT.time;
+          if (!layer.showSeconds) return base;
+          return base.length === 5 ? `${base}:36` : base;
+        })()
+      : layer.kind === 'date' || layer.kind === 'weekday'
+      ? (() => {
+          if (layer.dateFormat === 'weekday' || layer.kind === 'weekday') return '周日';
+          if (layer.dateFormat === 'MM/DD') return layer.showWeekday ? '12/07 周日' : '12/07';
+          return layer.showWeekday ? '12月07日 周日' : '12月07日';
+        })()
+      : layer.text ?? DEFAULT_TEXT[layer.kind] ?? '';
+
+  if (layer.kind === 'shape') {
+    const w = (layer.w ?? 0.24) * size;
+    const h = (layer.h ?? 0.24) * size;
+    const round = layer.shape === 'circle' || (layer.radius ?? 0) > 0;
+    const grad = layer.shapeGradient;
+    if (grad?.enabled) {
+      const gid = `sg-${layer.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+      const rad = ((grad.angle ?? 0) * Math.PI) / 180;
+      return (
+        <Svg width={w} height={h}>
+          <Defs>
+            <LinearGradient
+              id={gid}
+              x1={0.5 - Math.cos(rad) / 2}
+              y1={0.5 - Math.sin(rad) / 2}
+              x2={0.5 + Math.cos(rad) / 2}
+              y2={0.5 + Math.sin(rad) / 2}>
+              <Stop offset="0" stopColor={grad.from} />
+              <Stop offset="1" stopColor={grad.to} />
+            </LinearGradient>
+          </Defs>
+          <Rect
+            x={0}
+            y={0}
+            width={w}
+            height={h}
+            rx={layer.shape === 'circle' ? Math.min(w, h) / 2 : (layer.radius ?? 0)}
+            fill={`url(#${gid})`}
+            stroke={layer.shapeStrokeColor ?? '#000000'}
+            strokeWidth={layer.shapeStrokeWidth ?? 0}
+            opacity={layer.opacity}
+          />
+        </Svg>
+      );
+    }
+    return (
+      <View
+        style={{
+          width: w,
+          height: h,
+          borderRadius: layer.shape === 'circle' ? Math.min(w, h) / 2 : (layer.radius ?? 0),
+          borderWidth: layer.shapeStrokeWidth ?? 0,
+          borderColor: layer.shapeStrokeColor ?? '#000000',
+          backgroundColor: layer.fillColor ?? layer.color,
+          opacity: layer.opacity,
+          transform: [{rotate: `${layer.rotation}deg`}],
+          ...(round ? null : {borderRadius: 0}),
+        }}
+      />
+    );
+  }
+
+  if (layer.kind === 'image' || layer.kind === 'bgImage') {
+    const w = (layer.w ?? 0.3) * size;
+    const h = (layer.h ?? 0.3) * size;
+    if (layer.imageData) {
+      return (
+        <Image
+          source={{uri: layer.imageData}}
+          style={{width: w, height: h, borderRadius: radius.sm}}
+          resizeMode="contain"
+        />
+      );
+    }
+    return (
+      <View
+        style={{
+          width: w,
+          height: h,
+          borderWidth: 1,
+          borderStyle: 'dashed',
+          borderColor: layer.color,
+          borderRadius: radius.sm,
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}>
+        <Text variant="label" style={{color: layer.color, fontSize: Math.max(9, 10 * scale)}}>
+          图片
+        </Text>
+      </View>
+    );
+  }
+
+  if (layer.kind === 'slot' && layer.slotShowIcon !== false) {
+    const iconName =
+      ((layer.slotIcons?.[layer.slotPreview || 'steps']?.icon as IconName) || SLOT_ICON[layer.slotPreview || 'steps'] || 'sliders');
+    return (
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          opacity: layer.opacity * dim,
+          transform: [{translateX: (layer.iconOffsetX ?? 0) * scale}, {translateY: (layer.iconOffsetY ?? 0) * scale}],
+        }}>
+        <Icon
+          name={iconName}
+          size={Math.max(10, fontSize * 0.8 * (layer.iconScale ?? 1))}
+          color={layer.iconColor ?? layer.color}
+        />
+        <Text
+          style={{
+            marginLeft: 4,
+            fontSize,
+            lineHeight: fontSize * 1.15,
+            color: layer.color,
+            fontWeight: (layer.fontWeight ?? 500) as TextStyle['fontWeight'],
+            fontFamily: previewFontFamily(layer.fontFamily),
+          }}>
+          {content}
+        </Text>
+      </View>
+    );
+  }
+
+  if (layer.textGradient?.enabled) {
+    const gid = `tg-${layer.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    const grad = layer.textGradient;
+    const rad = ((grad.angle ?? 0) * Math.PI) / 180;
+    const boxW = Math.max(80, content.length * fontSize * 0.8);
+    return (
+      <Svg width={boxW} height={fontSize * 1.5}>
+        <Defs>
+          <LinearGradient
+            id={gid}
+            x1={0.5 - Math.cos(rad) / 2}
+            y1={0.5 - Math.sin(rad) / 2}
+            x2={0.5 + Math.cos(rad) / 2}
+            y2={0.5 + Math.sin(rad) / 2}>
+            <Stop offset="0" stopColor={grad.from} />
+            <Stop offset="1" stopColor={grad.to} />
+          </LinearGradient>
+        </Defs>
+        <SvgText
+          x={boxW / 2}
+          y={fontSize * 1.12}
+          fontSize={fontSize}
+          fontWeight={String(layer.fontWeight ?? (layer.kind === 'time' ? 700 : 500))}
+          fontFamily={previewFontFamily(layer.fontFamily)}
+          fill={`url(#${gid})`}
+          textAnchor={layer.align === 'left' ? 'start' : layer.align === 'right' ? 'end' : 'middle'}
+          opacity={layer.opacity * dim}>
+          {content}
+        </SvgText>
+      </Svg>
+    );
+  }
+
+  return (
+    <Text
+      style={{
+        fontSize,
+        lineHeight: fontSize * 1.15,
+        color: layer.color,
+        fontWeight: (layer.fontWeight ?? (layer.kind === 'time' ? 700 : 500)) as TextStyle['fontWeight'],
+        fontStyle: (layer.italicAngle ?? 0) !== 0 ? 'italic' : 'normal',
+        fontFamily: previewFontFamily(layer.fontFamily),
+        textAlign: layer.align,
+        letterSpacing: (layer.letterSpacing ?? 0) * fontSize,
+        opacity: layer.opacity * dim,
+        ...((layer.shadowBlur ?? 0) > 0
+          ? {
+              textShadowColor: withAlpha(layer.shadowColor ?? '#000000', (layer.shadowAlpha ?? 60) / 100),
+              textShadowRadius: (layer.shadowBlur ?? 0) * scale,
+            }
+          : (layer.glow ?? 0) > 0
+          ? {
+              textShadowColor: withAlpha(layer.glowColor ?? '#FFFFFF', (layer.glowAlpha ?? 60) / 100),
+              textShadowRadius: (layer.glow ?? 0) * scale,
+            }
+          : layer.strokeWidth
+          ? {textShadowColor: layer.strokeColor ?? colors.text, textShadowRadius: layer.strokeWidth}
+          : null),
+      }}>
+      {content}
+    </Text>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {
+    overflow: 'hidden',
+    backgroundColor: colors.panel2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bezel: {
+    backgroundColor: '#ffffff',
+    shadowColor: '#6b6256',
+    shadowOpacity: 0.18,
+    shadowRadius: 18,
+    shadowOffset: {width: 0, height: 10},
+    elevation: 8,
+  },
+  bezelInner: {borderWidth: 1, borderColor: '#ded7cb', backgroundColor: '#f7f4ee'},
+  ring: {
+    borderWidth: 1,
+    borderColor: colors.heroRing,
+    shadowColor: '#000000',
+    shadowOpacity: 0.06,
+    shadowRadius: 16,
+    shadowOffset: {width: 0, height: 8},
+    elevation: 3,
+  },
+  layer: {position: 'absolute', alignItems: 'center', justifyContent: 'center'},
+  selected: {
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: colors.accent,
+    borderRadius: radius.sm,
+    padding: 2,
+  },
+  aodDim: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.15)'},
+});

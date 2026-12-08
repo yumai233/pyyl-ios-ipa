@@ -1,0 +1,525 @@
+/**
+ * transport.ts —— ble-plx 传输层（第二轮：与网页 ble-transport.js **同一套协议**）。
+ *
+ * 与网页版逐段对应：
+ *   controlExchange → 分帧写控制通道 + MessageDecoder 收通知
+ *   readSlots       → opcode 0x96 读槽位（10 槽补齐）
+ *   sendBlock       → 21B 头 + ready ACK + bulk 分帧 + complete ACK
+ *   syncWatchface   → encodeWatchfaceFile → 认证 → 槽位 → 4096/块 → 8×500ms 验证
+ *
+ * 扫描**只认 COROS**（网页 requestDevice 用的是 namePrefix: "COROS"）。
+ */
+import {BleManager, type Device, type Subscription} from 'react-native-ble-plx';
+import {decodeBase64, encodeBase64} from '../data/local/base64';
+import {
+  CHAR_BULK_WRITE,
+  CHAR_BATTERY,
+  CHAR_CONTROL_NOTIFY,
+  CHAR_CONTROL_WRITE,
+  CHAR_DEVICE_NAME,
+  CHAR_MODEL_NUMBER,
+  FILE_INDEX,
+  MessageDecoder,
+  OPCODE_AUTH,
+  OPCODE_WATCHFACE_INVENTORY,
+  SERVICE_BULK,
+  SERVICE_CONTROL,
+  decodeInventory,
+  encodeBlockHeader,
+  encodeWatchfaceFile,
+  findEmptySlot,
+  frameMessage,
+  sum8,
+} from './protocol';
+import {assertWatchfaceBin} from '../engine/bridge';
+import {friendlyScanError, isCorosDevice} from './scanMatch';
+
+export type ScannedDevice = {id: string; name: string; rssi: number | null};
+
+export type InstallStage = 'prepare' | 'compile' | 'auth' | 'encode' | 'slot' | 'chunks' | 'verify';
+export type InstallProgress = {stage: InstallStage; ratio: number; message: string};
+
+export type WatchInfo = {
+  deviceId: string;
+  deviceName: string;
+  modelNumber: string;
+  firmwareRevision: string;
+  softwareRevision: string;
+};
+
+const SERVICE_DEVICE_INFO = '0000180a-0000-1000-8000-00805f9b34fb';
+const SERVICE_GENERIC_ACCESS = '00001800-0000-1000-8000-00805f9b34fb';
+const CHAR_FIRMWARE = '00002a26-0000-1000-8000-00805f9b34fb';
+const CHAR_SOFTWARE = '00002a28-0000-1000-8000-00805f9b34fb';
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+const BLOCK = 4096;
+const VERIFY_ATTEMPTS = 8;
+const VERIFY_INTERVAL = 500;
+
+export class BleTransportError extends Error {
+  code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'BleTransportError';
+    this.code = code;
+  }
+}
+
+function isCorosName(name: string): boolean {
+  return /^coros\b/i.test(name.trim()) || /\bcoros\b/i.test(name);
+}
+
+function blocksDone(ack: Uint8Array, fileIndex: number): boolean {
+  const v2 = ack[2] & 0xff;
+  return ack.length === 9 ? v2 === 1 && (ack[6] & 0xff) === 1 : v2 === 1 && (ack[4] & 0xff) === fileIndex;
+}
+
+export class BleTransport {
+  private manager: BleManager | null = null;
+  private device: Device | null = null;
+  private notifySub: Subscription | null = null;
+  private goneSub: Subscription | null = null;
+  private queue: Uint8Array[] = [];
+  private waiters: {accept?: (v: Uint8Array) => boolean; resolve: (v: Uint8Array | null) => void; timer: ReturnType<typeof setTimeout>}[] = [];
+  info: WatchInfo | null = null;
+  scanning = false;
+
+  constructor(manager?: BleManager) {
+    this.manager = manager ?? null;
+  }
+
+  /** 第一次用时才创建原生 BleManager（避免 App 启动/无权限时碰原生层）。 */
+  private mgr(): BleManager {
+    if (!this.manager) this.manager = new BleManager();
+    return this.manager;
+  }
+
+  get isConnected(): boolean {
+    return Boolean(this.device);
+  }
+
+  private scanToken = 0;
+  private scanStarted = false;
+  private lastScanAt = 0;
+
+  /** 只扫 COROS：网页端 `requestDevice({namePrefix:"COROS"})` 的等价物。 */
+  /**
+   * 扫描：网页端 requestDevice 用的是
+   *   filters: [{ services: [SERVICE_CONTROL, SERVICE_BULK] }]
+   * 所以手表**必须**按服务 UUID 认，不能只看名字 —— Android 上很多 BLE 外设
+   * 的 localName 在扫描阶段是 null，只看名字会一台都扫不到。
+   *
+   * 重扫的坑：Android 同一时刻只允许一个 scan；在旧 scan 还没停干净时再 start
+   * 会在原生层抛错（release 包直接闪退）。这里先 stop → 等 250ms → 再 start，
+   * 并用 token 丢弃旧回调。
+   */
+  scan(onDevice: (d: ScannedDevice) => void, onError: (message: string) => void): void {
+    const token = ++this.scanToken;
+    this.scanStarted = false;
+    this.scanning = true;
+
+    /* 不管上一次 scan 是成功还是报错，都先让原生层 dispose 旧订阅。
+       只在“开始过”时才 stop 会漏掉“报错但订阅还在”的情况，反复重扫会泄漏原生订阅。 */
+    try {
+      void this.mgr().stopDeviceScan().catch(() => {});
+    } catch {
+      /* 原生层已经停了 */
+    }
+
+    const start = async () => {
+      // Android 扫描有频率限制（30 秒内最多 5 次）；重扫太密会直接 SCAN_FAILED。
+      const wait = Math.max(650, 1600 - (Date.now() - this.lastScanAt));
+      await sleep(wait);
+      if (token !== this.scanToken || !this.scanning) return;
+      this.lastScanAt = Date.now();
+      try {
+        const starting = this.mgr().startDeviceScan(null, {allowDuplicates: false}, (error, device) => {
+          if (token !== this.scanToken) return;
+          if (error) {
+            this.scanning = false;
+            this.scanStarted = false;
+            onError(friendlyScanError(error.message));
+            return;
+          }
+          if (!device) return;
+          const name = (device.localName || device.name || '').trim();
+          if (!isCorosDevice(name, device.serviceUUIDs)) return;
+          try {
+            onDevice({id: device.id, name: name || 'COROS 手表', rssi: device.rssi ?? null});
+          } catch {
+            /* UI 已卸载：吞掉，绝不让异常穿回原生回调 */
+          }
+        });
+        this.scanStarted = true;
+        // ble-plx 3.x 的 startDeviceScan 返回 Promise；不接 rejection 会被当成未处理异常。
+        await starting.catch(e => {
+          if (token !== this.scanToken) return;
+          this.scanning = false;
+          this.scanStarted = false;
+          onError(friendlyScanError(e instanceof Error ? e.message : String(e)));
+        });
+      } catch (e) {
+        this.scanning = false;
+        this.scanStarted = false;
+        onError(friendlyScanError(e instanceof Error ? e.message : String(e)));
+      }
+    };
+
+    // 蓝牙没开就调 startDeviceScan 在部分机型上会直接抛到原生层 —— 先问状态。
+    this.mgr()
+      .state()
+      .then(state => {
+        if (token !== this.scanToken || !this.scanning) return;
+        if (state !== 'PoweredOn') {
+          this.scanning = false;
+          onError('蓝牙未打开，请先打开手机蓝牙');
+          return;
+        }
+        void start();
+      })
+      .catch(e => {
+        if (token !== this.scanToken) return;
+        this.scanning = false;
+        onError(e instanceof Error ? e.message : '读不到蓝牙状态');
+      });
+  }
+
+  stopScan(): void {
+    this.scanToken += 1;
+    this.scanning = false;
+    this.scanStarted = false;
+    /* 无条件 dispose：原生 scan 可能在上一次报错后仍持有订阅。 */
+    try {
+      void this.mgr().stopDeviceScan().catch(() => {});
+    } catch {
+      /* 已经停了 */
+    }
+  }
+
+  get isScanning(): boolean {
+    return this.scanning;
+  }
+
+  async connect(id: string): Promise<WatchInfo> {
+    this.stopScan();
+    const device = await this.mgr().connectToDevice(id, {timeout: 15000});
+    // 原生 App 会先要 MTU 247；拿不到就按协议里的 240/20 上限保守写。
+    await device.requestMTU(247).catch(() => {});
+    await device.discoverAllServicesAndCharacteristics();
+    this.device = device;
+
+    this.notifySub?.remove();
+    this.notifySub = device.monitorCharacteristicForService(
+      SERVICE_CONTROL,
+      CHAR_CONTROL_NOTIFY,
+      (error, characteristic) => {
+        if (error || !characteristic?.value) return;
+        const frame = decodeBase64(characteristic.value);
+        this.queue.push(frame);
+        this.flush();
+      },
+    );
+    this.goneSub?.remove();
+    this.goneSub = device.onDisconnected(() => {
+      this.device = null;
+      this.info = null;
+      this.queue = [];
+    });
+
+    const read = async (service: string, char: string): Promise<string> => {
+      try {
+        const c = await device.readCharacteristicForService(service, char);
+        if (!c.value) return '';
+        const bytes = decodeBase64(c.value);
+        let s = '';
+        for (let i = 0; i < bytes.length; i++) {
+          const b = bytes[i];
+          if (b === 0) break;
+          s += String.fromCharCode(b);
+        }
+        return s.trim();
+      } catch {
+        return '';
+      }
+    };
+
+    this.info = {
+      deviceId: id,
+      deviceName: (await read(SERVICE_GENERIC_ACCESS, CHAR_DEVICE_NAME)) || (device.localName ?? '') || (device.name ?? ''),
+      modelNumber: await read(SERVICE_DEVICE_INFO, CHAR_MODEL_NUMBER),
+      firmwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_FIRMWARE),
+      softwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_SOFTWARE),
+    };
+    return this.info;
+  }
+
+  async disconnect(): Promise<void> {
+    this.notifySub?.remove();
+    this.goneSub?.remove();
+    this.notifySub = null;
+    this.goneSub = null;
+    this.queue = [];
+    this.info = null;
+    const device = this.device;
+    this.device = null;
+    if (device) await this.mgr().cancelDeviceConnection(device.id).catch(() => {});
+  }
+
+  async readBattery(): Promise<number | null> {
+    if (!this.device) return null;
+    try {
+      const c = await this.device.readCharacteristicForService(SERVICE_CONTROL, CHAR_BATTERY);
+      if (!c.value) return null;
+      const bytes = decodeBase64(c.value);
+      return bytes.length ? bytes[0] & 0xff : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /* ---------------- 通知等待 ---------------- */
+  private flush(): void {
+    for (let w = 0; w < this.waiters.length; w++) {
+      const waiter = this.waiters[w];
+      for (let i = 0; i < this.queue.length; i++) {
+        const v = this.queue[i];
+        if (waiter.accept && !waiter.accept(v)) continue;
+        this.queue.splice(i, 1);
+        this.waiters.splice(w, 1);
+        clearTimeout(waiter.timer);
+        waiter.resolve(v);
+        w -= 1;
+        break;
+      }
+    }
+  }
+
+  private take(timeoutMs: number, accept?: (v: Uint8Array) => boolean): Promise<Uint8Array | null> {
+    for (let i = 0; i < this.queue.length; i++) {
+      const v = this.queue[i];
+      if (accept && !accept(v)) continue;
+      this.queue.splice(i, 1);
+      return Promise.resolve(v);
+    }
+    return new Promise(resolve => {
+      const waiter = {
+        accept,
+        resolve,
+        timer: setTimeout(() => {
+          const k = this.waiters.indexOf(waiter);
+          if (k >= 0) this.waiters.splice(k, 1);
+          resolve(null);
+        }, timeoutMs),
+      };
+      this.waiters.push(waiter);
+    });
+  }
+
+  private async write(char: string, service: string, data: Uint8Array): Promise<void> {
+    if (!this.device) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。');
+    let last: unknown = null;
+    for (let i = 0; i < 20; i++) {
+      try {
+        await this.device.writeCharacteristicWithoutResponseForService(service, char, encodeBase64(data));
+        return;
+      } catch (e) {
+        last = e;
+        await sleep(5);
+      }
+    }
+    throw new BleTransportError('BLE_WRITE_FAILED', `往${service === SERVICE_CONTROL ? '控制' : '数据'}通道写入失败：${last instanceof Error ? last.message : String(last)}`);
+  }
+
+  /* ---------------- 控制通道 ---------------- */
+  async controlExchange(payload: Uint8Array, opcode: number, maximum = 20, timeoutMs = 15000): Promise<Uint8Array | null> {
+    if (!this.device) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。');
+    const frames = frameMessage(opcode, payload, maximum);
+    this.queue = [];
+    for (const frame of frames) {
+      await this.write(CHAR_CONTROL_WRITE, SERVICE_CONTROL, frame);
+      await sleep(30);
+    }
+    const decoder = new MessageDecoder(opcode, timeoutMs);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const frame = await this.take(Math.max(1, deadline - Date.now()));
+      if (!frame) break;
+      const done = decoder.push(frame);
+      if (done === false) return null;
+      if (done) return done;
+    }
+    return null;
+  }
+
+  /** SystemBind（0xA5）：challenge → 外部签名 → 响应校验。 */
+  async authenticate(sign: (base: Uint8Array, challenge: Uint8Array) => Promise<Uint8Array>, profile: Uint8Array): Promise<void> {
+    const first = initialPayload(profile);
+    const challenge = await this.controlExchange(first, OPCODE_AUTH, 20, 15000);
+    if (!challenge) throw new BleTransportError('BLE_AUTH_NO_CHALLENGE', '手表没有返回认证挑战值。');
+    const signed = await sign(first, challenge);
+    const resp = await this.controlExchange(signed, OPCODE_AUTH, 237, 15000);
+    if (!resp || (resp[0] & 7) !== 1) {
+      throw new BleTransportError('BLE_AUTH_FAILED', '手表没有通过账号认证（请确认登录的是手表绑定的那个 COROS 账号）。');
+    }
+  }
+
+  async readSlots(): Promise<number[]> {
+    const res = await this.controlExchange(new Uint8Array([0]), OPCODE_WATCHFACE_INVENTORY);
+    if (!res) throw new BleTransportError('BLE_SLOTS_FAILED', '读不到手表的表盘槽位。');
+    try {
+      return normalizeSlots(decodeInventory(res));
+    } catch {
+      return normalizeSlots(decodeInventory(res.subarray(1)));
+    }
+  }
+
+  private async waitAck(timeoutMs: number): Promise<Uint8Array | null> {
+    return this.take(timeoutMs, v => (v[0] & 0xff) === 0x78);
+  }
+
+  private async sendBlock(header: Uint8Array, block: Uint8Array, fileIndex = FILE_INDEX): Promise<void> {
+    this.queue = [];
+    await this.write(CHAR_CONTROL_WRITE, SERVICE_CONTROL, header);
+    const ready = await this.waitAck(15000);
+    if (!ready) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表 15 秒内没有应答（等待 ready）。');
+    if (ackProblem(ready)) throw new BleTransportError('BLE_ACK_BAD', `ready ACK 不合法：${ackProblem(ready)}`);
+    if (blocksDone(ready, fileIndex)) return;
+    if (ready.length !== 9) throw new BleTransportError('BLE_ACK_BAD', 'ready 阶段要求 9 字节 ACK。');
+    const v2 = ready[2] & 0xff;
+    const v4 = ready[4] & 0xff;
+    const v6 = ready[6] & 0xff;
+    if (!(v2 === 0 || v2 === 1) || v6 !== 1 || v4 < 20) {
+      throw new BleTransportError('BLE_ACK_BAD', `ready ACK 参数不合法（v2=${v2},v4=${v4},v6=${v6}）`);
+    }
+
+    let payloadSize = Math.max(17, Math.min(240, v4) - 3);
+    for (let attempt = 0; ; attempt++) {
+      const frameCount = Math.ceil(block.length / payloadSize);
+      if (frameCount > 256) throw new BleTransportError('BLE_TOO_MANY_FRAMES', '块太大，帧数超过 256。');
+      try {
+        for (let seq = 0; seq < frameCount; seq++) {
+          const from = seq * payloadSize;
+          const to = Math.min(from + payloadSize, block.length);
+          const frame = new Uint8Array(3 + (to - from));
+          frame[0] = 0x78;
+          frame[1] = seq & 0xff;
+          frame[2] = fileIndex;
+          frame.set(block.subarray(from, to), 3);
+          await this.write(CHAR_BULK_WRITE, SERVICE_BULK, frame);
+          await sleep(3);
+        }
+        break;
+      } catch (e) {
+        if (attempt >= 3) {
+          throw new BleTransportError('BLE_WRITE_FAILED', `数据写入手表失败：${e instanceof Error ? e.message : String(e)}`);
+        }
+        payloadSize = Math.max(17, Math.floor(payloadSize / 2));
+        await sleep(50);
+      }
+    }
+
+    const done = await this.waitAck(20000);
+    if (!done) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表 20 秒内没有确认这一块。');
+    const problem = ackProblem(done);
+    if (problem) throw new BleTransportError('BLE_ACK_BAD', `complete ACK 不合法：${problem}`);
+    if (!blocksDone(done, fileIndex)) throw new BleTransportError('BLE_BLOCK_REJECTED', '手表拒绝了这一块数据。');
+  }
+
+  /** 完整安装：encode → 槽位 → 4096 分块 → 8 次核对。 */
+  async syncWatchface(
+    binData: Uint8Array,
+    cbs: {onPhase?: (s: string) => void; onProgress?: (sent: number, total: number) => void; replaceSlot?: number | null} = {},
+  ): Promise<{slot: number; faceId: number; magic: string}> {
+    const onPhase = cbs.onPhase ?? (() => {});
+    const onProgress = cbs.onProgress ?? (() => {});
+    if (!this.device) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。');
+
+    onPhase('正在校验表盘文件…');
+    const encoded = encodeWatchfaceFile(binData);
+    const file = encoded.file;
+
+    onPhase('正在读取手表槽位…');
+    const slots = await this.readSlots();
+    let slot = -1;
+    if (Number.isInteger(cbs.replaceSlot) && (cbs.replaceSlot ?? -1) >= 0) slot = cbs.replaceSlot as number;
+    else slot = findEmptySlot(slots);
+    if (slot < 0 || slot >= slots.length) throw new BleTransportError('BLE_NO_SLOT', '手表上已经没有空槽位了。');
+
+    onPhase('正在传输表盘数据…');
+    let offset = 0;
+    while (offset < file.length) {
+      const to = Math.min(offset + BLOCK, file.length);
+      const block = file.subarray(offset, to);
+      await this.sendBlock(encodeBlockHeader(block, offset, file.length, slot), block);
+      offset = to;
+      onProgress(offset, file.length);
+    }
+
+    onPhase('正在验证安装结果…');
+    for (let i = 0; i < VERIFY_ATTEMPTS; i++) {
+      const now = await this.readSlots();
+      if ((now[slot] >>> 0) === (encoded.faceId >>> 0)) {
+        return {slot, faceId: encoded.faceId, magic: encoded.magic};
+      }
+      await sleep(VERIFY_INTERVAL);
+    }
+    throw new BleTransportError('BLE_NOT_CONFIRMED', `手表没有确认这个表盘装好了（${VERIFY_ATTEMPTS} 次核对都没对上）。`);
+  }
+}
+
+export function normalizeSlots(ids: number[]): number[] {
+  const list = ids.map(id => Number(id) >>> 0);
+  if (list.length === 5) return [...list, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff];
+  return list;
+}
+
+function ackProblem(ack: Uint8Array): string {
+  if (!ack || (ack.length !== 9 && ack.length !== 6)) return 'ACK 长度不是 9 或 6 字节';
+  if ((ack[0] & 0xff) !== 0x78 || (ack[1] & 0xff) !== 0x00) return 'ACK 头部不对';
+  if (sum8(ack, 2, ack.length - 1) !== (ack[ack.length - 1] & 0xff)) return 'ACK 校验和不通过';
+  return '';
+}
+
+/** bindProfile 之后补当前 UTC 秒（CorosAccountAuth.kt:208）。 */
+export function initialPayload(profile: Uint8Array): Uint8Array {
+  const p = new Uint8Array(profile);
+  const t = Math.floor(Date.now() / 1000);
+  p[5] = t & 0xff;
+  p[6] = (t >>> 8) & 0xff;
+  p[7] = (t >>> 16) & 0xff;
+  p[8] = (t >>> 24) & 0xff;
+  return p;
+}
+
+/**
+ * 兼容入口（DeviceScreen 用）：先过 BIN 安全阀，再走完整 sync。
+ * 测试里的假 transport 没有 syncWatchface 时退化为逐块写入，只用于断言「非 BIN 不写」。
+ */
+export async function writeWatchface(
+  transport: BleTransport,
+  file: Uint8Array,
+  slot: number,
+  onProgress: (p: InstallProgress) => void,
+): Promise<void> {
+  assertWatchfaceBin(file);
+  if (typeof (transport as unknown as {syncWatchface?: unknown}).syncWatchface === 'function') {
+    await transport.syncWatchface(file, {
+      replaceSlot: slot >= 0 ? slot : null,
+      onPhase: message =>
+        onProgress({stage: 'prepare', ratio: 0.02, message}),
+      onProgress: (sent, total) =>
+        onProgress({stage: 'chunks', ratio: 0.1 + (sent / total) * 0.85, message: `写入 ${Math.min(100, Math.round((sent / total) * 100))}%`}),
+    });
+    onProgress({stage: 'verify', ratio: 1, message: '手表已确认槽位'});
+    return;
+  }
+  // 仅测试用的退化路径
+  let offset = 0;
+  while (offset < file.length) {
+    const block = file.subarray(offset, Math.min(offset + BLOCK, file.length));
+    await (transport as unknown as {writeBulk: (b: Uint8Array) => Promise<void>}).writeBulk(block);
+    offset += block.length;
+  }
+}
+

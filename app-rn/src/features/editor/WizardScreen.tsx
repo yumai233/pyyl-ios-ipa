@@ -1,0 +1,1166 @@
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import Animated, {FadeIn} from 'react-native-reanimated';
+import {
+  Alert,
+  ScrollView,
+  Share,
+  StyleSheet,
+  TextInput,
+  View,
+  useWindowDimensions,
+} from 'react-native';
+import {captureRef} from 'react-native-view-shot';
+import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
+import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import {colors, radius, space} from '../../design/tokens';
+import {motionEnabled} from '../../design/motion';
+import type {EditorDesign, Draft, Layer, LayerKind} from '../../domain/types';
+import {WATCH_TARGETS} from '../../domain/fixtures';
+import {Text} from '../../ui/Text';
+import {Pressable} from '../../ui/Pressable';
+import {Button} from '../../ui/Button';
+import {Icon} from '../../ui/Icon';
+import {Chip} from '../../ui/Chip';
+import {Sheet} from '../../ui/Sheet';
+import {useToast} from '../../ui/Toast';
+import {Slider} from '../../ui/Slider';
+import {useAccount} from '../../app/providers/AccountProvider';
+import {getDraft, saveDraft} from '../../data/local/drafts';
+import {files} from '../../data/local/files';
+import {listFonts, prepareDesignFonts, type FontEntry} from '../../data/local/fonts';
+import {kv} from '../../data/local/kv';
+import {compile, validationErrors} from '../../engine/bridge';
+import {publishBin} from '../../data/remote/binPublish';
+import {bleSession} from '../../ble/session';
+import {ModelStep, ElementsStep} from './panels/BasicSteps';
+import {StyleStep} from './panels/StyleStep';
+import {AodStep} from './panels/AodStep';
+import {EditorCanvas} from './canvas/EditorCanvas';
+import {WatchCanvas} from './canvas/WatchCanvas';
+import {
+  createBlankDesign,
+  makeLayer,
+  SINGLETON_KINDS,
+  targetById,
+} from './wizard/createDesign';
+import {
+  checkStep,
+  nextStepId,
+  visibleSteps,
+  type StepId,
+  WIZARD_STEPS,
+} from './wizard/steps';
+import {fixLayout, layoutIssues} from './wizard/layoutIssues';
+import type {RootStackParamList} from '../../app/navigation/types';
+
+type Nav = NativeStackNavigationProp<RootStackParamList>;
+
+const HISTORY = 30;
+
+function draftOf(design: EditorDesign, step: string): Draft {
+  return {
+    id: design.id,
+    name: design.name,
+    targetId: design.targetId,
+    updatedAt: new Date().toISOString(),
+    design,
+    editorMode: 'wizard',
+    wizardStep: step,
+  };
+}
+
+const fmtTime = (minutes: number) =>
+  `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+
+/**
+ * 七步向导（与网页 face-wizard.js 同一套步骤 / 同一套硬闸）。
+ *
+ * 网页的规矩（2026-12-01 站长）：
+ *   · 一页一页往下走；
+ *   · 第 5 步也能回跳第 2 步换壁纸；
+ *   · 只有第 1 步（必须有机型）和第 3 步（必须有时间）是硬闸。
+ * App 这里不产生第二套数据：每一步改的都是同一个 EditorDesign，存下来的还是普通草稿。
+ */
+export function WizardScreen() {
+  const nav = useNavigation<Nav>();
+  const route = useRoute<RouteProp<RootStackParamList, 'Wizard'>>();
+  const insets = useSafeAreaInsets();
+  const toast = useToast();
+  const account = useAccount();
+  const {width} = useWindowDimensions();
+
+  const [design, setDesign] = useState<EditorDesign | null>(null);
+  const [step, setStep] = useState<StepId>('model');
+  const [selectedLight, setSelectedLight] = useState<string | null>(null);
+  const [selectedAod, setSelectedAod] = useState<string | null>(null);
+  const [history, setHistory] = useState<EditorDesign[]>([]);
+  const [future, setFuture] = useState<EditorDesign[]>([]);
+
+  const [busy, setBusy] = useState(false);
+  const [installed, setInstalled] = useState(false);
+  const [simTouched, setSimTouched] = useState(false);
+
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [publishName, setPublishName] = useState('');
+  const [publishAuthor, setPublishAuthor] = useState('');
+  const [publishDesc, setPublishDesc] = useState('');
+  const [publishing, setPublishing] = useState(false);
+  const [publishReady, setPublishReady] = useState(false);
+  const [handles, setHandles] = useState(true);
+  const [nowText, setNowText] = useState(() => fmtTime(new Date().getHours() * 60 + new Date().getMinutes()));
+  const [fontOpen, setFontOpen] = useState(false);
+  const [fonts, setFonts] = useState<FontEntry[]>([]);
+
+  const canvasRef = useRef<View | null>(null);
+  const latest = useRef<{design: EditorDesign | null; step: StepId}>({design: null, step: 'model'});
+
+  /* ---------------- 载入草稿 ---------------- */
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const id = route.params?.designId;
+      const draft = id ? await getDraft(id).catch(() => null) : null;
+      const base = draft?.design ?? createBlankDesign(bleSession.connected?.target?.id);
+      if (!alive) return;
+      setDesign(base);
+      setPublishName(base.name);
+      const wanted = (route.params?.startStep || draft?.wizardStep || 'model') as StepId;
+      setStep(WIZARD_STEPS.some(s => s.id === wanted) ? wanted : 'model');
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [route.params?.designId, route.params?.startStep]);
+
+  useEffect(() => {
+    latest.current = {design, step};
+  }, [design, step]);
+
+  useEffect(() => {
+    if (step !== 'publish') setSimTouched(false);
+  }, [step]);
+
+  /* 装没装到手表：由设备页（真正写完 BLE 之后）落的标记决定。
+     发布到市场只在装完之后出现。 */
+  useFocusEffect(
+    useCallback(() => {
+      let alive = true;
+      const id = route.params?.designId || design?.id;
+      if (!id) return () => { alive = false; };
+      void kv.get<string>(`installed:design:${id}`)
+        .then(v => {
+          if (alive) setInstalled(Boolean(v));
+        })
+        .catch(() => {});
+      return () => {
+        alive = false;
+      };
+    }, [route.params?.designId, design?.id]),
+  );
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const d = new Date();
+      setNowText(fmtTime(d.getHours() * 60 + d.getMinutes()));
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
+
+  /* ---------------- 自动存草稿（含离开页面时补存） ---------------- */
+  useEffect(() => {
+    if (!design) return;
+    const timer = setTimeout(() => {
+      void saveDraft(draftOf(design, step)).catch(() => {});
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [design, step]);
+
+  useEffect(
+    () => () => {
+      const {design: d, step: s} = latest.current;
+      if (d) void saveDraft(draftOf(d, s)).catch(() => {});
+    },
+    [],
+  );
+
+  const persistDraft = useCallback(
+    async (notify = false) => {
+      if (!design) return;
+      await saveDraft(draftOf(design, step));
+      if (notify) toast.show('已保存到草稿', 'ok');
+    },
+    [design, step, toast],
+  );
+
+  /* ---------------- 编辑：统一走这一份数据 ---------------- */
+  const commit = useCallback(
+    (next: EditorDesign) => {
+      if (design) {
+        setHistory(h => [...h, design].slice(-HISTORY));
+        setFuture([]);
+      }
+      setDesign({...next, updatedAt: new Date().toISOString()});
+    },
+    [design],
+  );
+
+  const patchDesign = useCallback(
+    (patch: Partial<EditorDesign>) => {
+      if (!design) return;
+      setHistory(h => [...h, design].slice(-HISTORY));
+      setFuture([]);
+      setDesign({...design, ...patch, updatedAt: new Date().toISOString()});
+    },
+    [design],
+  );
+
+  const patchLayer = useCallback(
+    (id: string, patch: Partial<Layer>, scope: 'light' | 'aod', record: boolean) => {
+      if (!design) return;
+      if (record) {
+        setHistory(h => [...h, design].slice(-HISTORY));
+        setFuture([]);
+      }
+      const apply = (layers: Layer[]) => layers.map(l => (l.id === id ? {...l, ...patch} : l));
+      setDesign(
+        scope === 'aod'
+          ? {...design, aod: {...design.aod, layers: apply(design.aod.layers)}, updatedAt: new Date().toISOString()}
+          : {...design, layers: apply(design.layers), updatedAt: new Date().toISOString()},
+      );
+    },
+    [design],
+  );
+
+  const undo = () => {
+    const prev = history[history.length - 1];
+    if (!prev || !design) return;
+    setHistory(h => h.slice(0, -1));
+    setFuture(f => [design, ...f].slice(0, HISTORY));
+    setDesign(prev);
+  };
+
+  const redo = () => {
+    const nextDesign = future[0];
+    if (!nextDesign || !design) return;
+    setFuture(f => f.slice(1));
+    setHistory(h => [...h, design].slice(-HISTORY));
+    setDesign(nextDesign);
+  };
+
+  const addLayer = (kind: LayerKind, extra?: Partial<Layer>): Layer => {
+    const layer: Layer = {...makeLayer(kind, design ? design.layers.length + 1 : 1), ...extra};
+    if (!design) return layer;
+    if (SINGLETON_KINDS.includes(kind) && design.layers.some(l => l.kind === kind)) {
+      toast.show('这个元素只能有一个', 'normal');
+      return design.layers.find(l => l.kind === kind) as Layer;
+    }
+    commit({...design, layers: [...design.layers, layer]});
+    setSelectedLight(layer.id);
+    if (kind === 'time') {
+      toast.show('时间加好了，下一步能改样式', 'normal');
+    } else if (kind === 'date') {
+      toast.show('日期加好了，下一步能改样式', 'normal');
+    }
+    return layer;
+  };
+
+  const removeLayer = (scope: 'light' | 'aod', id: string) => {
+    if (!design) return;
+    const source = scope === 'aod' ? design.aod.layers : design.layers;
+    const one = source.find(l => l.id === id);
+    if (one?.locked) {
+      toast.show('先解锁再删除', 'normal');
+      return;
+    }
+    if (scope === 'aod') {
+      if (selectedAod === id) setSelectedAod(null);
+      commit({...design, aod: {...design.aod, layers: design.aod.layers.filter(l => l.id !== id)}});
+    } else {
+      if (selectedLight === id) setSelectedLight(null);
+      commit({...design, layers: design.layers.filter(l => l.id !== id)});
+    }
+  };
+
+  const moveLayer = (scope: 'light' | 'aod', id: string, dir: -1 | 1) => {
+    if (!design) return;
+    const source = scope === 'aod' ? design.aod.layers : design.layers;
+    const i = source.findIndex(l => l.id === id);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= source.length) return;
+    const list = source.slice();
+    [list[i], list[j]] = [list[j], list[i]];
+    if (scope === 'aod') commit({...design, aod: {...design.aod, layers: list}});
+    else commit({...design, layers: list});
+  };
+
+  const toggleVisible = (scope: 'light' | 'aod', id: string) => {
+    if (!design) return;
+    const source = scope === 'aod' ? design.aod.layers : design.layers;
+    const one = source.find(l => l.id === id);
+    if (!one) return;
+    patchLayer(id, {visible: !one.visible}, scope, true);
+  };
+
+  const addAodLayer = (kind: LayerKind) => {
+    if (!design) return;
+    if (design.aod.layers.some(l => l.kind === kind)) {
+      toast.show('这个元素只能有一个', 'normal');
+      return;
+    }
+    const layer = makeLayer(kind, design.aod.layers.length + 1);
+    commit({...design, aod: {...design.aod, mode: 'custom', layers: [...design.aod.layers, layer]}});
+    setSelectedAod(layer.id);
+  };
+
+  const changeModel = (patch: Partial<EditorDesign>) => {
+    if (!design || !patch.targetId || patch.targetId === design.targetId) {
+      patchDesign(patch);
+      return;
+    }
+    const oldScreen = targetById(design.targetId).screen || targetById(design.targetId).width;
+    const newScreen = targetById(patch.targetId).screen || targetById(patch.targetId).width;
+    const ratio = newScreen / Math.max(1, oldScreen);
+    const scaleLayers = (layers: Layer[]) =>
+      layers.map(l => ({...l, fontSize: Math.round(Math.max(8, Math.min(200, l.fontSize * ratio)))}));
+    Alert.alert(
+      '换机型？',
+      '换机型会按新屏幕重新排版，元素都会保留。',
+      [
+        {text: '取消', style: 'cancel'},
+        {
+          text: '换',
+          onPress: () =>
+            patchDesign({
+              ...patch,
+              layers: scaleLayers(design.layers),
+              aod: {...design.aod, layers: scaleLayers(design.aod.layers)},
+            }),
+        },
+      ],
+    );
+  };
+
+  /* ---------------- 步骤与硬闸 ---------------- */
+  const target = design ? targetById(design.targetId) : null;
+  const mip = Boolean(target?.mip);
+  const steps = useMemo(() => visibleSteps(mip), [mip]);
+  const stepIds = steps.map(s => s.id);
+  const at = Math.max(0, stepIds.indexOf(step));
+  const current = steps[at] ?? steps[0];
+  const index = at + 1;
+
+  useEffect(() => {
+    if (design && !stepIds.includes(step)) {
+      setStep((stepIds[0] ?? 'model') as StepId);
+    }
+  }, [design, step, stepIds]);
+
+  const hasTime = Boolean(
+    design?.layers.some(l => l.kind === 'time' || l.kind === 'hours' || l.kind === 'minutes'),
+  );
+
+  const check = (id: StepId): {ok: boolean; message: string} =>
+    checkStep(id, {hasModel: Boolean(target), hasTime});
+
+  const go = (id: StepId) => {
+    setStep(id);
+    if (id === 'style' && design && !selectedLight) setSelectedLight(design.layers[0]?.id ?? null);
+    if (id === 'aodStyle' && design && !selectedAod) setSelectedAod(design.aod.layers[0]?.id ?? null);
+  };
+
+  const next = nextStepId(step, mip, 1);
+  const prev = nextStepId(step, mip, -1);
+  const allOk = check(step).ok;
+
+  /* ---------------- 编译 / 导出 / 安装 / 发布 ---------------- */
+  const compileCurrent = async (): Promise<{bytes: Uint8Array; sha256: string; magic: string}> => {
+    if (!design) throw new Error('没有设计稿');
+    await prepareDesignFonts(design, () => {});
+    const result = await compile({...design, targetId: design.targetId}, design.targetId);
+    await files.savePackage(design.id, result.bytes);
+    await kv.set(`package:target:${design.id}`, design.targetId);
+    return result;
+  };
+
+  const install = async () => {
+    if (!design) return;
+    setBusy(true);
+    try {
+      await compileCurrent();
+      await persistDraft(false);
+      nav.navigate('Device', {designId: design.id, useSavedBin: true});
+    } catch (e) {
+      toast.show(e instanceof Error ? `没有准备成功：${e.message}` : '没有准备成功', 'err');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const captureCover = async (): Promise<string | undefined> => {
+    if (!canvasRef.current) return undefined;
+    try {
+      return await captureRef(canvasRef, {format: 'png', quality: 1, result: 'base64'});
+    } catch {
+      return undefined;
+    }
+  };
+
+  const publishAll = async () => {
+    if (!design) return;
+    if (!account.user) {
+      toast.show('发布需要登录账号，请先到「我的」登录', 'err');
+      return;
+    }
+    const name = (publishName || design.name).trim();
+    if (!name) {
+      toast.show('请填写表盘名称', 'normal');
+      return;
+    }
+    setPublishing(true);
+    try {
+      await prepareDesignFonts(design, () => {});
+      const bins: {targetId: string; label: string; bytes: Uint8Array}[] = [];
+      const failures: string[] = [];
+      for (const model of WATCH_TARGETS) {
+        try {
+          const r = await compile({...design, targetId: model.id}, model.id);
+          bins.push({targetId: model.id, label: model.label, bytes: r.bytes});
+        } catch {
+          failures.push(model.label);
+        }
+      }
+      if (!bins.length) throw new Error('这次没有生成成功，稍后再试');
+      const coverDataUrl = await captureCover();
+      const out = await publishBin({
+        name,
+        authorName: publishAuthor,
+        description: publishDesc,
+        targetId: design.targetId,
+        bins,
+        coverDataUrl,
+      });
+      setPublishOpen(false);
+      setPublishReady(true);
+      toast.show(
+        `${out.message}${failures.length ? `（${failures.length} 个机型这次没成功：${failures.join('、')}）` : ''}`,
+        'ok',
+      );
+      await persistDraft(false);
+    } catch (e) {
+      toast.show(e instanceof Error ? `发布失败：${e.message}` : '发布失败', 'err');
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  /* ---------------- 渲染 ---------------- */
+  if (!design || !current) {
+    return (
+      <View style={styles.loading}>
+        <Text variant="caption" color="muted">
+          正在打开设计稿…
+        </Text>
+      </View>
+    );
+  }
+
+  const errors = validationErrors(design);
+  const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, 320);
+  const showCanvas = step !== 'model' && step !== 'publish';
+
+  return (
+    <View style={styles.root}>
+      <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
+        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.headCircle}>
+          <Icon name="back" size={20} color="text" />
+        </Pressable>
+        <View style={styles.headTitle}>
+          <Text variant="secondary" weight="700" numberOfLines={1}>
+            {design.name}
+          </Text>
+        </View>
+        <Pressable
+          onPress={() => void persistDraft(true)}
+          accessibilityLabel="保存草稿（每次编辑都会自动保存）"
+          scaleTo={0.94}
+          style={styles.saveBtn}>
+          <Text variant="label" weight="600" color="accent">
+            保存
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            void persistDraft(false).then(() => nav.replace('Editor', {designId: design.id}));
+          }}
+          accessibilityLabel="完整模式"
+          scaleTo={0.94}
+          style={styles.modeBtn}>
+          <Text variant="label" weight="600" color="muted">
+            完整模式
+          </Text>
+        </Pressable>
+      </View>
+
+      {showCanvas ? (
+        <View style={styles.stage}>
+          <View style={styles.brandRow}>
+            <Text variant="label" weight="700" color="accent">
+              高驰表盘 · 跑有引力
+            </Text>
+            <Text variant="label" color="muted2">
+              微信公众号 跑有引力
+            </Text>
+          </View>
+          <View style={styles.canvasWrap}>
+            {step === 'style' || step === 'elements' ? (
+              <EditorCanvas
+                design={design}
+                size={canvasSize}
+                selectedId={selectedLight}
+                handles={handles}
+                onSelect={setSelectedLight}
+                onChange={(id, patch) => patchLayer(id, patch, 'light', true)}
+              />
+            ) : (
+              <WatchCanvas
+                design={design}
+                size={canvasSize}
+                aod={step === 'aod' || step === 'aodStyle'}
+                selectedId={step === 'aodStyle' ? selectedAod : undefined}
+              />
+            )}
+          </View>
+          <View style={styles.captionRow}>
+            <Text variant="caption" weight="600">
+              {design.name}
+            </Text>
+            <View style={styles.captionDot} />
+            <Text variant="label" color="muted2">
+              {design.layers.length} 元素 · {nowText}
+            </Text>
+          </View>
+        </View>
+      ) : null}
+
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.body}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled">
+        <View style={styles.rail}>
+          {steps.map((s, i) => {
+            const canJump = i <= at || allOk;
+            const done = i < at;
+            return (
+              <React.Fragment key={s.id}>
+                {i > 0 ? <View style={[styles.railLine, i <= at && styles.railLineOn]} /> : null}
+                <Pressable
+                  disabled={!canJump}
+                  onPress={() => go(s.id)}
+                  accessibilityLabel={`第 ${i + 1} 步：${s.title}`}
+                  accessibilityState={{selected: step === s.id, disabled: !canJump}}
+                  style={[styles.railDot, i === at && styles.railDotOn, done && styles.railDotDone, !canJump && styles.railDotLater]}>
+                  <Text variant="label" weight="700" color={i === at ? 'onAccent' : done ? 'accent' : canJump ? 'text' : 'muted2'}>
+                    {i + 1}
+                  </Text>
+                </Pressable>
+              </React.Fragment>
+            );
+          })}
+        </View>
+
+        <View style={styles.stepHeadRow}>
+          <View style={styles.stepHeadLeft}>
+            <Text variant="headline" weight="700">
+              {current.title}
+            </Text>
+            <Text variant="label" color="muted2">
+              第 {index} / {steps.length} 步
+            </Text>
+          </View>
+          <View style={styles.stepHeadActions}>
+            <Pressable onPress={() => setHandles(v => !v)} scaleTo={0.94} style={styles.handlesBtn}>
+              <Text variant="label" weight="600" color="muted">
+                {handles ? '隐藏把手' : '显示把手'}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={undo}
+              disabled={!history.length}
+              scaleTo={0.9}
+              style={[styles.headCircle, !history.length && styles.headCircleOff]}>
+              <Icon name="undo" size={16} color={history.length ? 'text' : 'muted2'} />
+            </Pressable>
+            <Pressable
+              onPress={redo}
+              disabled={!future.length}
+              scaleTo={0.9}
+              style={[styles.headCircle, !future.length && styles.headCircleOff]}>
+              <Icon name="redo" size={16} color={future.length ? 'text' : 'muted2'} />
+            </Pressable>
+          </View>
+        </View>
+
+        <Animated.View key={step} entering={motionEnabled() ? FadeIn.duration(120) : undefined}>
+        {step === 'model' ? <ModelStep design={design} onChange={changeModel} /> : null}
+        {step === 'elements' ? (
+          <ElementsStep
+            design={design}
+            selectedId={selectedLight}
+            onAdd={addLayer}
+            onSelect={id => {
+              setSelectedLight(id);
+            }}
+            onDelete={id => removeLayer('light', id)}
+            onPatch={(id, patch) => patchLayer(id, patch, 'light', true)}
+          />
+        ) : null}
+        {step === 'style' ? (
+          <StyleStep
+            design={design}
+            scope="light"
+            selectedId={selectedLight}
+            onSelect={setSelectedLight}
+            onLive={(id, patch) => patchLayer(id, patch, 'light', false)}
+            onCommit={(id, patch) => patchLayer(id, patch, 'light', true)}
+            onOpenFonts={() => {
+              setFontOpen(true);
+              void listFonts().then(setFonts).catch(() => setFonts([]));
+            }}
+            onDelete={id => removeLayer('light', id)}
+            onToggleVisible={id => toggleVisible('light', id)}
+            onMove={(id, dir) => moveLayer('light', id, dir)}
+            layoutProblems={layoutIssues(design, 'light').count}
+            onFixLayout={() => commit(fixLayout(design, 'light'))}
+          />
+        ) : null}
+        {step === 'aod' ? (
+          <AodStep
+            design={design}
+            selectedId={selectedAod}
+            onChange={patch => patchDesign({aod: {...design.aod, ...patch}})}
+            onAddAodLayer={addAodLayer}
+            onSelect={setSelectedAod}
+            onDelete={id => removeLayer('aod', id)}
+            mip={mip}
+          />
+        ) : null}
+        {step === 'aodStyle' ? (
+          design.aod.mode === 'follow' || !design.aod.layers.length ? (
+            <View style={styles.aodEmpty}>
+              <Text variant="caption" color="muted">
+                当前是「跟随亮屏」：息屏没有独立元素，样式直接跟亮屏走。
+              </Text>
+              <Button
+                label="改为自定义息屏"
+                variant="secondary"
+                size="small"
+                onPress={() => {
+                  const layer = makeLayer('time', 1);
+                  commit({...design, aod: {...design.aod, mode: 'custom', layers: [layer]}});
+                  setSelectedAod(layer.id);
+                }}
+                style={styles.gapSmall}
+              />
+            </View>
+          ) : (
+            <StyleStep
+              design={design}
+              scope="aod"
+              selectedId={selectedAod}
+              onSelect={setSelectedAod}
+              onLive={(id, patch) => patchLayer(id, patch, 'aod', false)}
+              onCommit={(id, patch) => patchLayer(id, patch, 'aod', true)}
+              onOpenFonts={() => {
+                setFontOpen(true);
+                void listFonts().then(setFonts).catch(() => setFonts([]));
+              }}
+              onDelete={id => removeLayer('aod', id)}
+              onToggleVisible={id => toggleVisible('aod', id)}
+              onMove={(id, dir) => moveLayer('aod', id, dir)}
+              layoutProblems={layoutIssues(design, 'aod').count}
+              onFixLayout={() => commit(fixLayout(design, 'aod'))}
+            />
+          )
+        ) : null}
+        {step === 'publish' ? (
+          <PublishBody
+            design={design}
+            canvasRef={canvasRef}
+            canvasSize={canvasSize}
+            errors={errors}
+            busy={busy}
+            installed={installed}
+            publishReady={publishReady}
+            summary={`机型：${target?.label || ''} · ${design.layers.length} 个元素 · ${
+              design.backgroundImage ? '有壁纸' : '纯色背景'
+            } · ${design.aod.mode === 'custom' ? '自定义息屏' : '息屏跟随亮屏'}`}
+            simTouched={simTouched}
+            onTouch={() => setSimTouched(true)}
+            onPublish={() => {
+              if (!account.user) {
+                toast.show('发布需要登录账号，请先到「我的」登录', 'err');
+                return;
+              }
+              setPublishOpen(true);
+            }}
+          />
+        ) : null}
+        </Animated.View>
+      </ScrollView>
+
+      <View style={[styles.footer, {paddingBottom: Math.max(insets.bottom, space.m)}]}>
+        {prev ? (
+          <Button label="上一步" variant="secondary" size="small" onPress={() => go(prev)} style={styles.footBtn} />
+        ) : (
+          <View style={styles.footBtn} />
+        )}
+        <View style={styles.footGrow} />
+        {step === 'publish' ? (
+          <Button
+            label={busy ? '正在准备…' : '发送到手表'}
+            disabled={!simTouched}
+            onPress={() => {
+              if (errors.length) {
+                toast.show(errors[0], 'err');
+                return;
+              }
+              if (busy) return;
+              void install();
+            }}
+          />
+        ) : next ? (
+          <Button
+            label="下一步"
+            size="small"
+            onPress={() => {
+              const verdict = check(step);
+              if (!verdict.ok) {
+                toast.show(verdict.message, 'err');
+                return;
+              }
+              go(next);
+            }}
+          />
+        ) : null}
+      </View>
+
+      <Sheet visible={fontOpen} onClose={() => setFontOpen(false)} heightRatio={0.72}>
+        <View style={styles.sheetBody}>
+          <Text variant="headline" weight="700" style={styles.sheetTitle}>
+            选择字体
+          </Text>
+          <Text variant="caption" color="muted" style={styles.sheetHint}>
+            官方字库和开源字体都在这里。
+          </Text>
+          <ScrollView style={styles.fontList} showsVerticalScrollIndicator={false}>
+            {fonts.map(f => (
+              <Pressable
+                key={f.id}
+                onPress={() => {
+                  if (selectedLight) {
+                    patchLayer(selectedLight, {fontFamily: f.family, fontFile: f.file}, 'light', true);
+                  }
+                  setFontOpen(false);
+                }}
+                style={styles.fontItem}>
+                <Text variant="secondary" weight="600">
+                  {f.nameZh}
+                </Text>
+                <Text variant="label" color="muted2">
+                  {(f.categories || []).join(' · ')}
+                </Text>
+              </Pressable>
+            ))}
+            {!fonts.length ? (
+              <Text variant="caption" color="muted2">
+                还没有可用字体；联网后会从字体库加载。
+              </Text>
+            ) : null}
+          </ScrollView>
+          <Button
+            label="清除字体（跟随内置）"
+            variant="secondary"
+            full
+            onPress={() => {
+              if (selectedLight) {
+                patchLayer(selectedLight, {fontFamily: undefined, fontFile: undefined}, 'light', true);
+              }
+              setFontOpen(false);
+            }}
+          />
+        </View>
+      </Sheet>
+
+      <Sheet visible={publishOpen} onClose={() => setPublishOpen(false)} heightRatio={0.68}>
+        <View style={styles.sheetBody}>
+          <Text variant="headline" weight="700" style={styles.sheetTitle}>
+            发布到市场
+          </Text>
+          <Text variant="caption" color="muted" style={styles.sheetHint}>
+            通过后会出现在市场里。之后随时可以在「我的表盘」里下架。
+          </Text>
+          <TextInput
+            value={publishName}
+            onChangeText={setPublishName}
+            placeholder="表盘名称（必填）"
+            placeholderTextColor={colors.muted2}
+            style={styles.input}
+          />
+          <TextInput
+            value={publishAuthor}
+            onChangeText={setPublishAuthor}
+            placeholder="作者名（可选）"
+            placeholderTextColor={colors.muted2}
+            style={[styles.input, styles.gapSmall]}
+          />
+          <TextInput
+            value={publishDesc}
+            onChangeText={setPublishDesc}
+            placeholder="简介（可选，审核通过后展示）"
+            placeholderTextColor={colors.muted2}
+            multiline
+            style={[styles.input, styles.inputArea, styles.gapSmall]}
+          />
+          {errors.length ? (
+            <Text variant="caption" color="err" style={styles.gapSmall}>
+              {errors.join('；')}
+            </Text>
+          ) : null}
+          <Button
+            label={publishing ? '正在发布…' : '发布到市场'}
+            loading={publishing}
+            disabled={publishing || errors.length > 0 || !account.user}
+            onPress={() => void publishAll()}
+            full
+            style={styles.gap}
+          />
+          {!account.user ? (
+            <Button
+              label="去登录"
+              variant="secondary"
+              full
+              onPress={() => {
+                setPublishOpen(false);
+                nav.navigate('Tabs', {screen: 'Profile'});
+              }}
+            />
+          ) : null}
+        </View>
+      </Sheet>
+    </View>
+  );
+}
+
+function PublishBody({
+  design,
+  canvasRef,
+  canvasSize,
+  errors,
+  busy,
+  installed,
+  publishReady,
+  summary,
+  simTouched,
+  onTouch,
+  onPublish,
+}: {
+  design: EditorDesign;
+  canvasRef: React.RefObject<View | null>;
+  canvasSize: number;
+  errors: string[];
+  busy: boolean;
+  installed: boolean;
+  publishReady: boolean;
+  summary: string;
+  simTouched: boolean;
+  onTouch: () => void;
+  onPublish: () => void;
+}) {
+  const [aod, setAod] = useState(false);
+  const [minutes, setMinutes] = useState(10 * 60 + 24);
+  return (
+    <View style={styles.publish}>
+      <Text variant="caption" color="muted" style={styles.summary}>
+        {summary}
+      </Text>
+      <View collapsable={false} ref={canvasRef as React.RefObject<View>} style={styles.sim}>
+        <WatchCanvas design={design} size={canvasSize} aod={aod} time={fmtTime(minutes)} />
+      </View>
+      <View style={styles.simToggle}>
+        {(['light', 'aod'] as const).map(k => (
+          <Chip
+            key={k}
+            label={k === 'light' ? '亮屏' : '息屏'}
+            selected={aod === (k === 'aod')}
+            onPress={() => {
+              setAod(k === 'aod');
+              onTouch();
+            }}
+            style={styles.simChip}
+          />
+        ))}
+      </View>
+      <View style={styles.timeRow}>
+        <Text variant="caption" color="muted" style={styles.timeLabel}>
+          {fmtTime(minutes)}
+        </Text>
+        <View style={styles.timeSlider}>
+          <Slider
+            value={minutes}
+            min={0}
+            max={1439}
+            step={1}
+            onLive={v => {
+              setMinutes(v);
+              onTouch();
+            }}
+            onCommit={v => {
+              setMinutes(v);
+              onTouch();
+            }}
+            accessibilityLabel="模拟时间"
+          />
+        </View>
+      </View>
+
+      {!simTouched ? (
+        <Text variant="label" color="muted2" style={styles.simHint}>
+          先点一下亮屏 / 息屏，或拖一下时间，再发送。
+        </Text>
+      ) : null}
+
+      <View style={styles.checklist}>
+        <Text variant="caption" weight="600" style={styles.checkTitle}>
+          检查一下
+        </Text>
+        {errors.length ? (
+          errors.map(v => (
+            <View key={v} style={styles.checkRow}>
+              <Icon name="info" size={14} color="err" />
+              <Text variant="caption" color="err" style={styles.checkText}>
+                {v}
+              </Text>
+            </View>
+          ))
+        ) : (
+          <View style={styles.checkRow}>
+            <Icon name="check" size={14} color="ok" />
+            <Text variant="caption" color="ok" style={styles.checkText}>
+              看起来没问题
+            </Text>
+          </View>
+        )}
+      </View>
+
+      <Text variant="label" color="muted2" style={styles.installGuide}>
+        先发送到手表看看效果。装好之后，这里才会出现「发布到市场」。
+      </Text>
+
+      {installed ? (
+        <View style={styles.installedCard}>
+          <View style={styles.installedHead}>
+            <Icon name="check" size={16} color="ok" />
+            <Text variant="secondary" weight="700">
+              已经装到手表了
+            </Text>
+          </View>
+          <Text variant="caption" color="muted" style={styles.installedHint}>
+            现在发布也可以；不发布也没关系——以后到「我的 → 我的表盘」里还能找到它，再决定发不发。
+          </Text>
+          <Button
+            label={publishReady ? '再发布一次' : '发布到市场'}
+            variant="secondary"
+            onPress={onPublish}
+            disabled={errors.length > 0 || busy}
+            full
+            style={styles.gap}
+          />
+          <Button
+            label="分享表盘"
+            variant="ghost"
+            full
+            onPress={() => {
+              void Share.share({
+                message: `${design.name}\nhttps://pyyl.club/#d=${encodeURIComponent(design.id)}`,
+              });
+            }}
+            style={styles.gap}
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {flex: 1, backgroundColor: colors.bg},
+  loading: {flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.bg},
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: space.s,
+    paddingBottom: space.s,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+    backgroundColor: colors.bg,
+  },
+  headCircle: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  headCircleOff: {opacity: 0.45},
+  headTitle: {flex: 1, alignItems: 'center', marginHorizontal: space.s},
+  handlesBtn: {
+    paddingHorizontal: space.m,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  modeBtn: {
+    marginLeft: space.s,
+    paddingHorizontal: space.m,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel2,
+  },
+  saveBtn: {
+    paddingHorizontal: space.m,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accentSoft,
+  },
+  scroll: {flex: 1},
+  body: {paddingBottom: 24},
+  rail: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: space.screenPadding,
+    paddingTop: space.l,
+  },
+  railLine: {flex: 1, height: 2, backgroundColor: colors.line2},
+  railLineOn: {backgroundColor: colors.accent},
+  railDot: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.line2,
+  },
+  railDotOn: {backgroundColor: colors.accent, borderColor: colors.accent},
+  railDotDone: {borderColor: colors.accent},
+  railDotLater: {opacity: 0.55},
+  stepHeadRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.screenPadding,
+    paddingTop: space.l,
+    gap: space.s,
+  },
+  stepHeadLeft: {flex: 1},
+  stepHeadActions: {flexDirection: 'row', alignItems: 'center', gap: space.s},
+  dot: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.panel2,
+  },
+  dotOn: {backgroundColor: colors.accent},
+  dotLater: {opacity: 0.5},
+  stepHead: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.screenPadding,
+    paddingTop: space.l,
+  },
+  hint: {paddingHorizontal: space.screenPadding, marginTop: space.xs},
+  stage: {alignItems: 'center', paddingTop: space.s, backgroundColor: colors.panel2},
+  brandRow: {flexDirection: 'row', alignItems: 'baseline', gap: space.s, marginBottom: space.s, flexWrap: 'wrap', justifyContent: 'center'},
+  captionRow: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.s, marginBottom: space.m},
+  captionDot: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.ok},
+  canvasWrap: {alignItems: 'center', marginTop: 0},
+  aodEmpty: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
+  publish: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
+  summary: {marginBottom: space.s, lineHeight: 18},
+  simHint: {marginTop: space.s},
+  sim: {alignItems: 'center'},
+  simToggle: {flexDirection: 'row', justifyContent: 'center', marginTop: space.m},
+  simChip: {marginHorizontal: space.xs},
+  timeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: space.s,
+    paddingHorizontal: space.screenPadding,
+  },
+  timeLabel: {width: 52},
+  timeSlider: {flex: 1},
+  checklist: {
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    padding: space.l,
+    marginTop: space.l,
+  },
+  checkTitle: {marginBottom: space.s},
+  checkRow: {flexDirection: 'row', alignItems: 'flex-start', marginBottom: space.xs},
+  checkText: {marginLeft: space.s, flex: 1},
+  installGuide: {marginTop: space.l, lineHeight: 18},
+  installedCard: {
+    marginTop: space.l,
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    padding: space.l,
+  },
+  installedHead: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginBottom: space.xs},
+  installedHint: {lineHeight: 18},
+  gap: {height: space.m},
+  gapSmall: {marginTop: space.s},
+  footer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: space.screenPadding,
+    paddingTop: space.s,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.line,
+    backgroundColor: colors.bg,
+  },
+  footBtn: {minWidth: 84},
+  footGrow: {flex: 1},
+  sheetBody: {paddingHorizontal: space.screenPadding, paddingTop: space.l, paddingBottom: 40},
+  sheetTitle: {marginBottom: space.xs},
+  sheetHint: {marginBottom: space.m},
+  fontList: {maxHeight: 420, marginBottom: space.m},
+  fontItem: {
+    paddingVertical: space.m,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+  },
+  input: {
+    backgroundColor: colors.panel2,
+    borderRadius: radius.md,
+    paddingHorizontal: space.m,
+    paddingVertical: space.m,
+    color: colors.text,
+    fontSize: 14,
+  },
+  inputArea: {minHeight: 84, textAlignVertical: 'top'},
+});

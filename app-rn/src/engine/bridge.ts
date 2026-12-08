@@ -1,0 +1,457 @@
+/**
+ * bridge.ts —— 本地编译桥（第二轮：真 BIN）。
+ *
+ * 链路（在隐藏 WebView 的引擎舱里跑，Hermes 只负责收发）：
+ *   EditorDesign → 引擎 design → buildDesignPackage → retargetDesignPackage
+ *   → compileDesignPackageToCoros → compileWatchface → BIN
+ *
+ * 硬校验：产物必须是表盘 BIN（ASCII 魔数，如 093A / 614A / 042R），长度 ≥ 10 KB；
+ * ZIP（PK\x03\x04）一律拒绝。**不再有任何 ZIP 兜底**。
+ */
+import type {Design, EditorDesign, Layer} from '../domain/types';
+import {sha256Hex} from './sha256';
+import {decodeBase64, encodeBase64} from '../data/local/base64';
+import {callEngine, isEngineReady} from './host/client';
+import {WATCH_TARGETS} from '../domain/fixtures';
+
+export type CompileResult = {
+  bytes: Uint8Array;
+  sha256: string;
+  warnings: string[];
+  /** 产物形态：只有 'bin'，ZIP 路径已删除。 */
+  format: 'bin';
+  model: string;
+  magic: string;
+  archiveBytes: number;
+};
+
+export type CompileProgress = (ratio: number | null, label: string) => void;
+
+/** 编辑器 targetId → 引擎 model（8 个目标与 watchfaceTargets.mjs 同名）。 */
+const ENGINE_MODEL: Record<string, string> = {
+  'pace-pro': 'pace-pro',
+  'pace-4-pro': 'pace-4-pro',
+  'pace-4': 'pace-4',
+  'pace-3': 'pace-3',
+  nomad: 'nomad',
+  'vertix-2': 'vertix-2',
+  'vertix-2s': 'vertix-2s',
+  'apex-4': 'apex-4',
+  // 2.1 之前存下来的草稿用的是旧 id
+  pace4: 'pace-4',
+  pace3: 'pace-3',
+  pacepro: 'pace-pro',
+  vertix2: 'vertix-2',
+  vertix2s: 'vertix-2s',
+  apex2: 'apex-4',
+  apex2pro: 'pace-4-pro',
+  dura: 'nomad',
+};
+
+export function engineModelFor(targetId: string): string {
+  return ENGINE_MODEL[targetId] ?? targetId;
+}
+
+const MIN_BIN_BYTES = 10 * 1024;
+
+/**
+ * 表盘 BIN 判据。
+ * 真机固件用 **ASCII** 魔数（003 屏 + A/R），不是字节 0x09 0x3A：
+ *   390 → "093A"、466 → "614A"、240 MIP → "042R"（`watchfaceBinTarget().magic`）。
+ * 提示词里的 `0x09 0x3A` 是「093A」被当成十六进制的写法；这里两种都接受，
+ * 但**绝不放行 ZIP**。
+ */
+export function assertWatchfaceBin(bytes: Uint8Array, expectedMagic?: string): string {
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+    throw new Error('编译产物是 ZIP（PK\\x03\\x04），拒绝当作表盘 BIN');
+  }
+  if (bytes.length < MIN_BIN_BYTES) {
+    throw new Error(`编译产物太小（${bytes.length} B < 10 KB），不是表盘 BIN`);
+  }
+  const ascii =
+    String.fromCharCode(bytes[0]) +
+    String.fromCharCode(bytes[1]) +
+    String.fromCharCode(bytes[2]) +
+    String.fromCharCode(bytes[3]);
+  const literal = bytes[0] === 0x09 && bytes[1] === 0x3a;
+  const expectedOk = expectedMagic ? ascii === expectedMagic : /^[0-9]{3}[AR]$/.test(ascii);
+  if (!expectedOk && !literal) {
+    throw new Error(
+      `编译产物不是表盘 BIN（魔数 ${ascii.replace(/[^ -~]/g, '?')}，期望 ${expectedMagic ?? '0xxxA/R'}）`,
+    );
+  }
+  return ascii;
+}
+
+function validate(design: EditorDesign): string[] {
+  const errors: string[] = [];
+  const timeLayers = design.layers.filter(l => l.kind === 'time' && l.visible);
+  if (!timeLayers.length) errors.push('时间必须有一份：先放一份时间再继续');
+  if (timeLayers.length > 1) errors.push('时间只能有一份，删掉多余的那一个');
+  for (const layer of design.layers) {
+    if (layer.x < -0.2 || layer.x > 1.2 || layer.y < -0.2 || layer.y > 1.2) {
+      errors.push(`「${layer.name}」跑到表盘外面了`);
+    }
+  }
+  return errors;
+}
+
+export function validationErrors(design: EditorDesign): string[] {
+  return validate(design);
+}
+
+/** 引擎舱是否已就绪（UI 用它决定「暂不可安装」还是「登录后安装」）。 */
+export function canCompile(): boolean {
+  return isEngineReady();
+}
+
+/** 主入口：编译一份编辑器设计，返回真 BIN 字节。 */
+export async function compile(
+  design: EditorDesign,
+  targetId: string,
+  onProgress?: CompileProgress,
+): Promise<CompileResult> {
+  const errors = validate(design);
+  if (errors.length) throw new Error(errors.join('\n'));
+
+  onProgress?.(null, '发送到本地引擎');
+  const model = engineModelFor(targetId);
+  if (!WATCH_TARGETS.some(t => t.id === targetId)) {
+    throw new Error(`未知机型：${targetId}`);
+  }
+
+  const res = await callEngine('compile', {
+    model,
+    name: design.name,
+    palette: design.palette,
+    photoBase64: design.backgroundImage ? design.backgroundImage.split(',').pop() ?? '' : '',
+    photoZoom: design.backgroundZoom ?? 1,
+    photoX: design.backgroundX ?? 0,
+    photoY: design.backgroundY ?? 0,
+    backgroundGradient: design.backgroundGradient ?? null,
+    watchThemeColor: design.watchThemeColor,
+    seed: 20260102,
+    layers: design.layers.map(l => ({
+      kind: l.kind,
+      name: l.name,
+      x: l.x,
+      y: l.y,
+      fontSize: l.fontSize,
+      color: l.color,
+      align: l.align,
+      visible: l.visible,
+      text: l.text,
+      w: l.w,
+      h: l.h,
+      rotation: l.rotation,
+      opacity: l.opacity,
+      imageId: l.imageId,
+      imageData: l.imageData,
+      imageLayer: l.imageLayer,
+      fontFamily: l.fontFamily,
+      fontFile: l.fontFile,
+      fontSource: l.fontSource,
+      fontWeight: l.fontWeight,
+      strokeWidth: l.strokeWidth,
+      strokeColor: l.strokeColor,
+      letterSpacing: l.letterSpacing,
+      shadowBlur: l.shadowBlur,
+      shadowColor: l.shadowColor,
+      shadowAlpha: l.shadowAlpha,
+      glow: l.glow,
+      glowColor: l.glowColor,
+      glowAlpha: l.glowAlpha,
+      shape: l.shape,
+      radius: l.radius,
+      fillColor: l.fillColor,
+      shapeStrokeWidth: l.shapeStrokeWidth,
+      shapeStrokeColor: l.shapeStrokeColor,
+      iconColor: l.iconColor,
+      iconScale: l.iconScale,
+      iconOffsetX: l.iconOffsetX,
+      iconOffsetY: l.iconOffsetY,
+      textGradient: l.textGradient,
+      iconGradient: l.iconGradient,
+      shapeGradient: l.shapeGradient,
+      skewX: l.skewX,
+      skewY: l.skewY,
+      italicAngle: l.italicAngle,
+      slotMetrics: l.slotMetrics,
+      slotPreview: l.slotPreview,
+      slotShowIcon: l.slotShowIcon,
+      slotIcons: l.slotIcons,
+      timeFormat: l.timeFormat,
+      timeGrouped: l.timeGrouped,
+      dateFormat: l.dateFormat,
+      showWeekday: l.showWeekday,
+    })),
+  });
+
+  const base64 = String(res.base64 ?? '');
+  if (!base64) throw new Error('引擎没有返回字节');
+  const bytes = decodeBase64(base64);
+  const magic = assertWatchfaceBin(bytes, String(res.magic ?? '') || undefined);
+  onProgress?.(1, '完成');
+  return {
+    bytes,
+    sha256: sha256Hex(bytes),
+    warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : [],
+    format: 'bin',
+    model,
+    magic,
+    archiveBytes: Number(res.archiveBytes) || 0,
+  };
+}
+
+export type PackageCompileResult = Omit<CompileResult, 'warnings'> & {
+  warnings: string[];
+  skipped: string[];
+};
+
+/**
+ * 服务器设计包（ZIP）→ 按连上的手表机型重编 → 真 BIN。
+ * 「点安装 → 取对应链接 → 转成 BIN」的主路径。
+ */
+export async function compilePackage(
+  packageBytes: Uint8Array,
+  targetId: string,
+  onProgress?: CompileProgress,
+): Promise<PackageCompileResult> {
+  if (!packageBytes.length) throw new Error('设计包为空');
+  const model = engineModelFor(targetId);
+  if (!WATCH_TARGETS.some(t => t.id === targetId)) throw new Error(`未知机型：${targetId}`);
+  onProgress?.(null, '发送设计包到本地引擎');
+  const res = await callEngine('compilePackage', {model, zipBase64: encodeBase64(packageBytes)}, 90000);
+  const base64 = String(res.base64 ?? '');
+  if (!base64) throw new Error('引擎没有返回字节');
+  const bytes = decodeBase64(base64);
+  const magic = assertWatchfaceBin(bytes, String(res.magic ?? '') || undefined);
+  onProgress?.(1, '完成');
+  return {
+    bytes,
+    sha256: sha256Hex(bytes),
+    warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : [],
+    skipped: Array.isArray(res.skipped) ? res.skipped.map(String) : [],
+    format: 'bin',
+    model,
+    magic,
+    archiveBytes: Number(res.archiveBytes) || 0,
+  };
+}
+
+/** 作品封面（PNG/JPEG 字节）→ 烘焙成背景 → 真 BIN。没有设计包时的真实可装路径。 */
+export async function compileCover(
+  coverBytes: Uint8Array,
+  targetId: string,
+  name: string,
+  onProgress?: CompileProgress,
+): Promise<PackageCompileResult> {
+  if (!coverBytes.length) throw new Error('封面为空');
+  const model = engineModelFor(targetId);
+  if (!WATCH_TARGETS.some(t => t.id === targetId)) throw new Error(`未知机型：${targetId}`);
+  onProgress?.(null, '发送封面到本地引擎');
+  const res = await callEngine(
+    'compileCover',
+    {model, name, coverBase64: encodeBase64(coverBytes)},
+    90000,
+  );
+  const base64 = String(res.base64 ?? '');
+  if (!base64) throw new Error('引擎没有返回字节');
+  const bytes = decodeBase64(base64);
+  const magic = assertWatchfaceBin(bytes, String(res.magic ?? '') || undefined);
+  onProgress?.(1, '完成');
+  return {
+    bytes,
+    sha256: sha256Hex(bytes),
+    warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : [],
+    skipped: [],
+    format: 'bin',
+    model,
+    magic,
+    archiveBytes: Number(res.archiveBytes) || 0,
+  };
+}
+
+/** SystemBind 的 17 字节 profile（ble-account.buildBindProfile，在引擎舱里算）。 */export async function bindProfile(deviceName: string): Promise<Uint8Array> {
+  const res = await callEngine('bindProfile', {deviceName}, 15000);
+  const base64 = String(res.base64 ?? '');
+  if (!base64) throw new Error('引擎没有返回认证 profile');
+  return decodeBase64(base64);
+}
+
+/** 把网页字体库的 WOFF2 注册进引擎舱（文字层烘焙时用它画字）。 */
+export async function registerFont(
+  family: string,
+  weight: number,
+  bytes: Uint8Array,
+): Promise<void> {
+  if (!family.trim()) throw new Error('字体名为空');
+  if (!bytes.length) throw new Error('字体字节为空');
+  await callEngine(
+    'registerFont',
+    {family: family.trim(), weight: weight || 400, base64: encodeBase64(bytes)},
+    60000,
+  );
+}
+
+/** 解析设计包（manifest.json + design.json）。 */
+export async function parseDesignPackage(
+  bytes: Uint8Array,
+): Promise<{manifest: Record<string, unknown>; design: Record<string, unknown>}> {
+  const res = await callEngine('parsePackage', {zipBase64: encodeBase64(bytes)}, 30000);
+  return {
+    manifest: (res.manifest as Record<string, unknown>) ?? {},
+    design: (res.design as Record<string, unknown>) ?? {},
+  };
+}
+
+/** 把网页设计包的 design.json 转成 App 编辑器模型（只做能映射的组件）。 */
+export function editorDesignFromPackage(
+  manifest: Record<string, unknown>,
+  design: Record<string, unknown>,
+  targetId: string,
+): EditorDesign {
+  const components = Array.isArray(design.components) ? (design.components as Record<string, unknown>[]) : [];
+  const master = 466;
+  const background = (design.background as Record<string, unknown>) ?? {};
+  const bgColor = typeof background.color === 'string' ? background.color : '#FBF8F2';
+  const layers: Layer[] = [];
+  for (let i = 0; i < components.length; i++) {
+    const c = components[i];
+    const type = String(c.type ?? '');
+    const box = (c.box as Record<string, unknown>) ?? {};
+    const style = (c.style as Record<string, unknown>) ?? {};
+    const binding = (c.binding as Record<string, unknown>) ?? {};
+    let kind: Layer['kind'] | null = null;
+    if (type === 'time') {
+      const part = String(binding.part ?? 'hourMinute');
+      kind = part === 'hours' ? 'hours' : part === 'minutes' ? 'minutes' : 'time';
+    } else if (type === 'date') kind = binding.part === 'weekday' ? 'weekday' : 'date';
+    else if (type === 'number') kind = binding.metric === 'complication' ? 'slot' : binding.metric === 'calories' ? 'calories' : 'steps';
+    else if (type === 'heartRate') kind = 'heart';
+    else if (type === 'battery') kind = 'battery';
+    else if (type === 'progress') kind = 'progress';
+    else if (type === 'text') kind = 'text';
+    else if (type === 'shape') kind = 'shape';
+    else if (type === 'image') kind = 'image';
+    if (!kind) continue;
+    const w = Number(box.w ?? 200) / master;
+    const h = Number(box.h ?? 80) / master;
+    const x = (Number(box.x ?? 0) + Number(box.w ?? 200) / 2) / master;
+    const y = (Number(box.y ?? 0) + Number(box.h ?? 80) / 2) / master;
+    layers.push({
+      id: `imp-${i}`,
+      kind,
+      name: String(c.name ?? kind),
+      x: Math.min(1, Math.max(0, x)),
+      y: Math.min(1, Math.max(0, y)),
+      scale: 1,
+      rotation: Number(c.rotation ?? 0),
+      opacity: Number(c.opacity ?? 1),
+      visible: c.visible !== false,
+      fontSize: Number(style.fontSize ?? 32),
+      color: String(style.color ?? '#1A1A1A'),
+      align: (style.align === 'left' || style.align === 'right' ? style.align : 'center') as Layer['align'],
+      strokeWidth: Number(style.strokeWidth ?? 0) || 0,
+      strokeColor: typeof style.strokeColor === 'string' ? style.strokeColor : undefined,
+      fontWeight: Number(style.fontWeight ?? 0) || undefined,
+      letterSpacing: Number(style.letterSpacing ?? 0) || undefined,
+      shadowBlur: Number(style.shadowBlur ?? 0) || undefined,
+      shadowColor: typeof style.shadowColor === 'string' ? style.shadowColor : undefined,
+      shadowAlpha: Number(style.shadowAlpha ?? 0) || undefined,
+      glow: Number(style.glow ?? 0) || undefined,
+      glowColor: typeof style.glowColor === 'string' ? style.glowColor : undefined,
+      glowAlpha: Number(style.glowAlpha ?? 0) || undefined,
+      iconColor: typeof style.iconColor === 'string' ? style.iconColor : undefined,
+      iconScale: Number(style.iconScale ?? 1) || 1,
+      iconOffsetX: Number(style.iconOffsetX ?? 0) || 0,
+      iconOffsetY: Number(style.iconOffsetY ?? 0) || 0,
+      italicAngle: Number(style.italicAngle ?? 0) || 0,
+      skewX: Number(style.skewX ?? 0) || 0,
+      skewY: Number(style.skewY ?? 0) || 0,
+      fontSource: (style.fontSource === 'official' || style.fontSource === 'upload' || style.fontSource === 'template'
+        ? style.fontSource
+        : 'open') as Layer['fontSource'],
+      text: typeof binding.content === 'string' ? binding.content : undefined,
+      w,
+      h,
+      showSeconds: binding.showSeconds === true ? true : undefined,
+      timeFormat: binding.timeFormat === '12' ? '12' : '24',
+      dateFormat: typeof binding.dateFormat === 'string' ? binding.dateFormat : undefined,
+      showWeekday: binding.showWeekday === true ? true : undefined,
+      ...(kind === 'slot'
+        ? {
+            slotMetrics: Array.isArray(binding.controlMetrics) ? binding.controlMetrics.map(String) : ['steps', 'heartRate', 'calories'],
+            slotPreview: String(binding.controlPreview || 'steps'),
+            slotShowIcon: binding.showIcon !== false,
+            slotIcons: (binding.controlIcons && typeof binding.controlIcons === 'object'
+              ? binding.controlIcons
+              : {}) as Record<string, {icon?: string; color?: string}>,
+          }
+        : null),
+      ...(kind === 'image' ? {imageId: String(binding.imageId ?? `imp-img-${i}`), imageLayer: binding.layer === 'foreground' ? 'foreground' : 'background'} : null),
+      ...(style.gradient && typeof style.gradient === 'object' ? {textGradient: style.gradient as Layer['textGradient']} : null),
+      ...(style.iconGradient && typeof style.iconGradient === 'object' ? {iconGradient: style.iconGradient as Layer['iconGradient']} : null),
+      ...(binding.gradient && typeof binding.gradient === 'object' ? {shapeGradient: binding.gradient as Layer['shapeGradient']} : null),
+    });
+  }
+  return {
+    id: `draft-${Date.now()}`,
+    name: String(manifest.name ?? design.name ?? '导入的表盘'),
+    targetId,
+    palette: [bgColor, bgColor],
+    layers: layers.length ? layers : [],
+    aod: {mode: 'follow', backgroundColor: '#000000', layers: []},
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function designIdForListing(design: Design, targetId: string): EditorDesign {
+  const target = WATCH_TARGETS.find(t => t.id === targetId) ?? WATCH_TARGETS[0];
+  const now = new Date().toISOString();
+  return {
+    id: `draft-${design.id}-${Date.now()}`,
+    name: `${design.name} 副本`,
+    targetId,
+    palette: design.palette ?? ['#F7F2E9', '#EFE8DA'],
+    layers: [
+      {
+        id: 'time-1',
+        kind: 'time',
+        name: '时间',
+        x: 0.5,
+        y: 0.44,
+        scale: 1,
+        rotation: 0,
+        opacity: 1,
+        visible: true,
+        fontSize: 72,
+        color: '#1A1A1A',
+        align: 'center',
+        strokeWidth: 0,
+        text: 'HH:mm',
+      },
+      {
+        id: 'date-1',
+        kind: 'date',
+        name: '日期',
+        x: 0.5,
+        y: 0.6,
+        scale: 1,
+        rotation: 0,
+        opacity: 1,
+        visible: true,
+        fontSize: 18,
+        color: '#6E675C',
+        align: 'center',
+        strokeWidth: 0,
+        text: 'MM月DD日',
+      },
+    ],
+    aod: {mode: 'follow', backgroundColor: '#000000', layers: []},
+    updatedAt: now,
+    sourceDesignId: design.id,
+  };
+}
+
+export const TARGET_COUNT = WATCH_TARGETS.length;
