@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {ScrollView, StyleSheet, View, useWindowDimensions, Share, TextInput} from 'react-native';
+import {ScrollView, StyleSheet, View, useWindowDimensions, Share, TextInput, Alert, Linking} from 'react-native';
 import Animated, {FadeIn, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -57,6 +57,75 @@ export function DetailScreen() {
   // 四态验收开关：长按标题在水印之间循环（正常 → 未下载 → 已下载 → 离线 → 无设计包）
   const [forcedState, setForcedState] = useState<'auto' | InstallState>('auto');
   const [loggedIn, setLoggedIn] = useState(auth.isLoggedIn());
+  const [liked, setLiked] = useState(false);
+  const [likes, setLikes] = useState(0);
+
+  useEffect(() => {
+    setLikes(design?.stats?.likes ?? 0);
+    setLiked(false);
+  }, [design?.id, design?.stats?.likes]);
+
+  const toggleLike = useCallback(async () => {
+    if (!design) return;
+    const next = !liked;
+    setLiked(next);
+    setLikes(v => Math.max(0, v + (next ? 1 : -1)));
+    try {
+      const key = encodeURIComponent(design.key || design.id);
+      const res = account.user
+        ? await accountCall('POST', `/api/account/designs/${key}/like`, {action: next ? 'like' : 'unlike'})
+        : await fetch(`${API_BASE}/api/public/like`, {
+            method: 'POST',
+            headers: {accept: 'application/json', 'Content-Type': 'application/json', 'X-App-Client': 'pyyl-app'},
+            body: JSON.stringify({designKey: design.key || design.id, action: next ? 'like' : 'unlike'}),
+          }).then(async r => ({status: r.status, body: await r.json().catch(() => null)}));
+      const body = (res as {body?: Record<string, unknown> | null})?.body ?? null;
+      const count = Number(body?.likeCount ?? (body?.data as Record<string, unknown> | undefined)?.likeCount);
+      const isLiked = body?.liked ?? (body?.data as Record<string, unknown> | undefined)?.liked;
+      if (Number.isFinite(count)) setLikes(count);
+      if (typeof isLiked === 'boolean') setLiked(isLiked);
+    } catch {
+      setLiked(!next);
+      setLikes(v => Math.max(0, v + (next ? -1 : 1)));
+      toast.show('点赞失败，请稍后再试', 'err');
+    }
+  }, [design, liked, account.user, toast]);
+
+  const toggleFavorite = useCallback(async () => {
+    if (!design) return;
+    const adding = !isFavorite(design.id);
+    await toggle(design.id);
+    if (account.user) {
+      const key = encodeURIComponent(design.key || design.id);
+      void accountCall('POST', `/api/account/designs/${key}/favorite`, {action: adding ? 'add' : 'remove'}).catch(
+        () => {},
+      );
+    }
+  }, [design, isFavorite, toggle, account.user]);
+
+  const shareFace = useCallback(async () => {
+    if (!design) return;
+    const url = `${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`;
+    try {
+      await Share.share({
+        message: `${design.name}${design.author ? ` · ${design.author}` : ''}\n${url}`,
+        url,
+        title: design.name,
+      });
+    } catch {
+      /* 用户取消分享 */
+    }
+  }, [design]);
+
+  const openMore = useCallback(() => {
+    if (!design) return;
+    const url = `${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`;
+    Alert.alert(design.name, undefined, [
+      {text: '用这个做底稿', onPress: () => nav.navigate('Editor', {designId: design.id, startStep: 1})},
+      {text: '在浏览器打开', onPress: () => void Linking.openURL(url)},
+      {text: '取消', style: 'cancel'},
+    ]);
+  }, [design, nav]);
 
   useFocusEffect(
     useCallback(() => {
@@ -239,29 +308,31 @@ export function DetailScreen() {
     );
   }
 
-  const stats = design.stats;
-  const statBits = [
-    stats?.downloads !== undefined ? `下载 ${stats.downloads}` : null,
-    stats?.likes !== undefined ? `收藏 ${stats.likes}` : null,
-    stats?.installs !== undefined ? `安装 ${stats.installs}` : null,
-  ].filter(Boolean) as string[];
   /* 详情页主视觉：正圆、固定上限，不再用整屏宽的矩形。 */
-  const coverSize = Math.min(220, Math.round(width * 0.54));
+  const coverSize = Math.min(240, Math.round(width * 0.6));
+  const favorited = isFavorite(design.id);
 
   return (
     <GestureDetector gesture={swipe}>
       <View style={styles.root}>
         <OfflineBanner visible={offline} />
-        {/* 关闭按钮：右上角，36 圆（和全站 .ui-close 同形）。 */}
-        <Pressable
-          onPress={() => nav.goBack()}
-          scaleTo={0.92}
-          style={[styles.closeBtn, {top: insets.top + 8}]}
-          accessibilityLabel="关闭">
-          <Icon name="close" size={18} color="ink" />
-        </Pressable>
+        {/* 顶栏：左返回，右分享 / 更多（36 圆，和全站关闭按钮同形）。 */}
+        <View style={[styles.topBar, {paddingTop: insets.top + 8}]}>
+          <Pressable onPress={() => nav.goBack()} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="返回">
+            <Icon name="back" size={20} color="ink" />
+          </Pressable>
+          <View style={styles.topRight}>
+            <Pressable onPress={() => void shareFace()} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="分享">
+              <Icon name="share" size={19} color="ink" />
+            </Pressable>
+            <Pressable onPress={openMore} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="更多">
+              <Icon name="more" size={20} color="ink" />
+            </Pressable>
+          </View>
+        </View>
+
         <ScrollView contentContainerStyle={{paddingBottom: 132 + insets.bottom}} showsVerticalScrollIndicator={false}>
-          <Animated.View style={[styles.hero, {paddingTop: insets.top + 64}, entranceStyle]}>
+          <Animated.View style={[styles.hero, {paddingTop: insets.top + 56}, entranceStyle]}>
             <Animated.View sharedTransitionTag={`face-cover-${design.id}`}>
               <View style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
                 <Cover
@@ -284,6 +355,7 @@ export function DetailScreen() {
               weight="700"
               numberOfLines={1}
               ellipsizeMode="tail"
+              align="center"
               style={styles.name}
               onLongPress={() =>
                 setForcedState(prev =>
@@ -302,12 +374,12 @@ export function DetailScreen() {
             </Text>
           </View>
           {forcedState !== 'auto' ? (
-            <Text variant="label" color="warn" style={styles.forced}>
+            <Text variant="label" color="warn" align="center" style={styles.forced}>
               验收开关：安装按钮固定为「{forcedState}」，再长按标题切下一个
             </Text>
           ) : null}
 
-          <View style={styles.authorRow}>
+          <View style={[styles.authorRow, styles.centered]}>
             <Avatar name={design.author} size={22} />
             <Text variant="caption" color="muted" style={styles.authorName}>
               {design.author ?? '未署名'}
@@ -324,25 +396,33 @@ export function DetailScreen() {
             ) : null}
           </View>
 
-          <View style={styles.models}>
-            {design.models?.length ? (
-              design.models.map(m => (
-                <Chip key={m.id + m.label} label={m.label} tone="quiet" style={styles.modelChip} />
-              ))
-            ) : (
-              <Chip label="未适配机型" tone="quiet" />
-            )}
+          {/* 点赞 / 收藏 / 分享 / 更多：网页有的能力在 App 里补齐，不再只留一个心。 */}
+          <View style={styles.actions}>
+            <Pressable onPress={() => void toggleLike()} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="点赞">
+              <Icon name="heart" size={22} color={liked ? 'accent' : 'ink'} filled={liked} />
+              <Text variant="label" weight="700" color={liked ? 'accent' : 'muted'}>
+                点赞{likes > 0 ? ` ${likes}` : ''}
+              </Text>
+            </Pressable>
+            <Pressable onPress={() => void toggleFavorite()} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="收藏">
+              <Icon name="star" size={22} color={favorited ? 'accent' : 'ink'} filled={favorited} />
+              <Text variant="label" weight="700" color={favorited ? 'accent' : 'muted'}>
+                收藏
+              </Text>
+            </Pressable>
+            <Pressable onPress={() => void shareFace()} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="分享">
+              <Icon name="share" size={22} color="ink" />
+              <Text variant="label" weight="700" color="muted">
+                分享
+              </Text>
+            </Pressable>
+            <Pressable onPress={openMore} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="更多">
+              <Icon name="more" size={22} color="ink" />
+              <Text variant="label" weight="700" color="muted">
+                更多
+              </Text>
+            </Pressable>
           </View>
-
-          {statBits.length ? (
-            <Text variant="caption" color="muted" style={styles.stats}>
-              {statBits.join(' · ')}
-            </Text>
-          ) : (
-            <Text variant="label" color="muted2" style={styles.stats}>
-              暂无统计数据
-            </Text>
-          )}
 
           <Divider style={styles.divider} />
 
@@ -502,6 +582,40 @@ export function DetailScreen() {
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+  topBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    zIndex: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingBottom: 8,
+  },
+  topRight: {flexDirection: 'row', gap: 10},
+  topBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  centered: {justifyContent: 'center'},
+  actions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    marginTop: space.xl,
+    paddingVertical: space.m,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  actionItem: {alignItems: 'center', gap: 6, minWidth: 64, minHeight: 44, justifyContent: 'center'},
   closeBtn: {
     position: 'absolute',
     right: 16,

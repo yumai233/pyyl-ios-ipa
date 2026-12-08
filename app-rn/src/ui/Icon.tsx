@@ -13,6 +13,7 @@ export type IconName =
   | 'forward'
   | 'close'
   | 'more'
+  | 'share'
   | 'download'
   | 'check'
   | 'trash'
@@ -122,6 +123,13 @@ const ICONS: Record<IconName, (c: string, fill: string) => React.ReactNode> = {
       <Circle cx={12} cy={5.5} r={1.4} fill={c} stroke="none" />
       <Circle cx={12} cy={12} r={1.4} fill={c} stroke="none" />
       <Circle cx={12} cy={18.5} r={1.4} fill={c} stroke="none" />
+    </>
+  ),
+  share: c => (
+    <>
+      <Path d="M12 15V4" stroke={c} />
+      <Path d="M8.5 7.5L12 4l3.5 3.5" stroke={c} />
+      <Path d="M6 11.5V18a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 18v-6.5" stroke={c} />
     </>
   ),
   download: c => (
