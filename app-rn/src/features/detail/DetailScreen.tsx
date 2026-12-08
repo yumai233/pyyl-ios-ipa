@@ -332,8 +332,8 @@ export function DetailScreen() {
             <Pressable onPress={() => void shareFace()} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="分享">
               <Icon name="share" size={19} color="ink" />
             </Pressable>
-            <Pressable onPress={openMore} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="更多">
-              <Icon name="more" size={20} color="ink" />
+            <Pressable onPress={() => nav.goBack()} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="关闭">
+              <Icon name="close" size={19} color="ink" />
             </Pressable>
           </View>
         </View>
