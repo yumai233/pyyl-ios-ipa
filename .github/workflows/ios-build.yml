@@ -1,8 +1,6 @@
-name: ios-ipa
+﻿name: ios-build
 
-# 无 Mac 也能出 IPA：GitHub 的 macOS runner 编译，产出「未签名 IPA」。
-# 产物不能直接安装，必须用 Sideloadly / AltStore / TrollStore 用自己的证书签一次。
-on:
+# 鏃?Mac 涔熻兘鍑?IPA锛欸itHub 鐨?macOS runner 缂栬瘧锛屼骇鍑恒€屾湭绛惧悕 IPA銆嶃€?# 浜х墿涓嶈兘鐩存帴瀹夎锛屽繀椤荤敤 Sideloadly / AltStore / TrollStore 鐢ㄨ嚜宸辩殑璇佷功绛句竴娆°€?on:
   workflow_dispatch:
   push:
     tags:
@@ -74,3 +72,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: app-rn/ios/build/PyylApp-unsigned.ipa
+
