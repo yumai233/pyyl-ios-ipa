@@ -2,6 +2,12 @@ name: ios-build
 
 # Build an unsigned iOS IPA on GitHub's macOS runner.
 # The IPA must be signed with Sideloadly / AltStore / TrollStore before installing.
+#
+# macOS 26 = Xcode 26 (iOS 26 SDK): system UI (nav bars, back button, alerts, system sheets)
+# adopts Liquid Glass on iOS 26 automatically.
+# NOTE: the explicit Swift compatibility library path in OTHER_LDFLAGS is required,
+# otherwise the link fails with `swiftCompatibility56` not found
+# (referenced by ble-plx MultiplatformBleAdapter and react-native-document-picker).
 on:
   workflow_dispatch:
   push:
@@ -13,11 +19,7 @@ permissions:
 
 jobs:
   build:
-    # 注：macos-26（Xcode 26 / iOS 26 SDK）目前会在链接期失败：
-    #   libMultiplatformBleAdapter.a / libreact-native-document-picker.a 需要
-    #   `swiftCompatibility56` / `swiftCompatibilityPacks`，Xcode 26 SDK 的搜索路径里没有。
-    # 先回到 macos-15（Xcode 16）出可用的包；Xcode 26 单独修（见 CHANGES）。
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -45,6 +47,8 @@ jobs:
           NODE_OPTIONS: "--max-old-space-size=4096"
         run: |
           set -euo pipefail
+          SWIFT_LIB="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos"
+          echo "SWIFT_LIB=$SWIFT_LIB"
           xcodebuild \
             -workspace PyylApp.xcworkspace \
             -scheme PyylApp \
@@ -55,6 +59,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGN_ENTITLEMENTS="" \
+            OTHER_LDFLAGS="\$(inherited) -L$SWIFT_LIB" \
             build
 
       - name: Package Payload/PyylApp.app as .ipa
@@ -78,4 +83,3 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: app-rn/ios/build/PyylApp-unsigned.ipa
-
