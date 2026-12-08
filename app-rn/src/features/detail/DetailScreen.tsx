@@ -1,12 +1,12 @@
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {ScrollView, StyleSheet, View, useWindowDimensions, Share, TextInput, Alert, Linking} from 'react-native';
-import Animated, {FadeIn, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import Animated, {FadeIn, runOnJS, useAnimatedStyle, useSharedValue, withSpring, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, useFocusEffect, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
-import {dur, easing, motionMs} from '../../design/motion';
+import {dur, easing, motionMs, spring} from '../../design/motion';
 import type {Design} from '../../domain/types';
 import {Cover} from '../../ui/Cover';
 import {Text} from '../../ui/Text';
@@ -133,8 +133,13 @@ export function DetailScreen() {
     }, []),
   );
 
-  const entrance = useSharedValue(1.12);
-  const entranceStyle = useAnimatedStyle(() => ({transform: [{scale: entrance.value}]}));
+  /* 进详情：不是横滑，而是「从 0.9 弹到 1 + 淡入」（站长 2026-12-09 要 Q 弹、要连贯）。 */
+  const heroScale = useSharedValue(0.9);
+  const heroOpacity = useSharedValue(0);
+  const heroStyle = useAnimatedStyle(() => ({
+    opacity: heroOpacity.value,
+    transform: [{scale: heroScale.value}],
+  }));
 
   /* 左右滑：在同一个详情里换下一款/上一款（不新开页面，所以没有"卡一下"的转场）。 */
   const siblings = useMemo(
@@ -176,10 +181,12 @@ export function DetailScreen() {
   }, [repo, route.params.designId]);
 
   useEffect(() => {
-    entrance.value = 1.02;
-    entrance.value = withTiming(1, {duration: motionMs(dur.transition), easing: easing.decel});
+    heroScale.value = 0.9;
+    heroOpacity.value = 0;
+    heroScale.value = withSpring(1, spring);
+    heroOpacity.value = withTiming(1, {duration: motionMs(dur.fast)});
     void load();
-  }, [load, entrance]);
+  }, [load, heroScale, heroOpacity]);
 
   const loadComments = useCallback(async (key: string) => {
     try {
@@ -332,20 +339,18 @@ export function DetailScreen() {
         </View>
 
         <ScrollView contentContainerStyle={{paddingBottom: 132 + insets.bottom}} showsVerticalScrollIndicator={false}>
-          <Animated.View style={[styles.hero, {paddingTop: insets.top + 56}, entranceStyle]}>
-            <Animated.View sharedTransitionTag={`face-cover-${design.id}`}>
-              <View style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
-                <Cover
-                  coverUrl={design.coverUrl}
-                  palette={design.palette}
-                  seed={design.id}
-                  size={coverSize}
-                  height={coverSize}
-                  rounded={true}
-                  detail
-                />
-              </View>
-            </Animated.View>
+          <Animated.View style={[styles.hero, {paddingTop: insets.top + 56}, heroStyle]}>
+            <View style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
+              <Cover
+                coverUrl={design.coverUrl}
+                palette={design.palette}
+                seed={design.id}
+                size={coverSize}
+                height={coverSize}
+                rounded={true}
+                detail
+              />
+            </View>
           </Animated.View>
 
         <View style={styles.content}>

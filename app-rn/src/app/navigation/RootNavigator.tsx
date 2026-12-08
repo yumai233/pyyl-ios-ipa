@@ -176,7 +176,16 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
         contentStyle: {backgroundColor: colors.bg},
       }}>
       <Stack.Screen name="Tabs" component={Tabs} />
-      <Stack.Screen name="Detail" component={DetailScreen} />
+      <Stack.Screen
+        name="Detail"
+        component={DetailScreen}
+        options={{
+          /* 详情：淡入 + 封面弹入（Q 弹），不再横滑；共享元素已去掉（返回时不再留残影）。 */
+          animation: 'fade',
+          animationDuration: 220,
+          gestureEnabled: Platform.OS === 'ios',
+        }}
+      />
       <Stack.Screen name="Market" component={MarketScreen} />
       <Stack.Screen
         name="Wizard"

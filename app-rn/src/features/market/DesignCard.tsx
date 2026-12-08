@@ -52,11 +52,9 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
         </View>
       ) : null}
 
-      <Animated.View
-        sharedTransitionTag={`face-cover-${design.id}`}
-        style={[styles.thumb, {width: coverSize, height: coverSize}]}>
+      <View style={[styles.thumb, {width: coverSize, height: coverSize}]}>
         <Cover coverUrl={design.coverUrl} palette={design.palette} seed={design.id} size={coverSize} rounded />
-      </Animated.View>
+      </View>
 
       <View style={styles.footer}>
         <View style={styles.footerText}>
