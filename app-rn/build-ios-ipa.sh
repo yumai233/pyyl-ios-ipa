@@ -5,6 +5,9 @@ cd "$(dirname "$0")/../ios"
 
 pod install
 
+echo "export NODE_BINARY=$(command -v node)" > .xcode.env.local
+export NODE_OPTIONS="--max-old-space-size=4096"
+
 xcodebuild \
   -workspace PyylApp.xcworkspace \
   -scheme PyylApp \
