@@ -1,6 +1,15 @@
 import React from 'react';
 import {Platform, StyleSheet, View} from 'react-native';
+import {useIsFocused} from '@react-navigation/native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import Animated, {
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
+import {dur, motionMs, spring} from '../../design/motion';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator} from '@react-navigation/bottom-tabs';
 import {colors} from '../../design/tokens';
@@ -41,6 +50,63 @@ const TAB_META: Record<keyof TabParamList, {label: string; icon: IconName; studi
   Create: {label: '创作', icon: 'pen', studio: true},
 };
 
+function TabIcon({name, color, focused, studio}: {name: IconName; color: string; focused: boolean; studio?: boolean}) {
+  const scale = useSharedValue(1);
+  React.useEffect(() => {
+    if (!focused) {
+      scale.value = withSpring(1, spring);
+      return;
+    }
+    /* 选中时弹一下再回位（主流的底栏都是这个手感，不是硬切）。 */
+    scale.value = withSequence(withSpring(1.16, spring), withSpring(1, spring));
+  }, [focused, scale]);
+  const anim = useAnimatedStyle(() => ({transform: [{scale: scale.value}]}));
+  return (
+    <Animated.View style={[studio ? styles.studioIcon : undefined, anim]}>
+      <Icon name={name} size={studio ? 20 : 24} color={studio ? colors.onAccent : color} />
+    </Animated.View>
+  );
+}
+
+/** 切 tab 时内容轻微淡入（不位移、不缩放，避免给滚动视图套变换层）。 */
+function TabScene({children}: {children: React.ReactNode}) {
+  const focused = useIsFocused();
+  const opacity = useSharedValue(1);
+  React.useEffect(() => {
+    if (!focused) return;
+    opacity.value = 0.55;
+    opacity.value = withTiming(1, {duration: motionMs(dur.fast)});
+  }, [focused, opacity]);
+  const anim = useAnimatedStyle(() => ({opacity: opacity.value}));
+  return <Animated.View style={[{flex: 1}, anim]}>{children}</Animated.View>;
+}
+
+const HomeTab = () => (
+  <TabScene>
+    <HomeScreen />
+  </TabScene>
+);
+const DeviceTab = () => (
+  <TabScene>
+    <DeviceScreen asTab />
+  </TabScene>
+);
+const EngageTab = () => (
+  <TabScene>
+    <EngageScreen />
+  </TabScene>
+);
+const ProfileTab = () => (
+  <TabScene>
+    <ProfileScreen />
+  </TabScene>
+);
+const CreateTab = () => (
+  <TabScene>
+    <CreateTabScreen />
+  </TabScene>
+);
+
 function Tabs() {
   const insets = useSafeAreaInsets();
   return (
@@ -66,24 +132,16 @@ function Tabs() {
             },
           ],
           tabBarLabel: meta.label,
-          tabBarIcon: ({color}) => (
-            <View style={meta.studio ? styles.studioIcon : undefined}>
-              <Icon
-                name={meta.icon}
-                size={meta.studio ? 20 : 24}
-                color={meta.studio ? colors.onAccent : color}
-              />
-            </View>
+          tabBarIcon: ({color, focused}) => (
+            <TabIcon name={meta.icon} color={color} focused={focused} studio={meta.studio} />
           ),
         };
       }}>
-      <Tab.Screen name="Home" component={HomeScreen} options={{title: '表盘'}} />
-      <Tab.Screen name="Device" options={{title: '设备'}}>
-        {() => <DeviceScreen asTab />}
-      </Tab.Screen>
-      <Tab.Screen name="Engage" component={EngageScreen} options={{title: '共创中心'}} />
-      <Tab.Screen name="Profile" component={ProfileScreen} options={{title: '我的'}} />
-      <Tab.Screen name="Create" component={CreateTabScreen} options={{title: '创作'}} />
+      <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
+      <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
+      <Tab.Screen name="Engage" component={EngageTab} options={{title: '共创中心'}} />
+      <Tab.Screen name="Profile" component={ProfileTab} options={{title: '我的'}} />
+      <Tab.Screen name="Create" component={CreateTab} options={{title: '创作'}} />
     </Tab.Navigator>
   );
 }

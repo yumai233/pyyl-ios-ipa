@@ -1,6 +1,7 @@
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {ScrollView, StyleSheet, View, useWindowDimensions, Share, TextInput} from 'react-native';
-import Animated, {FadeIn, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import Animated, {FadeIn, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, useFocusEffect, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -65,6 +66,27 @@ export function DetailScreen() {
 
   const entrance = useSharedValue(1.12);
   const entranceStyle = useAnimatedStyle(() => ({transform: [{scale: entrance.value}]}));
+
+  /* 左右滑：在同一个详情里换下一款/上一款（不新开页面，所以没有"卡一下"的转场）。 */
+  const siblings = useMemo(
+    () => (Array.isArray(route.params.ids) ? route.params.ids.filter(Boolean) : []),
+    [route.params.ids],
+  );
+  const goSibling = useCallback(
+    (dir: -1 | 1) => {
+      const i = siblings.indexOf(route.params.designId);
+      const next = i >= 0 ? siblings[i + dir] : undefined;
+      if (next) nav.setParams({designId: next});
+    },
+    [siblings, route.params.designId, nav],
+  );
+  const swipe = Gesture.Pan()
+    .activeOffsetX([-24, 24])
+    .failOffsetY([-18, 18])
+    .onEnd(e => {
+      if (e.translationX <= -56) runOnJS(goSibling)(1);
+      else if (e.translationX >= 56) runOnJS(goSibling)(-1);
+    });
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -227,22 +249,33 @@ export function DetailScreen() {
   const coverSize = Math.min(220, Math.round(width * 0.54));
 
   return (
-    <View style={styles.root}>
-      <OfflineBanner visible={offline} />
-      <ScrollView contentContainerStyle={{paddingBottom: 132 + insets.bottom}} showsVerticalScrollIndicator={false}>
-        <Animated.View style={[styles.hero, {paddingTop: insets.top + 64}, entranceStyle]}>
-          <View style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
-            <Cover
-              coverUrl={design.coverUrl}
-              palette={design.palette}
-              seed={design.id}
-              size={coverSize}
-              height={coverSize}
-              rounded={true}
-              detail
-            />
-          </View>
-        </Animated.View>
+    <GestureDetector gesture={swipe}>
+      <View style={styles.root}>
+        <OfflineBanner visible={offline} />
+        {/* 关闭按钮：右上角，36 圆（和全站 .ui-close 同形）。 */}
+        <Pressable
+          onPress={() => nav.goBack()}
+          scaleTo={0.92}
+          style={[styles.closeBtn, {top: insets.top + 8}]}
+          accessibilityLabel="关闭">
+          <Icon name="close" size={18} color="ink" />
+        </Pressable>
+        <ScrollView contentContainerStyle={{paddingBottom: 132 + insets.bottom}} showsVerticalScrollIndicator={false}>
+          <Animated.View style={[styles.hero, {paddingTop: insets.top + 64}, entranceStyle]}>
+            <Animated.View sharedTransitionTag={`face-cover-${design.id}`}>
+              <View style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
+                <Cover
+                  coverUrl={design.coverUrl}
+                  palette={design.palette}
+                  seed={design.id}
+                  size={coverSize}
+                  height={coverSize}
+                  rounded={true}
+                  detail
+                />
+              </View>
+            </Animated.View>
+          </Animated.View>
 
         <View style={styles.content}>
           <View style={styles.titleRow}>
@@ -462,12 +495,26 @@ export function DetailScreen() {
           style={styles.secondary}
         />
       </View>
-    </View>
+      </View>
+    </GestureDetector>
   );
 }
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+  closeBtn: {
+    position: 'absolute',
+    right: 16,
+    zIndex: 20,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
   hero: {alignItems: 'center', backgroundColor: colors.bg, paddingBottom: space.l},
   coverRing: {
     padding: 10,

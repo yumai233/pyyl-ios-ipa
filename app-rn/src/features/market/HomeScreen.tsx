@@ -231,7 +231,7 @@ export function HomeScreen() {
 
   const rankMax = ranked.length ? rankMetric(ranked[0]) : 0;
 
-  const openDetail = (id: string) => nav.navigate('Detail', {designId: id});
+  const openDetail = (id: string) => nav.navigate('Detail', {designId: id, ids: items.map(d => d.id)});
 
   /* 只有「精选 / 全部表盘」是无限网格，其余三个 Tab 是少量块，直接放进表头。 */
   const gridItems = tab === 'featured' ? featured : tab === 'all' ? sorted : [];

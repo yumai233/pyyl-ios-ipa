@@ -1,5 +1,6 @@
 import React from 'react';
 import {Platform, StyleSheet, View} from 'react-native';
+import Animated from 'react-native-reanimated';
 import type {Design} from '../../domain/types';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import {Cover} from '../../ui/Cover';
@@ -48,9 +49,11 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
         </View>
       ) : null}
 
-      <View style={[styles.thumb, {width: coverSize, height: coverSize}]}>
+      <Animated.View
+        sharedTransitionTag={`face-cover-${design.id}`}
+        style={[styles.thumb, {width: coverSize, height: coverSize}]}>
         <Cover coverUrl={design.coverUrl} palette={design.palette} seed={design.id} size={coverSize} rounded />
-      </View>
+      </Animated.View>
 
       <View style={styles.footer}>
         <View style={styles.footerText}>

@@ -84,7 +84,7 @@ export function MarketScreen() {
           index={index}
           width={cardWidth}
           favorite={isFavorite(item.id)}
-          onPress={() => nav.navigate('Detail', {designId: item.id})}
+          onPress={() => nav.navigate('Detail', {designId: item.id, ids: items.map(d => d.id)})}
           onToggleFavorite={() => void toggle(item.id)}
         />
       );

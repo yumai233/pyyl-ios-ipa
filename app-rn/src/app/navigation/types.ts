@@ -11,7 +11,7 @@ export type TabParamList = {
 export type RootStackParamList = {
   Web: undefined;
   Tabs: NavigatorScreenParams<TabParamList> | undefined;
-  Detail: {designId: string};
+  Detail: {designId: string; ids?: string[]};
   Market: {groupId?: string; q?: string} | undefined;
   Editor: {designId?: string; startStep?: number; openSheet?: string} | undefined;
   Wizard: {designId?: string; startStep?: string} | undefined;
