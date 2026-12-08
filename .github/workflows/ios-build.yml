@@ -1,6 +1,8 @@
 ﻿name: ios-build
 
-# 鏃?Mac 涔熻兘鍑?IPA锛欸itHub 鐨?macOS runner 缂栬瘧锛屼骇鍑恒€屾湭绛惧悕 IPA銆嶃€?# 浜х墿涓嶈兘鐩存帴瀹夎锛屽繀椤荤敤 Sideloadly / AltStore / TrollStore 鐢ㄨ嚜宸辩殑璇佷功绛句竴娆°€?on:
+# Build an unsigned iOS IPA on GitHub's macOS runner.
+# The IPA must be signed with Sideloadly / AltStore / TrollStore before installing.
+on:
   workflow_dispatch:
   push:
     tags:
@@ -72,4 +74,3 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: app-rn/ios/build/PyylApp-unsigned.ipa
-
