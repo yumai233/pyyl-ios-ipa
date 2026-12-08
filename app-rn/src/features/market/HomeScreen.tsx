@@ -367,12 +367,12 @@ export function HomeScreen() {
         {loading ? (
           <View style={styles.loading}>
             <View style={styles.skeletonRow}>
-              <Skeleton width={cardWidth} height={cardWidth - 28 + 70} style={{borderRadius: radius.card}} />
-              <Skeleton width={cardWidth} height={cardWidth - 28 + 70} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardWidth - 28 + 92} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardWidth - 28 + 92} style={{borderRadius: radius.card}} />
             </View>
             <View style={styles.skeletonRow}>
-              <Skeleton width={cardWidth} height={cardWidth - 28 + 70} style={{borderRadius: radius.card}} />
-              <Skeleton width={cardWidth} height={cardWidth - 28 + 70} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardWidth - 28 + 92} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardWidth - 28 + 92} style={{borderRadius: radius.card}} />
             </View>
           </View>
         ) : error ? (
@@ -692,7 +692,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: colors.sand,
   },
-  chipOn: {backgroundColor: colors.cocoa},
+  chipOn: {backgroundColor: colors.accent},
   chipClip: {borderRadius: radius.pill, overflow: 'hidden'},
   cardClip: {borderRadius: radius.card, overflow: 'hidden'},
   sortBar: {paddingHorizontal: space.screenPadding, paddingTop: space.m, paddingBottom: space.s},
@@ -723,7 +723,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: colors.sand,
   },
-  rankTabOn: {backgroundColor: colors.cocoa},
+  rankTabOn: {backgroundColor: colors.accent},
   rankTabText: {marginLeft: 4},
   rankList: {paddingHorizontal: space.screenPadding, paddingTop: space.m, gap: space.m},
   rankRow: {
@@ -754,7 +754,7 @@ const styles = StyleSheet.create({
     marginBottom: space.m,
     ...cardChrome,
   },
-  groupCovers: {flexDirection: 'row', width: 92},
+  groupCovers: {flexDirection: 'row'},
   groupCover: {marginRight: -26},
   groupCoverOverlap: {marginLeft: 0},
   groupMeta: {flex: 1, marginHorizontal: space.m, minWidth: 0},

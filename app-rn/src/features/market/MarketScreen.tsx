@@ -197,7 +197,7 @@ export function MarketScreen() {
           {Array.from({length: 6}, (_, i) => (
             <View key={i} style={{width: Math.floor((width - space.screenPadding * 2 - space.m) / 2)}}>
               <Skeleton
-                height={Math.floor((width - space.screenPadding * 2 - space.m) / 2) - 28 + 70}
+                height={Math.floor((width - space.screenPadding * 2 - space.m) / 2) - 28 + 92}
                 borderRadius={radius.card}
               />
             </View>
@@ -248,7 +248,7 @@ export function MarketScreen() {
             renderItem={renderItem}
             numColumns={2}
             columnWrapperStyle={styles.column}
-            contentContainerStyle={{flexGrow: 1, paddingBottom: insets.bottom + 96}}
+            contentContainerStyle={{paddingBottom: insets.bottom + 96}}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="on-drag"

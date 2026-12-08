@@ -35,7 +35,7 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
   const coverSize = Math.max(90, width - 28);
   /* 卡片高度写死：封面 + 固定两行文字（作者 / 名称各一行）。
      名称再长也只截断，不会把卡片撑高 —— 两列才能对齐（站长 2026-12-09）。 */
-  const cardHeight = coverSize + 70;
+  const cardHeight = coverSize + 92;
   return (
     <Pressable
       onPress={onPress}
@@ -61,7 +61,7 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
           <Text variant="caption" color="secondary" numberOfLines={1}>
             {design.author || '未署名'}
           </Text>
-          <Text variant="secondary" weight="700" color="ink" numberOfLines={1} style={styles.name}>
+          <Text variant="secondary" weight="700" color="ink" numberOfLines={2} style={styles.name}>
             {design.name}
           </Text>
         </View>

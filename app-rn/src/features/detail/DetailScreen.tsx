@@ -329,9 +329,6 @@ export function DetailScreen() {
             <Icon name="back" size={20} color="ink" />
           </Pressable>
           <View style={styles.topRight}>
-            <Pressable onPress={() => void shareFace()} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="分享">
-              <Icon name="share" size={19} color="ink" />
-            </Pressable>
             <Pressable onPress={() => nav.goBack()} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="关闭">
               <Icon name="close" size={19} color="ink" />
             </Pressable>
@@ -654,9 +651,9 @@ const styles = StyleSheet.create({
     paddingTop: space.s,
     minHeight: 400,
   },
-  titleRow: {flexDirection: 'row', alignItems: 'center', width: '100%'},
+  titleRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', width: '100%'},
   forced: {marginTop: space.xs},
-  name: {fontSize: 22, lineHeight: 28, flexShrink: 1, minWidth: 0},
+  name: {fontSize: 24, lineHeight: 30, flexShrink: 1, minWidth: 0, textAlign: 'center'},
   authorRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.s},
   authorName: {marginLeft: space.s},
   verified: {

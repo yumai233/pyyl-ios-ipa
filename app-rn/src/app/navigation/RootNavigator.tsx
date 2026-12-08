@@ -66,13 +66,13 @@ function TabIcon({name, color, focused, studio}: {name: IconName; color: string;
     /* 中间那颗「创作」：主流做法 = 无标签的圆形主按钮，比其它图标醒目但不越出底栏。 */
     return (
       <Animated.View style={[styles.studioIcon, anim]}>
-        <Icon name={name} size={22} color={colors.onAccent} strokeWidth={2.2} />
+        <Icon name={name} size={24} color={colors.onAccent} />
       </Animated.View>
     );
   }
   return (
     <Animated.View style={anim}>
-      <Icon name={name} size={24} color={color} />
+      <Icon name={name} size={26} color={color} />
     </Animated.View>
   );
 }
@@ -149,7 +149,7 @@ function Tabs() {
           tabBarStyle: [
             styles.tabBar,
             {
-              height: (Platform.OS === 'ios' ? 49 : 58) + insets.bottom,
+              height: (Platform.OS === 'ios' ? 58 : 66) + insets.bottom,
               paddingBottom: insets.bottom,
             },
           ],
@@ -200,7 +200,11 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
           gestureEnabled: Platform.OS === 'ios',
         }}
       />
-      <Stack.Screen name="Market" component={MarketScreen} />
+      <Stack.Screen
+        name="Market"
+        component={MarketScreen}
+        options={{animation: 'fade', animationDuration: 200}}
+      />
       <Stack.Screen
         name="Wizard"
         component={WizardScreen}
@@ -243,9 +247,9 @@ const styles = StyleSheet.create({
   centerIcon: {marginTop: 0},
   tabLabel: {fontSize: 10.5, fontWeight: '600', marginTop: 3},
   studioIcon: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 50,
+    height: 50,
+    borderRadius: 25,
     backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
