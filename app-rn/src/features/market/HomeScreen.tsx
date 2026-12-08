@@ -366,12 +366,12 @@ export function HomeScreen() {
         {loading ? (
           <View style={styles.loading}>
             <View style={styles.skeletonRow}>
-              <Skeleton width={cardWidth} height={cardWidth + 74} style={{borderRadius: radius.xl}} />
-              <Skeleton width={cardWidth} height={cardWidth + 74} style={{borderRadius: radius.xl}} />
+              <Skeleton width={cardWidth} height={cardWidth - 28 + 70} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardWidth - 28 + 70} style={{borderRadius: radius.card}} />
             </View>
             <View style={styles.skeletonRow}>
-              <Skeleton width={cardWidth} height={cardWidth + 74} style={{borderRadius: radius.xl}} />
-              <Skeleton width={cardWidth} height={cardWidth + 74} style={{borderRadius: radius.xl}} />
+              <Skeleton width={cardWidth} height={cardWidth - 28 + 70} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardWidth - 28 + 70} style={{borderRadius: radius.card}} />
             </View>
           </View>
         ) : error ? (

@@ -33,13 +33,16 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
   void index;
   const likes = design.stats?.likes ?? 0;
   const coverSize = Math.max(90, width - 28);
+  /* 卡片高度写死：封面 + 固定两行文字（作者 / 名称各一行）。
+     名称再长也只截断，不会把卡片撑高 —— 两列才能对齐（站长 2026-12-09）。 */
+  const cardHeight = coverSize + 70;
   return (
     <Pressable
       onPress={onPress}
       scaleTo={0.985}
       ripple
       containerStyle={styles.clip}
-      style={styles.wrap}
+      style={[styles.wrap, {height: cardHeight}]}
       accessibilityLabel={`${design.name}${design.author ? ` · ${design.author}` : ''}`}>
       {rank ? (
         <View style={styles.rank}>
@@ -102,6 +105,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.card,
     paddingTop: 6,
     paddingHorizontal: 6,
+    overflow: 'hidden',
     ...cardChrome,
   },
   thumb: {alignSelf: 'center', alignItems: 'center', justifyContent: 'center'},

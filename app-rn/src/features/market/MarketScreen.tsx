@@ -77,7 +77,7 @@ export function MarketScreen() {
 
   const renderItem: ListRenderItem<Design> = useCallback(
     ({item, index}) => {
-      const cardWidth = (width - space.screenPadding * 2 - space.m) / 2;
+      const cardWidth = Math.floor((width - space.screenPadding * 2 - space.m) / 2);
       return (
         <DesignCard
           design={item}
@@ -195,9 +195,11 @@ export function MarketScreen() {
       {showLoading && !isFavFilter ? (
         <View style={styles.grid}>
           {Array.from({length: 6}, (_, i) => (
-            <View key={i} style={{width: (width - space.screenPadding * 2 - space.m) / 2}}>
-              <Skeleton height={(width - space.screenPadding * 2 - space.m) / 2} borderRadius={radius.lg} />
-              <Skeleton height={12} style={{marginTop: space.s}} />
+            <View key={i} style={{width: Math.floor((width - space.screenPadding * 2 - space.m) / 2)}}>
+              <Skeleton
+                height={Math.floor((width - space.screenPadding * 2 - space.m) / 2) - 28 + 70}
+                borderRadius={radius.card}
+              />
             </View>
           ))}
         </View>

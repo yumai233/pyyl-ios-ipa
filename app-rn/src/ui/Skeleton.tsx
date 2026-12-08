@@ -1,12 +1,6 @@
-import React, {useEffect} from 'react';
+import React, {useEffect, useState} from 'react';
 import {StyleSheet, View, type DimensionValue, type ViewStyle} from 'react-native';
-import Animated, {
-  useAnimatedStyle,
-  useSharedValue,
-  withRepeat,
-  withSequence,
-  withTiming,
-} from 'react-native-reanimated';
+import Animated, {useAnimatedStyle, useSharedValue, withRepeat, withTiming} from 'react-native-reanimated';
 import {colors, radius} from '../design/tokens';
 import {dur, motionEnabled, motionMs} from '../design/motion';
 
@@ -17,31 +11,32 @@ type Props = {
   borderRadius?: number;
 };
 
-/** 骨架块：1.2s 循环微光（withRepeat），只在加载态出现。 */
+/**
+ * 骨架块：一条高光从左扫到右（不是整块忽明忽暗）。
+ * 站长 2026-12-09：「骨架图要有扫光」。宽度要等布局出来才知道，所以用 onLayout 拿宽度。
+ */
 export function Skeleton({width = '100%', height = 14, style, borderRadius = radius.sm}: Props) {
-  const pulse = useSharedValue(0.45);
+  const [w, setW] = useState(0);
+  const progress = useSharedValue(0);
 
   useEffect(() => {
-    if (!motionEnabled()) {
-      pulse.value = 0.7;
-      return;
-    }
-    const half = Math.round(motionMs(dur.shimmer) / 2);
-    pulse.value = withRepeat(
-      withSequence(withTiming(1, {duration: half}), withTiming(0.45, {duration: half})),
-      -1,
-      false,
-    );
-  }, [pulse]);
+    if (!motionEnabled() || w <= 0) return;
+    progress.value = 0;
+    progress.value = withRepeat(withTiming(1, {duration: motionMs(dur.shimmer)}), -1, false);
+  }, [w, progress]);
 
-  const animated = useAnimatedStyle(() => ({opacity: pulse.value}));
+  const sweep = useAnimatedStyle(() => ({
+    transform: [{translateX: -w * 0.45 + progress.value * (w * 1.45)}],
+  }));
 
   return (
-    <Animated.View
+    <View
+      onLayout={e => setW(e.nativeEvent.layout.width)}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      style={[{width, height, borderRadius, backgroundColor: colors.bg2}, animated, style]}
-    />
+      style={[{width, height, borderRadius, backgroundColor: colors.bg2, overflow: 'hidden'}, style]}>
+      <Animated.View style={[styles.band, sweep]} />
+    </View>
   );
 }
 
@@ -55,4 +50,11 @@ export function SkeletonDial({size = 140}: {size?: number}) {
 
 const styles = StyleSheet.create({
   dialWrap: {alignItems: 'center'},
+  band: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: '42%',
+    backgroundColor: 'rgba(255,255,255,0.55)',
+  },
 });
