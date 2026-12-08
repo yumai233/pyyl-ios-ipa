@@ -1,0 +1,74 @@
+﻿name: t4
+
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install JS dependencies
+        working-directory: app-rn
+        run: npm install --no-audit --no-fund
+
+      - name: CocoaPods
+        working-directory: app-rn/ios
+        env:
+          RCT_NEW_ARCH_ENABLED: "0"
+        run: pod install
+
+      - name: Point Xcode at Node
+        working-directory: app-rn/ios
+        run: echo "export NODE_BINARY=$(which node)" > .xcode.env.local
+
+      - name: Build unsigned device app
+        working-directory: app-rn/ios
+        env:
+          NODE_OPTIONS: "--max-old-space-size=4096"
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -workspace PyylApp.xcworkspace \
+            -scheme PyylApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+      - name: Package Payload/PyylApp.app as .ipa
+        working-directory: app-rn/ios
+        run: |
+          set -euo pipefail
+          rm -rf build/Payload build/PyylApp-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R build/Build/Products/Release-iphoneos/PyylApp.app build/Payload/
+          cd build
+          zip -qry PyylApp-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PyylApp-unsigned-ipa
+          path: app-rn/ios/build/PyylApp-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish release (only on v* tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app-rn/ios/build/PyylApp-unsigned.ipa
+
