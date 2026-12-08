@@ -9,7 +9,7 @@
  *
  * 扫描**只认 COROS**（网页 requestDevice 用的是 namePrefix: "COROS"）。
  */
-import {BleManager, type Device, type Subscription} from 'react-native-ble-plx';
+import {BleManager, ScanMode, type Device, type Subscription} from 'react-native-ble-plx';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {
   CHAR_BULK_WRITE,
@@ -49,6 +49,8 @@ export type WatchInfo = {
 
 const SERVICE_DEVICE_INFO = '0000180a-0000-1000-8000-00805f9b34fb';
 const SERVICE_GENERIC_ACCESS = '00001800-0000-1000-8000-00805f9b34fb';
+/** 电量在标准 Battery Service 里，不在控制通道里（旧代码读错服务，所以一直读不到电量）。 */
+const SERVICE_BATTERY = '0000180f-0000-1000-8000-00805f9b34fb';
 const CHAR_FIRMWARE = '00002a26-0000-1000-8000-00805f9b34fb';
 const CHAR_SOFTWARE = '00002a28-0000-1000-8000-00805f9b34fb';
 
@@ -146,7 +148,7 @@ export class BleTransport {
       try {
         /* iOS 26：null 会穿过 Fabric interop 变成 nil 参数（ble-plx #1278 的崩溃路径），
            空数组 = 扫全部，语义完全一致。 */
-        const starting = this.mgr().startDeviceScan([], {allowDuplicates: false}, (error, device) => {
+        const starting = this.mgr().startDeviceScan([], {allowDuplicates: false, scanMode: ScanMode.LowLatency}, (error, device) => {
           if (token !== this.scanToken) return;
           if (error) {
             this.scanning = false;
@@ -314,14 +316,17 @@ export class BleTransport {
 
   async readBattery(): Promise<number | null> {
     if (!this.device) return null;
-    try {
-      const c = await this.device.readCharacteristicForService(SERVICE_CONTROL, CHAR_BATTERY);
-      if (!c.value) return null;
-      const bytes = decodeBase64(c.value);
-      return bytes.length ? bytes[0] & 0xff : null;
-    } catch {
-      return null;
+    for (const service of [SERVICE_BATTERY, SERVICE_CONTROL]) {
+      try {
+        const c = await this.device.readCharacteristicForService(service, CHAR_BATTERY);
+        if (!c.value) continue;
+        const bytes = decodeBase64(c.value);
+        if (bytes.length) return bytes[0] & 0xff;
+      } catch {
+        /* 这个服务上没有电量特征：试下一个 */
+      }
     }
+    return null;
   }
 
   /* ---------------- 通知等待 ---------------- */

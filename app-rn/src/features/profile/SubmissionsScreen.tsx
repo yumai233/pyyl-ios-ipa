@@ -47,7 +47,9 @@ function fmtDate(value: string): string {
 }
 
 /** 我的投稿：每一条独立成卡，点进对应作品详情（不再一律跳个人中心）。 */
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function SubmissionsScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const account = useAccount();
   const [loading, setLoading] = useState(true);
@@ -81,7 +83,7 @@ export function SubmissionsScreen() {
   );
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

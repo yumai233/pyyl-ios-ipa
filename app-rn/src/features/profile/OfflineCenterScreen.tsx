@@ -17,7 +17,9 @@ type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
 
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function OfflineCenterScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const [packages, setPackages] = useState<{id: string; bytes: number}[]>([]);
   const [outbox, setOutbox] = useState<OutboxItem[]>([]);
@@ -35,7 +37,7 @@ export function OfflineCenterScreen() {
   const empty = !packages.length && !outbox.length;
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

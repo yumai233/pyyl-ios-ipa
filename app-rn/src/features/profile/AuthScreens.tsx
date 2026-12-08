@@ -2,6 +2,7 @@ import React, {useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
@@ -17,6 +18,7 @@ type Nav = NativeStackNavigationProp<RootStackParamList>;
 /** 原生注册（站点账号）。成功后尝试直接登录。 */
 export function RegisterScreen() {
   const nav = useNavigation<Nav>();
+  const insets = useSafeAreaInsets();
   const toast = useToast();
   const account = useAccount();
   const [email, setEmail] = useState('');
@@ -50,7 +52,7 @@ export function RegisterScreen() {
   };
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />
@@ -87,12 +89,13 @@ export function RegisterScreen() {
 /** 原生找回密码（发重置链接到邮箱）。 */
 export function ForgotScreen() {
   const nav = useNavigation<Nav>();
+  const insets = useSafeAreaInsets();
   const toast = useToast();
   const [accountId, setAccountId] = useState('');
   const [busy, setBusy] = useState(false);
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

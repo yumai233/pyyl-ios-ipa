@@ -19,7 +19,9 @@ type Route = RouteProp<RootStackParamList, 'CollectionDetail'>;
 type CollectionItem = {key: string; sort: number; public: boolean; name: string; coverUrl: string};
 
 /** 合集的独立子页：收录作品逐张显示；公开作品可进详情，未公开的给出明确提示。 */
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function CollectionDetailScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const route = useRoute<Route>();
   const toast = useToast();
@@ -62,7 +64,7 @@ export function CollectionDetailScreen() {
   const cardWidth = Math.floor((width - space.screenPadding * 2 - space.m) / 2);
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

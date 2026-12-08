@@ -72,7 +72,9 @@ function Section({title, items, empty}: {title: string; items: Item[]; empty: st
 }
 
 /** 原生「个人中心」：账号资料、我的提交/作品/云收藏/登录设备。 */
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function MeCenterScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const toast = useToast();
   const account = useAccount();
@@ -137,7 +139,7 @@ export function MeCenterScreen() {
   };
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

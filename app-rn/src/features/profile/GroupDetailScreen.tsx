@@ -18,7 +18,9 @@ type Nav = NativeStackNavigationProp<RootStackParamList>;
 type Route = RouteProp<RootStackParamList, 'GroupDetail'>;
 
 /** 公开合集：与网页 group 卡片同一个数据源（/api/public/designs 的 groups）。 */
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function GroupDetailScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const route = useRoute<Route>();
   const {width} = useWindowDimensions();
@@ -51,7 +53,7 @@ export function GroupDetailScreen() {
   const cardWidth = Math.floor((width - space.screenPadding * 2 - space.m) / 2);
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

@@ -37,7 +37,9 @@ function fmtDay(at: number): string {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function BatteryScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const toast = useToast();
   const {width} = useWindowDimensions();
@@ -112,7 +114,7 @@ export function BatteryScreen() {
     : '';
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

@@ -31,7 +31,9 @@ type AuthorProfile = {
  * 我的作者主页 —— 与网页「我的 → 我的作者主页」同一个入口。
  * 只读接口 `/api/account/author-profile`；审核中 / 被退回都如实显示，不伪造主页。
  */
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function AuthorHomeScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const account = useAccount();
   const [loading, setLoading] = useState(true);
@@ -86,7 +88,7 @@ export function AuthorHomeScreen() {
     : undefined;
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

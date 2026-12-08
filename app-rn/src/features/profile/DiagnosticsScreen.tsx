@@ -23,7 +23,9 @@ const KIND_LABEL: Record<CrashEntry['kind'], string> = {
  * 诊断日志：只读本机留痕（`diag:errors`）。
  * 用途是给 iOS 闪退提供上下文 —— 原生的 SIGSEGV / 内存杀进程抓不到，那种要看 `.ips`。
  */
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function DiagnosticsScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const [list, setList] = useState<CrashEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -51,7 +53,7 @@ export function DiagnosticsScreen() {
   };
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.topbar}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

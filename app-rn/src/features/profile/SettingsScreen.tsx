@@ -22,7 +22,9 @@ type Nav = NativeStackNavigationProp<RootStackParamList>;
 const LIMIT_KEY = 'settings:cacheLimitMb';
 const MOTION_KEY = 'settings:motionLevel';
 
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function SettingsScreen({version}: {version: string}) {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const [limit, setLimit] = useState(300);
   const [usage, setUsage] = useState({files: 0, bytes: 0});
@@ -63,7 +65,7 @@ export function SettingsScreen({version}: {version: string}) {
   }, [mb]);
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

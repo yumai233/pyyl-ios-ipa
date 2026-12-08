@@ -18,7 +18,9 @@ import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function FavoritesScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const {width} = useWindowDimensions();
   const {repo} = useDataSource();
@@ -68,7 +70,7 @@ export function FavoritesScreen() {
   const cardWidth = (width - space.screenPadding * 2 - space.m) / 2;
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

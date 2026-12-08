@@ -29,7 +29,9 @@ type Collection = {
 };
 
 /** 我的合集：独立列表页；点进某一合集看它收录的作品。 */
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function CollectionsScreen() {
+  const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const account = useAccount();
   const [loading, setLoading] = useState(true);
@@ -63,7 +65,7 @@ export function CollectionsScreen() {
   );
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />

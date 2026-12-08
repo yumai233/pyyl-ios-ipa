@@ -3,6 +3,7 @@ import {Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} fro
 import Animated from 'react-native-reanimated';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import type {Draft} from '../../domain/types';
 import {Text} from '../../ui/Text';
@@ -38,6 +39,7 @@ const dateText = (iso: string) => {
 
 export function CreateTabScreen() {
   const nav = useNavigation<Nav>();
+  const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [query, setQuery] = useState('');
@@ -152,7 +154,7 @@ export function CreateTabScreen() {
     <Animated.View style={[{flex: 1}]}>
       <ScrollView
         style={styles.root}
-        contentContainerStyle={styles.body}
+        contentContainerStyle={[styles.body, {paddingTop: insets.top + 8, paddingBottom: insets.bottom + 84}]}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
         <View style={styles.headRow}>
