@@ -61,9 +61,17 @@ function TabIcon({name, color, focused, studio}: {name: IconName; color: string;
     scale.value = withSequence(withSpring(1.16, spring), withSpring(1, spring));
   }, [focused, scale]);
   const anim = useAnimatedStyle(() => ({transform: [{scale: scale.value}]}));
+  if (studio) {
+    /* 中间那颗「创作」：主流做法 = 无标签的圆形主按钮，比其它图标醒目但不越出底栏。 */
+    return (
+      <Animated.View style={[styles.studioIcon, anim]}>
+        <Icon name={name} size={22} color={colors.onAccent} strokeWidth={2.2} />
+      </Animated.View>
+    );
+  }
   return (
-    <Animated.View style={[studio ? styles.studioIcon : undefined, anim]}>
-      <Icon name={name} size={studio ? 20 : 24} color={studio ? colors.onAccent : color} />
+    <Animated.View style={anim}>
+      <Icon name={name} size={24} color={color} />
     </Animated.View>
   );
 }
@@ -138,10 +146,19 @@ function Tabs() {
         };
       }}>
       <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
-      <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
       <Tab.Screen name="Engage" component={EngageTab} options={{title: '共创中心'}} />
+      <Tab.Screen
+        name="Create"
+        component={CreateTab}
+        options={{
+          title: '创作',
+          tabBarLabel: () => null,
+          tabBarItemStyle: styles.centerItem,
+          tabBarIconStyle: styles.centerIcon,
+        }}
+      />
+      <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
       <Tab.Screen name="Profile" component={ProfileTab} options={{title: '我的'}} />
-      <Tab.Screen name="Create" component={CreateTab} options={{title: '创作'}} />
     </Tab.Navigator>
   );
 }
@@ -199,14 +216,20 @@ const styles = StyleSheet.create({
     paddingTop: 6,
   },
   tabItem: {paddingVertical: 0},
+  centerItem: {justifyContent: 'center', paddingTop: 0, paddingBottom: 0},
+  centerIcon: {marginTop: 0},
   tabLabel: {fontSize: 10.5, fontWeight: '600', marginTop: 3},
   studioIcon: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
-    marginTop: -6,
+    shadowColor: colors.accent,
+    shadowOpacity: 0.35,
+    shadowRadius: 8,
+    shadowOffset: {width: 0, height: 3},
+    elevation: 4,
   },
 });
