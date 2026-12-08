@@ -98,6 +98,11 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
     try {
       const ok = await askPermissions();
       if (!ok) return;
+      /* 手表连着的时候不会广播（原生 App 也是先断开再扫），
+         否则「明明在附近却一台都扫不到」。断开后用户重新点连接即可。 */
+      if (bleSession.connected) {
+        await bleSession.disconnect().catch(() => {});
+      }
       transport.stopScan();
       setDevices([]);
       setScanning(true);

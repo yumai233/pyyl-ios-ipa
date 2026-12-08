@@ -12,8 +12,10 @@
 import {BleManager, ScanMode, type Device, type Subscription} from 'react-native-ble-plx';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {
-  CHAR_BULK_WRITE,
+  CHAR_AUX_NOTIFY,
   CHAR_BATTERY,
+  CHAR_BULK_NOTIFY,
+  CHAR_BULK_WRITE,
   CHAR_CONTROL_NOTIFY,
   CHAR_CONTROL_WRITE,
   CHAR_DEVICE_NAME,
@@ -22,6 +24,7 @@ import {
   MessageDecoder,
   OPCODE_AUTH,
   OPCODE_WATCHFACE_INVENTORY,
+  SERVICE_AUX,
   SERVICE_BULK,
   SERVICE_CONTROL,
   decodeInventory,
@@ -91,6 +94,7 @@ export class BleTransport {
   private manager: BleManager | null = null;
   private device: Device | null = null;
   private notifySub: Subscription | null = null;
+  private extraSubs: Subscription[] = [];
   private goneSub: Subscription | null = null;
   private queue: Uint8Array[] = [];
   private waiters: {accept?: (v: Uint8Array) => boolean; resolve: (v: Uint8Array | null) => void; timer: ReturnType<typeof setTimeout>}[] = [];
@@ -252,9 +256,9 @@ export class BleTransport {
   async connect(id: string): Promise<WatchInfo> {
     this.stopScan();
     const device = await this.mgr().connectToDevice(id, {timeout: 15000});
-    // 原生 App 会先要 MTU 247；拿不到就按协议里的 240/20 上限保守写。
-    await device.requestMTU(247).catch(() => {});
+    /* 顺序与原生 App 一致：先发现服务，再要 MTU（反过来的话部分机型会把 MTU 协商吞掉）。 */
     await device.discoverAllServicesAndCharacteristics();
+    await device.requestMTU(247).catch(() => {});
     this.device = device;
 
     this.notifySub?.remove();
@@ -274,6 +278,27 @@ export class BleTransport {
       this.info = null;
       this.queue = [];
     });
+
+    /* 原生 App 会同时订阅 控制 / 数据 / 辅助 三个通知通道（缺一个，某些机型上手表就不发某些应答）。
+       我们只把控制通道的数据喂给解码器，另外两个订阅着但忽略内容。 */
+    this.extraSubs.forEach(s => {
+      try {
+        s.remove();
+      } catch {
+        /* 已移除 */
+      }
+    });
+    this.extraSubs = [];
+    for (const [service, char] of [
+      [SERVICE_BULK, CHAR_BULK_NOTIFY],
+      [SERVICE_AUX, CHAR_AUX_NOTIFY],
+    ] as const) {
+      try {
+        this.extraSubs.push(device.monitorCharacteristicForService(service, char, () => {}));
+      } catch {
+        /* 这台表没有这个通道 */
+      }
+    }
 
     const read = async (service: string, char: string): Promise<string> => {
       try {
@@ -304,6 +329,14 @@ export class BleTransport {
 
   async disconnect(): Promise<void> {
     this.notifySub?.remove();
+    this.extraSubs.forEach(s => {
+      try {
+        s.remove();
+      } catch {
+        /* 已移除 */
+      }
+    });
+    this.extraSubs = [];
     this.goneSub?.remove();
     this.notifySub = null;
     this.goneSub = null;
