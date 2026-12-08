@@ -3,6 +3,7 @@ import {Platform, StyleSheet, View} from 'react-native';
 import {useIsFocused} from '@react-navigation/native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {
+  runOnJS,
   useAnimatedStyle,
   useSharedValue,
   withSequence,
@@ -45,7 +46,7 @@ const Tab = createBottomTabNavigator<TabParamList>();
 const TAB_META: Record<keyof TabParamList, {label: string; icon: IconName; studio?: boolean}> = {
   Home: {label: '表盘', icon: 'dial'},
   Device: {label: '设备', icon: 'device'},
-  Engage: {label: '共创中心', icon: 'compass'},
+  Engage: {label: '社区', icon: 'compass'},
   Profile: {label: '我的', icon: 'profile'},
   Create: {label: '创作', icon: 'pen', studio: true},
 };
@@ -76,17 +77,30 @@ function TabIcon({name, color, focused, studio}: {name: IconName; color: string;
   );
 }
 
-/** 切 tab 时内容轻微淡入（不位移、不缩放，避免给滚动视图套变换层）。 */
+/** 切 tab：整页弹簧上浮 + 淡入；动画结束就把 transform/opacity 摘掉，滚动视图不受影响。 */
 function TabScene({children}: {children: React.ReactNode}) {
   const focused = useIsFocused();
-  const opacity = useSharedValue(1);
+  const progress = useSharedValue(1);
+  const [settled, setSettled] = React.useState(true);
+
   React.useEffect(() => {
     if (!focused) return;
-    opacity.value = 0.55;
-    opacity.value = withTiming(1, {duration: motionMs(dur.fast)});
-  }, [focused, opacity]);
-  const anim = useAnimatedStyle(() => ({opacity: opacity.value}));
-  return <Animated.View style={[{flex: 1}, anim]}>{children}</Animated.View>;
+    setSettled(false);
+    progress.value = 0;
+    progress.value = withSpring(1, spring, finished => {
+      if (finished) runOnJS(setSettled)(true);
+    });
+  }, [focused, progress]);
+
+  const anim = useAnimatedStyle(() => ({
+    opacity: 0.35 + 0.65 * progress.value,
+    transform: [
+      {translateY: (1 - progress.value) * 10},
+      {scale: 0.992 + 0.008 * progress.value},
+    ],
+  }));
+
+  return <Animated.View style={[{flex: 1}, settled ? null : anim]}>{children}</Animated.View>;
 }
 
 const HomeTab = () => (
@@ -146,7 +160,7 @@ function Tabs() {
         };
       }}>
       <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
-      <Tab.Screen name="Engage" component={EngageTab} options={{title: '共创中心'}} />
+      <Tab.Screen name="Engage" component={EngageTab} options={{title: '社区'}} />
       <Tab.Screen
         name="Create"
         component={CreateTab}

@@ -535,21 +535,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           <Icon name="chevronRight" size={16} color="muted2" />
         </Pressable>
 
-        <Pressable onPress={() => goTab('Engage')} scaleTo={0.98} style={styles.linkRow}>
-          <View style={styles.linkIcon}>
-            <Icon name="compass" size={20} color="accent" />
-          </View>
-          <View style={styles.linkMeta}>
-            <Text variant="caption" weight="700">
-              社区
-            </Text>
-            <Text variant="label" color="muted2">
-              心愿 / Bug / 建议
-            </Text>
-          </View>
-          <Icon name="chevronRight" size={16} color="muted2" />
-        </Pressable>
-
         {designId ? (
           <View style={styles.installCard}>
             <Text variant="secondary" weight="600" style={styles.installTitle}>
