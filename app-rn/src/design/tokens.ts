@@ -22,7 +22,7 @@ export const colors = {
   warn: '#8A5A00',
   err: '#B3261E',
   heroRing: '#EFE6D6',
-  line: 'rgba(26,26,26,0.08)',
+  line: '#EADFD2',
   line2: 'rgba(138,100,80,0.18)',
   /* Caramel Drawer：表面 / 文字 / 光晕（DESIGN.md） */
   canvas: '#FFF8EF',

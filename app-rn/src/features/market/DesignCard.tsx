@@ -1,10 +1,8 @@
 import React from 'react';
-import {StyleSheet, View} from 'react-native';
+import {Platform, StyleSheet, View} from 'react-native';
 import type {Design} from '../../domain/types';
 import {colors, radius, shadow, space} from '../../design/tokens';
-import {enterDelay} from '../../design/motion';
 import {Cover} from '../../ui/Cover';
-import {FadeUp} from '../../ui/Motion';
 import {Pressable} from '../../ui/Pressable';
 import {Text} from '../../ui/Text';
 import {Icon} from '../../ui/Icon';
@@ -21,68 +19,84 @@ type Props = {
 
 /**
  * 市场/首页共用卡片 —— Caramel Drawer：
- *   白卡（22 圆角、桃色光晕、无边框）→ 封面内缩 6pt → 黑色收藏胶囊咬在封面右上角
- *   → 灰色作者小行 → 加粗名称。颜色只由封面提供，界面本身只有奶油/白/可可/一点橙。
+ *   白卡（22 圆角）→ 封面内缩 → 黑色收藏胶囊咬在封面右上角 → 灰色作者小行 → 加粗名称。
+ *
+ * Android：用发丝线代替 elevation。RN 在 Android 上拿不到桃色阴影（elevation 只会画灰影），
+ * 而且每张卡一层 elevation 在低端机上要额外合成一遍 —— 换成 1px 暖色描边，更平、更省、更像原生。
+ *
+ * 性能：这个组件被 FlatList 复用到滚动里，所以
+ *   ① 不做入场动画（滚动时挂载的卡片不应该再跑位移/缩放）；
+ *   ② `React.memo` + 只比业务字段，父级因为收藏/筛选重渲染时不会把所有可见卡都重画。
  */
-export function DesignCard({design, width, index = 0, favorite = false, rank, onPress, onToggleFavorite}: Props) {
+function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPress, onToggleFavorite}: Props) {
+  void index;
   const likes = design.stats?.likes ?? 0;
-  /* 卡内左右各 6pt 内缩（DESIGN.md `thumb-inset`），封面再留 8pt 呼吸。 */
   const coverSize = Math.max(90, width - 28);
   return (
-    <FadeUp delay={enterDelay(index)} style={{width}}>
-      <Pressable
-        onPress={onPress}
-        scaleTo={0.985}
-        style={styles.wrap}
-        accessibilityLabel={`${design.name}${design.author ? ` · ${design.author}` : ''}`}>
-        {rank ? (
-          <View style={styles.rank}>
-            <Text variant="label" weight="700" color="onAccent">
-              {rank}
-            </Text>
-          </View>
-        ) : null}
-
-        <View style={[styles.thumb, {width: coverSize, height: coverSize}]}>
-          <Cover
-            coverUrl={design.coverUrl}
-            palette={design.palette}
-            seed={design.id}
-            size={coverSize}
-            rounded
-          />
-          <Pressable
-            onPress={onToggleFavorite}
-            scaleTo={0.9}
-            style={styles.heartPill}
-            accessibilityLabel={favorite ? '取消收藏' : '收藏'}>
-            <Icon name="heart" size={11} color="onAccent" filled={favorite} />
-            <Text variant="label" weight="700" color="onAccent" style={styles.heartText}>
-              {likes}
-            </Text>
-          </Pressable>
-        </View>
-
-        <View style={styles.footer}>
-          <Text variant="caption" color="secondary" numberOfLines={1}>
-            {design.author || '未署名'}
-          </Text>
-          <Text variant="secondary" weight="700" color="ink" numberOfLines={1} style={styles.name}>
-            {design.name}
+    <Pressable
+      onPress={onPress}
+      scaleTo={0.985}
+      ripple
+      containerStyle={styles.clip}
+      style={styles.wrap}
+      accessibilityLabel={`${design.name}${design.author ? ` · ${design.author}` : ''}`}>
+      {rank ? (
+        <View style={styles.rank}>
+          <Text variant="label" weight="700" color="onAccent">
+            {rank}
           </Text>
         </View>
-      </Pressable>
-    </FadeUp>
+      ) : null}
+
+      <View style={[styles.thumb, {width: coverSize, height: coverSize}]}>
+        <Cover coverUrl={design.coverUrl} palette={design.palette} seed={design.id} size={coverSize} rounded />
+        <Pressable
+          onPress={onToggleFavorite}
+          scaleTo={0.9}
+          style={styles.heartPill}
+          accessibilityLabel={favorite ? '取消收藏' : '收藏'}>
+          <Icon name="heart" size={11} color="onAccent" filled={favorite} />
+          <Text variant="label" weight="700" color="onAccent" style={styles.heartText}>
+            {likes}
+          </Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.footer}>
+        <Text variant="caption" color="secondary" numberOfLines={1}>
+          {design.author || '未署名'}
+        </Text>
+        <Text variant="secondary" weight="700" color="ink" numberOfLines={1} style={styles.name}>
+          {design.name}
+        </Text>
+      </View>
+    </Pressable>
   );
 }
 
+export const DesignCard = React.memo(
+  DesignCardImpl,
+  (a, b) =>
+    a.design === b.design &&
+    a.width === b.width &&
+    a.favorite === b.favorite &&
+    a.rank === b.rank &&
+    a.index === b.index,
+);
+
+const cardChrome =
+  Platform.OS === 'ios'
+    ? shadow.card
+    : ({borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line} as const);
+
 const styles = StyleSheet.create({
+  clip: {borderRadius: radius.card, overflow: 'hidden'},
   wrap: {
     backgroundColor: colors.surface,
     borderRadius: radius.card,
     paddingTop: 6,
     paddingHorizontal: 6,
-    ...shadow.card,
+    ...cardChrome,
   },
   thumb: {alignSelf: 'center', alignItems: 'center', justifyContent: 'center'},
   rank: {
@@ -98,7 +112,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  /* 黑胶囊：咬住封面右上角（DESIGN.md 的 signature move）。 */
   heartPill: {
     position: 'absolute',
     top: -2,

@@ -35,11 +35,14 @@ export function Cover({
 
   if (coverUrl && !failed) {
     return (
-      <View style={[{width: size, height: h, borderRadius, overflow: 'hidden', backgroundColor: colors.panel2}, style]}>
+      <View style={[{width: size, height: h, borderRadius, overflow: 'hidden', backgroundColor: colors.sand}, style]}>
         <Image
           source={{uri: coverUrl}}
           style={StyleSheet.absoluteFill}
           resizeMode="cover"
+          /* Android：不要淡入、按目标尺寸解码。滚动时这两项直接决定“跟不跟手”。 */
+          fadeDuration={0}
+          resizeMethod="resize"
           onError={() => setFailed(true)}
           accessibilityIgnoresInvertColors
         />

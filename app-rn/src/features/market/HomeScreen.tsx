@@ -1,6 +1,7 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   FlatList,
+  Platform,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -17,7 +18,6 @@ import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import {dur, easing, motionMs} from '../../design/motion';
 import type {Design, MarketGroup} from '../../domain/types';
-import {TabPanel} from '../../ui/Motion';
 import {Cover} from '../../ui/Cover';
 import {Avatar} from '../../ui/Avatar';
 import {Chip} from '../../ui/Chip';
@@ -257,7 +257,7 @@ export function HomeScreen() {
         </Animated.View>
       ) : null}
 
-      <TabPanel activeKey={gridKey} style={styles.fill}>
+      <View style={styles.fill}>
         <FlatList
           key={gridKey}
           data={gridItems}
@@ -292,6 +292,8 @@ export function HomeScreen() {
                 key={t.id}
                 onPress={() => setTab(t.id)}
                 scaleTo={0.97}
+                ripple
+                containerStyle={styles.chipClip}
                 style={[styles.chip, on && styles.chipOn]}>
                 <Icon name={t.icon} size={13} color={on ? 'onAccent' : 'cocoa'} />
                 <Text variant="label" weight="700" color={on ? 'onAccent' : 'cocoa'}>
@@ -403,6 +405,8 @@ export function HomeScreen() {
                     key={group.id}
                     onPress={() => nav.navigate('GroupDetail', {id: group.id, title: group.name})}
                     scaleTo={0.985}
+                    ripple
+                    containerStyle={styles.cardClip}
                     style={styles.groupCard}>
                     <View style={styles.groupCovers}>
                       {(members.length ? members : items).slice(0, 3).map((d, i) => (
@@ -439,6 +443,8 @@ export function HomeScreen() {
                     key={d.id}
                     onPress={() => openDetail(d.key || d.id)}
                     scaleTo={0.985}
+                    ripple
+                    containerStyle={styles.cardClip}
                     style={styles.rankRow}>
                     <View style={[styles.rankNo, top && styles.rankNoTop]}>
                       <Text variant="label" weight="700" color={top ? 'onAccent' : 'muted2'}>
@@ -477,6 +483,8 @@ export function HomeScreen() {
                   setTab('all');
                 }}
                 scaleTo={0.985}
+                ripple
+                containerStyle={styles.cardClip}
                 style={styles.authorRow}>
                 <Avatar name={a.name} size={44} uri={a.avatarUrl} />
                 <View style={styles.authorMeta}>
@@ -503,8 +511,9 @@ export function HomeScreen() {
           }
           contentContainerStyle={{paddingBottom: insets.bottom + 40}}
           showsVerticalScrollIndicator={false}
-          initialNumToRender={8}
-          maxToRenderPerBatch={8}
+          initialNumToRender={6}
+          maxToRenderPerBatch={6}
+          updateCellsBatchingPeriod={40}
           windowSize={7}
           refreshControl={
             <RefreshControl
@@ -519,7 +528,7 @@ export function HomeScreen() {
             />
           }
         />
-      </TabPanel>
+      </View>
     </Animated.View>
   );
 }
@@ -640,6 +649,12 @@ function BannerCarousel({
   );
 }
 
+/* Android 拿不到桃色阴影（elevation 只会画灰影），改用 1px 暖色描边：更平、更省一次合成。 */
+const cardChrome =
+  Platform.OS === 'ios'
+    ? shadow.card
+    : ({borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line} as const);
+
 const styles = StyleSheet.create({
   searchBtn: {
     width: 42,
@@ -648,7 +663,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.surface,
-    ...shadow.card,
+    ...cardChrome,
   },
   chipScroll: {marginTop: space.s},
   chipRow: {flexDirection: 'row', gap: 8, paddingHorizontal: space.screenPadding, paddingBottom: 2},
@@ -662,6 +677,8 @@ const styles = StyleSheet.create({
     backgroundColor: colors.sand,
   },
   chipOn: {backgroundColor: colors.cocoa},
+  chipClip: {borderRadius: radius.pill, overflow: 'hidden'},
+  cardClip: {borderRadius: radius.card, overflow: 'hidden'},
   sortBar: {paddingHorizontal: space.screenPadding, paddingTop: space.m, paddingBottom: space.s},
   sortPill: {
     flexDirection: 'row',
@@ -670,7 +687,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     borderRadius: radius.pill,
     padding: 4,
-    ...shadow.card,
+    ...cardChrome,
   },
   sortItem: {
     flexDirection: 'row',
@@ -699,7 +716,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     borderRadius: radius.card,
     padding: 14,
-    ...shadow.card,
+    ...cardChrome,
   },
   rankNo: {width: 26, alignItems: 'center'},
   rankNoTop: {
@@ -719,7 +736,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.card,
     padding: 14,
     marginBottom: space.m,
-    ...shadow.card,
+    ...cardChrome,
   },
   groupCovers: {flexDirection: 'row', width: 92},
   groupCover: {marginRight: -26},
@@ -754,7 +771,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     borderRadius: radius.card,
     padding: 14,
-    ...shadow.card,
+    ...cardChrome,
   },
   authorMeta: {flex: 1, marginLeft: space.m},
 
