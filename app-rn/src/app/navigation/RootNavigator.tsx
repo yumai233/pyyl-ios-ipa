@@ -19,6 +19,7 @@ import {colors, shadow, space} from '../../design/tokens';
 import {KEYLINE_VIEWBOX, keylinePaintOf} from '../../ui/keyline-icons';
 import {Icon, type IconName} from '../../ui/Icon';
 import {MorphIcon} from '../../ui/MorphIcon';
+import {HeroTransitionHost} from '../../ui/HeroTransitionHost';
 import {Pressable} from '../../ui/Pressable';
 import {Text} from '../../ui/Text';
 import type {RootStackParamList, TabParamList} from './types';
@@ -278,7 +279,7 @@ function TabMorphIcon({name, color, focused, size = 23}: {name: IconName; color:
   );
 }
 
-/** 悬浮底栏：左右/底部留边，圆角胶囊悬浮（贴屏幕边缘但不再通栏贴底）。 */
+/** 悬浮底栏：左右/底部留边；iOS 液态玻璃（BlurView），Android 半透明玻璃兜底。 */
 function FloatingTabBar({
   state,
   navigation,
@@ -287,37 +288,61 @@ function FloatingTabBar({
 }: BottomTabBarProps & {onOpenCreate: () => void; launchProgress: {value: number}}) {
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
+  const barWidth = Math.min(width - 32, 520);
+  /* iOS 才加载 BlurView；Android 包不链它（见 react-native.config.js）。 */
+  const BlurView = Platform.OS === 'ios' ? require('@react-native-community/blur').BlurView : null;
+  const tabs = state.routes.filter(route => !TAB_META[route.name as keyof TabParamList].studio);
+
+  const renderTab = (route: (typeof state.routes)[number]) => {
+    const index = state.routes.indexOf(route);
+    const meta = TAB_META[route.name as keyof TabParamList];
+    const focused = state.index === index;
+    return (
+      <Pressable
+        key={route.key}
+        onPress={() => {
+          const event = navigation.emit({type: 'tabPress', target: route.key, canPreventDefault: true});
+          if (!focused && !event.defaultPrevented) navigation.navigate(route.name as never);
+        }}
+        containerStyle={styles.floatItem}
+        accessibilityLabel={meta.label}>
+        <View style={styles.floatInner}>
+        <View style={styles.floatIconBox}>
+          <TabMorphIcon name={meta.icon} color={focused ? colors.accent : colors.muted2} focused={focused} size={22} />
+        </View>
+        <Text variant="label" weight="700" color={focused ? 'accent' : 'muted2'} numberOfLines={1} style={styles.floatLabel} align="center">
+          {meta.label}
+        </Text>
+        </View>
+      </Pressable>
+    );
+  };
+
   return (
-    <View pointerEvents="box-none" style={[styles.floatWrap, {paddingBottom: insets.bottom + FLOATING_BAR_GAP}]}>
-      <View style={[styles.floatBar, {width: Math.min(width - 24, 560)}]}>
-        {state.routes.map((route, index) => {
-          const meta = TAB_META[route.name as keyof TabParamList];
-          const focused = state.index === index;
-          if (meta.studio) {
-            return (
-              <View key={route.key} style={styles.floatStudioWrap}>
-                <Pressable onPress={onOpenCreate} style={styles.floatStudio} scaleTo={0.9} accessibilityLabel="创作">
-                  <MorphIcon from="plus" to="close" progress={launchProgress as never} size={24} color={colors.onAccent} />
-                </Pressable>
-              </View>
-            );
-          }
-          return (
-            <Pressable
-              key={route.key}
-              onPress={() => {
-                const event = navigation.emit({type: 'tabPress', target: route.key, canPreventDefault: true});
-                if (!focused && !event.defaultPrevented) navigation.navigate(route.name as never);
-              }}
-              style={styles.floatItem}
-              accessibilityLabel={meta.label}>
-              <TabMorphIcon name={meta.icon} color={focused ? colors.accent : colors.muted2} focused={focused} />
-              <Text variant="label" weight="700" color={focused ? 'accent' : 'muted2'} numberOfLines={1} style={styles.floatLabel}>
-                {meta.label}
-              </Text>
-            </Pressable>
-          );
-        })}
+    <View pointerEvents="box-none" style={[styles.floatWrap, {paddingBottom: insets.bottom + 8}]}>
+      <View style={[styles.floatShadow, Platform.OS !== 'ios' && styles.floatShadowSolid, {width: barWidth}]}>
+        <View style={[styles.floatBar, Platform.OS !== 'ios' && styles.floatBarSolid]}>
+          {Platform.OS === 'ios' && BlurView ? (
+            <BlurView
+              style={StyleSheet.absoluteFill}
+              blurType="light"
+              blurAmount={30}
+              reducedTransparencyFallbackColor={colors.surface}
+            />
+          ) : null}
+          <View pointerEvents="none" style={[styles.glassTint, Platform.OS !== 'ios' && styles.glassTintSolid]} />
+          <View pointerEvents="none" style={styles.glassRim} />
+
+          <View style={styles.barRow}>
+            {tabs.slice(0, 2).map(renderTab)}
+            <View style={styles.centerGap} />
+            {tabs.slice(2).map(renderTab)}
+          </View>
+
+          <Pressable onPress={onOpenCreate} containerStyle={styles.centerFab} scaleTo={0.9} accessibilityLabel="创作">
+            <MorphIcon from="plus" to="close" progress={launchProgress as never} size={25} color={colors.onAccent} />
+          </Pressable>
+        </View>
       </View>
     </View>
   );
@@ -371,10 +396,11 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
         component={DetailScreen}
         options={{
           /*
-           * 详情：展开/收回完全由页面自己画（从卡片矩形长到全屏）。
-           * 原生转场必须关掉，否则会和这一层叠成「先淡一下、再长出来」的双动画；
-           * iOS 的侧滑返回也关掉（Android 硬件返回由页面里 closeDetail 接管）。
+           * 详情页透明：全局 HeroTransitionHost 把封面从卡片补到详情封面圆，
+           * 页面背景/内容同时淡入；返回反向，goBack 发生在缩回完成之后。
            */
+          presentation: 'transparentModal',
+          contentStyle: {backgroundColor: 'transparent'},
           animation: 'none',
           gestureEnabled: false,
         }}
@@ -414,6 +440,7 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
       <Stack.Screen name="Settings">{() => <SettingsScreen version={appVersion} />}</Stack.Screen>
       <Stack.Screen name="Diagnostics" component={DiagnosticsScreen} />
       </Stack.Navigator>
+      <HeroTransitionHost />
     </View>
   );
 }
@@ -421,28 +448,58 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
 const styles = StyleSheet.create({
   root: {flex: 1},
   floatWrap: {position: 'absolute', left: 0, right: 0, bottom: 0, alignItems: 'center'},
+  floatShadowSolid: {backgroundColor: colors.surface, elevation: 8},
+  floatShadow: {
+    borderRadius: 32,
+    backgroundColor: 'transparent',
+    shadowColor: '#5B4633',
+    shadowOpacity: 0.16,
+    shadowRadius: 22,
+    shadowOffset: {width: 0, height: 10},
+    elevation: 0,
+  },
+  floatBarSolid: {backgroundColor: colors.surface, borderColor: colors.line},
   floatBar: {
     height: FLOATING_BAR_HEIGHT,
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.surface,
     borderRadius: FLOATING_BAR_HEIGHT / 2,
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    paddingHorizontal: 6,
-    ...shadow.card,
+    borderColor: 'rgba(255,255,255,0.72)',
+    overflow: 'hidden',
+    justifyContent: 'center',
   },
-  floatItem: {flex: 1, height: FLOATING_BAR_HEIGHT, alignItems: 'center', justifyContent: 'center', gap: 1},
-  floatLabel: {fontSize: 10, marginTop: 1},
-  floatStudioWrap: {flex: 1, alignItems: 'center', justifyContent: 'center'},
-  floatStudio: {
-    width: 46,
-    height: 46,
-    borderRadius: 23,
+  glassTint: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(255,255,255,0.30)',
+  },
+  glassTintSolid: {backgroundColor: 'rgba(255,255,255,0.86)'},
+  glassRim: {
+    position: 'absolute',
+    left: 14,
+    right: 14,
+    top: 1,
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: 'rgba(255,255,255,0.9)',
+    borderRadius: 1,
+  },
+  barRow: {flexDirection: 'row', alignItems: 'center', height: FLOATING_BAR_HEIGHT},
+  floatItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
+  floatInner: {flex: 1, alignItems: 'center', justifyContent: 'center'},
+  floatIconBox: {height: 24, alignItems: 'center', justifyContent: 'center'},
+  floatLabel: {fontSize: 10, lineHeight: 13, marginTop: 2, alignSelf: 'stretch'},
+  centerGap: {width: 66},
+  centerFab: {
+    position: 'absolute',
+    left: '50%',
+    marginLeft: -25,
+    top: (FLOATING_BAR_HEIGHT - 50) / 2,
+    width: 50,
+    height: 50,
+    borderRadius: 25,
     backgroundColor: colors.accent,
+    borderWidth: 2,
+    borderColor: 'rgba(255,255,255,0.9)',
     alignItems: 'center',
     justifyContent: 'center',
-    ...shadow.card,
   },
   tabBar: {
     backgroundColor: colors.surface,

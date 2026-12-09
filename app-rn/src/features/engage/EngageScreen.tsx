@@ -239,7 +239,8 @@ export function EngageScreen() {
                 hapticTap();
                 setTab(t.id);
               }}
-              style={styles.tab}>
+              containerStyle={styles.tab}>
+              <View style={styles.tabInner}>
               <Icon name={t.icon} size={18} color={on ? 'accent' : 'muted'} />
               <Text
                 variant="label"
@@ -251,6 +252,7 @@ export function EngageScreen() {
                 {counts[t.id] ? ` ${counts[t.id]}` : ''}
               </Text>
               {on ? <View style={styles.tabLine} /> : null}
+              </View>
             </Pressable>
           );
         })}
@@ -457,12 +459,14 @@ export function EngageScreen() {
           setWriteVisible(true);
         }}
         scaleTo={0.95}
-        style={[styles.fab, {bottom: insets.bottom + 24}]}
+        containerStyle={[styles.fab, {bottom: insets.bottom + 92}]}
         accessibilityLabel={tab === 'wishes' ? '提一条心愿' : tab === 'bugs' ? '提一个 Bug' : '提一条建议'}>
+        <View style={styles.fabInner}>
         <Icon name="plus" size={18} color="onAccent" strokeWidth={2.2} />
         <Text variant="caption" weight="700" color="onAccent" style={styles.fabText}>
           {tab === 'wishes' ? '提一条心愿' : tab === 'bugs' ? '提一个 Bug' : '提一条建议'}
         </Text>
+        </View>
       </Pressable>
 
       <Sheet visible={writeVisible} onClose={() => setWriteVisible(false)} heightRatio={0.6}>
@@ -617,9 +621,9 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.line,
     marginTop: space.s,
   },
-  tab: {
+  tab: {flex: 1, height: 58},
+  tabInner: {
     flex: 1,
-    height: 58,
     flexDirection: 'column',
     alignItems: 'center',
     justifyContent: 'center',
@@ -719,6 +723,7 @@ const styles = StyleSheet.create({
   entryDate: {marginTop: space.s},
   pad: {padding: space.screenPadding},
   gap: {marginTop: space.m},
+  fabInner: {flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
   fab: {
     position: 'absolute',
     right: space.screenPadding,

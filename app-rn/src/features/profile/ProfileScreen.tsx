@@ -34,11 +34,14 @@ const CREATE_ITEMS: MenuItem[] = [
   {key: 'Drafts', label: '管理我的表盘', hint: '上架、停用、删除', icon: 'dial'},
 ];
 
+const GENERAL_ITEMS: MenuItem[] = [
+  {key: 'Settings', label: '设置', hint: '缓存、版本更新、关注我们', icon: 'settings'},
+];
+
 const CONTENT_ITEMS: MenuItem[] = [
   {key: 'Collections', label: '我的合集', hint: '你建的合集', icon: 'folder'},
   {key: 'Favorites', label: '我的收藏', hint: '收藏的表盘', icon: 'heart'},
   {key: 'OfflineCenter', label: '离线内容', hint: '下载过的表盘', icon: 'cloud'},
-  {key: 'Settings', label: '设置', hint: '缓存、版本更新', icon: 'settings'},
   {key: 'MeCenter', label: '个人中心', hint: '账号资料、设备、退出登录', icon: 'lock'},
 ];
 
@@ -149,7 +152,7 @@ export function ProfileScreen() {
                   登录后开始用表盘社区
                 </Text>
                 <Text variant="caption" color="muted" style={styles.line}>
-                  用 pyyl.club 账号登录，就能投稿、同步收藏、管理作者主页。
+                  用引力号登录，就能投稿、同步收藏、管理作者主页。
                 </Text>
               </View>
             </View>
@@ -178,6 +181,8 @@ export function ProfileScreen() {
           </>
         ) : null}
 
+        {menuCard('通用', 'settings', GENERAL_ITEMS)}
+
         {site.icp ? (
           <View style={styles.legal}>
             <Pressable
@@ -195,10 +200,10 @@ export function ProfileScreen() {
       <Sheet visible={loginVisible} onClose={() => setLoginVisible(false)} heightRatio={0.55}>
         <View style={styles.loginBody}>
           <Text variant="headline" weight="700" style={styles.loginTitle}>
-            登录网页账号
+            登录引力号
           </Text>
           <Text variant="caption" color="muted" style={styles.loginHint}>
-            用你的 pyyl.club 账号登录。
+            用你的引力号登录。
           </Text>
           <TextInput
             value={handle}

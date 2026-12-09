@@ -64,7 +64,7 @@ export function RegisterScreen() {
       </View>
       <ScrollView contentContainerStyle={styles.body}>
         <Text variant="caption" color="muted" style={styles.hint}>
-          注册后可以收藏、投稿和评论。用的是 pyyl.club 账号，不是 COROS 账号。
+          注册后可以收藏、投稿和评论。用的是引力号，不是 COROS 账号。
         </Text>
         <Field label="邮箱" value={email} onChange={setEmail} placeholder="you@example.com" />
         <Field label="显示名（可选）" value={name} onChange={setName} placeholder="别人看到的名字" />

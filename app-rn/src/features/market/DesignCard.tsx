@@ -6,7 +6,7 @@ import {colors, radius, shadow, space} from '../../design/tokens';
 import {shape} from '../../design/platform';
 import {Cover} from '../../ui/Cover';
 import {Pressable} from '../../ui/Pressable';
-import {setHeroFrame} from '../../ui/hero';
+import {playHeroOpen, setHeroFrame} from '../../ui/hero';
 import {Text} from '../../ui/Text';
 import {MorphIcon} from '../../ui/MorphIcon';
 import {motionMs, dur} from '../../design/motion';
@@ -58,7 +58,11 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
     }
     node.measureInWindow((x, y, w, h) => {
       if (w > 0 && h > 0) {
-        setHeroFrame({x, y, w, h, coverUrl: design.coverUrl, palette: design.palette, seed: design.id, at: Date.now()});
+        const frame = {x, y, w, h, coverUrl: design.coverUrl, palette: design.palette, seed: design.id, at: Date.now()};
+        setHeroFrame(frame);
+        /* 先在当前页把封面展开，铺满屏幕后才导航（避免目标页自己缩放导致闪屏）。 */
+        playHeroOpen(frame, onPress);
+        return;
       }
       onPress();
     });

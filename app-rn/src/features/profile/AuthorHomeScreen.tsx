@@ -102,7 +102,7 @@ export function AuthorHomeScreen() {
       {!account.user ? (
         <EmptyState
           title="还没有登录"
-          body="作者主页需要网页账号。回到「我的」页点登录。"
+          body="作者主页需要引力号。回到「我的」页点登录。"
           actionLabel="返回"
           onAction={() => nav.goBack()}
         />

@@ -28,7 +28,7 @@ import {Avatar} from '../../ui/Avatar';
 import {Chip} from '../../ui/Chip';
 import {Divider} from '../../ui/Divider';
 import {Skeleton} from '../../ui/Skeleton';
-import {takeHeroFrame} from '../../ui/hero';
+import {getHeroFrame, playHeroClose, setHeroTarget} from '../../ui/hero';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
@@ -52,6 +52,7 @@ export function DetailScreen() {
   const route = useRoute<RouteProp<RootStackParamList, 'Detail'>>();
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
+
   const {repo, offline, isExample} = useDataSource();
   const {isFavorite, toggle} = useFavorites();
   const account = useAccount();
@@ -61,6 +62,37 @@ export function DetailScreen() {
   const toast = useToast();
 
   const [design, setDesign] = useState<Design | null>(null);
+
+  /* 共享封面：起点是卡片（hero.ts），终点是详情页这颗封面圆。 */
+  const coverSize = Math.min(240, Math.round(width * 0.6));
+  const [hasHero] = useState(() => Boolean(getHeroFrame()));
+  const reveal = useSharedValue(hasHero ? 0 : 1);
+  const backdropStyle = useAnimatedStyle(() => ({opacity: reveal.value}));
+  const contentRootStyle = useAnimatedStyle(() => ({
+    opacity: reveal.value,
+    transform: [{translateY: (1 - reveal.value) * 10}],
+  }));
+  const heroTarget = design
+    ? {
+        x: (width - coverSize) / 2,
+        y: insets.top + 66,
+        w: coverSize,
+        h: coverSize,
+        coverUrl: design.coverUrl,
+        palette: design.palette,
+        seed: design.id,
+        at: Date.now(),
+      }
+    : null;
+  useEffect(() => {
+    if (!heroTarget) {
+      setHeroTarget(null);
+      return;
+    }
+    setHeroTarget(heroTarget);
+    reveal.value = withTiming(1, {duration: motionMs(dur.transition), easing: easing.decel});
+  }, [design?.id]);
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [downloaded, setDownloaded] = useState(false);
@@ -146,62 +178,13 @@ export function DetailScreen() {
   );
 
   /*
-   * 卡片 → 详情：整页从卡片那块矩形（现在是正圆）长到全屏，返回时原路缩回去。
-   * 原理与 Android SharedElementTransition / iOS 18 .zoom 一致：目标页从「源视图的矩形」开始，
-   * 到「自己的全屏矩形」结束；这里用 Reanimated 在 UI 线程做 bounds 插值（无 JS 逐帧），
-   * 不再额外叠一层圆片补间（旧的 HeroReveal 已删除）。
+   * 展开/收回不在这里画：HeroTransitionHost 在导航前/后各放一张封面图，
+   * 详情页只负责「已经到全屏」之后的内容，所以不会闪。
    */
-  const [heroFrame] = useState(() => takeHeroFrame());
-  const progress = useSharedValue(heroFrame ? 0 : 1);
-  /* 没有来源卡片的入口（收藏 / 投稿 / 合集）没有可缩放的起点：用一次很短的淡入兜底。 */
-  const fallback = useSharedValue(heroFrame ? 1 : 0);
-  const screenH = useWindowDimensions().height;
-
-  useEffect(() => {
-    if (heroFrame) {
-      progress.value = withTiming(1, {duration: motionMs(dur.transition), easing: easing.decel});
-    } else {
-      fallback.value = withTiming(1, {duration: motionMs(dur.fast), easing: easing.decel});
-    }
-  }, [heroFrame, progress, fallback]);
-
-  /* 卡片封面本身随页面一起放大；接近全屏时淡出，交给真正的内容（与 iOS zoom 的 crossfade 同思路）。 */
-  const coverLayer = useAnimatedStyle(() => ({
-    opacity: heroFrame ? interpolate(progress.value, [0, 0.55, 0.85], [1, 1, 0]) : 0,
-  }));
-
-  /* 内容比页面晚一点出现：像 iOS zoom 那样，外框先到位、内容再落定。 */
-  const contentStyle = useAnimatedStyle(() => ({
-    opacity: heroFrame ? interpolate(progress.value, [0.35, 1], [0, 1]) : 1,
-  }));
-
-  const heroRoot = useAnimatedStyle(() => {
-    const p = progress.value;
-    if (!heroFrame) return {opacity: fallback.value};
-    const sx = (heroFrame.w + (width - heroFrame.w) * p) / width;
-    const sy = (heroFrame.h + (screenH - heroFrame.h) * p) / screenH;
-    return {
-      opacity: interpolate(p, [0, 0.25, 1], [0.6, 1, 1]),
-      borderRadius: (width / 2) * (1 - p),
-      transform: [
-        {translateX: (heroFrame.x + heroFrame.w / 2 - width / 2) * (1 - p)},
-        {translateY: (heroFrame.y + heroFrame.h / 2 - screenH / 2) * (1 - p)},
-        {scaleX: sx},
-        {scaleY: sy},
-      ],
-    };
-  });
-
-  /* 返回：先缩回卡片，再真正 goBack（页面转场设成 none，所以只有这一层动画）。 */
   const closeDetail = useCallback(() => {
-    if (!heroFrame) {
-      nav.goBack();
-      return;
-    }
-    progress.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel}, finished => {
-      if (finished) runOnJS(nav.goBack)();
-    });
-  }, [heroFrame, nav, progress]);
+    reveal.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel});
+    playHeroClose(() => nav.goBack());
+  }, [nav, reveal]);
 
   /* 只在详情处于前台时接管返回：跳到编辑器等子页后必须把返回还给系统。 */
   useFocusEffect(
@@ -384,13 +367,13 @@ export function DetailScreen() {
     );
   }
 
-  /* 详情页主视觉：正圆、固定上限，不再用整屏宽的矩形。 */
-  const coverSize = Math.min(240, Math.round(width * 0.6));
   const favorited = isFavorite(design.id);
 
   return (
     <GestureDetector gesture={swipe}>
-      <Animated.View style={[styles.root, heroRoot]}>
+      <Animated.View style={styles.root}>
+        <Animated.View pointerEvents="none" style={[styles.backdrop, backdropStyle]} />
+        <Animated.View style={[styles.contentRoot, contentRootStyle]}>
         <OfflineBanner visible={offline} />
         {/* 顶栏：左返回，右分享 / 更多（36 圆，和全站关闭按钮同形）。 */}
         <View style={[styles.topBar, {paddingTop: insets.top + 8}]}>
@@ -405,7 +388,7 @@ export function DetailScreen() {
         </View>
 
         <ScrollView contentContainerStyle={{paddingBottom: 132 + insets.bottom}} showsVerticalScrollIndicator={false}>
-          <Animated.View style={[styles.hero, {paddingTop: insets.top + 56}, contentStyle]}>
+          <Animated.View style={[styles.hero, {paddingTop: insets.top + 56}]}>
             <View style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
               <Cover
                 coverUrl={design.coverUrl}
@@ -557,7 +540,7 @@ export function DetailScreen() {
             </View>
           ) : (
             <Text variant="label" color="muted2" style={styles.commentBody}>
-              登录网页账号后可以评论
+              登录引力号后可以评论
             </Text>
           )}
 
@@ -572,19 +555,6 @@ export function DetailScreen() {
         </View>
       </ScrollView>
 
-      {/* 卡片封面随整页一起放大；到接近全屏时淡出（同一套 progress，无额外组件） */}
-      {heroFrame ? (
-        <Animated.View
-          pointerEvents="none"
-          style={[styles.coverLayer, {width, height: width, top: (screenH - width) / 2}, coverLayer]}>
-          {/* 正方形画布：和卡片同比例，展开起点与卡片封面严丝合缝（不是整屏 cover 的横向裁切） */}
-          {heroFrame.coverUrl ? (
-            <Image source={{uri: heroFrame.coverUrl}} style={StyleSheet.absoluteFill} resizeMode="cover" fadeDuration={0} />
-          ) : (
-            <View style={[StyleSheet.absoluteFill, {backgroundColor: heroFrame.palette?.[0] ?? colors.sand}]} />
-          )}
-        </Animated.View>
-      ) : null}
 
       <Pressable
         onPress={closeDetail}
@@ -661,14 +631,16 @@ export function DetailScreen() {
         />
       </View>
 
+        </Animated.View>
       </Animated.View>
     </GestureDetector>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {flex: 1, backgroundColor: colors.bg, overflow: 'hidden'},
-  coverLayer: {position: 'absolute', left: 0, zIndex: 40, backgroundColor: colors.bg, overflow: 'hidden'},
+  root: {flex: 1, backgroundColor: 'transparent', overflow: 'hidden'},
+  backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: colors.bg},
+  contentRoot: {flex: 1},
   topBar: {
     position: 'absolute',
     left: 0,

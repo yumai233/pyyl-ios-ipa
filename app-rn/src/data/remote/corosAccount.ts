@@ -2,7 +2,7 @@
  * corosAccount.ts — 用户自己的 COROS 账号（按站内用户隔离，前端只传一次密码）
  *
  * 服务端：`/api/coros/user/{status,login,logout}`，会话按用户加密落盘；
- * App 不保存高驰密码，也不保存会话（只保留引力表盘账号的 Bearer）。
+ * App 不保存高驰密码，也不保存会话（只保留引力号的 Bearer）。
  */
 import {accountCall} from '../../web/account/client';
 

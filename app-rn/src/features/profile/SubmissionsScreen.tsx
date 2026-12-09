@@ -95,7 +95,7 @@ export function SubmissionsScreen() {
       </View>
 
       {!account.user ? (
-        <EmptyState title="还没有登录" body="登录网页账号后才能查看投稿记录。" actionLabel="返回" onAction={() => nav.goBack()} />
+        <EmptyState title="还没有登录" body="登录引力号后才能查看投稿记录。" actionLabel="返回" onAction={() => nav.goBack()} />
       ) : loading ? (
         <View style={styles.list}>
           {[0, 1, 2].map(i => (

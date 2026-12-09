@@ -3,7 +3,7 @@
  *
  * 服务端 `/api/editor/publish-bin` 只收 BIN（+ 名称/作者/简介/机型/可选封面），
  * 落待审收件箱，并用恢复链把 BIN 转回可编辑 ZIP，供后续按其它机型重编。
- * 走 `accountCall` 以带上网页账号的 HttpOnly Cookie。
+ * 走 `accountCall` 以带上引力号的 HttpOnly Cookie。
  */
 import {encodeBase64} from '../local/base64';
 import {accountCall} from '../../web/account/client';

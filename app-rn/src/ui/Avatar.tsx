@@ -6,7 +6,7 @@ import {Text} from './Text';
 type Props = {
   name?: string;
   size?: number;
-  /** 真实头像（网页账号 profile.avatarUrl）；没有/加载失败才退回首字。 */
+  /** 真实头像（引力号 profile.avatarUrl）；没有/加载失败才退回首字。 */
   uri?: string;
 };
 

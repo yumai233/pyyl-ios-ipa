@@ -157,7 +157,7 @@ export function MeCenterScreen() {
               还没有登录
             </Text>
             <Text variant="caption" color="muted" style={styles.gapTop}>
-              个人中心需要网页账号。回到「我的」页点登录。
+              个人中心需要引力号。回到「我的」页点登录。
             </Text>
             <Button label="去登录" onPress={() => nav.goBack()} full />
           </View>
@@ -375,7 +375,7 @@ export function MeCenterScreen() {
             )}
 
             <Button
-              label="退出网页账号"
+              label="退出引力号"
               variant="danger"
               onPress={() => {
                 void account.logout().then(() => {

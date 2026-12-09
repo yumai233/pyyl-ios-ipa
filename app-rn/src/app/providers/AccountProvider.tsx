@@ -30,7 +30,7 @@ type Ctx = {
 const AccountContext = createContext<Ctx | null>(null);
 
 /**
- * 原生网页账号（Bearer token）。
+ * 原生引力号（Bearer token）。
  * - 登录 / 注册 / 退出走 `https://pyyl.club/api/account/*`，token 存 AsyncStorage；
  * - 不再加载隐藏 WebView，也不再依赖网页 Cookie；
  * - 密码不落地、不进日志。

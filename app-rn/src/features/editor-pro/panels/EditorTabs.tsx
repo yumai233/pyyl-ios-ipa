@@ -497,7 +497,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
       ) : null}
 
       {tab === 'template' ? (
-        <Card title="从模板开始" hint="官方目录需要登录「引力表盘账号」（不是高驰账号）；内置模板离线可用。">
+        <Card title="从模板开始" hint="官方目录需要登录「引力号」（不是高驰账号）；内置模板离线可用。">
           <Text variant="caption" weight="700" color="muted">内置模板</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
             {editor.templates().map((item: any) => (
@@ -520,7 +520,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
           ) : officialNeedLogin ? (
             <View style={styles.loginBox}>
               <Text variant="label" color="muted2">
-                先登录「引力表盘账号」（不是高驰账号），再绑定你自己的高驰账号即可看官方目录。
+                先登录「引力号」（不是高驰账号），再绑定你自己的高驰账号即可看官方目录。
               </Text>
               <View style={styles.chipRow}>
                 <Chip label="登录引力账号" onPress={() => nav.navigate('Tabs', {screen: 'Profile'})} />
@@ -594,7 +594,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
           ) : fontNeedLogin ? (
             <View style={styles.loginBox}>
               <Text variant="label" color="muted2">
-                先登录「引力表盘账号」，再绑定高驰账号后可用官方字模（字模本身来自站内字体库）。
+                先登录「引力号」，再绑定高驰账号后可用官方字模（字模本身来自站内字体库）。
               </Text>
               <View style={styles.chipRow}>
                 <Chip label="登录引力账号" onPress={() => nav.navigate('Tabs', {screen: 'Profile'})} />
