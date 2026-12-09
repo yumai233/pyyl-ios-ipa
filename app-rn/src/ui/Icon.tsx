@@ -3,6 +3,7 @@ import Svg, {Path} from 'react-native-svg';
 import {colors, type ColorName} from '../design/tokens';
 import {MATERIAL_FILLED_SYMBOL, MATERIAL_PATHS, MATERIAL_SYMBOL, MATERIAL_VIEWBOX} from './material-icons';
 import {customPaintFor} from './morph-icons';
+import {KEYLINE_VIEWBOX, keylinePaintOf} from './keyline-icons';
 
 export type IconName =
   | 'dial'
@@ -71,8 +72,25 @@ type Props = {
  *   ② 没自绘的语义仍走 Material Symbols（同 web 一份），保证不缺图标。
  * 需要「图标之间形变」的场合请直接用 `MorphIcon`（progress 驱动）。
  */
-export function Icon({name, size = 24, color = 'text', filled = false}: Props) {
+export function Icon({name, size = 24, color = 'text', filled = false, strokeWidth = 2}: Props) {
   const c = color in colors ? colors[color as ColorName] : color;
+  /* 站长 2026-12-09：内置图标统一用 Keyline Icons（MIT）；默认描边，filled=填充。 */
+  const keyline = keylinePaintOf(name === 'dots' ? 'more' : name, filled);
+  if (keyline) {
+    return (
+      <Svg width={size} height={size} viewBox={KEYLINE_VIEWBOX} accessibilityElementsHidden>
+        <Path
+          d={keyline.d}
+          fill={filled ? c : 'none'}
+          fillRule={(keyline.fillRule as any) || 'nonzero'}
+          stroke={filled ? undefined : c}
+          strokeWidth={filled ? undefined : strokeWidth}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </Svg>
+    );
+  }
   const custom = customPaintFor(name, filled);
   if (custom) {
     return (

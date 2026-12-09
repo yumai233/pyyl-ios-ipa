@@ -9,7 +9,7 @@
  *   → 底部固定条（在手表上试戴 / 保存到我的表盘）
  * 发布/导入/装机/自动化/图层/属性 收进「更多」，避免首屏堆满入口。
  */
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {Alert, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useNavigation, useRoute} from '@react-navigation/native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -50,6 +50,17 @@ export function EditorProScreen() {
   const [sheet, setSheet] = useState<SheetId | null>(null);
   const [zoom, setZoom] = useState(1);
   const [addOpen, setAddOpen] = useState(false);
+  /* 动画预览：有帧就按 120ms 循环（导出仍需编译链）。 */
+  const animFrames: string[] = Array.isArray((editor.project.design as any)?.animation?.frames)
+    ? ((editor.project.design as any).animation.frames as string[]).filter(Boolean)
+    : [];
+  const [animTick, setAnimTick] = useState(0);
+  useEffect(() => {
+    if (animFrames.length < 2) return;
+    const timer = setInterval(() => setAnimTick(value => value + 1), 120);
+    return () => clearInterval(timer);
+  }, [animFrames.length]);
+  const previewFrameUri = animFrames.length ? animFrames[animTick % animFrames.length] : null;
 
   const previewSize = Math.min(Math.round(width * 0.66), Math.round(height * 0.34));
   const sheetTitle = useMemo(() => {
@@ -103,6 +114,7 @@ export function EditorProScreen() {
             onZoom={setZoom}
             onLongPress={id => editor.toggleLock(id)}
             onGroup={(a, b) => editor.groupWith(a, b)}
+            previewFrameUri={previewFrameUri}
           />
           <View style={styles.previewRow}>
             <Pressable onPress={() => setTab('arrange')} style={[styles.arrangeChip, tab === 'arrange' && styles.arrangeChipOn]}>

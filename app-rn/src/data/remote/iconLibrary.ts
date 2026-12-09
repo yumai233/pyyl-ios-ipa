@@ -1,0 +1,104 @@
+/**
+ * iconLibrary.ts — 图标库（内置 Material / 开源分片 / 官方图标帧）
+ *
+ * 与网页同一套接口：
+ *   · `/api/editor/icon-library`     开源图标（Bootstrap / Phosphor，MIT）
+ *   · `/api/editor/official-icons`   官方图标（从本机/云端官方表盘抽出的真实帧）
+ *   · `/api/editor/asset-library/file?id=&file=`  官方图标 PNG
+ */
+import {API_BASE} from './RemoteMarketRepository';
+
+export type IconPaint = {
+  viewBox: string;
+  paths: {d: string; mode?: string; strokeWidth?: number; fillRule?: string; linecap?: string; linejoin?: string; alpha?: number}[];
+};
+
+export type LibraryIcon = {
+  id: string;
+  label?: string;
+  name?: string;
+  zh?: string;
+  group?: string;
+  source?: string;
+  paint: IconPaint;
+};
+
+export type OfficialIcon = {
+  id: string;
+  key: string;
+  category?: string;
+  width?: number;
+  height?: number;
+  frames: {file: string; width?: number; height?: number}[];
+};
+
+const json = async (url: string) => {
+  const res = await fetch(url, {headers: {Accept: 'application/json'}});
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as Record<string, any>;
+};
+
+export async function fetchIconManifest(): Promise<{sources: {id: string; label: string; license?: string; count?: number}[]; total: number}> {
+  const body = await json(`${API_BASE}/api/editor/icon-library?for=editor&manifest=1`);
+  return {
+    total: Number(body.total) || 0,
+    sources: Array.isArray(body.sources) ? body.sources : [],
+  };
+}
+
+export async function fetchIconPage(options: {source?: string; q?: string; offset?: number; limit?: number}): Promise<{
+  total: number;
+  hasMore: boolean;
+  icons: LibraryIcon[];
+}> {
+  const params = new URLSearchParams({for: 'editor'});
+  if (options.source) params.set('source', options.source);
+  if (options.q) params.set('q', options.q);
+  params.set('offset', String(options.offset || 0));
+  params.set('limit', String(options.limit || 120));
+  const body = await json(`${API_BASE}/api/editor/icon-library?${params.toString()}`);
+  const icons = (Array.isArray(body.icons) ? body.icons : [])
+    .filter((item: any) => item && item.id && item.paint && Array.isArray(item.paint.paths))
+    .map((item: any) => ({
+      id: String(item.id),
+      label: String(item.label || item.zh || item.name || item.id),
+      name: String(item.name || ''),
+      zh: String(item.zh || ''),
+      group: String(item.group || ''),
+      source: String(item.source || ''),
+      paint: item.paint as IconPaint,
+    }));
+  return {total: Number(body.total) || 0, hasMore: body.hasMore === true, icons};
+}
+
+export async function fetchOfficialIcons(options: {screen?: number; q?: string; limit?: number} = {}): Promise<OfficialIcon[]> {
+  const params = new URLSearchParams({for: 'editor'});
+  params.set('limit', String(options.limit || 200));
+  if (options.screen) params.set('screen', String(options.screen));
+  if (options.q) params.set('q', options.q);
+  const body = await json(`${API_BASE}/api/editor/official-icons?${params.toString()}`);
+  return (Array.isArray(body.assets) ? body.assets : [])
+    .filter((item: any) => item && item.id && Array.isArray(item.frames) && item.frames.length && item.frames[0]?.file)
+    .map((item: any) => ({
+      id: String(item.id),
+      key: String(item.key || ''),
+      category: String(item.category || ''),
+      width: Number(item.width) || 0,
+      height: Number(item.height) || 0,
+      frames: item.frames.map((frame: any) => ({file: String(frame.file), width: Number(frame.width) || 0, height: Number(frame.height) || 0})),
+    }));
+}
+
+/** 官方图标帧的 PNG 地址（与网页 assetLibraryFileUrl 同一条）。 */
+export function officialIconUrl(asset: OfficialIcon, index = 0): string {
+  const file = asset.frames[index]?.file || asset.frames[0]?.file || '';
+  return `${API_BASE}/api/editor/asset-library/file?id=${encodeURIComponent(asset.id)}&file=${encodeURIComponent(file)}&for=editor`;
+}
+
+export async function fetchOfficialIconBytes(asset: OfficialIcon, index = 0): Promise<Uint8Array> {
+  const res = await fetch(officialIconUrl(asset, index));
+  if (!res.ok) throw new Error(`图标下载失败 HTTP ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (!bytes.length) throw new Error('图标字节为空');
+  return bytes;
+}

@@ -21,9 +21,10 @@ import {AOD_LIVE_VALUE_LIMIT, aodLiveValueCount} from '../../../../../src/watchf
 import {publishRightsOf} from '../../../../../src/watchfaces/editor/PublishRights.mjs';
 import {aodDiffers} from '../../../../../src/watchfaces/editor/DesignModes.mjs';
 import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
-import {buildZip} from '../../../engine/zip';
 import {compilePackage} from '../../../engine/bridge';
 import {publishBin} from '../../../data/remote/binPublish';
+import {buildPublishZip} from '../projectPackage';
+import {prepareDesignFonts} from '../../../data/local/fonts';
 import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
 import {targetOptions} from '../useProEditor';
 import {accountCall} from '../../../web/account/client';
@@ -133,7 +134,6 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
       return {ok: false, reason: String((error as Error).message)};
     }
   }, [editor.project, editor.version]);
-  const entries = exportEntries(editor.project);
 
   const toggleTarget = (id: string) => {
     setTargets(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
@@ -144,20 +144,29 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
     setBusy('compile');
     setMessage('');
     try {
-      if (!entries.length) {
-        setMessage('新建稿没有模板包：需要引擎 build_package（docs/APP-EDITOR-BLOCKERS.md B-W15-01）。可以先「导出工程」到网页发布。');
-        return;
-      }
       if (!targets.length) {
         setMessage('至少选一个机型。');
         return;
       }
-      const zip = buildZip(entries.map(entry => ({name: entry.path, data: entry.data})));
+      /* 字体库：编译前把用到的字体下载并注册进引擎（与网页 prepareDesignFonts 同一条）。 */
+      const fontFailures = await prepareDesignFonts({
+        layers: (editor.project.design.components ?? []).map((component: any) => ({
+          fontFamily: component.style?.fontFamily,
+          fontFile: component.style?.fontFile,
+          fontWeight: Number(component.style?.fontWeight) || 400,
+        })),
+      });
       const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string}[] = [];
       for (const targetId of targets) {
-        const result = await compilePackage(zip, targetId);
+        /* 每个机型各打一份设计包（manifest.model 必须与机型一致）。 */
+        const packaged = await buildPublishZip(editor.project, {targetId, name, author: ''});
+        if (!packaged.ok || !packaged.zip) {
+          throw new Error(packaged.message || '打包失败');
+        }
+        const result = await compilePackage(packaged.zip, targetId);
         compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
       }
+      if (fontFailures.length) setMessage(`字体提示：${fontFailures.join('；')}（会回退内置字体）`);
       setBins(compiled);
       editor.setBin({bytes: compiled[0].bytes, sha256: compiled[0].sha256, magic: compiled[0].magic, model: compiled[0].targetId});
       setMessage(`编译完成：${compiled.map(item => `${item.targetId} ${item.magic} ${item.bytes.length}B`).join(' · ')}`);
@@ -215,7 +224,7 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
           );
         })}
       </View>
-      <Notice text={`工程条目：${entries.length} 个；当前设计 ${editor.scene.layers.length} 层。`} />
+      <Notice text={`当前设计 ${editor.scene.layers.length} 层；${editor.project.entries.length} 个包内素材。`} />
       <Notice
         tone={rights.ok === false ? 'warn' : 'info'}
         text={rights.ok === false ? `发布权属：${rights.reason ?? '不可发布'}` : '发布权属：通过（origin=made）'}

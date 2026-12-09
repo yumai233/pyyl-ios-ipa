@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, Modal, ScrollView, StyleSheet, Switch, View, Share} from 'react-native';
+import {Alert, Image, Modal, ScrollView, StyleSheet, Switch, View, Share} from 'react-native';
+import {launchImageLibrary} from 'react-native-image-picker';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
@@ -17,6 +18,7 @@ import type {RootStackParamList} from '../../app/navigation/types';
 import {bleSession} from '../../ble/session';
 import {OnboardingScreen} from '../onboarding/OnboardingScreen';
 import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../../app/follow-links';
+import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -32,6 +34,7 @@ export function SettingsScreen({version}: {version: string}) {
   const [usage, setUsage] = useState({files: 0, bytes: 0});
   const [motionLevel, setLevel] = useState<MotionLevel>(getMotionLevel());
   const [devMode, setDevMode] = useState(false);
+  const [wechatQr, setWechatQr] = useState<string | null>(null);
   const [guide, setGuide] = useState(false);
 
   useEffect(() => {
@@ -52,6 +55,10 @@ export function SettingsScreen({version}: {version: string}) {
   }, []);
 
   const mb = (usage.bytes / (1024 * 1024)).toFixed(1);
+
+  useEffect(() => {
+    void getWechatOaQr().then(setWechatQr);
+  }, []);
 
   const confirmClear = useCallback(() => {
     Alert.alert('清空缓存', `会释放约 ${mb} MB，已下载的表盘文件也会被删除。`, [
@@ -139,6 +146,30 @@ export function SettingsScreen({version}: {version: string}) {
             存储
           </Text>
           <Button label={`清空缓存（释放约 ${mb} MB）`} variant="danger" onPress={confirmClear} full />
+        </View>
+
+        <View style={styles.card}>
+          <Text variant="caption" weight="600" style={styles.cardTitle}>
+            关注我们
+          </Text>
+          <Text variant="label" color="muted2" style={styles.note}>
+            {DEFAULT_FOLLOW_CONFIG.wechatName} · 微信扫一扫，关注公众号
+          </Text>
+          {wechatQr ? (
+            <Image source={{uri: wechatQr}} style={styles.qrImage} resizeMode="contain" />
+          ) : (
+            <Text variant="label" color="muted2" style={styles.note}>
+              二维码未导入：开发者模式里可以「导入公众号二维码」；也可以在微信搜「{DEFAULT_FOLLOW_CONFIG.wechatName}」。
+            </Text>
+          )}
+          <View style={styles.followRow}>
+            <Button label="打开微信" variant="secondary" onPress={() => void openFollowTarget('wechat', DEFAULT_FOLLOW_CONFIG)} />
+            <Button
+              label="复制公众号名"
+              variant="ghost"
+              onPress={() => void Share.share({message: DEFAULT_FOLLOW_CONFIG.wechatName, title: '公众号名称'})}
+            />
+          </View>
         </View>
 
         <View style={styles.card}>
@@ -289,6 +320,9 @@ const styles = StyleSheet.create({
   swatch: {width: 32, height: 32, borderRadius: 16, borderWidth: 1, borderColor: colors.line2},
   themeMeta: {flex: 1, marginLeft: space.m},
   divider: {marginVertical: space.m},
+  qrImage: {width: 180, height: 180, alignSelf: 'center', marginVertical: space.m, borderRadius: radius.md, backgroundColor: colors.panel},
+  followRow: {flexDirection: 'row', gap: space.s, marginTop: space.s},
+  devRow: {paddingVertical: space.s, gap: 2},
   motionRow: {flexDirection: 'row', gap: space.s, marginBottom: space.s},
   sliderRow: {flexDirection: 'row', alignItems: 'center', marginBottom: space.s},
   limit: {width: 66, textAlign: 'right'},

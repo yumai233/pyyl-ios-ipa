@@ -1,21 +1,22 @@
 import React from 'react';
 import {Modal, Platform, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
-import {useIsFocused, useNavigation, useNavigationState} from '@react-navigation/native';
+import {useIsFocused, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
-  withSequence,
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
-import {distance, dur, easing, motionMs, spring} from '../../design/motion';
-import {isAndroid, nav as navMetrics, shape} from '../../design/platform';
+import {distance, dur, easing, motionMs} from '../../design/motion';
+import {shape} from '../../design/platform';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
-import {createBottomTabNavigator} from '@react-navigation/bottom-tabs';
+import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigation/bottom-tabs';
+import Svg, {Path} from 'react-native-svg';
 import {colors, shadow, space} from '../../design/tokens';
+import {KEYLINE_VIEWBOX, keylinePaintOf} from '../../ui/keyline-icons';
 import {Icon, type IconName} from '../../ui/Icon';
 import {MorphIcon} from '../../ui/MorphIcon';
 import {Pressable} from '../../ui/Pressable';
@@ -56,46 +57,13 @@ const TAB_META: Record<keyof TabParamList, {label: string; icon: IconName; studi
   Create: {label: '创作', icon: 'plus', studio: true},
 };
 
-function TabIcon({name, color, focused, studio}: {name: IconName; color: string; focused: boolean; studio?: boolean}) {
-  const scale = useSharedValue(1);
-  React.useEffect(() => {
-    if (!focused) {
-      scale.value = withSpring(1, spring);
-      return;
-    }
-    /* 选中时弹一下再回位（主流的底栏都是这个手感，不是硬切）。 */
-    scale.value = withSequence(withSpring(1.16, spring), withSpring(1, spring));
-  }, [focused, scale]);
-  const anim = useAnimatedStyle(() => ({transform: [{scale: scale.value}]}));
-  if (studio) {
-    /* 中间那颗「创作」：主流做法 = 无标签的圆形主按钮，比其它图标醒目但不越出底栏。 */
-    return (
-      <Animated.View style={[styles.studioIcon, anim]}>
-        <Icon name={name} size={24} color={colors.onAccent} />
-      </Animated.View>
-    );
-  }
-  if (isAndroid) {
-    /* Material 3：选中指示器由底栏上那颗滑动的胶囊负责，这里只换颜色。 */
-    return (
-      <Animated.View style={anim}>
-        <Icon name={name} size={navMetrics.icon} color={focused ? colors.accent : color} />
-      </Animated.View>
-    );
-  }
-  return (
-    <Animated.View style={anim}>
-      <Icon name={name} size={navMetrics.icon} color={color} />
-    </Animated.View>
-  );
-}
-
 /**
  * 切 tab：按方向轻推 18px + 淡入（网页 `--view-rise` 同一口径：180ms 减速曲线，不过冲）。
  * 动画结束把 transform 摘掉，滚动视图不受影响。
  */
 let lastTabIndex = 0;
 function TabScene({children, index}: {children: React.ReactNode; index: number}) {
+  const insets = useSafeAreaInsets();
   const focused = useIsFocused();
   const progress = useSharedValue(1);
   const dx = useSharedValue(0);
@@ -121,7 +89,11 @@ function TabScene({children, index}: {children: React.ReactNode; index: number})
     transform: [{translateX: dx.value}],
   }));
 
-  return <Animated.View style={[{flex: 1}, settled ? null : anim]}>{children}</Animated.View>;
+  return (
+    <Animated.View style={[{flex: 1, paddingBottom: FLOATING_BAR_HEIGHT + insets.bottom + 14}, settled ? null : anim]}>
+      {children}
+    </Animated.View>
+  );
 }
 
 const HomeTab = () => (
@@ -149,48 +121,6 @@ const ProfileTab = () => (
     <ProfileScreen />
   </TabScene>
 );
-
-/** 底栏的滑动指示器：一颗胶囊跟着当前 tab 走（Material 3 的做法）。 */
-function TabIndicator() {
-  const raw = useNavigationState(s => s);
-  /* tabBarBackground 里拿到的可能是根 Stack 状态（routes 里只有 Tabs 一项），
-     那样算出来的 x 会在屏幕外 —— 这里先剥到 tab 自己的 state。 */
-  const state = React.useMemo(() => {
-    const anyState = raw as unknown as {
-      index?: number;
-      routes?: {name?: string; state?: unknown}[];
-    };
-    const current = anyState.routes?.[anyState.index ?? 0];
-    if (current?.name === 'Tabs' && current.state) {
-      return current.state as typeof raw;
-    }
-    return raw;
-  }, [raw]);
-  const {width} = useWindowDimensions();
-  const x = useSharedValue(0);
-  const tabW = width / Math.max(1, state.routes.length);
-  const target = state.index * tabW + (tabW - navMetrics.pillW) / 2;
-  const first = React.useRef(true);
-
-  React.useEffect(() => {
-    if (first.current) {
-      first.current = false;
-      x.value = target;
-      return;
-    }
-    x.value = withTiming(target, {duration: motionMs(dur.accent), easing: easing.decel});
-  }, [target, x]);
-
-  const anim = useAnimatedStyle(() => ({transform: [{translateX: x.value}]}));
-  if (!isAndroid) return null;
-  return (
-    <>
-      {/* 用了 tabBarBackground 之后库会把底栏背景设成透明，这里自己铺一层实底。 */}
-      <View style={styles.indicatorBg} />
-      <Animated.View pointerEvents="none" style={[styles.indicator, anim]} />
-    </>
-  );
-}
 
 /** 中间「创作」：点开是一整屏的「想从哪开始」，不是直接跳进草稿页。 */
 function CreateLaunchModal({visible, onClose}: {visible: boolean; onClose: () => void}) {
@@ -256,7 +186,7 @@ function CreateLaunchModal({visible, onClose}: {visible: boolean; onClose: () =>
       <View style={styles.launchStage}>
         <Animated.View
           pointerEvents="none"
-          style={[styles.launchBlob, {top: height - insets.bottom - 76, left: width / 2 - 29}, blobStyle]}
+          style={[styles.launchBlob, {top: height - insets.bottom - 70, left: width / 2 - 29}, blobStyle]}
         />
         <Animated.View style={[styles.launchRoot, {paddingTop: insets.top + 12}, contentStyle]}>
           <View style={styles.launchHead}>
@@ -294,7 +224,7 @@ function CreateLaunchModal({visible, onClose}: {visible: boolean; onClose: () =>
 
           {/* 关闭：就是原来那颗「+」——同一个位置、同一个尺寸，点开后在原位变成叉。 */}
           <Animated.View
-            style={[styles.launchClose, {bottom: insets.bottom + 18, left: width / 2 - 29}, closeFabStyle]}>
+            style={[styles.launchClose, {bottom: insets.bottom + 12, left: width / 2 - 29}, closeFabStyle]}>
             <Pressable
               onPress={onClose}
               accessibilityLabel="关闭"
@@ -311,77 +241,113 @@ function CreateLaunchModal({visible, onClose}: {visible: boolean; onClose: () =>
   );
 }
 
-function Tabs() {
+
+const FLOATING_BAR_HEIGHT = 62;
+const FLOATING_BAR_GAP = 10;
+
+/** 底栏图标：描边 ↔ 填充（Keyline stroke / fill，交叉淡化 + 轻微弹性缩放）。 */
+function TabMorphIcon({name, color, focused, size = 23}: {name: IconName; color: string; focused: boolean; size?: number}) {
+  const progress = useSharedValue(focused ? 1 : 0);
+  React.useEffect(() => {
+    progress.value = withSpring(focused ? 1 : 0, {damping: 16, stiffness: 190, mass: 0.6});
+  }, [focused, progress]);
+  const key = name === 'dots' ? 'more' : name;
+  const strokePaint = keylinePaintOf(key, false);
+  const fillPaint = keylinePaintOf(key, true);
+  const strokeStyle = useAnimatedStyle(() => ({opacity: 1 - progress.value}));
+  const fillStyle = useAnimatedStyle(() => ({
+    opacity: progress.value,
+    transform: [{scale: 0.82 + 0.18 * progress.value}],
+  }));
+  if (!strokePaint || !fillPaint) {
+    return <Icon name={name} size={size} color={color} filled={focused} />;
+  }
+  return (
+    <View style={{width: size, height: size}}>
+      <Animated.View style={[StyleSheet.absoluteFill, strokeStyle]}>
+        <Svg width={size} height={size} viewBox={KEYLINE_VIEWBOX}>
+          <Path d={strokePaint.d} fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+        </Svg>
+      </Animated.View>
+      <Animated.View style={[StyleSheet.absoluteFill, fillStyle]}>
+        <Svg width={size} height={size} viewBox={KEYLINE_VIEWBOX}>
+          <Path d={fillPaint.d} fill={color} fillRule={(fillPaint.fillRule as any) || 'nonzero'} />
+        </Svg>
+      </Animated.View>
+    </View>
+  );
+}
+
+/** 悬浮底栏：左右/底部留边，圆角胶囊悬浮（贴屏幕边缘但不再通栏贴底）。 */
+function FloatingTabBar({
+  state,
+  navigation,
+  onOpenCreate,
+  launchProgress,
+}: BottomTabBarProps & {onOpenCreate: () => void; launchProgress: {value: number}}) {
   const insets = useSafeAreaInsets();
+  const {width} = useWindowDimensions();
+  return (
+    <View pointerEvents="box-none" style={[styles.floatWrap, {paddingBottom: insets.bottom + FLOATING_BAR_GAP}]}>
+      <View style={[styles.floatBar, {width: Math.min(width - 24, 560)}]}>
+        {state.routes.map((route, index) => {
+          const meta = TAB_META[route.name as keyof TabParamList];
+          const focused = state.index === index;
+          if (meta.studio) {
+            return (
+              <View key={route.key} style={styles.floatStudioWrap}>
+                <Pressable onPress={onOpenCreate} style={styles.floatStudio} scaleTo={0.9} accessibilityLabel="创作">
+                  <MorphIcon from="plus" to="close" progress={launchProgress as never} size={24} color={colors.onAccent} />
+                </Pressable>
+              </View>
+            );
+          }
+          return (
+            <Pressable
+              key={route.key}
+              onPress={() => {
+                const event = navigation.emit({type: 'tabPress', target: route.key, canPreventDefault: true});
+                if (!focused && !event.defaultPrevented) navigation.navigate(route.name as never);
+              }}
+              style={styles.floatItem}
+              accessibilityLabel={meta.label}>
+              <TabMorphIcon name={meta.icon} color={focused ? colors.accent : colors.muted2} focused={focused} />
+              <Text variant="label" weight="700" color={focused ? 'accent' : 'muted2'} numberOfLines={1} style={styles.floatLabel}>
+                {meta.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
+function Tabs() {
   const [launch, setLaunch] = React.useState(false);
-  /* 中间那颗「+」在打开创作层时原地转 45° 变成「×」——同一个画面元素，不是换一个图标。 */
+  /* 中间「+」在打开创作层时原地转 45° 变成「×」——同一个画面元素。 */
   const launchP = useSharedValue(0);
   React.useEffect(() => {
     launchP.value = withTiming(launch ? 1 : 0, {duration: motionMs(dur.detail), easing: easing.standard});
   }, [launch, launchP]);
   return (
     <>
-    <Tab.Navigator
-      screenOptions={({route}) => {
-        const meta = TAB_META[route.name as keyof TabParamList];
-        return {
+      <Tab.Navigator
+        screenOptions={{
           headerShown: false,
           lazy: true,
           freezeOnBlur: true,
-          tabBarHideOnKeyboard: true,
-          tabBarActiveTintColor: colors.accent,
-          tabBarInactiveTintColor: colors.muted2,
-          tabBarLabelStyle: [styles.tabLabel, {fontSize: navMetrics.label}],
-          tabBarItemStyle: styles.tabItem,
-          tabBarButton: props => {
-            const {style, children, ...rest} = props;
-            return (
-              <RNPressable
-                {...rest}
-                android_ripple={{color: 'rgba(138,100,80,0.16)', borderless: false, foreground: false}}
-                style={({pressed}) => [style as never, pressed ? styles.tabPressed : null]}>
-                {children}
-              </RNPressable>
-            );
-          },
-          tabBarBackground: () => <TabIndicator />,
-          tabBarStyle: [
-            styles.tabBar,
-            {
-              height: navMetrics.height + insets.bottom,
-              paddingTop: navMetrics.padTop,
-              paddingBottom: insets.bottom,
-            },
-          ],
-          tabBarLabel: meta.label,
-          tabBarIcon: ({color, focused}) => (
-            <TabIcon name={meta.icon} color={color} focused={focused} studio={meta.studio} />
-          ),
-        };
-      }}>
-      <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
-      <Tab.Screen name="Engage" component={EngageTab} options={{title: '社区'}} />
-      <Tab.Screen
-        name="Create"
-        component={CreateTab}
-        options={{
-          title: '创作',
-          tabBarLabel: () => null,
-          tabBarItemStyle: styles.centerItem,
-          tabBarIconStyle: styles.centerIcon,
-          tabBarButton: () => (
-            <Pressable onPress={() => setLaunch(true)} style={styles.centerBtn} scaleTo={0.9} ripple accessibilityLabel="创作">
-              <View style={[styles.studioIcon, launch && styles.studioIconHidden]}>
-                <MorphIcon from="plus" to="close" progress={launchP} size={26} color={colors.onAccent} />
-              </View>
-            </Pressable>
-          ),
         }}
-      />
-      <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
-      <Tab.Screen name="Profile" component={ProfileTab} options={{title: '我的'}} />
-    </Tab.Navigator>
-    <CreateLaunchModal visible={launch} onClose={() => setLaunch(false)} />
+        tabBar={props => (
+          <FloatingTabBar {...props} onOpenCreate={() => setLaunch(true)} launchProgress={launchP} />
+        )}>
+        <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
+        <Tab.Screen name="Engage" component={EngageTab} options={{title: '社区'}} />
+        <Tab.Screen name="Create" component={CreateTab} options={{title: '创作'}} />
+        <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
+        <Tab.Screen name="Profile" component={ProfileTab} options={{title: '我的'}} />
+      </Tab.Navigator>
+      <CreateLaunchModal visible={launch} onClose={() => setLaunch(false)} />
     </>
   );
 }
@@ -454,6 +420,30 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
 
 const styles = StyleSheet.create({
   root: {flex: 1},
+  floatWrap: {position: 'absolute', left: 0, right: 0, bottom: 0, alignItems: 'center'},
+  floatBar: {
+    height: FLOATING_BAR_HEIGHT,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: FLOATING_BAR_HEIGHT / 2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    paddingHorizontal: 6,
+    ...shadow.card,
+  },
+  floatItem: {flex: 1, height: FLOATING_BAR_HEIGHT, alignItems: 'center', justifyContent: 'center', gap: 1},
+  floatLabel: {fontSize: 10, marginTop: 1},
+  floatStudioWrap: {flex: 1, alignItems: 'center', justifyContent: 'center'},
+  floatStudio: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+    ...shadow.card,
+  },
   tabBar: {
     backgroundColor: colors.surface,
     borderTopWidth: StyleSheet.hairlineWidth,

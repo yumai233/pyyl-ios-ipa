@@ -5,9 +5,10 @@
  * 每个页签只做两件事：展示当前值、通过 `useProEditor` 写模型（一条操作 = 一步撤销）。
  */
 import React, {useCallback, useEffect, useState} from 'react';
-import {Image, ScrollView, StyleSheet, Switch, View} from 'react-native';
+import {Image, ScrollView, StyleSheet, Switch, TextInput, View} from 'react-native';
 import Slider from '@react-native-community/slider';
 import {launchImageLibrary} from 'react-native-image-picker';
+import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import {colors, radius, space} from '../../../design/tokens';
 import {useNavigation} from '@react-navigation/native';
 import {Pressable} from '../../../ui/Pressable';
@@ -15,11 +16,18 @@ import {Text} from '../../../ui/Text';
 import {FONT_PRESETS} from '../../../../../src/watchfaces/editor/FontPresets.mjs';
 import {CLOCK_STYLES} from '../../../../../src/watchfaces/editor/EditorClock.mjs';
 import {THEME_ROLES} from '../../../../../src/watchfaces/editor/DesignTheme.mjs';
+import {DESIGN_CHART_PAGES, DESIGN_CHART_SOURCES} from '../../../../../src/watchfaces/editor/DesignComponentDefaults.mjs';
+import {MAX_ANIMATION_FRAMES} from '../../../../../src/watchfaces/editor/AnimationModel.mjs';
 import {WeightSlider} from '../ui/WeightSlider';
 import type {ProEditor} from '../useProEditor';
 import {buildScene, createBlankProject} from '../../../editor-core';
 import {buildTemplate} from '../../../../../src/watchfaces/editor/EditorTemplates.mjs';
 import {ProCanvas} from '../ProCanvas';
+import {IconGlyph} from '../IconGlyph';
+import {FACE_ICONS, getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
+import {listFonts, previewFontFamily, type FontEntry} from '../../../data/local/fonts';
+import {fetchOfficialIcons, type OfficialIcon} from '../../../data/remote/iconLibrary';
+import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
 import {listOfficialFonts, type OfficialFontItem} from '../../../data/remote/officialFonts';
 import {corosUserStatus} from '../../../data/remote/corosAccount';
 import {CorosLoginModal} from '../ui/CorosLoginModal';
@@ -42,6 +50,8 @@ export type EditorTabId =
   | 'live'
   | 'status'
   | 'icons'
+  | 'chart'
+  | 'anim'
   | 'aod';
 
 export const EDITOR_TABS: {id: EditorTabId; label: string}[] = [
@@ -55,6 +65,8 @@ export const EDITOR_TABS: {id: EditorTabId; label: string}[] = [
   {id: 'live', label: '实时数据'},
   {id: 'status', label: '手表状态'},
   {id: 'icons', label: '图标'},
+  {id: 'chart', label: '图表页'},
+  {id: 'anim', label: '动画'},
   {id: 'aod', label: '常亮显示'},
 ];
 
@@ -182,6 +194,15 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   const [fontLoaded, setFontLoaded] = useState(false);
   const [applyingFont, setApplyingFont] = useState('');
   const [fontKind, setFontKind] = useState<'digits' | 'week' | 'month'>('digits');
+  const [animPlaying, setAnimPlaying] = useState(false);
+  const [iconSource, setIconSource] = useState<'builtin' | 'official'>('builtin');
+  const [iconQuery, setIconQuery] = useState('');
+  const [officialIcons, setOfficialIcons] = useState<OfficialIcon[]>([]);
+  const [iconBusy, setIconBusy] = useState('');
+  const [fontLibrary, setFontLibrary] = useState<FontEntry[]>([]);
+  const [fontQuery, setFontQuery] = useState('');
+  const [fontCategory, setFontCategory] = useState('全部');
+  const [animIndex, setAnimIndex] = useState(0);
   const [corosOpen, setCorosOpen] = useState(false);
   const [corosBound, setCorosBound] = useState<boolean | null>(null);
 
@@ -195,6 +216,61 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
       alive = false;
     };
   }, [tab, corosOpen]);
+
+  useEffect(() => {
+    if (tab !== 'clock' || fontLibrary.length) return;
+    let alive = true;
+    void listFonts().then(list => {
+      if (alive) setFontLibrary(list);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [tab, fontLibrary.length]);
+
+  useEffect(() => {
+    if (tab !== 'icons' || iconSource !== 'official' || officialIcons.length) return;
+    let alive = true;
+    setIconBusy('official');
+    void fetchOfficialIcons({screen: editor.target, limit: 200})
+      .then(list => {
+        if (alive) setOfficialIcons(list);
+      })
+      .catch(() => {
+        if (alive) setOfficialIcons([]);
+      })
+      .finally(() => {
+        if (alive) setIconBusy('');
+      });
+    return () => {
+      alive = false;
+    };
+  }, [tab, iconSource, officialIcons.length, editor.target]);
+
+  const builtinIcons = FACE_ICONS.filter((item: any) => {
+    const q = iconQuery.trim().toLowerCase();
+    if (!q) return true;
+    return `${item.id} ${item.label || ''} ${item.name || ''}`.toLowerCase().includes(q);
+  });
+  const fontCategories = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const font of fontLibrary) for (const item of font.categories ?? []) set.add(item);
+    return ['全部', ...set].slice(0, 12);
+  }, [fontLibrary]);
+  const filteredFonts = fontLibrary.filter(font => {
+    if (fontCategory !== '全部' && !(font.categories ?? []).includes(fontCategory)) return false;
+    const q = fontQuery.trim().toLowerCase();
+    if (!q) return true;
+    return `${font.family} ${font.nameZh} ${font.categories.join(" ")}`.toLowerCase().includes(q);
+  });
+  const animFrames = Array.isArray((editor.project.design.animation as any)?.frames)
+    ? ((editor.project.design.animation as any).frames as string[])
+    : [];
+  useEffect(() => {
+    if (!animPlaying || animFrames.length < 2) return;
+    const timer = setInterval(() => setAnimIndex((v: number) => (v + 1) % animFrames.length), 120);
+    return () => clearInterval(timer);
+  }, [animPlaying, animFrames.length]);
 
   const afterCorosBound = useCallback(() => {
     setCorosBound(true);
@@ -326,6 +402,36 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
             <Chip label="添加元素" icon="＋" active={false} onPress={() => onChangeTab('add')} />
             <Chip label="一键排行" onPress={() => editor.arrangeLiveData()} />
           </View>
+          {component && component.type === 'image' ? (
+            <>
+              <Text variant="caption" weight="700" color="muted" style={styles.sub}>裁剪（0–100%）</Text>
+              {([['x', '左'], ['y', '上'], ['w', '宽'], ['h', '高']] as const).map(([axis, label]) => {
+                const crop = (component.style?.crop ?? {x: 0, y: 0, w: 1, h: 1}) as Record<string, number>;
+                return (
+                  <View key={axis} style={styles.cropRow}>
+                    <Text variant="label" color="muted2" style={styles.cropLabel}>{label}</Text>
+                    <Slider
+                      style={{flex: 1}}
+                      minimumValue={0}
+                      maximumValue={axis === 'w' || axis === 'h' ? 1 : 0.9}
+                      step={0.01}
+                      value={Number(crop[axis] ?? (axis === 'w' || axis === 'h' ? 1 : 0))}
+                      onSlidingComplete={value => {
+                        const next = {...crop, [axis]: value};
+                        if (next.w <= 0) next.w = 0.05;
+                        if (next.h <= 0) next.h = 0.05;
+                        void editor.setCrop(component.id, next as any);
+                      }}
+                      minimumTrackTintColor={colors.accent}
+                      thumbTintColor={colors.accent}
+                    />
+                  </View>
+                );
+              })}
+              <Text variant="label" color="muted2">从照片自动取色需要本机解码（未接）；可先用「颜色」页的色板。</Text>
+            </>
+          ) : null}
+
           {component ? (
             <>
               <View style={styles.switchRow}>
@@ -369,8 +475,22 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
               ['battery', '电量'],
               ['text', '文字'],
               ['shape', '形状'],
+              ['image', '图片'],
             ].map(([type, label]) => (
-              <Chip key={type} label={label} onPress={() => editor.addComponent(type)} />
+              <Chip
+                key={type}
+                label={label}
+                onPress={() => {
+                  if (type !== 'image') {
+                    editor.addComponent(type);
+                    return;
+                  }
+                  void launchImageLibrary({mediaType: 'photo', selectionLimit: 1}, response => {
+                    const uri = response.assets?.[0]?.uri;
+                    if (uri) void editor.addImageFromUri(uri);
+                  });
+                }}
+              />
             ))}
           </View>
         </Card>
@@ -518,6 +638,62 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
           ) : (
             <Text variant="label" color="muted2">这个机型暂时没有官方字模。</Text>
           )}
+
+          <Chip
+            label="导入字体文件（TTF/OTF）"
+            onPress={() => {
+              void (async () => {
+                try {
+                  const [picked] = await pick({type: ['font/ttf', 'font/otf', '*/*'], mode: 'import'});
+                  if (!picked?.uri) return;
+                  const [copy] = await keepLocalCopy({
+                    files: [{uri: picked.uri, fileName: picked.name || 'font.ttf'}],
+                    destination: 'documentDirectory',
+                  });
+                  const uri = copy?.status === 'success' ? copy.localUri : picked.uri;
+                  await editor.importFontFile(uri, picked.name || 'font.ttf');
+                } catch (error) {
+                  if (isErrorWithCode(error) && error.code === errorCodes.OPERATION_CANCELED) return;
+                  editor.say(`字体导入失败：${String((error as Error).message ?? error)}`);
+                }
+              })();
+            }}
+          />
+          <Chip
+            label="导入本机 PNG 字库（0–9 共 10 帧）"
+            onPress={() => {
+              void launchImageLibrary({mediaType: 'photo', selectionLimit: 10}, response => {
+                const urls = (response.assets ?? []).map(asset => String(asset.uri || '')).filter(Boolean);
+                if (!urls.length) return;
+                void editor.applyLocalFont(urls);
+              });
+            }}
+          />
+
+          <Text variant="caption" weight="700" color="muted" style={styles.sub}>网页字体库（与网站同一份）</Text>
+          <TextInput
+            value={fontQuery}
+            onChangeText={setFontQuery}
+            placeholder="搜索字体（中文名 / 英文名）"
+            placeholderTextColor={colors.muted2}
+            style={styles.search}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
+            {fontCategories.map(item => (
+              <Chip key={item} label={item} active={fontCategory === item} onPress={() => setFontCategory(item)} />
+            ))}
+          </ScrollView>
+          {filteredFonts.slice(0, 24).map(font => (
+            <Pressable key={font.id} onPress={() => editor.applyLibraryFont(font)} style={styles.fontRow}>
+              <Text variant="caption" weight="700" style={{fontFamily: previewFontFamily(font.family)}}>{font.nameZh || font.family}</Text>
+              <Text variant="label" color="muted2">
+                {font.family} · {(font.categories ?? []).slice(0, 2).join(" / ")}{font.cjk ? " · 中文" : ""}
+              </Text>
+            </Pressable>
+          ))}
+          {!filteredFonts.length ? <Text variant="label" color="muted2">字体库加载中或没有匹配项（需要联网）。</Text> : null}
 
           <Text variant="caption" weight="700" color="muted" style={styles.sub}>字重</Text>
           <WeightSlider
@@ -708,20 +884,162 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
 
-      {tab === 'icons' ? (
-        <Card title="图标" hint="电池图标四种形态；心率/步数等图标颜色在「颜色」里统一改。">
-          <Text variant="caption" weight="700" color="muted">电池图标</Text>
+      {tab === 'chart' ? (
+        <Card title="图表页" hint="6 页：气压 / 潮汐 / 太阳 / 月相 / 日数据 / 日活动；月相与 daily-b 缺素材时保留入口并标 BLOCKED。">
+          {DESIGN_CHART_PAGES.map((page: any) => {
+            const target = (editor.project.design.components ?? []).find((c: any) => c.type === 'number' && c.binding?.chartPage === page.id);
+            const on = Boolean(target) && target.binding?.pageHidden !== true;
+            return (
+              <View key={page.id} style={styles.chartRow}>
+                <View style={{flex: 1}}>
+                  <Text variant="caption" weight="700">{page.label}</Text>
+                  <Text variant="label" color="muted2" numberOfLines={2}>{page.note || page.reason || ''}</Text>
+                </View>
+                <Chip
+                  label={target ? (on ? '隐藏' : '显示') : '添加'}
+                  onPress={() => editor.toggleChartPage(page.id)}
+                />
+              </View>
+            );
+          })}
+          <Text variant="caption" weight="700" color="muted" style={styles.sub}>页面读数</Text>
           <View style={styles.chipRow}>
-            {[
-              ['', '简约'],
-              ['outline', '描边'],
-              ['segmented', '分段'],
-              ['filled', '填充'],
-            ].map(([id, label]) => (
-              <Chip key={label} label={label} onPress={() => editor.setBatteryStyle(id)} />
+            {DESIGN_CHART_SOURCES.map((source: any) => (
+              <Chip
+                key={source.id}
+                label={source.blocked ? `${source.label}（缺字段）` : source.label}
+                onPress={() => {
+                  const page = (editor.project.design.components ?? []).find((c: any) => c.type === 'number' && c.binding?.chartPage);
+                  if (page) editor.setChartReadout(page.binding.chartPage, source.id, true);
+                }}
+              />
             ))}
           </View>
         </Card>
+      ) : null}
+
+      {tab === 'anim' ? (
+        <Card title="动画" hint={`最多 ${MAX_ANIMATION_FRAMES} 帧；MIP 每帧有 64KB 上限。预览在本机，导出仍要编译链。`}>
+          <View style={styles.chipRow}>
+            <Chip
+              label={animFrames.length ? '重新选帧' : '选择帧（可多选）'}
+              onPress={() => {
+                void launchImageLibrary({mediaType: 'photo', selectionLimit: MAX_ANIMATION_FRAMES}, response => {
+                  const urls = (response.assets ?? []).map(asset => String(asset.uri || '')).filter(Boolean);
+                  if (!urls.length) return;
+                  if (urls.length > MAX_ANIMATION_FRAMES) {
+                    editor.say(`最多 ${MAX_ANIMATION_FRAMES} 帧`);
+                    return;
+                  }
+                  void editor.setAnimation(urls);
+                  setAnimIndex(0);
+                });
+              }}
+            />
+            {animFrames.length ? <Chip label={animPlaying ? '暂停' : '播放'} onPress={() => setAnimPlaying(p => !p)} /> : null}
+            {animFrames.length ? <Chip label="清空" onPress={() => void editor.setAnimation([])} /> : null}
+          </View>
+          {animFrames.length ? (
+            <>
+              <Image source={{uri: animFrames[animIndex % animFrames.length]}} style={styles.animPreview} resizeMode="contain" />
+              <Text variant="label" color="muted2">{animFrames.length} / {MAX_ANIMATION_FRAMES} 帧 · 第 {animIndex + 1} 帧</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
+                {animFrames.slice(0, 12).map((uri, index) => (
+                  <Pressable key={`${index}-${uri.slice(-8)}`} onPress={() => setAnimIndex(index)} style={[styles.animThumbWrap, index === animIndex && styles.animThumbOn]}>
+                    <Image source={{uri}} style={styles.animThumb} resizeMode="cover" />
+                  </Pressable>
+                ))}
+              </ScrollView>
+              <Text variant="label" color="warn">导出进包需要引擎 build_package（docs/APP-EDITOR-BLOCKERS.md B-W15-01）；当前只做本机预览与上限校验。</Text>
+            </>
+          ) : (
+            <Text variant="label" color="muted2">还没有帧。选 10–44 张同尺寸 PNG。</Text>
+          )}
+        </Card>
+      ) : null}
+
+      {tab === 'icons' ? (
+        <>
+          <Card title="图标" hint="电池图标四种形态；心率/步数等图标颜色在「颜色」里统一改。">
+            <Text variant="caption" weight="700" color="muted">电池图标</Text>
+            <View style={styles.chipRow}>
+              {[
+                ['', '简约'],
+                ['outline', '描边'],
+                ['segmented', '分段'],
+                ['filled', '填充'],
+              ].map(([id, label]) => (
+                <Chip key={label} label={label} onPress={() => editor.setBatteryStyle(id)} />
+              ))}
+            </View>
+          </Card>
+          <Card title="图标库" hint="选中一个数字/心率元素后点图标就会换掉它；官方图标是真实帧（与网页同一组）。">
+            <View style={styles.chipRow}>
+              {(['builtin', 'official'] as const).map(id => (
+                <Chip
+                  key={id}
+                  label={id === 'builtin' ? '内置 / 开源（Material · MIT）' : '官方图标（真实帧）'}
+                  active={iconSource === id}
+                  onPress={() => setIconSource(id)}
+                />
+              ))}
+            </View>
+            <TextInput
+              value={iconQuery}
+              onChangeText={setIconQuery}
+              placeholder="搜索图标（英文名 / 中文标签）"
+              placeholderTextColor={colors.muted2}
+              style={styles.search}
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            {iconSource === 'builtin' ? (
+              <View style={styles.iconGrid}>
+                {builtinIcons.map((item: any) => {
+                  const paint = item.paint || getIconPaint(item.id);
+                  return (
+                    <Pressable
+                      key={item.id}
+                      onPress={() => editor.applyBuiltinIcon(item.id, paint)}
+                      style={styles.iconCell}
+                    >
+                      <IconGlyph paint={paint} size={26} color={colors.text} />
+                      <Text variant="label" color="muted2" numberOfLines={1}>{item.label || item.id}</Text>
+                    </Pressable>
+                  );
+                })}
+                {!builtinIcons.length ? <Text variant="label" color="muted2">没有匹配的图标。</Text> : null}
+              </View>
+            ) : (
+              <View style={styles.iconGrid}>
+                {officialIcons.map(asset => (
+                  <Pressable
+                    key={asset.id}
+                    onPress={() => {
+                      setIconBusy(asset.id);
+                      void editor
+                        .applyOfficialIcon(asset)
+                        .catch(error => editor.say(`图标失败：${String((error as Error).message ?? error)}`))
+                        .finally(() => setIconBusy(''));
+                    }}
+                    style={styles.iconCell}
+                  >
+                    <Image
+                      source={{uri: `${API_BASE}/api/editor/asset-library/file?id=${encodeURIComponent(asset.id)}&file=${encodeURIComponent(asset.frames[0]?.file || '')}&for=editor`}}
+                      style={styles.iconImage}
+                      resizeMode="contain"
+                    />
+                    <Text variant="label" color="muted2" numberOfLines={1}>{asset.key.replace(/_icon$/, '')}</Text>
+                  </Pressable>
+                ))}
+                {iconBusy === 'official' ? <Text variant="label" color="muted2">加载官方图标…</Text> : null}
+                {!officialIcons.length && iconBusy !== 'official' ? (
+                  <Text variant="label" color="muted2">还没有官方图标索引：先导入一份你自己的官方表盘。</Text>
+                ) : null}
+              </View>
+            )}
+          </Card>
+        </>
       ) : null}
 
       {tab === 'aod' ? (
@@ -804,6 +1122,18 @@ const styles = StyleSheet.create({
   fontCardOn: {backgroundColor: colors.accentPill},
   fontCurrent: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
   sub: {marginTop: 4},
+  chartRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line},
+  search: {marginTop: 8, borderWidth: 1, borderColor: colors.line, borderRadius: radius.md, paddingHorizontal: 10, paddingVertical: 8, color: colors.text, backgroundColor: colors.panel},
+  iconGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 8},
+  iconCell: {width: 62, alignItems: 'center', gap: 2, paddingVertical: 6, borderRadius: radius.md, backgroundColor: colors.sand},
+  iconImage: {width: 28, height: 28},
+  fontRow: {paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line, gap: 2},
+  animPreview: {width: '100%', height: 160, borderRadius: radius.md, backgroundColor: colors.sand},
+  animThumbWrap: {borderWidth: 2, borderColor: 'transparent', borderRadius: 10},
+  animThumbOn: {borderColor: colors.accent},
+  animThumb: {width: 48, height: 48, borderRadius: 8},
+  cropRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  cropLabel: {width: 28},
   sizeRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 18},
   roundBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.sand},
   swatchRow: {flexDirection: 'row', flexWrap: 'wrap', gap: 10},

@@ -111,9 +111,16 @@ export function buildScene(project, options = {}) {
     const component = components.get(layer.id) ?? null;
     const asset = layer.asset || assetIdOf(component);
     let imageUri = null;
+    let iconUri = null;
     if (withImages && asset && (layer.type === "image" || layer.type === "progress" || layer.type === "stateIcon")) {
       const entry = resolveAsset(project, asset);
       if (entry) imageUri = dataUriOf(entry.data);
+    }
+    /* 数据图标的「官方图标」是真实 PNG：style.iconAssetId → 包内素材。 */
+    const iconAssetId = String(component?.style?.iconAssetId || "");
+    if (withImages && iconAssetId) {
+      const entry = resolveAsset(project, iconAssetId);
+      if (entry) iconUri = dataUriOf(entry.data);
     }
     return {
       id: layer.id,
@@ -127,6 +134,7 @@ export function buildScene(project, options = {}) {
       effects: layer.effects ?? null,
       asset,
       imageUri,
+      iconUri,
       style: component?.style ?? null,
       binding: component?.binding ?? null,
       rotation: Number(component?.rotation ?? 0) || 0,

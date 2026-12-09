@@ -8,7 +8,8 @@
  */
 import React, {useMemo, useRef, useState} from 'react';
 import {PanResponder, StyleSheet, View} from 'react-native';
-import Svg, {Circle, Defs, Ellipse, G, ClipPath, Image as SvgImage, Line, LinearGradient, RadialGradient, Rect, Stop, Text as SvgText} from 'react-native-svg';
+import Svg, {Circle, Defs, Ellipse, G, ClipPath, Image as SvgImage, Line, LinearGradient, Path, RadialGradient, Rect, Stop, Text as SvgText} from 'react-native-svg';
+import {getIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {snapMove} from '../../../../src/watchfaces/editor/EditorSnap.mjs';
 import {glyphLayout} from '../../data/remote/officialFonts';
 import {hitTest, type Scene, type SceneLayer} from '../../editor-core';
@@ -26,6 +27,8 @@ type Props = {
   onLongPress?: (id: string) => void;
   /** 点 A 再双击 B（C-LINK：依次双击编组）。 */
   onGroup?: (baseId: string, otherId: string) => void;
+  /** 动画预览帧（data URI 或 file URI）；null = 不覆盖。 */
+  previewFrameUri?: string | null;
   /** 常亮预览亮度 0.25–1（只影响预览）。 */
   aodDim?: number;
 };
@@ -75,23 +78,136 @@ function renderAnalog(layer: SceneLayer, scale: number) {
   );
 }
 
+/** 数据图标：官方 PNG 用图片，Material/开源用矢量 paint（与网页同一份）。 */
+function layerIcon(layer: SceneLayer, scale: number) {
+  const style = layer.style ?? {};
+  const glyph = String(style.iconGlyph || '');
+  const assetId = String(style.iconAssetId || '');
+  if (!glyph && !assetId && layer.binding?.showIcon !== true) return null;
+  const size = Math.max(8, layer.box.h * 0.9);
+  const offsetX = (Number(style.iconOffsetX) || 0) * scale;
+  const offsetY = (Number(style.iconOffsetY) || 0) * scale;
+  const x = layer.box.x - size - layer.box.w * 0.02 + offsetX;
+  const y = layer.box.y + (layer.box.h - size) / 2 + offsetY;
+  const color = String(style.iconColor || layer.color || style.color || "#ffffff");
+  if (layer.iconUri) {
+    return (
+      <SvgImage
+        x={x}
+        y={y}
+        width={size}
+        height={size}
+        href={{uri: layer.iconUri}}
+        preserveAspectRatio="xMidYMid meet"
+        opacity={Math.max(0, Math.min(1, layer.opacity))}
+      />
+    );
+  }
+  if (!glyph) return null;
+  const paint = getIconPaint(glyph);
+  if (!paint) return null;
+  return (
+    <Svg x={x} y={y} width={size} height={size} viewBox={paint.viewBox || "0 0 24 24"} opacity={Math.max(0, Math.min(1, layer.opacity))}>
+      {(paint.paths || []).map((path: any, index: number) => {
+        const stroke = String(path.mode || '').includes('stroke');
+        return (
+          <Path
+            key={`ip${index}`}
+            d={path.d}
+            fill={stroke ? "none" : color}
+            fillRule={path.fillRule || "nonzero"}
+            stroke={stroke ? color : undefined}
+            strokeWidth={stroke ? Number(path.strokeWidth) || 1 : undefined}
+            strokeLinecap={path.linecap || "round"}
+            strokeLinejoin={path.linejoin || "round"}
+          />
+        );
+      })}
+    </Svg>
+  );
+}
+
 function layerNode(layer: SceneLayer, scale: number) {
   if (!layer.visible) return null;
   if (layer.type === 'analog') return renderAnalog(layer, scale);
   if (layer.imageUri) {
+    const crop = (layer.style?.crop ?? null) as {x?: number; y?: number; w?: number; h?: number} | null;
+    const cw = Math.max(0.02, Number(crop?.w ?? 1));
+    const ch = Math.max(0.02, Number(crop?.h ?? 1));
+    const cx = Math.max(0, Math.min(1 - cw, Number(crop?.x ?? 0)));
+    const cy = Math.max(0, Math.min(1 - ch, Number(crop?.y ?? 0)));
+    const cropped = crop && (cw < 0.999 || ch < 0.999 || cx > 0.001 || cy > 0.001);
+    if (!cropped) {
+      return (
+        <SvgImage
+          x={layer.box.x}
+          y={layer.box.y}
+          width={layer.box.w}
+          height={layer.box.h}
+          href={{uri: layer.imageUri}}
+          opacity={Math.max(0, Math.min(1, layer.opacity))}
+          preserveAspectRatio={String(layer.binding?.fit ?? 'xMidYMid meet')}
+        />
+      );
+    }
+    /* 裁剪窗口填满 box：整图按 1/crop 放大后平移，再用 box 做 clip。 */
+    const clipId = `crop_${String(layer.id).replace(/[^a-zA-Z0-9_-]/g, "")}`;
+    const fullW = layer.box.w / cw;
+    const fullH = layer.box.h / ch;
     return (
-      <SvgImage
-        x={layer.box.x}
-        y={layer.box.y}
-        width={layer.box.w}
-        height={layer.box.h}
-        href={{uri: layer.imageUri}}
-        opacity={Math.max(0, Math.min(1, layer.opacity))}
-        preserveAspectRatio={String(layer.binding?.fit ?? 'xMidYMid meet')}
-      />
+      <G>
+        <Defs>
+          <ClipPath id={clipId}>
+            <Rect x={layer.box.x} y={layer.box.y} width={layer.box.w} height={layer.box.h} />
+          </ClipPath>
+        </Defs>
+        <G clipPath={`url(#${clipId})`}>
+          <SvgImage
+            x={layer.box.x - cx * fullW}
+            y={layer.box.y - cy * fullH}
+            width={fullW}
+            height={fullH}
+            href={{uri: layer.imageUri}}
+            opacity={Math.max(0, Math.min(1, layer.opacity))}
+            preserveAspectRatio="none"
+          />
+        </G>
+      </G>
     );
   }
   if (layer.type === 'shape') return renderShape(layer, scale);
+  const chartPage = layer.binding?.chartPage ? String(layer.binding.chartPage) : '';
+  if (chartPage) {
+    const seed = chartPage.split('').reduce((sum, ch) => sum + ch.charCodeAt(0), 0);
+    const bars = Array.from({length: 7}, (_, index) => 0.25 + (((seed + index * 37) % 61) / 100));
+    const gap = layer.box.w * 0.02;
+    const barW = (layer.box.w - gap * (bars.length - 1)) / bars.length;
+    const color = layer.color ?? String(layer.style?.color ?? '#8CE1C0');
+    return (
+      <G opacity={Math.max(0, Math.min(1, layer.opacity))}>
+        <Rect x={layer.box.x} y={layer.box.y} width={layer.box.w} height={layer.box.h} rx={layer.box.w * 0.05} fill="#00000033" />
+        {bars.map((value, index) => (
+          <Rect
+            key={`bar${index}`}
+            x={layer.box.x + index * (barW + gap)}
+            y={layer.box.y + layer.box.h * (1 - value)}
+            width={barW}
+            height={layer.box.h * value}
+            fill={color}
+          />
+        ))}
+        <SvgText
+          x={layer.box.x + layer.box.w / 2}
+          y={layer.box.y + layer.box.h / 2 + Math.max(6, layer.box.h * 0.06)}
+          fill={color}
+          fontSize={Math.max(6, layer.box.h * 0.14)}
+          fontWeight="700"
+          textAnchor="middle">
+          {chartPage}
+        </SvgText>
+      </G>
+    );
+  }
   const text = String(layer.text ?? '');
   if (!text) return null;
 
@@ -173,7 +289,7 @@ function layerNode(layer: SceneLayer, scale: number) {
   );
 }
 
-export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup}: Props) {
+export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, previewFrameUri}: Props) {
   const [drag, setDrag] = useState<{dx: number; dy: number; guides: {v: number[]; h: number[]}} | null>(null);
   const tapRef = useRef<{id: string; at: number} | null>(null);
   const longTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -286,6 +402,18 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
             clipPath="url(#faceClip)"
           />
         ) : null}
+        {previewFrameUri ? (
+          <SvgImage
+            x={size * 0.035}
+            y={size * 0.035}
+            width={size * 0.93}
+            height={size * 0.93}
+            href={{uri: previewFrameUri}}
+            preserveAspectRatio="xMidYMid meet"
+            clipPath="url(#faceClip)"
+            opacity={Math.max(0, Math.min(1, aodDim))}
+          />
+        ) : null}
 
         {/* 60 格刻度（与真表一致，让空白稿也有「表盘」） */}
         {Array.from({length: 60}, (_, i) => {
@@ -309,7 +437,7 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
             .slice()
             .sort((a, b) => a.order - b.order)
             .map(layer => (
-              <G key={layer.id}>{layerNode(layer, scene.target / 800)}</G>
+              <G key={layer.id}>{layerIcon(layer, scene.target / 800)}{layerNode(layer, scene.target / 800)}</G>
             ))}
           {scene.mode === 'aod' ? (
             <Circle cx={size / 2} cy={size / 2} r={size / 2 - size * 0.035} fill="#000000" opacity={Math.max(0, 1 - aodDim)} />

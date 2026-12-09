@@ -84,6 +84,8 @@ export type SceneLayer = {
   effects: Record<string, any> | null;
   asset: string;
   imageUri: string | null;
+  /** 数据图标（官方图标资产）的 data URI。 */
+  iconUri: string | null;
   style: Record<string, any> | null;
   binding: Record<string, any> | null;
   rotation: number;

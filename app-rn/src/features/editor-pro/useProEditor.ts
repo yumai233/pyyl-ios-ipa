@@ -25,13 +25,18 @@ import {
   type ProjectEntry,
   type Scene,
 } from '../../editor-core';
+import RNFS from 'react-native-fs';
 import {getDraft, saveDraft} from '../../data/local/drafts';
+import {decodeBase64} from '../../data/local/base64';
+import {registerFont} from '../../engine/bridge';
+import {hasIconPaint, registerIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
+import {fetchOfficialIconBytes} from '../../data/remote/iconLibrary';
 import {loadStoredProject, saveProProject} from '../../data/local/proProject';
 import {buildClockStyleCommands, buildSplitTimeCommands} from '../../../../src/watchfaces/editor/EditorClock.mjs';
 import {TEMPLATE_CHOICES, buildTemplate} from '../../../../src/watchfaces/editor/EditorTemplates.mjs';
 import {arrangeDataValues} from '../../../../src/watchfaces/editor/EditorLayout.mjs';
 import {FONT_PRESETS, applyFontPreset} from '../../../../src/watchfaces/editor/FontPresets.mjs';
-import {readOfficialFontFrames, type GlyphFrame} from '../../data/remote/officialFonts';
+import {framesFromDataUrls, readOfficialFontFrames, type GlyphFrame} from '../../data/remote/officialFonts';
 import type {Draft} from '../../domain/types';
 
 export type ProPanelId =
@@ -401,6 +406,91 @@ export function useProEditor(options: Options = {}) {
     [command],
   );
 
+  /** 本机 PNG 字库（00–09 帧）：与官方字模同一条渲染路径。 */
+  const applyLocalFont = useCallback(
+    (dataUrls: string[]) => {
+      const target = timeComponent();
+      if (!target) {
+        say('先加一个时间元素');
+        return {ok: false as const};
+      }
+      if (dataUrls.length < 10) {
+        say('PNG 字库至少需要 10 帧（0–9，按顺序）');
+        return {ok: false as const};
+      }
+      const frames = framesFromDataUrls(dataUrls.slice(0, 10));
+      setOfficialFontFrames(frames);
+      setOfficialFontId('local-png');
+      setOfficialFontKind('digits');
+      setOfficialFontName('本机字库');
+      return setStylePatch(
+        target.id,
+        {officialFont: {id: 'local-png', kind: 'digits', name: '本机字库', source: 'local-png', recolor: false}, fontFamily: null, fontId: null},
+        '本机字库',
+      );
+    },
+    [timeComponent, setStylePatch, say],
+  );
+
+  /** 动画帧（预览用；导出需要引擎 build_package）。 */
+  const setAnimation = useCallback(
+    (frames: string[], delays?: number[]) => {
+      const current = (project.design.animation ?? {}) as Record<string, any>;
+      const next = {...current, frames, delays: delays ?? current.delays ?? frames.map(() => 100)};
+      return commit('动画帧', ({applyCommands}) => applyCommands([{op: 'set', path: '/design/animation', value: next}]).ok);
+    },
+    [project, commit],
+  );
+
+  /** 图表页：number + binding.chartPage（与编译同一判据）。 */
+  const addChartPage = useCallback(
+    (pageId: string) => {
+      const existing = (project.design.components ?? []).find((c: any) => c.type === 'number' && c.binding?.metric === 'chart_page' && c.binding?.chartPage === pageId);
+      if (existing) return {ok: true as const};
+      const component = createComponent({type: 'number', existing: (project.design.components ?? []) as any[]});
+      if (!component) return {ok: false as const};
+      component.binding = {...(component.binding ?? {}), metric: 'chart_page', chartPage: pageId, pageHidden: false};
+      component.box = {x: 120, y: 250, w: 560, h: 340};
+      component.style = {...(component.style ?? {}), color: '#8CE1C0', fontSize: 28, align: 'center'};
+      const result = command('添加图表页', [{op: 'add_component', component}]);
+      if (result.ok) setSelection(component.id);
+      return result;
+    },
+    [project, command],
+  );
+
+  const toggleChartPage = useCallback(
+    (pageId: string) => {
+      const target = (project.design.components ?? []).find((c: any) => c.type === 'number' && c.binding?.chartPage === pageId);
+      if (!target) return addChartPage(pageId);
+      const binding = {...(target.binding ?? {}), pageHidden: target.binding?.pageHidden !== true};
+      return command('显示/隐藏图表页', [{op: 'update_component', id: target.id, patch: {binding}}]);
+    },
+    [project, command, addChartPage],
+  );
+
+  const setChartReadout = useCallback(
+    (pageId: string, sourceId: string, visible: boolean) => {
+      const target = (project.design.components ?? []).find((c: any) => c.type === 'number' && c.binding?.chartPage === pageId);
+      if (!target) return {ok: false as const};
+      const readouts = {...(target.binding?.chartReadouts ?? {}), [sourceId]: visible};
+      const binding = {...(target.binding ?? {}), chartReadouts: readouts};
+      return command('图表读数', [{op: 'update_component', id: target.id, patch: {binding}}]);
+    },
+    [project, command],
+  );
+
+  /** 图片裁剪：crop = {x,y,w,h} 0–1（与网页 crop 字段同义）。 */
+  const setCrop = useCallback(
+    (id: string, crop: {x: number; y: number; w: number; h: number}) => {
+      const found = findLayer(project, id);
+      if (!found) return {ok: false as const};
+      const style = {...(found.component.style ?? {}), crop};
+      return command('裁剪', [{op: 'update_component', id, patch: {style}}]);
+    },
+    [project, command],
+  );
+
   /** 装机成功后才允许发布（会话级；与网页“装完才发布”一致）。 */
   const [installedOnce, setInstalledOnce] = useState(false);
   const markInstalled = useCallback(() => setInstalledOnce(true), []);
@@ -546,6 +636,147 @@ export function useProEditor(options: Options = {}) {
     [project, command],
   );
 
+  /** 图标目标：选中的数据元素；没有就第一个数字/心率。 */
+  const iconTarget = useCallback(() => {
+    const selected = selection ? findLayer(project, selection) : null;
+    const usable = ['number', 'heartRate', 'battery', 'progress', 'stateIcon'];
+    if (selected && usable.includes(selected.component.type)) return selected.component;
+    return (project.design.components ?? []).find((c: any) => c.type === 'number' || c.type === 'heartRate') ?? null;
+  }, [project, selection]);
+
+  /** 内置 / 开源图标（Material、Bootstrap、Phosphor）：写 style.iconGlyph。 */
+  const applyBuiltinIcon = useCallback(
+    (glyphId: string, paint?: any) => {
+      const target = iconTarget();
+      if (!target) {
+        say('先加一个数字或心率元素');
+        return {ok: false as const};
+      }
+      if (paint && glyphId) registerIconPaint(glyphId, paint);
+      if (glyphId && !hasIconPaint(glyphId)) {
+        say('这个图标还没注册到本机');
+        return {ok: false as const};
+      }
+      const result = setStylePatch(
+        target.id,
+        {iconGlyph: glyphId || null, iconAssetId: null, iconAssetFile: null, iconStyle: 'simple'},
+        `图标：${glyphId || "默认"}` ,
+      );
+      if (result.ok) setBindingValue(target.id, 'showIcon', true);
+      return result;
+    },
+    [iconTarget, setStylePatch, setBindingValue, say],
+  );
+
+  /** 官方图标：下载真实 PNG 进包，写 iconAssetId（与网页同一字段）。 */
+  const applyOfficialIcon = useCallback(
+    async (asset: {id: string; frames: {file: string}[]}) => {
+      const target = iconTarget();
+      if (!target) {
+        say('先加一个数字或心率元素');
+        return {ok: false as const};
+      }
+      const assetId = `official_${asset.id}`;
+      const bytes = await fetchOfficialIconBytes(asset as any);
+      const dir = project.resolutionDir || `watchface_${target}x${target}`;
+      const path = `${dir}/assets/images/${assetId}.png`;
+      const existing = project.entries.findIndex((entry: any) => entry.path === path);
+      if (existing >= 0) project.entries[existing] = {path, data: bytes};
+      else project.entries.push({path, data: bytes});
+      const result = setStylePatch(
+        target.id,
+        {iconAssetId: assetId, iconAssetFile: asset.frames[0]?.file || '', iconGlyph: null},
+        '官方图标',
+      );
+      if (result.ok) setBindingValue(target.id, 'showIcon', true);
+      return result;
+    },
+    [project, target, iconTarget, setStylePatch, setBindingValue, say],
+  );
+
+  /** 网页字体库：写 fontFamily + fontFile（编译时下载并注册真字体）。 */
+  const applyLibraryFont = useCallback(
+    (entry: {family: string; file: string; nameZh?: string}) => {
+      const selected = selection ? findLayer(project, selection) : null;
+      const target =
+        selected && ['text', 'time', 'date', 'number', 'heartRate', 'battery'].includes(selected.component.type)
+          ? selected.component
+          : timeComponent();
+      if (!target) {
+        say('先加一个文字或时间元素');
+        return {ok: false as const};
+      }
+      return setStylePatch(
+        target.id,
+        {fontFamily: entry.family, fontFile: entry.file, fontId: null, officialFont: null},
+        `字体：${entry.nameZh || entry.family}` ,
+      );
+    },
+    [project, selection, timeComponent, setStylePatch, say],
+  );
+
+  /** 导入 TTF/OTF 字体：注册进引擎舱（导出用真字体），预览回退系统族。 */
+  const importFontFile = useCallback(
+    async (uri: string, fileName: string) => {
+      const target = timeComponent();
+      if (!target) {
+        say('先加一个时间元素');
+        return {ok: false as const};
+      }
+      const path = decodeURI(String(uri).replace(/^file:\/\//, ''));
+      const base64 = await RNFS.readFile(path, 'base64');
+      const bytes = decodeBase64(base64);
+      if (bytes.length < 1024) {
+        say('字体文件太小，可能不是 TTF/OTF');
+        return {ok: false as const};
+      }
+      const magic = String.fromCharCode(...bytes.slice(0, 4));
+      const valid =
+        magic === '\u0000\u0001\u0000\u0000' ||
+        magic === 'OTTO' ||
+        magic === 'true' ||
+        magic === 'wOFF';
+      if (!valid) {
+        say('只支持 TTF / OTF / WOFF 字体文件');
+        return {ok: false as const};
+      }
+      const family = String(fileName || 'CustomFont').replace(/\.[^.]+$/, '').slice(0, 40) || 'CustomFont';
+      try {
+        await registerFont(family, 400, bytes);
+      } catch (error) {
+        say(`字体注册失败：${String((error as Error).message ?? error)}`);
+        return {ok: false as const};
+      }
+      setOfficialFontId(family);
+      setOfficialFontKind('');
+      setOfficialFontFrames(null);
+      setOfficialFontName(family);
+      return setStylePatch(
+        target.id,
+        {fontFamily: family, fontId: null, officialFont: null},
+        '导入字体',
+      );
+    },
+    [timeComponent, setStylePatch, say],
+  );
+
+  /** 添加本机图片：binding.imageId 入 design，style.localUri 给打包读取。 */
+  const addImageFromUri = useCallback(
+    (uri: string) => {
+      const id = `img_${Date.now().toString(36)}`;
+      const dir = project.resolutionDir || `watchface_${target}x${target}`;
+      project.entries.push({path: `${dir}/assets/images/${id}.png`, data: new Uint8Array(0)});
+      const component = createComponent({type: 'image', existing: (project.design.components ?? []) as any[]});
+      if (!component) return {ok: false as const};
+      component.binding = {...(component.binding ?? {}), imageId: id, fit: 'xMidYMid meet'};
+      component.style = {...(component.style ?? {}), localUri: uri};
+      const result = command('添加图片', [{op: 'add_component', component}]);
+      if (result.ok) setSelection(component.id);
+      return result;
+    },
+    [project, target, command],
+  );
+
   const undo = useCallback(() => {
     const result = host.undo();
     if (result.ok) bump();
@@ -682,10 +913,22 @@ export function useProEditor(options: Options = {}) {
     addStatusSpot,
     setRoleColor,
     arrangeLiveData,
+    applyLocalFont,
+    setAnimation,
+    addChartPage,
+    toggleChartPage,
+    setChartReadout,
+    setCrop,
     groupWith,
     installedOnce,
     markInstalled,
     addComponent,
+    addImageFromUri,
+    importFontFile,
+    applyBuiltinIcon,
+    applyOfficialIcon,
+    applyLibraryFont,
+    iconTarget,
     undo,
     redo,
     save,
