@@ -13,6 +13,7 @@ import {colors, radius, shadow, space} from '../../design/tokens';
 import {dur, easing, enterDelay, motionMs} from '../../design/motion';
 import {FadeUp} from '../../ui/Motion';
 import type {ScannedDevice} from '../../ble/transport';
+import {scannedLabelOf} from '../../ble/scanMatch';
 import {bleSession} from '../../ble/session';
 import {requestBlePermissions} from '../../ble/permissions';
 import {kv} from '../../data/local/kv';
@@ -65,11 +66,12 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
       bleSession.transport.scan(
         d => {
           if (!alive.current) return;
-          /* 引导页只展示高驰手表。 */
-          if (!d.coros) return;
+          /* 不再只留 COROS：识别不出来时用户至少要能看到并手动点选；高驰排最前。 */
           setDevices(prev => {
             if (prev.some(x => x.id === d.id)) return prev;
-            return [...prev, d].sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999));
+            return [...prev, d].sort(
+              (a, b) => Number(Boolean(b.coros)) - Number(Boolean(a.coros)) || (b.rssi ?? -999) - (a.rssi ?? -999),
+            );
           });
           setPhase('found');
         },
@@ -270,14 +272,14 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
                     disabled={Boolean(connecting)}
                     scaleTo={0.985}
                     style={styles.device}
-                    accessibilityLabel={`连接 ${d.name}`}>
+                    accessibilityLabel={`连接 ${scannedLabelOf(d.id, d.name)}`}>
                     <View style={styles.deviceIcon}>
                       <WatchIcon size={26} color={colors.cocoa} />
                     </View>
                     <View style={styles.deviceMeta}>
                       <View style={styles.nameRow}>
                         <Text variant="secondary" weight="600" numberOfLines={1}>
-                          {d.name}
+                          {scannedLabelOf(d.id, d.name)}
                         </Text>
                         {isLast ? (
                           <View style={styles.lastBadge}>

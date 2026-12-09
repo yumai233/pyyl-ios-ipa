@@ -8,10 +8,23 @@ import {SERVICE_BULK, SERVICE_CONTROL} from './protocol';
  */
 export const COROS_SERVICE_UUIDS = [SERVICE_CONTROL.toLowerCase(), SERVICE_BULK.toLowerCase()];
 
+/* 名字：官方表盘在广播里通常是 "COROS PACE 4"；有些固件只给型号（PACE / APEX / VERTIX / NOMAD / DURA）。 */
+const COROS_NAME_RE = /(^|[\s_-])coros([\s_-]|$)/i;
+const COROS_MODEL_RE = /^(pace|apex|vertix|nomad|dura)\b/i;
+/* 服务 UUID：COROS 的三个通道共用 6e400001-… 前缀（control/bulk/aux 只差后半段）。 */
+const COROS_UUID_PREFIX = '6e400001-';
+
 export function isCorosDevice(name: string, serviceUUIDs: string[] | null | undefined): boolean {
-  if (name && /^coros\b/i.test(name.trim())) return true;
-  if (name && /\bcoros\b/i.test(name)) return true;
-  return (serviceUUIDs ?? []).some(u => COROS_SERVICE_UUIDS.includes(String(u).toLowerCase()));
+  const text = String(name ?? '').trim();
+  if (text && (COROS_NAME_RE.test(text) || COROS_MODEL_RE.test(text))) return true;
+  return (serviceUUIDs ?? []).some(u => String(u).toLowerCase().startsWith(COROS_UUID_PREFIX));
+}
+
+/** 给 UI 的友好名：没名字的设备显示 MAC，保证「能看到、能点」。 */
+export function scannedLabelOf(id: string, name: string): string {
+  const text = String(name ?? '').trim();
+  if (!text || text === '未命名设备') return id;
+  return text;
 }
 
 export function friendlyScanError(raw: string): string {

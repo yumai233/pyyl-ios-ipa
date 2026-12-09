@@ -15,6 +15,7 @@ import {WatchIcon} from '../../ui/WatchIcon';
 import {type ScannedDevice} from '../../ble/transport';
 import {bleSession} from '../../ble/session';
 import {requestBlePermissions} from '../../ble/permissions';
+import {scannedLabelOf} from '../../ble/scanMatch';
 import {files} from '../../data/local/files';
 import type {RootStackParamList} from '../../app/navigation/types';
 
@@ -43,6 +44,10 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [slotsLoading, setSlotsLoading] = useState(false);
   const [slotsError, setSlotsError] = useState('');
   const [scanVisible, setScanVisible] = useState(false);
+  /* 默认列出**全部**蓝牙设备：COROS 排最前。只显示 COROS 会导致
+     「广播里没有名字/服务 UUID 时一台都看不见」（站长 2026-12-09 真机反馈）。 */
+  const [showAll, setShowAll] = useState(true);
+  const [seenCount, setSeenCount] = useState(0);
   const [installing, setInstalling] = useState(false);
   const [installStage, setInstallStage] = useState('');
   const [installPct, setInstallPct] = useState(0);
@@ -73,14 +78,15 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       }
       transport.stopScan();
       setDevices([]);
+      setSeenCount(0);
       setScanning(true);
       transport.scan(
         d => {
-          /* 只要高驰手表。 */
-          if (!d.coros) return;
+          /* 全部都收：COROS 只是打标 + 置顶，绝不因为识别失败就把设备丢掉。 */
+          setSeenCount(n => n + 1);
           setDevices(prev => {
             if (prev.some(x => x.id === d.id)) return prev;
-            return [...prev, d].sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999));
+            return [...prev, d];
           });
         },
         msg => {
@@ -176,6 +182,10 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   };
 
   const occupied = (slots || []).filter(id => (id >>> 0) !== 0xffffffff).length;
+  const corosCount = devices.filter(d => d.coros).length;
+  const listed = (showAll ? devices : devices.filter(d => d.coros))
+    .slice()
+    .sort((a, b) => Number(Boolean(b.coros)) - Number(Boolean(a.coros)) || (b.rssi ?? -999) - (a.rssi ?? -999));
 
   return (
     <Animated.View style={[styles.root, {paddingTop: insets.top + 8}]}>
@@ -416,7 +426,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           <View style={[styles.scanSheet, {paddingBottom: insets.bottom + space.l}]}>
             <View style={styles.scanTop}>
               <Text variant="headline" weight="700">
-                附近的高驰手表
+                附近的蓝牙设备
               </Text>
               <Button label="取消" variant="ghost" size="small" onPress={closeScan} />
             </View>
@@ -428,17 +438,34 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               </View>
             </View>
             <Text variant="caption" color="muted" align="center" style={styles.scanHint}>
-              {scanning ? '正在扫描…' : '只显示 COROS 手表。在手表上打开「系统 → 配对手表」。'}
+              {scanning
+                ? `正在扫描… 已发现 ${seenCount} 台（高驰 ${corosCount} 台）`
+                : '高驰手表排在最前；识别不出来时也可以点「显示全部设备」。手表需打开「系统 → 配对手表」。'}
+            </Text>
+            <View style={styles.scanFilterRow}>
+              <Pressable onPress={() => setShowAll(false)} style={[styles.scanChip, !showAll && styles.scanChipOn]}>
+                <Text variant="caption" weight={!showAll ? '700' : '600'} color={!showAll ? 'accent' : 'muted'}>
+                  只看高驰（{corosCount}）
+                </Text>
+              </Pressable>
+              <Pressable onPress={() => setShowAll(true)} style={[styles.scanChip, showAll && styles.scanChipOn]}>
+                <Text variant="caption" weight={showAll ? '700' : '600'} color={showAll ? 'accent' : 'muted'}>
+                  显示全部（{devices.length}）
+                </Text>
+              </Pressable>
+            </View>
+            <Text variant="label" color="muted2" align="center" style={styles.scanLoginNote}>
+              扫描不需要登录高驰账号；只有「安装表盘」时才用账号做绑定认证。
             </Text>
             <View style={styles.scanList}>
-              {devices.map(d => (
+              {listed.map(d => (
                 <Pressable key={d.id} scaleTo={0.98} onPress={() => void connect(d)} style={styles.scanRow}>
                   <View style={styles.scanDeviceIcon}>
                     <WatchIcon size={24} color={colors.cocoa} />
                   </View>
                   <View style={styles.linkMeta}>
                     <Text variant="caption" weight="700" numberOfLines={1} style={styles.scanName}>
-                      {d.name}
+                      {scannedLabelOf(d.id, d.name)}
                     </Text>
                     <Text variant="label" color="muted2">
                       {d.rssi !== null ? d.rssi + ' dBm' : '信号未知'}
@@ -453,9 +480,13 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                   />
                 </Pressable>
               ))}
-              {!devices.length ? (
+              {!listed.length ? (
                 <Text variant="caption" color="muted2" align="center" style={styles.scanHint}>
-                  {scanning ? '正在扫描…' : '没有发现高驰手表。确认手表蓝牙已打开、且官方 App 没有连着它。'}
+                  {scanning
+                    ? '正在扫描…'
+                    : seenCount === 0
+                      ? '一台蓝牙设备都没扫到：确认手机蓝牙已开、系统「位置信息」已开；手表不要连着官方 COROS App。'
+                      : `扫到 ${seenCount} 台，但没有识别出高驰：点上面的「显示全部」按名字（如 COROS PACE 4）手选。`}
                 </Text>
               ) : null}
               {!scanning ? (
@@ -584,6 +615,15 @@ const styles = StyleSheet.create({
     borderColor: colors.accent,
   },
   scanHint: {marginTop: space.s},
+  scanFilterRow: {flexDirection: 'row', gap: 8, justifyContent: 'center', paddingBottom: 6},
+  scanLoginNote: {paddingBottom: 8},
+  scanChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.sand,
+  },
+  scanChipOn: {backgroundColor: colors.accentPill},
   scanList: {marginTop: space.m, maxHeight: 320},
   scanRow: {
     flexDirection: 'row',
