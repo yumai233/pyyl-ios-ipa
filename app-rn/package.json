@@ -15,7 +15,7 @@
     "ios:prepare": "node scripts/ios-prepare.mjs",
     "build:release": "cd android && gradlew.bat assembleRelease",
     "verify": "tsc --noEmit && jest --silent",
-    "postinstall": "node scripts/patch-blur-android.mjs"
+    "postinstall": "node -e \"const fs=require('fs');if(fs.existsSync('scripts/patch-blur-android.mjs'))require('child_process').execFileSync(process.execPath,['scripts/patch-blur-android.mjs'],{stdio:'inherit'})\""
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "^2.1.0",
