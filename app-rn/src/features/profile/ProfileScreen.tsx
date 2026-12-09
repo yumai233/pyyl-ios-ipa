@@ -92,7 +92,7 @@ export function ProfileScreen() {
     <Animated.View style={[{flex: 1}]}>
       <ScrollView
         style={styles.root}
-        contentContainerStyle={{paddingTop: insets.top + space.l, paddingBottom: insets.bottom + 40}}
+        contentContainerStyle={{paddingTop: insets.top + space.l, paddingBottom: insets.bottom + 100}}
         showsVerticalScrollIndicator={false}>
         <View style={styles.topbar}>
           <Text variant="headline" weight="700" style={styles.headline}>

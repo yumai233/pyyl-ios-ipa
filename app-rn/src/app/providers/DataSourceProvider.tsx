@@ -27,7 +27,7 @@ async function probeOnce(): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT);
   try {
-    const res = await fetch(`${API_BASE}/api/public/bin-works?limit=1`, {
+    const res = await fetch(`${API_BASE}/api/public/catalog?limit=1`, {
       method: 'GET',
       headers: {Accept: 'application/json'},
       signal: controller.signal,

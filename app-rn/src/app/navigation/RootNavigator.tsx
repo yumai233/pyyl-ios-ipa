@@ -90,7 +90,7 @@ function TabScene({children, index}: {children: React.ReactNode; index: number})
   }));
 
   return (
-    <Animated.View style={[{flex: 1, paddingBottom: FLOATING_BAR_HEIGHT + insets.bottom + 14}, settled ? null : anim]}>
+    <Animated.View style={[{flex: 1}, settled ? null : anim]}>
       {children}
     </Animated.View>
   );
@@ -190,9 +190,7 @@ function CreateLaunchModal({visible, onClose}: {visible: boolean; onClose: () =>
         />
         <Animated.View style={[styles.launchRoot, {paddingTop: insets.top + 12}, contentStyle]}>
           <View style={styles.launchHead}>
-            <View style={styles.studioIcon}>
-              <Icon name="plus" size={26} color={colors.onAccent} />
-            </View>
+            <Icon name="plus" size={26} color="accent" />
             <View style={styles.launchTitleWrap}>
               <Text variant="headline" weight="700" align="center">
                 开始创作
@@ -232,7 +230,7 @@ function CreateLaunchModal({visible, onClose}: {visible: boolean; onClose: () =>
               containerStyle={styles.launchCloseHit}
               style={styles.launchCloseIcon}>
               {/* + 与 × 是同一个路径转 45°：progress 由 p 驱动，正好接上「点开—关闭」的动画 */}
-              <MorphIcon from="plus" to="close" progress={p} size={26} color={colors.onAccent} />
+              <PlusCloseIcon progress={p} size={26} color={colors.accent} />
             </Pressable>
           </Animated.View>
         </Animated.View>
@@ -246,6 +244,20 @@ const FLOATING_BAR_HEIGHT = 62;
 const FLOATING_BAR_GAP = 10;
 
 /** 底栏图标：描边 ↔ 填充（Keyline stroke / fill，交叉淡化 + 轻微弹性缩放）。 */
+/** 加号 → 叉：Keyline plus 同一条路径转 45°，和其他图标同一描边风格。 */
+function PlusCloseIcon({progress, size, color}: {progress: {value: number}; size: number; color: string}) {
+  const paint = keylinePaintOf('plus', false);
+  const style = useAnimatedStyle(() => ({transform: [{rotate: `${progress.value * 45}deg`}]}));
+  if (!paint) return null;
+  return (
+    <Animated.View style={[{width: size, height: size}, style]}>
+      <Svg width={size} height={size} viewBox={KEYLINE_VIEWBOX}>
+        <Path d={paint.d} fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+      </Svg>
+    </Animated.View>
+  );
+}
+
 function TabMorphIcon({name, color, focused, size = 23}: {name: IconName; color: string; focused: boolean; size?: number}) {
   const progress = useSharedValue(focused ? 1 : 0);
   React.useEffect(() => {
@@ -326,7 +338,7 @@ function FloatingTabBar({
             blurAmount={30}
             blurRadius={24}
             downsampleFactor={5}
-            overlayColor="rgba(255,255,255,0.16)"
+            overlayColor="rgba(255,255,255,0.08)"
             reducedTransparencyFallbackColor={colors.surface}
           />
           <View pointerEvents="none" style={styles.glassTint} />
@@ -339,7 +351,7 @@ function FloatingTabBar({
           </View>
 
           <Pressable onPress={onOpenCreate} containerStyle={styles.centerFab} scaleTo={0.9} accessibilityLabel="创作">
-            <MorphIcon from="plus" to="close" progress={launchProgress as never} size={25} color={colors.onAccent} />
+            <PlusCloseIcon progress={launchProgress} size={24} color={colors.accent} />
           </Pressable>
         </View>
       </View>
@@ -456,7 +468,7 @@ const styles = StyleSheet.create({
     shadowOffset: {width: 0, height: 10},
     elevation: 0,
   },
-  floatBarSolid: {backgroundColor: 'rgba(255,255,255,0.42)', borderColor: 'rgba(255,255,255,0.72)', elevation: 8},
+  floatBarSolid: {backgroundColor: 'rgba(255,255,255,0.22)', borderColor: 'rgba(255,255,255,0.62)', elevation: 8},
   floatBar: {
     height: FLOATING_BAR_HEIGHT,
     borderRadius: FLOATING_BAR_HEIGHT / 2,
@@ -467,7 +479,7 @@ const styles = StyleSheet.create({
   },
   glassTint: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(255,255,255,0.30)',
+    backgroundColor: 'rgba(255,255,255,0.12)',
   },
   glassRim: {
     position: 'absolute',
@@ -487,14 +499,10 @@ const styles = StyleSheet.create({
   centerFab: {
     position: 'absolute',
     left: '50%',
-    marginLeft: -25,
-    top: (FLOATING_BAR_HEIGHT - 50) / 2,
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    backgroundColor: colors.accent,
-    borderWidth: 2,
-    borderColor: 'rgba(255,255,255,0.9)',
+    marginLeft: -22,
+    top: (FLOATING_BAR_HEIGHT - 44) / 2,
+    width: 44,
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -538,7 +546,9 @@ const styles = StyleSheet.create({
     width: 58,
     height: 58,
     borderRadius: 29,
-    backgroundColor: colors.accent,
+    backgroundColor: colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
     ...shadow.card,
   },
   launchCloseHit: {width: 58, height: 58, borderRadius: 29},

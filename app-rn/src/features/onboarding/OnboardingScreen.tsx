@@ -15,7 +15,7 @@ import {FadeUp} from '../../ui/Motion';
 import type {ScannedDevice} from '../../ble/transport';
 import {scannedLabelOf} from '../../ble/scanMatch';
 import {bleSession} from '../../ble/session';
-import {requestBlePermissions} from '../../ble/permissions';
+import {hasBlePermissions, requestBlePermissions} from '../../ble/permissions';
 import {kv} from '../../data/local/kv';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
@@ -35,7 +35,9 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
   const [phase, setPhase] = useState<Phase>('checking');
   const [devices, setDevices] = useState<ScannedDevice[]>([]);
   /* 引导页默认也只看高驰；识别不出来时给一个「显示全部」出口。 */
-  const [showAll, setShowAll] = useState(false);
+  const [showAll, setShowAll] = useState(true);
+  /* 先解释权限，再弹系统框；否则用户不知道为什么要给。 */
+  const [permissionGate, setPermissionGate] = useState(false);
   const [connecting, setConnecting] = useState<ScannedDevice | null>(null);
   const [lastDevice, setLastDevice] = useState<{id: string; name: string} | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -107,8 +109,12 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const task = InteractionManager.runAfterInteractions(() => {
       timer = setTimeout(() => {
-        void startScan();
-      }, 700);
+        void hasBlePermissions().then(granted => {
+          if (!alive.current) return;
+          if (granted) void startScan();
+          else setPermissionGate(true);
+        });
+      }, 500);
     });
     return () => {
       alive.current = false;
@@ -152,7 +158,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         </Text>
         <View style={styles.step}>
           <Text variant="label" color="muted">
-            第一步 · 连接手表
+            首次设置 · 连接手表
           </Text>
         </View>
       </View>
@@ -186,6 +192,27 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
           {phase === 'connected' ? <Confetti size={210} /> : null}
         </View>
 
+        {permissionGate ? (
+          <View style={styles.helpCard}>
+            <Text variant="caption" weight="600" color="text">
+              为了找到手表，需要「附近设备」权限；Android 11 及以下还需要打开系统定位。
+            </Text>
+            <Text variant="label" color="muted2">
+              我们只用它扫描/连接手表，不读取位置。若官方 COROS App 正连接手表，请先断开。
+            </Text>
+            <Text variant="label" color="warn">Android 11 及以下：系统定位关着时，系统不会返回任何蓝牙设备。</Text>
+            <View style={styles.helpActions}>
+              <Button
+                label="允许并开始扫描"
+                size="small"
+                onPress={() => {
+                  setPermissionGate(false);
+                  void startScan();
+                }}
+              />
+            </View>
+          </View>
+        ) : null}
         <View style={styles.status}>
           {phase === 'checking' ? (
             <Text variant="caption" color="muted">
@@ -332,7 +359,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
           <FadeUp style={styles.done}>
             <Button label="进入引力表盘" onPress={onDone} full />
             <Text variant="label" color="muted2" align="center" style={styles.doneHint}>
-              装表盘时如果登录态过期，会再让你登录一次 COROS。
+              进入后到「设备」页选一个表盘，就能装到手表；登录态过期时会再让你登录一次 COROS。
             </Text>
           </FadeUp>
         ) : (

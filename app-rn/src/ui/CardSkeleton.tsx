@@ -16,9 +16,11 @@ export function CardSkeleton({width, compact = false}: {width: number; compact?:
     <View style={[styles.card, {width}]}>
       <Skeleton width={cover} height={cover} style={{borderRadius: cover / 2}} />
       <View style={styles.footer}>
-        <Skeleton width={Math.round(width * 0.35)} height={9} />
-        <Skeleton width={Math.round(width * 0.72)} height={14} style={{marginTop: 6}} />
-        {compact ? null : <Skeleton width={Math.round(width * 0.24)} height={9} style={{marginTop: 6}} />}
+        <View style={styles.footerText}>
+          <Skeleton width={Math.round(width * 0.34)} height={9} />
+          <Skeleton width={Math.round(width * 0.74)} height={14} style={{marginTop: 6}} />
+        </View>
+        {compact ? null : <Skeleton width={42} height={12} borderRadius={999} />}
       </View>
     </View>
   );
@@ -35,5 +37,6 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  footer: {width: '100%', paddingHorizontal: 6, paddingTop: 10, paddingBottom: 4, gap: 0},
+  footer: {width: '100%', paddingHorizontal: 10, paddingTop: 10, paddingBottom: 12, flexDirection: 'row', alignItems: 'center', gap: 8},
+  footerText: {flex: 1, minWidth: 0},
 });

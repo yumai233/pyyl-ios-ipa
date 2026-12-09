@@ -207,7 +207,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         <View style={styles.backBtn} />
       </View>
 
-      <ScrollView contentContainerStyle={{paddingBottom: insets.bottom + 40}} showsVerticalScrollIndicator={false}>
+      <ScrollView contentContainerStyle={{paddingBottom: insets.bottom + 100}} showsVerticalScrollIndicator={false}>
         {/* 连接状态：唯一的大卡，不放账号、不放电量统计。 */}
         <View style={styles.heroCard}>
           <View style={[styles.watchIcon, hasWatch ? styles.watchIconOn : null]}>

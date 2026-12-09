@@ -44,7 +44,7 @@ export function Skeleton({width = '100%', height = 14, style, borderRadius = rad
       onLayout={e => setW(e.nativeEvent.layout.width)}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      style={[{width, height, borderRadius, backgroundColor: colors.bg2, overflow: 'hidden'}, style]}>
+      style={[{width, height, borderRadius, backgroundColor: colors.panel2, overflow: 'hidden'}, style]}>
       {/* 外圈：宽、淡，负责把核心亮带的边缘化开 */}
       <Animated.View style={[styles.bandSoft, {width: band, height, borderRadius}, sweepB]} />
       {/* 核心：窄、亮一点点，不刺眼 */}
@@ -66,12 +66,12 @@ const styles = StyleSheet.create({
   bandSoft: {
     position: 'absolute',
     top: 0,
-    backgroundColor: 'rgba(255,255,255,0.22)',
+    backgroundColor: 'rgba(255,255,255,0.16)',
   },
   bandCore: {
     position: 'absolute',
     top: 0,
     left: 0,
-    backgroundColor: 'rgba(255,255,255,0.34)',
+    backgroundColor: 'rgba(255,255,255,0.22)',
   },
 });

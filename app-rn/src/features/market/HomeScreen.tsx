@@ -552,7 +552,7 @@ export function HomeScreen() {
             {gridItems.length ? <View style={styles.gridPad} /> : null}
             </>
           }
-          contentContainerStyle={{paddingBottom: insets.bottom + 40}}
+          contentContainerStyle={{paddingBottom: insets.bottom + 100}}
           showsVerticalScrollIndicator={false}
           initialNumToRender={6}
           maxToRenderPerBatch={6}
@@ -616,7 +616,13 @@ function BannerCarousel({
   if (!list.length) {
     return waiting ? (
       <View style={styles.bannerBlock}>
-        <Skeleton height={cardHeight} style={{marginHorizontal: space.screenPadding}} borderRadius={radius.lg} />
+        <View style={{marginHorizontal: space.screenPadding, height: cardHeight, borderRadius: radius.lg, overflow: 'hidden'}}>
+          <Skeleton width="100%" height={cardHeight} borderRadius={radius.lg} />
+          <View style={{position: 'absolute', left: 16, right: 16, bottom: 16, gap: 8}}>
+            <Skeleton width="55%" height={14} />
+            <Skeleton width="35%" height={10} />
+          </View>
+        </View>
       </View>
     ) : null;
   }

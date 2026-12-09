@@ -229,11 +229,13 @@ export class RemoteMarketRepository implements MarketRepository {
     let items: unknown[] = [];
     let groups: unknown[] = [];
     try {
-      const json = await getJson('/api/public/designs?limit=500&offset=0');
+      /* 唯一目录：云端 catalog（后台有什么，这里就有什么）。 */
+      const json = await getJson('/api/public/catalog?limit=500&offset=0');
       const parsed = itemsOf(json);
       items = parsed.items;
       groups = parsed.groups ?? [];
     } catch {
+      /* 旧接口保留一个版本做兼容，catalog 不可用时才回退。 */
       const json = await getJson('/api/public/bin-works?limit=500&offset=0');
       const parsed = itemsOf(json);
       items = parsed.items;

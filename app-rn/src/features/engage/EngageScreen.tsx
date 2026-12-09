@@ -270,7 +270,7 @@ export function EngageScreen() {
 
       <ScrollView
         style={styles.scroll}
-        contentContainerStyle={{paddingBottom: insets.bottom + 40, width: '100%'}}
+        contentContainerStyle={{paddingBottom: insets.bottom + 100, width: '100%'}}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
         <TabPanel activeKey={tab} style={{width: '100%'}}>

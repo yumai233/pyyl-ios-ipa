@@ -10,6 +10,8 @@ import {Platform, Vibration} from 'react-native';
  */
 export const isAndroid = Platform.OS === 'android';
 export const isIOS = !isAndroid;
+/** Android 11 及以下：系统定位关着时 BLE 扫描不返回任何设备。 */
+export const isOldAndroid = isAndroid && Number(Platform.Version) < 31;
 
 /** 圆角：M3 是 8 / 12 / 16 / 28 阶梯；iOS 保持我们原来的 22 / 30。 */
 export const shape = {

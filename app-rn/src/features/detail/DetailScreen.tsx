@@ -332,7 +332,7 @@ export function DetailScreen() {
       const key = design.key || design.id;
       const targetId = bleSession.connected?.target?.id ?? design.models?.[0]?.targetId ?? 'pace-4';
       const res = await fetch(
-        `${API_BASE}/api/public/bin-work/artifact?key=${encodeURIComponent(key)}&target=${encodeURIComponent(targetId)}`,
+        `${API_BASE}/api/public/catalog/artifact?key=${encodeURIComponent(key)}&target=${encodeURIComponent(targetId)}`,
       );
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));

@@ -12,6 +12,7 @@
  */
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import {entriesFromSourceFiles} from './officialEntries';
+import {kv} from '../local/kv';
 
 export type OfficialCatalog = 'editable' | 'official';
 
@@ -25,7 +26,7 @@ export type OfficialTemplate = {
 };
 
 export type OfficialListResult =
-  | {ok: true; items: OfficialTemplate[]; label: string}
+  | {ok: true; items: OfficialTemplate[]; label: string; cached?: boolean}
   | {ok: false; code: string; message: string; needLogin: boolean};
 
 export {entriesFromSourceFiles};
@@ -34,6 +35,7 @@ export async function listOfficialTemplates(
   model: string,
   catalog: OfficialCatalog = 'editable',
 ): Promise<OfficialListResult> {
+  const cacheKey = `official:templates:${model}:${catalog}`;
   const res = await accountCall(
     'GET',
     `/api/editor/official-faces?model=${encodeURIComponent(model)}&catalog=${catalog}`,
@@ -41,6 +43,11 @@ export async function listOfficialTemplates(
     30000,
   );
   if (res.status !== 200 || res.body?.ok !== true) {
+    /* 登录失效 / 断网：回到上一次缓存（C-LINK：目录先给，真要导入再要求登录）。 */
+    const cached = await kv.get<{at: number; label: string; items: OfficialTemplate[]}>(cacheKey).catch(() => null);
+    if (cached?.items?.length) {
+      return {ok: true, items: cached.items, label: cached.label, cached: true};
+    }
     return {
       ok: false,
       code: String(res.body?.code ?? `HTTP_${res.status}`),
@@ -49,7 +56,7 @@ export async function listOfficialTemplates(
     };
   }
   const items = Array.isArray(res.body.items) ? (res.body.items as Record<string, unknown>[]) : [];
-  return {
+  const result: OfficialListResult = {
     ok: true,
     label: String(res.body.label ?? ''),
     items: items.map(item => ({
@@ -61,6 +68,8 @@ export async function listOfficialTemplates(
       previewPath: item.previewUrl ? String(item.previewUrl) : null,
     })),
   };
+  await kv.set(cacheKey, {at: Date.now(), ...result}).catch(() => {});
+  return result;
 }
 
 export async function previewOf(item: OfficialTemplate): Promise<string> {

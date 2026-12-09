@@ -187,7 +187,7 @@ export function CreateTabScreen() {
     <Animated.View style={[{flex: 1}, {paddingTop: insets.top}]}>
       <ScrollView
         style={styles.root}
-        contentContainerStyle={[styles.body, {paddingTop: 8, paddingBottom: insets.bottom + 84}]}
+        contentContainerStyle={[styles.body, {paddingTop: 8, paddingBottom: insets.bottom + 100}]}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
         <View style={styles.headRow}>

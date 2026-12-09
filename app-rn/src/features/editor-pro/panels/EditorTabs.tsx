@@ -182,6 +182,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   const [officialLoading, setOfficialLoading] = useState(false);
   const [officialError, setOfficialError] = useState('');
   const [officialNeedLogin, setOfficialNeedLogin] = useState(false);
+  const [officialCached, setOfficialCached] = useState(false);
   const [officialItems, setOfficialItems] = useState<OfficialTemplate[]>([]);
   const [officialPreviews, setOfficialPreviews] = useState<Record<string, string>>({});
   const [officialLoaded, setOfficialLoaded] = useState(false);
@@ -285,6 +286,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
       setOfficialLoading(true);
       setOfficialError('');
       setOfficialNeedLogin(false);
+      setOfficialCached(false);
       try {
         const result = await listOfficialTemplates(editor.targetId, catalog);
         if (!result.ok) {
@@ -293,6 +295,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
           setOfficialNeedLogin(result.needLogin);
           return;
         }
+        setOfficialCached(Boolean(result.cached));
         setOfficialItems(result.items.slice(0, 24));
         const previews: Record<string, string> = {};
         await Promise.all(
@@ -515,6 +518,9 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
             <Chip label="官方模板" active={officialCatalog === 'editable'} onPress={() => { setOfficialCatalog('editable'); setOfficialLoaded(false); }} />
             <Chip label="官方成品表盘" active={officialCatalog === 'official'} onPress={() => { setOfficialCatalog('official'); setOfficialLoaded(false); }} />
           </View>
+          {officialCached ? (
+            <Text variant="label" color="muted2">当前显示上次缓存的官方目录；预览/导入仍需要登录。</Text>
+          ) : null}
           {officialLoading ? (
             <Text variant="label" color="muted2">正在加载官方模板…</Text>
           ) : officialNeedLogin ? (
