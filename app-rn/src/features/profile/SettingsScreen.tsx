@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, Modal, ScrollView, StyleSheet, Switch, View} from 'react-native';
+import {Alert, Modal, ScrollView, StyleSheet, Switch, View, Share} from 'react-native';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
@@ -16,6 +16,7 @@ import {clearCache} from '../../data/local/cache';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {bleSession} from '../../ble/session';
 import {OnboardingScreen} from '../onboarding/OnboardingScreen';
+import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../../app/follow-links';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -168,6 +169,53 @@ export function SettingsScreen({version}: {version: string}) {
           {devMode ? (
             <>
               <Divider style={styles.divider} />
+              <Divider style={styles.divider} />
+              <Pressable
+                onPress={() => {
+                  const options: {id: FollowTargetId; label: string}[] = [
+                    {id: 'wechat', label: '打开微信' },
+                    {id: 'wechat-oa', label: '微信公众号（引导关注）'},
+                    {id: 'douyin', label: '抖音主页' },
+                  ];
+                  const copyName = {
+                    text: '复制公众号名称',
+                    onPress: () => {
+                      void Share.share({message: DEFAULT_FOLLOW_CONFIG.wechatName, title: '公众号名称'});
+                    },
+                  };
+                  Alert.alert(
+                    '测试关注跳转',
+                    '选择一个目标：会按 App 深链 → 通用 scheme → 网页 依次尝试，并显示每一步能不能打开。',
+                    [
+                      copyName,
+                      ...options.map(option => ({
+                        text: option.label,
+                        onPress: () => {
+                          void openFollowTarget(option.id, DEFAULT_FOLLOW_CONFIG).then(result => {
+                            const lines = result.attempts
+                              .map(item => `${item.opened ? '✅' : item.canOpen ? '⚠️' : '❌'} ${item.url}`)
+                              .join('\n');
+                            Alert.alert(result.ok ? '已跳转' : '没有跳转成功', `${lines}\n\n${result.hint}`);
+                          });
+                        },
+                      })),
+                      {text: '取消', style: 'cancel'},
+                    ],
+                  );
+                }}
+                scaleTo={0.98}
+                style={styles.themeRow}>
+                <View style={styles.themeMeta}>
+                  <Text variant="secondary" weight="600">
+                    测试关注跳转
+                  </Text>
+                  <Text variant="label" color="muted2">
+                    微信 / 公众号 / 抖音：看能不能打开，不能打开会给出降级原因
+                  </Text>
+                </View>
+                <Icon name="chevronRight" size={18} color="muted2" />
+              </Pressable>
+
               <Pressable
                 onPress={() => {
                   void bleSession.disconnect().catch(() => {});

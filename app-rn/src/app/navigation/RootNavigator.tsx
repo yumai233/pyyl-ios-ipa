@@ -241,7 +241,7 @@ function CreateLaunchModal({visible, onClose}: {visible: boolean; onClose: () =>
       title: '完整编辑器',
       desc: '所有元素自己摆，适合有经验的人。',
       icon: 'sliders',
-      onPress: () => go(() => nav.navigate('Editor')),
+      onPress: () => go(() => nav.navigate('EditorPro')),
     },
     {
       title: '草稿与模板',
@@ -256,7 +256,7 @@ function CreateLaunchModal({visible, onClose}: {visible: boolean; onClose: () =>
       <View style={styles.launchStage}>
         <Animated.View
           pointerEvents="none"
-          style={[styles.launchBlob, {top: height - insets.bottom - 75, left: width / 2 - 28}, blobStyle]}
+          style={[styles.launchBlob, {top: height - insets.bottom - 76, left: width / 2 - 29}, blobStyle]}
         />
         <Animated.View style={[styles.launchRoot, {paddingTop: insets.top + 12}, contentStyle]}>
           <View style={styles.launchHead}>
@@ -371,7 +371,7 @@ function Tabs() {
           tabBarIconStyle: styles.centerIcon,
           tabBarButton: () => (
             <Pressable onPress={() => setLaunch(true)} style={styles.centerBtn} scaleTo={0.9} ripple accessibilityLabel="创作">
-              <View style={styles.studioIcon}>
+              <View style={[styles.studioIcon, launch && styles.studioIconHidden]}>
                 <MorphIcon from="plus" to="close" progress={launchP} size={26} color={colors.onAccent} />
               </View>
             </Pressable>
@@ -487,8 +487,8 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accentPill,
   },
   centerBtn: {flex: 1, alignItems: 'center', justifyContent: 'center'},
-  launchStage: {flex: 1, backgroundColor: 'transparent'},
-  launchBlob: {position: 'absolute', width: 56, height: 56, borderRadius: 28, backgroundColor: colors.accent},
+  launchStage: {flex: 1, backgroundColor: colors.bg},
+  launchBlob: {position: 'absolute', width: 58, height: 58, borderRadius: 29, backgroundColor: colors.accent},
   launchClose: {
     position: 'absolute',
     width: 58,
@@ -533,6 +533,7 @@ const styles = StyleSheet.create({
   centerItem: {justifyContent: 'center', paddingTop: 0, paddingBottom: 0},
   centerIcon: {marginTop: 0},
   tabLabel: {fontSize: 10.5, fontWeight: '600', marginTop: 3},
+  studioIconHidden: {opacity: 0},
   studioIcon: {
     width: 50,
     height: 50,

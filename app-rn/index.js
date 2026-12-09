@@ -1,6 +1,7 @@
 /**
  * @format
  */
+import './src/app/polyfills';
 import 'react-native-gesture-handler';
 import {AppRegistry} from 'react-native';
 import App from './src/app/App';

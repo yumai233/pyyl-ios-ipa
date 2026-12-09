@@ -28,6 +28,7 @@ import {Cover} from '../../ui/Cover';
 import {Avatar} from '../../ui/Avatar';
 import {Chip} from '../../ui/Chip';
 import {Skeleton} from '../../ui/Skeleton';
+import {CardSkeleton} from '../../ui/CardSkeleton';
 import {EmptyState} from '../../ui/EmptyState';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
@@ -408,12 +409,12 @@ export function HomeScreen() {
         {loading ? (
           <View style={styles.loading}>
             <View style={styles.skeletonRow}>
-              <Skeleton width={cardWidth} height={cardSkeletonH} style={{borderRadius: radius.card}} />
-              <Skeleton width={cardWidth} height={cardSkeletonH} style={{borderRadius: radius.card}} />
+              <CardSkeleton width={cardWidth} />
+              <CardSkeleton width={cardWidth} />
             </View>
             <View style={styles.skeletonRow}>
-              <Skeleton width={cardWidth} height={cardSkeletonH} style={{borderRadius: radius.card}} />
-              <Skeleton width={cardWidth} height={cardSkeletonH} style={{borderRadius: radius.card}} />
+              <CardSkeleton width={cardWidth} />
+              <CardSkeleton width={cardWidth} />
             </View>
           </View>
         ) : error ? (

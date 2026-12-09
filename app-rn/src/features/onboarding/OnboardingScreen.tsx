@@ -34,6 +34,8 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
   const insets = useSafeAreaInsets();
   const [phase, setPhase] = useState<Phase>('checking');
   const [devices, setDevices] = useState<ScannedDevice[]>([]);
+  /* 引导页默认也只看高驰；识别不出来时给一个「显示全部」出口。 */
+  const [showAll, setShowAll] = useState(false);
   const [connecting, setConnecting] = useState<ScannedDevice | null>(null);
   const [lastDevice, setLastDevice] = useState<{id: string; name: string} | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -240,11 +242,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         {(phase === 'empty' || phase === 'denied') && !devices.length ? (
           <View style={styles.helpCard}>
             <Text variant="caption" color="text" weight="600">
-              没找到手表？按顺序检查一下：
-            </Text>
-            <Text variant="label" color="muted" style={styles.helpLine}>
-              · 手表蓝牙已打开，并且没有被官方 COROS App 连着{'\n'}· 手机「附近设备 / 蓝牙」权限已允许{'\n'}
-              · 手表就在手机旁边（1 米内）
+              没找到手表？确认蓝牙已开，且官方 App 没连着它。
             </Text>
             <View style={styles.helpActions}>
               <Button label="重新授权并扫描" size="small" onPress={() => void startScan()} />
@@ -262,7 +260,16 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
               </>
             ) : null}
 
-            {devices.slice(0, 6).map((d, i) => {
+            {!showAll && !devices.some(d => d.coros) && devices.length > 0 ? (
+              <Button
+                label={`显示全部设备（${devices.length}）`}
+                variant="ghost"
+                full
+                onPress={() => setShowAll(true)}
+              />
+            ) : null}
+
+            {(showAll ? devices : devices.filter(d => d.coros)).slice(0, 6).map((d, i) => {
               const isLast = lastDevice?.id === d.id;
               const busy = connecting?.id === d.id;
               return (

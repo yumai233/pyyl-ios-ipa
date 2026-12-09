@@ -10,7 +10,7 @@
  *   · 装机：`ble/writeWatchface`（与设备页同一条协议）。
  */
 import React, {useMemo, useState} from 'react';
-import {ScrollView, StyleSheet, View} from 'react-native';
+import {ScrollView, Share, StyleSheet, View} from 'react-native';
 import {colors, radius, space} from '../../../design/tokens';
 import {Pressable} from '../../../ui/Pressable';
 import {Text} from '../../../ui/Text';
@@ -24,6 +24,8 @@ import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} 
 import {buildZip} from '../../../engine/zip';
 import {compilePackage} from '../../../engine/bridge';
 import {publishBin} from '../../../data/remote/binPublish';
+import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
+import {targetOptions} from '../useProEditor';
 import {accountCall} from '../../../web/account/client';
 import {bleSession} from '../../../ble/session';
 import {writeWatchface} from '../../../ble/transport';
@@ -120,6 +122,10 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
   const [description, setDescription] = useState('');
   const [busy, setBusy] = useState('');
   const [message, setMessage] = useState('');
+  /** 多机型：默认当前机型，可多选（服务端 MultiSizePublish 同一口径）。 */
+  const [targets, setTargets] = useState<string[]>([editor.targetId]);
+  const [bins, setBins] = useState<{targetId: string; bytes: Uint8Array; magic: string; sha256: string}[]>([]);
+  const [shareUrl, setShareUrl] = useState('');
   const rights = useMemo(() => {
     try {
       return publishRightsOf(editor.project.design);
@@ -129,6 +135,11 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
   }, [editor.project, editor.version]);
   const entries = exportEntries(editor.project);
 
+  const toggleTarget = (id: string) => {
+    setTargets(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
+    setBins([]);
+  };
+
   const compile = async () => {
     setBusy('compile');
     setMessage('');
@@ -137,10 +148,19 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
         setMessage('新建稿没有模板包：需要引擎 build_package（docs/APP-EDITOR-BLOCKERS.md B-W15-01）。可以先「导出工程」到网页发布。');
         return;
       }
+      if (!targets.length) {
+        setMessage('至少选一个机型。');
+        return;
+      }
       const zip = buildZip(entries.map(entry => ({name: entry.path, data: entry.data})));
-      const result = await compilePackage(zip, editor.targetId);
-      editor.setBin({bytes: result.bytes, sha256: result.sha256, magic: result.magic, model: editor.targetId});
-      setMessage(`编译完成：${result.magic} · ${result.bytes.length} B · ${result.sha256.slice(0, 12)}`);
+      const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string}[] = [];
+      for (const targetId of targets) {
+        const result = await compilePackage(zip, targetId);
+        compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
+      }
+      setBins(compiled);
+      editor.setBin({bytes: compiled[0].bytes, sha256: compiled[0].sha256, magic: compiled[0].magic, model: compiled[0].targetId});
+      setMessage(`编译完成：${compiled.map(item => `${item.targetId} ${item.magic} ${item.bytes.length}B`).join(' · ')}`);
     } catch (error) {
       setMessage(`编译失败：${String((error as Error).message ?? error)}`);
     } finally {
@@ -152,14 +172,17 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
     setBusy('publish');
     setMessage('');
     try {
-      if (!editor.bin) throw new Error('先编译 BIN');
+      if (!bins.length) throw new Error('先编译 BIN');
+      if (!editor.installedOnce) throw new Error('先到「装机」成功写入一次手表，再发布（与网页一致）');
       const result = await publishBin({
         name: name.trim() || editor.project.name,
         authorName: '',
         description: description.trim(),
-        targetId: editor.targetId,
-        bytes: editor.bin.bytes,
+        targetId: targets[0] || editor.targetId,
+        bins: bins.map(item => ({targetId: item.targetId, bytes: item.bytes})),
       });
+      const url = `${API_BASE}/user#d=${encodeURIComponent(result.key || result.id)}`;
+      setShareUrl(url);
       setMessage(`已提交：${result.key || result.id} · ${result.message}`);
     } catch (error) {
       setMessage(`发布失败：${String((error as Error).message ?? error)}`);
@@ -170,52 +193,55 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
 
   return (
     <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-      <SectionTitle title="发布" subtitle="C-LINK Send：机型 / 名称 / 描述 / 权属 / 分享链接" />
+      <SectionTitle title="发布" subtitle="机型多选 / 名称 / 描述 / 权属 / 分享链接" />
       <TextField value={name} placeholder="表盘名称" onCommit={setName} />
       <View style={{height: 8}} />
       <TextField value={description} placeholder="描述（可选）" onCommit={setDescription} />
-      <Notice text={`目标机型：${editor.targetId} · ${editor.target}px（机型切换在顶栏）`} />
+      <Text variant="caption" weight="700" color="muted" style={styles.sectionLabel}>
+        目标机型（可多选）
+      </Text>
+      <View style={styles.wrap}>
+        {targetOptions().map(target => {
+          const on = targets.includes(target.id);
+          return (
+            <Pressable
+              key={target.id}
+              onPress={() => toggleTarget(target.id)}
+              style={[styles.chip, on && styles.chipActive]}>
+              <Text variant="caption" weight={on ? '800' : '600'} color={on ? 'accent' : 'text'}>
+                {target.label} · {target.resolution}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+      <Notice text={`工程条目：${entries.length} 个；当前设计 ${editor.scene.layers.length} 层。`} />
       <Notice
         tone={rights.ok === false ? 'warn' : 'info'}
         text={rights.ok === false ? `发布权属：${rights.reason ?? '不可发布'}` : '发布权属：通过（origin=made）'}
       />
-      <Notice text={`工程条目：${entries.length} 个；当前设计 ${editor.scene.layers.length} 层。`} />
+      <Notice
+        tone={editor.installedOnce ? 'info' : 'warn'}
+        text={editor.installedOnce ? '已在本会话装机成功，可以发布。' : '还没装机：按网页规则，先在「装机」里成功写入一次手表，再发布。'}
+      />
       <View style={styles.row}>
         <Button label="编译 BIN" onPress={compile} loading={busy === 'compile'} />
-        <Button label="发布到市场" variant="secondary" onPress={publish} loading={busy === 'publish'} disabled={!editor.bin} />
-      </View>
-      <View style={styles.row}>
         <Button
-          label="导出工程 ZIP"
-          variant="ghost"
-          onPress={async () => {
-            try {
-              if (!entries.length) throw new Error('没有模板包条目（新建稿），先导入一个表盘');
-              const zip = buildZip(entries.map(entry => ({name: entry.path, data: entry.data})));
-              const path = await saveBlob(`${Date.now()}-${editor.project.name || 'watchface'}.zip`, zip);
-              setMessage(`已导出工程：${path}（${zip.length} B）`);
-            } catch (error) {
-              setMessage(`导出失败：${String((error as Error).message ?? error)}`);
-            }
-          }}
-        />
-        <Button
-          label="导出 BIN"
-          variant="ghost"
-          disabled={!editor.bin}
-          onPress={async () => {
-            try {
-              if (!editor.bin) throw new Error('先编译 BIN');
-              const path = await saveBlob(`${Date.now()}-${editor.bin.magic}.bin`, editor.bin.bytes);
-              setMessage(`已导出 BIN：${path}`);
-            } catch (error) {
-              setMessage(`导出失败：${String((error as Error).message ?? error)}`);
-            }
-          }}
+          label="发布到市场"
+          variant="secondary"
+          onPress={publish}
+          loading={busy === 'publish'}
+          disabled={!bins.length || !editor.installedOnce}
         />
       </View>
-      {editor.bin ? <Notice text={`BIN：${editor.bin.magic} · ${editor.bin.bytes.length} B · ${editor.bin.sha256}`} /> : null}
+      {bins.length ? <Notice text={bins.map(item => `${item.targetId} ${item.magic} ${item.bytes.length}B`).join(' · ')} /> : null}
       {message ? <Notice text={message} /> : null}
+      {shareUrl ? (
+        <View style={styles.row}>
+          <Button label="分享作品链接" variant="ghost" onPress={() => void Share.share({message: shareUrl, url: shareUrl})} />
+          <Button label="再复制一次" variant="ghost" onPress={() => void Share.share({message: shareUrl})} />
+        </View>
+      ) : null}
       <View style={{height: 60}} />
     </ScrollView>
   );
@@ -290,7 +316,8 @@ export function InstallPanel({editor}: {editor: ProEditor}) {
     setMessage('');
     try {
       await writeWatchface(bleSession.transport, editor.bin.bytes, slot, p => setProgress(`${p.stage} ${Math.round(p.ratio * 100)}% ${p.message}`));
-      setMessage(`已写入槽位 ${slot}`);
+      editor.markInstalled();
+      setMessage(`已写入槽位 ${slot}（现在可以发布）`);
     } catch (error) {
       setMessage(`安装失败：${String((error as Error).message ?? error)}`);
     } finally {
@@ -368,6 +395,7 @@ export function AutomationPanel({editor}: {editor: ProEditor}) {
 
 const styles = StyleSheet.create({
   content: {paddingHorizontal: space.l},
+  sectionLabel: {paddingTop: 8},
   row: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: space.s},
   wrap: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: space.s},
   chip: {

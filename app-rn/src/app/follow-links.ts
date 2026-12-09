@@ -1,0 +1,122 @@
+/**
+ * follow-links.ts — 「关注我们」的跳转目标（微信 / 公众号 / 抖音）
+ *
+ * 先说结论（可核）：
+ *   · 微信**没有公开的“关注某个公众号”深链**：`weixin://` 只能打开微信本身；
+ *     官方曾用 `weixin://profile/<biz>` 打开资料页，但没有公开文档、各版本行为不一致；
+ *   · 抖音有 scheme（`snssdk1128://`），个人主页需要 **sec_uid**（`snssdk1128://user/profile/<sec_uid>`），
+ *     没装 App 时回落到网页 `https://www.douyin.com/user/<sec_uid>`；
+ *   · iOS 要能 canOpenURL 必须在 Info.plist 的 `LSApplicationQueriesSchemes` 里声明；
+ *     Android 11+ 要在 manifest `<queries>` 里声明包名/意图。
+ *
+ * 因此这里做的是“**尽力跳转 + 明确降级**”，不是“强制关注”（应用商店也不允许强制）。
+ * 每个目标都按「App 深链 → 同 App 通用 scheme → 网页」顺序尝试，并把每一步结果交给调用方展示。
+ */
+import {Linking} from 'react-native';
+
+/** 站长 2026-12-09 提供的真实主页：抖音分享短链（打开会进 TA 的主页）。 */
+export const DOUYIN_SHARE_URL = 'https://v.douyin.com/okx60jHTiJI/';
+export const WECHAT_OA_NAME = '跑有引力';
+/** 从分享短链解析出来的真实 sec_uid（直达主页；短链作为兜底）。 */
+export const DOUYIN_SEC_UID = 'MS4wLjABAAAAZchG0jdZt8OxeogKLQfjhJSrFwF-Gfx9_LRvojH4j2mGo9DfMI7x-Y04PzhzG4ud';
+
+export const DEFAULT_FOLLOW_CONFIG = {
+  wechatName: WECHAT_OA_NAME,
+  douyinUser: DOUYIN_SEC_UID,
+  douyinShareUrl: DOUYIN_SHARE_URL,
+} as const;
+
+export type FollowConfig = {
+  /** 抖音分享短链（优先；打不开再回落 scheme/网页） */
+  douyinShareUrl?: string;
+  /** 公众号名称（给用户搜索/扫码用；没有公开的关注深链） */
+  wechatName?: string;
+  /** 公众号 biz（形如 MzA...，只有拿到时才尝试 profile 深链） */
+  wechatBiz?: string;
+  /** 抖音主页 sec_uid（形如 MS4wLjABAAAA...） */
+  douyinUser?: string;
+  /** 抖音主页网页兜底 */
+  douyinUrl?: string;
+};
+
+export type FollowAttempt = {url: string; kind: 'app' | 'profile' | 'web'};
+
+export type FollowTargetId = 'wechat' | 'wechat-oa' | 'douyin';
+
+/** 只做纯函数：给定配置，算出每个目标按顺序要尝试的 URL。测试直接调。 */
+export function buildFollowAttempts(config: FollowConfig = {}): Record<FollowTargetId, FollowAttempt[]> {
+  const biz = String(config.wechatBiz || '').trim();
+  const douyinUser = String(config.douyinUser || '').trim();
+  const douyinWeb = String(config.douyinUrl || '').trim() || (douyinUser ? `https://www.douyin.com/user/${douyinUser}` : 'https://www.douyin.com/');
+  const douyinShare = String(config.douyinShareUrl || '').trim();
+  return {
+    wechat: [{url: 'weixin://', kind: 'app'}, {url: 'https://weixin.qq.com/', kind: 'web'}],
+    'wechat-oa': biz
+      ? [
+          {url: `weixin://profile/${encodeURIComponent(biz)}`, kind: 'profile'},
+          {url: 'weixin://', kind: 'app'},
+        ]
+      : [{url: 'weixin://', kind: 'app'}],
+    douyin: douyinUser
+      ? [
+          {url: `snssdk1128://user/profile/${encodeURIComponent(douyinUser)}`, kind: 'profile'},
+          ...(douyinShare ? [{url: douyinShare, kind: 'web' as const}] : []),
+          {url: 'snssdk1128://', kind: 'app'},
+          {url: douyinWeb, kind: 'web'},
+        ]
+      : douyinShare
+        ? [{url: douyinShare, kind: 'web'}, {url: 'snssdk1128://', kind: 'app'}, {url: douyinWeb, kind: 'web'}]
+        : [{url: 'snssdk1128://', kind: 'app'}, {url: douyinWeb, kind: 'web'}],
+  };
+}
+
+export type FollowResult = {
+  ok: boolean;
+  target: FollowTargetId;
+  openedUrl: string | null;
+  attempts: {url: string; canOpen: boolean; opened: boolean; error?: string}[];
+  hint: string;
+};
+
+async function canOpen(url: string): Promise<boolean> {
+  try {
+    return await Linking.canOpenURL(url);
+  } catch {
+    return false;
+  }
+}
+
+export async function openFollowTarget(
+  target: FollowTargetId,
+  config: FollowConfig = {},
+): Promise<FollowResult> {
+  const attempts = buildFollowAttempts(config)[target] ?? [];
+  const log: FollowResult['attempts'] = [];
+  let openedUrl: string | null = null;
+  for (const attempt of attempts) {
+    const openable = await canOpen(attempt.url);
+    if (!openable) {
+      log.push({url: attempt.url, canOpen: false, opened: false});
+      continue;
+    }
+    try {
+      await Linking.openURL(attempt.url);
+      log.push({url: attempt.url, canOpen: true, opened: true});
+      openedUrl = attempt.url;
+      break;
+    } catch (error) {
+      log.push({url: attempt.url, canOpen: true, opened: false, error: String((error as Error)?.message ?? error)});
+    }
+  }
+  const hint =
+    target === 'wechat-oa'
+      ? `微信没有公开的“关注公众号”深链；已尽力打开微信${config.wechatName ? `，请在微信里搜索「${config.wechatName}」并关注` : ''}。`
+      : target === 'douyin'
+        ? openedUrl?.startsWith('snssdk1128')
+          ? '已打开抖音。'
+          : '没有直接打开抖音（未安装/未声明 scheme），已尝试网页。'
+        : openedUrl
+          ? '已打开微信。'
+          : '没有打开微信（未安装/未声明 scheme）。';
+  return {ok: Boolean(openedUrl), target, openedUrl, attempts: log, hint};
+}

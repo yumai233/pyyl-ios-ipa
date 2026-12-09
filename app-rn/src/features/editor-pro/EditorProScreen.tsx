@@ -1,354 +1,279 @@
 /**
  * EditorProScreen.tsx — 完整模式主界面（原生 UI，无 WebView）
  *
- * 布局按 C-LINK 手机版：顶栏（返回/撤销/重做/保存/发布）→ 画布 → 选中操作条 → 面板坞。
- * 面板顺序 = 19 类（`editor-core/panels.mjs` 的 PANEL_ORDER）+ AOD/模拟/发布/导入/装机/自动化。
+ * 2026-12-09 重排（站长：功能项对齐参考 App，排版要更好看、不要重叠）：
+ *   顶栏（返回 / 名称+机型 / 撤销重做 / 更多）
+ *   → 预览块（表盘 + 排列 + 机型 + 亮度）
+ *   → 页签条（排列/添加/模板/时钟/背景/颜色/日期/实时数据/手表状态/图标/常亮）
+ *   → 卡片内容（内联滚动，不再用半屏弹层盖住画布）
+ *   → 底部固定条（在手表上试戴 / 保存到我的表盘）
+ * 发布/导入/装机/自动化/图层/属性 收进「更多」，避免首屏堆满入口。
  */
 import React, {useMemo, useState} from 'react';
 import {Alert, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useNavigation, useRoute} from '@react-navigation/native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
-import {shape} from '../../design/platform';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {Text} from '../../ui/Text';
 import {Sheet} from '../../ui/Sheet';
+import {Button} from '../../ui/Button';
 import {ProCanvas} from './ProCanvas';
-import {useProEditor, targetOptions, type ProPanelId} from './useProEditor';
-import {PANEL_ORDER, ZONE_TITLES, COMPONENTS} from '../../editor-core';
+import {useProEditor, targetOptions} from './useProEditor';
+import {EditorTabs, EDITOR_TABS, type EditorTabId} from './panels/EditorTabs';
 import {ConfigPanel} from './panels/ConfigPanel';
 import {InspectorPanel} from './panels/InspectorPanel';
 import {LayersPanel} from './panels/LayersPanel';
-import {AodPanel, AutomationPanel, ImportPanel, InstallPanel, PublishPanel, SimulatePanel} from './panels/ExtrasPanels';
+import {AutomationPanel, ImportPanel, InstallPanel, PublishPanel} from './panels/ExtrasPanels';
+import {PANEL_ORDER, ZONE_TITLES} from '../../editor-core';
 
-const PANEL_LABELS: Record<string, string> = {
-  layers: '图层',
-  inspector: '属性',
-  aod: '常亮',
-  simulate: '模拟',
-  publish: '发布',
-  import: '导入',
-  install: '装机',
-  automation: '自动化',
-};
+type SheetId = 'more' | 'layers' | 'inspector' | 'publish' | 'import' | 'install' | 'automation' | 'target' | `config:${string}`;
 
-const ADD_TYPES = COMPONENTS.map(component => ({type: String(component.type), label: String(component.label)}));
+const MORE_ROWS: {id: SheetId; label: string; icon: 'layers' | 'sliders' | 'cloud' | 'download' | 'bluetooth' | 'settings' | 'device'}[] = [
+  {id: 'layers', label: '图层', icon: 'layers'},
+  {id: 'inspector', label: '属性', icon: 'sliders'},
+  {id: 'publish', label: '发布', icon: 'cloud'},
+  {id: 'import', label: '导入', icon: 'download'},
+  {id: 'install', label: '装机', icon: 'bluetooth'},
+  {id: 'automation', label: '自动化', icon: 'settings'},
+  {id: 'target', label: '机型', icon: 'device'},
+];
 
 export function EditorProScreen() {
   const navigation = useNavigation<any>();
   const route = useRoute<any>();
   const insets = useSafeAreaInsets();
   const {width, height} = useWindowDimensions();
-  const editor = useProEditor({designId: route.params?.designId, targetId: route.params?.targetId, initialPanel: null});
+  const editor = useProEditor({designId: route.params?.designId, targetId: route.params?.targetId});
+  const [tab, setTab] = useState<EditorTabId>('arrange');
+  const [sheet, setSheet] = useState<SheetId | null>(null);
   const [zoom, setZoom] = useState(1);
   const [addOpen, setAddOpen] = useState(false);
-  const [targetOpen, setTargetOpen] = useState(false);
-  const canvasSize = Math.min(width - space.l * 2, Math.round(height * 0.46));
 
-  const panelChips = useMemo(
-    () => [
-      {id: 'layers' as ProPanelId, label: PANEL_LABELS.layers},
-      {id: 'inspector' as ProPanelId, label: PANEL_LABELS.inspector},
-      ...PANEL_ORDER.filter(zone => zone !== 'misc').map(zone => ({id: `config:${zone}` as ProPanelId, label: ZONE_TITLES[zone] ?? zone})),
-      {id: 'aod' as ProPanelId, label: PANEL_LABELS.aod},
-      {id: 'simulate' as ProPanelId, label: PANEL_LABELS.simulate},
-      {id: 'publish' as ProPanelId, label: PANEL_LABELS.publish},
-      {id: 'import' as ProPanelId, label: PANEL_LABELS.import},
-      {id: 'install' as ProPanelId, label: PANEL_LABELS.install},
-      {id: 'automation' as ProPanelId, label: PANEL_LABELS.automation},
-    ],
-    [],
-  );
-
-  const panelTitle = editor.panel
-    ? editor.panel.startsWith('config:')
-      ? ZONE_TITLES[editor.panel.slice('config:'.length)] ?? editor.panel
-      : PANEL_LABELS[editor.panel] ?? editor.panel
-    : '';
-
-  const closeAll = () => editor.setPanel(null);
+  const previewSize = Math.min(Math.round(width * 0.66), Math.round(height * 0.34));
+  const sheetTitle = useMemo(() => {
+    if (!sheet) return '';
+    if (sheet.startsWith('config:')) return ZONE_TITLES[sheet.slice('config:'.length)] ?? '配置';
+    const titles: Record<string, string> = {more: '更多', layers: '图层', inspector: '属性', publish: '发布', import: '导入', install: '装机', automation: '自动化', target: '机型'};
+    return titles[sheet] ?? '';
+  }, [sheet]);
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
+      {/* 顶栏 */}
       <View style={styles.header}>
-        <Pressable accessibilityRole="button" accessibilityLabel="返回" onPress={() => navigation.goBack()} style={styles.headerButton}>
+        <Pressable accessibilityRole="button" accessibilityLabel="返回" onPress={() => navigation.goBack()} style={styles.headerBtn}>
           <Icon name="back" size={22} color="text" />
         </Pressable>
-        <Pressable accessibilityRole="button" accessibilityLabel="切换机型" onPress={() => setTargetOpen(true)} style={styles.title}>
-          <Text variant="body" weight="800" numberOfLines={1}>
-            {editor.project.name}
-          </Text>
-          <Text variant="caption" color="muted">
-            {editor.targetId} · {editor.target}px
-          </Text>
+        <Pressable onPress={() => setSheet('target')} style={styles.title}>
+          <Text variant="body" weight="800" numberOfLines={1}>{editor.project.name}</Text>
+          <Text variant="label" color="muted2">{editor.targetId} · {editor.target}×{editor.target}</Text>
         </Pressable>
-        <View style={styles.headerActions}>
-          <Pressable accessibilityRole="button" accessibilityLabel="撤销" onPress={editor.undo} disabled={!editor.host.canUndo()} style={[styles.headerButton, !editor.host.canUndo() && styles.disabled]}>
+        <View style={styles.headerRight}>
+          <Pressable accessibilityRole="button" accessibilityLabel="撤销" onPress={editor.undo} disabled={!editor.host.canUndo()} style={[styles.headerBtn, !editor.host.canUndo() && styles.disabled]}>
             <Icon name="undo" size={20} color="text" />
           </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="重做" onPress={editor.redo} disabled={!editor.host.canRedo()} style={[styles.headerButton, !editor.host.canRedo() && styles.disabled]}>
+          <Pressable accessibilityRole="button" accessibilityLabel="重做" onPress={editor.redo} disabled={!editor.host.canRedo()} style={[styles.headerBtn, !editor.host.canRedo() && styles.disabled]}>
             <Icon name="redo" size={20} color="text" />
           </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="保存" onPress={() => void editor.save()} style={styles.headerButton}>
-            <Icon name="check" size={20} color="text" />
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="发布" onPress={() => editor.setPanel('publish')} style={styles.headerButton}>
-            <Icon name="cloud" size={20} color="text" />
+          <Pressable accessibilityRole="button" accessibilityLabel="更多" onPress={() => setSheet('more')} style={styles.headerBtn}>
+            <Icon name="more" size={20} color="text" />
           </Pressable>
         </View>
       </View>
 
-      <View style={styles.canvasWrap}>
-        <ProCanvas
-          scene={editor.scene}
-          size={canvasSize}
-          selectedId={editor.selection}
-          zoom={zoom}
-          onSelect={id => {
-            editor.setSelection(id);
-            if (id) editor.setPanel('inspector');
-          }}
-          onDragEnd={(dx, dy) => editor.moveSelectedBy(dx, dy, '拖动')}
-          onZoom={setZoom}
-        />
-        <View style={styles.zoomRow}>
-          <Pressable accessibilityRole="button" accessibilityLabel="缩小" onPress={() => setZoom(value => Math.max(0.5, value - 0.25))} style={styles.zoomButton}>
-            <Icon name="minus" size={18} color="text" />
-          </Pressable>
-          <Text variant="caption" color="muted" weight="700">
-            {Math.round(zoom * 100)}%
-          </Text>
-          <Pressable accessibilityRole="button" accessibilityLabel="放大" onPress={() => setZoom(value => Math.min(4, value + 0.25))} style={styles.zoomButton}>
-            <Icon name="plus" size={18} color="text" />
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="添加部件" onPress={() => { editor.setPanel(null); setAddOpen(true); }} style={styles.zoomButton}>
-            <Icon name="plus" size={18} color="accent" />
-          </Pressable>
-        </View>
-      </View>
-
-      {editor.selectedLayer ? (
-        <View style={styles.selectionBar}>
-          <Text variant="caption" weight="700" numberOfLines={1} style={{flex: 1}}>
-            {editor.findLayer(editor.selectedLayer.id)?.component?.name ?? editor.selectedLayer.id}
-          </Text>
-          <Pressable accessibilityRole="button" accessibilityLabel="左移 1" onPress={() => editor.moveSelectedBy(-1, 0, '左移')} style={styles.mini}>
-            <Text weight="800">←</Text>
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="右移 1" onPress={() => editor.moveSelectedBy(1, 0, '右移')} style={styles.mini}>
-            <Text weight="800">→</Text>
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="上移 1" onPress={() => editor.moveSelectedBy(0, -1, '上移')} style={styles.mini}>
-            <Text weight="800">↑</Text>
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="下移 1" onPress={() => editor.moveSelectedBy(0, 1, '下移')} style={styles.mini}>
-            <Text weight="800">↓</Text>
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="居中" onPress={editor.centerSelected} style={styles.mini}>
-            <Icon name="shape" size={16} color="text" />
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="显示或隐藏" onPress={() => editor.toggleVisible(editor.selectedLayer!.id)} style={styles.mini}>
-            <Icon name="eye" size={16} color="text" />
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="锁定" onPress={() => editor.toggleLock(editor.selectedLayer!.id)} style={styles.mini}>
-            <Icon name="lock" size={16} color="text" />
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="更多" onPress={() => editor.setPanel('inspector')} style={styles.mini}>
-            <Icon name="more" size={16} color="text" />
-          </Pressable>
-        </View>
-      ) : (
-        <View style={styles.hintBar}>
-          <Text variant="caption" color="muted">
-            点画布上的部件来选中；拖动 = 移动（吸附中线与其它部件）；双指 = 缩放画布。
-          </Text>
-        </View>
-      )}
-
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.rail}>
-        {panelChips.map(chip => {
-          const active = editor.panel === chip.id;
-          return (
-            <Pressable
-              key={chip.id}
-              accessibilityRole="button"
-              accessibilityState={{selected: active}}
-              onPress={() => editor.setPanel(active ? null : chip.id)}
-              style={[styles.chip, active && styles.chipActive]}>
-              <Text variant="caption" weight={active ? '800' : '600'} color={active ? 'accent' : 'text'}>
-                {chip.label}
-              </Text>
+      <ScrollView
+        contentContainerStyle={{paddingBottom: 120 + insets.bottom}}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled">
+        {/* 预览块 */}
+        <View style={styles.previewBlock}>
+          <ProCanvas
+            scene={editor.scene}
+            size={previewSize}
+            selectedId={editor.selection}
+            zoom={zoom}
+            aodDim={editor.aodDim}
+            onSelect={id => {
+              editor.setSelection(id);
+              if (id) setTab('arrange');
+            }}
+            onDragEnd={(dx, dy) => editor.moveSelectedBy(dx, dy, '拖动')}
+            onZoom={setZoom}
+            onLongPress={id => editor.toggleLock(id)}
+            onGroup={(a, b) => editor.groupWith(a, b)}
+          />
+          <View style={styles.previewRow}>
+            <Pressable onPress={() => setTab('arrange')} style={[styles.arrangeChip, tab === 'arrange' && styles.arrangeChipOn]}>
+              <Icon name="sliders" size={15} color={tab === 'arrange' ? 'accent' : 'text'} />
+              <Text variant="caption" weight="700" color={tab === 'arrange' ? 'accent' : 'text'}>排列</Text>
             </Pressable>
-          );
-        })}
-        <Pressable accessibilityRole="button" onPress={() => { editor.setPanel(null); setAddOpen(true); }} style={[styles.chip, styles.chipAdd]}>
-          <Text variant="caption" weight="800" color="accent">
-            ＋ 部件
-          </Text>
-        </Pressable>
+            <Pressable onPress={() => setSheet('target')} style={styles.machineChip}>
+              <Text variant="caption" weight="600" color="muted">{editor.targetId.toUpperCase()} · {editor.target} × {editor.target}</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => editor.setAodMode(!editor.aodMode)}
+              accessibilityLabel="亮屏 / 息屏预览"
+              style={[styles.brightBtn, editor.aodMode && styles.brightBtnOn]}>
+              <Icon name={editor.aodMode ? 'eyeOff' : 'eye'} size={17} color={editor.aodMode ? 'accent' : 'text'} />
+            </Pressable>
+          </View>
+        </View>
+
+        {/* 页签 + 内容 */}
+        <EditorTabs editor={editor} tab={tab} onChangeTab={setTab} />
       </ScrollView>
 
-      <View style={styles.statusBar}>
-        <Text variant="caption" color={editor.validation.ok === false ? 'err' : 'muted2'} numberOfLines={1}>
-          检查：{editor.validation.ok === false ? `${editor.validation.items?.filter((item: any) => item.severity === 'error').length ?? 0} 个错误` : '通过'} · 撤销 {editor.host.history().length} 步
-        </Text>
-        <Text variant="caption" color="muted2">
-          {editor.project.configDirty ? 'config 已改' : 'config 原文'}
-        </Text>
+      {/* 底部固定条 */}
+      <View style={[styles.bottomBar, {paddingBottom: insets.bottom + 10}]}>
+        <Pressable onPress={() => setSheet('install')} style={styles.bottomGhost}>
+          <Icon name="bluetooth" size={17} color="ink" />
+          <Text variant="caption" weight="700">在手表上试戴</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            void editor.save().then(ok => ok && editor.say('已保存到我的表盘'));
+          }}
+          style={styles.bottomPrimary}>
+          <Icon name="check" size={16} color="onAccent" />
+          <Text variant="caption" weight="800" color="onAccent">保存到我的表盘</Text>
+        </Pressable>
       </View>
 
-      <Sheet visible={Boolean(editor.panel)} onClose={closeAll} heightRatio={0.62}>
-        <View style={styles.sheetHead}>
-          <Text variant="headline" weight="800">
-            {panelTitle}
-          </Text>
-          <Pressable accessibilityRole="button" accessibilityLabel="关闭" onPress={closeAll} style={styles.headerButton}>
-            <Icon name="close" size={20} color="text" />
-          </Pressable>
-        </View>
-        {editor.panel === 'layers' ? <LayersPanel editor={editor} /> : null}
-        {editor.panel === 'inspector' ? (
-          editor.selectedLayer ? (
-            <InspectorPanel editor={editor} layer={editor.selectedLayer} />
-          ) : (
-            <View style={styles.empty}>
-              <Text color="muted">先在画布上点一个部件。</Text>
-            </View>
-          )
-        ) : null}
-        {editor.panel?.startsWith('config:') ? <ConfigPanel editor={editor} zone={editor.panel.slice('config:'.length)} /> : null}
-        {editor.panel === 'aod' ? <AodPanel editor={editor} /> : null}
-        {editor.panel === 'simulate' ? <SimulatePanel editor={editor} /> : null}
-        {editor.panel === 'publish' ? <PublishPanel editor={editor} /> : null}
-        {editor.panel === 'import' ? <ImportPanel editor={editor} /> : null}
-        {editor.panel === 'install' ? <InstallPanel editor={editor} /> : null}
-        {editor.panel === 'automation' ? <AutomationPanel editor={editor} /> : null}
-      </Sheet>
-
+      {/* 添加元素（复用页签里的添加） */}
       <Sheet visible={addOpen} onClose={() => setAddOpen(false)} heightRatio={0.5}>
         <View style={styles.sheetHead}>
-          <Text variant="headline" weight="800">
-            添加部件
-          </Text>
-          <Pressable accessibilityRole="button" accessibilityLabel="关闭" onPress={() => setAddOpen(false)} style={styles.headerButton}>
-            <Icon name="close" size={20} color="text" />
-          </Pressable>
+          <Text variant="headline" weight="800">添加元素</Text>
+          <Pressable onPress={() => setAddOpen(false)} style={styles.headerBtn}><Icon name="close" size={20} color="text" /></Pressable>
         </View>
-        <ScrollView contentContainerStyle={styles.addGrid}>
-          {ADD_TYPES.map(item => (
+        <View style={styles.addGrid}>
+          {[
+            ['time', '时间'],
+            ['analog', '指针'],
+            ['date', '日期'],
+            ['heartRate', '心率'],
+            ['number', '数字'],
+            ['battery', '电量'],
+            ['text', '文字'],
+            ['shape', '形状'],
+          ].map(([type, label]) => (
             <Pressable
-              key={item.type}
-              accessibilityRole="button"
+              key={type}
               onPress={() => {
-                const result = editor.addComponent(item.type);
+                const result = editor.addComponent(type);
                 if (result.ok) setAddOpen(false);
-                else Alert.alert('添加失败', '这个类型还需要先导入素材（图片 / 字库 / 帧目录）。');
+                else Alert.alert('添加失败', '这个类型还需要先导入素材（图片 / 字库）。');
               }}
               style={styles.addCell}>
-              <Icon name={item.type === 'text' ? 'text' : item.type === 'shape' ? 'shape' : item.type === 'image' ? 'image' : 'dial'} size={22} color="text" />
-              <Text variant="caption" weight="700">
-                {item.label}
-              </Text>
+              <Text variant="caption" weight="700">{label}</Text>
             </Pressable>
           ))}
-        </ScrollView>
+        </View>
       </Sheet>
 
-      <Sheet visible={targetOpen} onClose={() => setTargetOpen(false)} heightRatio={0.42}>
+      {/* 更多 / 图层 / 属性 / 发布 / 导入 / 装机 / 自动化 / 机型 / 配置 */}
+      <Sheet visible={Boolean(sheet)} onClose={() => setSheet(null)} heightRatio={0.66}>
         <View style={styles.sheetHead}>
-          <Text variant="headline" weight="800">
-            机型
-          </Text>
-          <Pressable accessibilityRole="button" accessibilityLabel="关闭" onPress={() => setTargetOpen(false)} style={styles.headerButton}>
-            <Icon name="close" size={20} color="text" />
-          </Pressable>
+          <Text variant="headline" weight="800">{sheetTitle}</Text>
+          <Pressable onPress={() => setSheet(null)} style={styles.headerBtn}><Icon name="close" size={20} color="text" /></Pressable>
         </View>
-        {targetOptions().map(target => (
-          <Pressable
-            key={target.id}
-            accessibilityRole="button"
-            accessibilityState={{selected: target.id === editor.targetId}}
-            onPress={() => {
-              editor.setTargetId(target.id);
-              setTargetOpen(false);
-            }}
-            style={[styles.targetRow, target.id === editor.targetId && styles.targetActive]}>
-            <Text variant="body" weight="700">
-              {target.label}
-            </Text>
-            <Text variant="caption" color="muted">
-              {target.resolution}px
-            </Text>
-          </Pressable>
-        ))}
+        {sheet === 'more' ? (
+          <ScrollView contentContainerStyle={styles.moreList}>
+            {MORE_ROWS.map(row => (
+              <Pressable key={row.id} onPress={() => setSheet(row.id)} style={styles.moreRow}>
+                <Icon name={row.icon} size={20} color="text" />
+                <Text variant="body" weight="600" style={{flex: 1}}>{row.label}</Text>
+                <Icon name="chevronRight" size={16} color="muted2" />
+              </Pressable>
+            ))}
+            {PANEL_ORDER.filter(zone => zone !== 'misc').map(zone => (
+              <Pressable key={zone} onPress={() => setSheet(`config:${zone}`)} style={styles.moreRow}>
+                <Icon name="settings" size={18} color="muted" />
+                <Text variant="secondary" style={{flex: 1}}>{ZONE_TITLES[zone]}（原始键）</Text>
+                <Icon name="chevronRight" size={16} color="muted2" />
+              </Pressable>
+            ))}
+          </ScrollView>
+        ) : null}
+        {sheet === 'layers' ? <LayersPanel editor={editor} /> : null}
+        {sheet === 'inspector' ? (
+          editor.selectedLayer ? <InspectorPanel editor={editor} layer={editor.selectedLayer} /> : <Text color="muted" style={styles.empty}>先在画布上选一个部件。</Text>
+        ) : null}
+        {sheet === 'publish' ? <PublishPanel editor={editor} /> : null}
+        {sheet === 'import' ? <ImportPanel editor={editor} /> : null}
+        {sheet === 'install' ? <InstallPanel editor={editor} /> : null}
+        {sheet === 'automation' ? <AutomationPanel editor={editor} /> : null}
+        {sheet === 'target' ? (
+          <ScrollView>
+            {targetOptions().map(target => (
+              <Pressable
+                key={target.id}
+                onPress={() => {
+                  editor.setTargetId(target.id);
+                  setSheet(null);
+                }}
+                style={[styles.targetRow, target.id === editor.targetId && styles.targetOn]}>
+                <Text variant="body" weight="700">{target.label}</Text>
+                <Text variant="caption" color="muted">{target.resolution}px</Text>
+              </Pressable>
+            ))}
+          </ScrollView>
+        ) : null}
+        {sheet?.startsWith('config:') ? <ConfigPanel editor={editor} zone={sheet.slice('config:'.length)} /> : null}
       </Sheet>
 
       {editor.toast ? (
-        <View style={[styles.toast, {bottom: insets.bottom + 24}]}>
-          <Text variant="caption" weight="700" color="onAccent">
-            {editor.toast}
-          </Text>
+        <View style={[styles.toast, {bottom: insets.bottom + 92}]}>
+          <Text variant="caption" weight="700" color="onAccent">{editor.toast}</Text>
         </View>
       ) : null}
+
+      {/* 页签里“添加元素”的快捷入口（悬浮） */}
+      <Pressable accessibilityLabel="添加元素" onPress={() => setAddOpen(true)} style={[styles.fab, {bottom: insets.bottom + 92}]}>
+        <Icon name="plus" size={22} color="onAccent" />
+      </Pressable>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  header: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.s, paddingVertical: 6, gap: 4},
-  headerButton: {width: 40, height: 40, alignItems: 'center', justifyContent: 'center'},
+  header: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.s, paddingVertical: 6},
+  headerBtn: {width: 40, height: 40, alignItems: 'center', justifyContent: 'center'},
+  headerRight: {flexDirection: 'row', alignItems: 'center'},
   title: {flex: 1, alignItems: 'center'},
-  headerActions: {flexDirection: 'row', alignItems: 'center'},
   disabled: {opacity: 0.3},
-  canvasWrap: {alignItems: 'center', paddingTop: 4},
-  zoomRow: {flexDirection: 'row', alignItems: 'center', gap: space.s, paddingVertical: 6},
-  zoomButton: {width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.sand},
-  selectionBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    marginHorizontal: space.l,
-    paddingHorizontal: space.s,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.panel,
-  },
-  mini: {width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.sand},
-  hintBar: {paddingHorizontal: space.l, paddingVertical: 8},
-  rail: {paddingHorizontal: space.l, gap: 8, paddingVertical: 8},
-  chip: {
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: radius.pill,
-    backgroundColor: colors.panel,
-    borderWidth: 1,
-    borderColor: colors.line,
-  },
-  chipActive: {backgroundColor: colors.accentPill, borderColor: colors.accent},
-  chipAdd: {borderStyle: 'dashed'},
-  statusBar: {flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: space.l, paddingBottom: 6},
-  sheetHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.l, paddingBottom: 4},
-  empty: {padding: space.xl, alignItems: 'center'},
-  addGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, paddingHorizontal: space.l, paddingBottom: 40},
-  addCell: {
-    width: '30%',
-    minWidth: 96,
-    paddingVertical: space.m,
-    alignItems: 'center',
-    gap: 6,
-    borderRadius: shape.card,
-    backgroundColor: colors.sand,
-  },
-  targetRow: {flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: space.xl, paddingVertical: space.m},
-  targetActive: {backgroundColor: colors.accentSoft},
-  toast: {
+  previewBlock: {alignItems: 'center', paddingTop: 4},
+  previewRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 8},
+  arrangeChip: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line},
+  arrangeChipOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
+  machineChip: {paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: colors.sand},
+  brightBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line},
+  brightBtnOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
+  bottomBar: {
     position: 'absolute',
-    alignSelf: 'center',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    flexDirection: 'row',
+    gap: 10,
     paddingHorizontal: space.l,
-    paddingVertical: 8,
-    borderRadius: radius.pill,
-    backgroundColor: colors.text,
+    paddingTop: 10,
+    backgroundColor: colors.bg,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.line,
   },
+  bottomGhost: {flex: 1, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line},
+  bottomPrimary: {flex: 1.3, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 6, backgroundColor: colors.accent},
+  sheetHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.l, paddingBottom: 4},
+  addGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, paddingHorizontal: space.l, paddingBottom: 40},
+  addCell: {width: '30%', minWidth: 96, paddingVertical: space.m, alignItems: 'center', borderRadius: radius.lg, backgroundColor: colors.sand},
+  moreList: {paddingHorizontal: space.l, paddingBottom: 40},
+  moreRow: {flexDirection: 'row', alignItems: 'center', gap: space.m, paddingVertical: 14, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line},
+  empty: {padding: space.xl, textAlign: 'center'},
+  targetRow: {flexDirection: 'row', justifyContent: 'space-between', paddingHorizontal: space.xl, paddingVertical: space.m},
+  targetOn: {backgroundColor: colors.accentSoft},
+  toast: {position: 'absolute', alignSelf: 'center', paddingHorizontal: space.l, paddingVertical: 8, borderRadius: radius.pill, backgroundColor: colors.text},
+  fab: {position: 'absolute', right: space.l, width: 46, height: 46, borderRadius: 23, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.accent},
 });

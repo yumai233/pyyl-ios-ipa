@@ -27,10 +27,15 @@ import {
 } from '../../editor-core';
 import {getDraft, saveDraft} from '../../data/local/drafts';
 import {loadStoredProject, saveProProject} from '../../data/local/proProject';
-import {buildClockStyleCommands} from '../../../../src/watchfaces/editor/EditorClock.mjs';
+import {buildClockStyleCommands, buildSplitTimeCommands} from '../../../../src/watchfaces/editor/EditorClock.mjs';
+import {TEMPLATE_CHOICES, buildTemplate} from '../../../../src/watchfaces/editor/EditorTemplates.mjs';
+import {arrangeDataValues} from '../../../../src/watchfaces/editor/EditorLayout.mjs';
+import {FONT_PRESETS, applyFontPreset} from '../../../../src/watchfaces/editor/FontPresets.mjs';
+import {readOfficialFontFrames, type GlyphFrame} from '../../data/remote/officialFonts';
 import type {Draft} from '../../domain/types';
 
 export type ProPanelId =
+  | 'watch'
   | 'layers'
   | 'inspector'
   | `config:${string}`
@@ -95,6 +100,13 @@ export function useProEditor(options: Options = {}) {
   const [selection, setSelection] = useState<string | null>(null);
   const [panel, setPanel] = useState<ProPanelId | null>(options.initialPanel ?? null);
   const [aodMode, setAodMode] = useState(false);
+  /* 常亮预览亮度（只影响预览，不写固件键）。 */
+  const [aodDim, setAodDim] = useState(0.6);
+  /* 官方字模：style.officialFont（与网页同一字段）+ 已取到的整帧。 */
+  const [officialFontFrames, setOfficialFontFrames] = useState<GlyphFrame[] | null>(null);
+  const [officialFontName, setOfficialFontName] = useState('');
+  const [officialFontId, setOfficialFontId] = useState('');
+  const [officialFontKind, setOfficialFontKind] = useState('');
   const [sample, setSample] = useState<SimulationSample>(DEFAULT_SAMPLE);
   const [toast, setToast] = useState('');
   const [saving, setSaving] = useState(false);
@@ -151,9 +163,18 @@ export function useProEditor(options: Options = {}) {
   }, [options.designId, replaceProject]);
 
   const scene: Scene = useMemo(
-    () => buildScene(project, {target, mode: aodMode ? 'aod' : 'bright', sample}),
+    () =>
+      buildScene(project, {
+        target,
+        mode: aodMode ? 'aod' : 'bright',
+        sample,
+        officialFont:
+          officialFontId && officialFontFrames
+            ? {id: officialFontId, kind: officialFontKind, frames: officialFontFrames}
+            : null,
+      }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [project, version, target, aodMode, sample],
+    [project, version, target, aodMode, sample, officialFontId, officialFontKind, officialFontFrames],
   );
 
   const host = hostRef.current as CommandHost;
@@ -244,6 +265,11 @@ export function useProEditor(options: Options = {}) {
     command('复制图层', [{op: 'duplicate_component', id: selectedLayer.id}]);
   }, [selectedLayer, command]);
 
+  const removeComponent = useCallback(
+    (id: string) => command('删除元素', [{op: 'remove_component', id}]),
+    [command],
+  );
+
   const removeSelected = useCallback(() => {
     if (!selectedLayer) return;
     command('删除图层', [{op: 'remove_component', id: selectedLayer.id}]);
@@ -292,15 +318,221 @@ export function useProEditor(options: Options = {}) {
   /** 时钟版式（Analog / Digital / Stacked / Under the clock…）：命令由 EditorClock 给。 */
   const applyClockStyle = useCallback(
     (id: string, style: string) => {
-      const commands = buildClockStyleCommands(project.design, id, style as any);
+      if (style === 'analog') {
+        const analog = createComponent({type: 'analog', existing: (project.design.components ?? []) as any[]});
+        if (!analog) return {ok: false as const};
+        return command('添加指针', [{op: 'add_component', component: analog}]);
+      }
+      let commands = buildClockStyleCommands(project.design, id, style as any);
       if (!commands || !commands.length) {
-        say('这个版式需要先有时/分两层（C-LINK 同）。');
+        /* 单层时间（starter 默认）先按 C-LINK 做法拆成时/分，再套版式。 */
+        const split = buildSplitTimeCommands(project.design, id) as any[] | null;
+        if (!split || !split.length) {
+          say('这个版式需要时间层：先用「＋ 时间」加一个。');
+          return {ok: false as const};
+        }
+        if (!commit('拆分时/分', ({applyCommands}) => applyCommands(split).ok).ok) return {ok: false as const};
+        commands = buildClockStyleCommands(project.design, id, style as any);
+      }
+      if (!commands || !commands.length) {
+        say('这个版式暂时套不上（缺时/分两层）。');
         return {ok: false as const};
       }
-      return commit(`时钟版式：${style}`, ({applyCommands}) => applyCommands(commands).ok);
+      return commit(`时钟版式：${style}`, ({applyCommands}) => applyCommands(commands as any[]).ok);
     },
-    [project, commit, say],
+    [project, commit, command, say],
   );
+
+  /** 样式补丁：走内核 set_style（与 Web 检查器同一条路）。 */
+  const setStylePatch = useCallback(
+    (id: string, patch: Record<string, unknown>, label = '改样式') =>
+      command(label, [{op: 'set_style', id, patch}]),
+    [command],
+  );
+
+  /** 通用组件补丁（位置/样式/绑定都用它，保证一条撤销）。 */
+  const patchComponent = useCallback(
+    (id: string, patch: Record<string, unknown>, label = '改属性') =>
+      command(label, [{op: 'update_component', id, patch}]),
+    [command],
+  );
+
+  const timeComponent = useCallback(
+    () => (project.design.components ?? []).find((component: any) => component.type === 'time' || component.type === 'analog') ?? null,
+    [project],
+  );
+
+  /** 字体预设：typography 落在 style 上（颜色/字号不动，和 Web 同一套）。 */
+  const applyFont = useCallback(
+    (presetId: string) => {
+      const target = timeComponent();
+      if (!target) {
+        say('先加一个时间元素');
+        return {ok: false as const};
+      }
+      const preset = FONT_PRESETS.find((item: any) => item.id === presetId);
+      if (!preset) return {ok: false as const};
+      const nextStyle = applyFontPreset(target.style ?? {}, preset);
+      return patchComponent(target.id, {style: nextStyle}, `字体：${preset.name ?? preset.id}`);
+    },
+    [timeComponent, patchComponent, say],
+  );
+
+  /** 一键排行：三下/其余上 />6 下方加行（唯一实现 EditorLayout.arrangeDataValues）。 */
+  const arrangeLiveData = useCallback(
+    () => {
+      const boxes = arrangeDataValues(project.design, {master: 800}) as unknown as {id: string; box: any}[];
+      if (!boxes.length) {
+        say('还没有实时数据元素');
+        return {ok: false as const};
+      }
+      return command('一键排行', boxes.map(item => ({op: 'update_component', id: item.id, patch: {box: item.box}})));
+    },
+    [project, command, say],
+  );
+
+  /** 编组（C-LINK：点 A 再双击 B）；命令来自内核 group。 */
+  const groupWith = useCallback(
+    (baseId: string, otherId: string) => {
+      if (!baseId || !otherId || baseId === otherId) return {ok: false as const};
+      const id = `g_${Date.now().toString(36)}`;
+      return command('编组', [{op: 'group', id, name: '组', layerIds: [baseId, otherId]}]);
+    },
+    [command],
+  );
+
+  /** 装机成功后才允许发布（会话级；与网页“装完才发布”一致）。 */
+  const [installedOnce, setInstalledOnce] = useState(false);
+  const markInstalled = useCallback(() => setInstalledOnce(true), []);
+
+  /** 应用官方字模：写 style.officialFont（网页端同字段），并取整帧做画布预览。 */
+  const applyOfficialFont = useCallback(
+    async (font: {id: string; name?: string; kind?: string}) => {
+        const target = timeComponent();
+        if (!target) {
+          say('先加一个时间元素');
+          return {ok: false as const};
+        }
+        const frames = await readOfficialFontFrames(font.id);
+        if (!frames.ok) {
+          say(frames.message);
+          return {ok: false as const};
+        }
+        setOfficialFontFrames(frames.frames);
+        setOfficialFontId(font.id);
+        setOfficialFontKind(String(font.kind || frames.kind || ""));
+        setOfficialFontName(font.name || frames.name);
+        return setStylePatch(
+          target.id,
+          {
+            style: {
+              ...(target.style ?? {}),
+              officialFont: {id: font.id, kind: font.kind || frames.kind, name: font.name || frames.name, source: 'asset-library', recolor: false},
+              fontFamily: null,
+              fontId: null,
+            },
+          },
+          `官方字模：${font.name || font.id}`,
+        );
+      },
+    [timeComponent, setStylePatch, say],
+  );
+
+  const clearOfficialFont = useCallback(() => {
+    const target = timeComponent();
+    setOfficialFontFrames(null);
+    setOfficialFontName('');
+    setOfficialFontId('');
+    setOfficialFontKind('');
+    if (target) setStylePatch(target.id, {officialFont: null}, '恢复系统字体');
+  }, [timeComponent, setStylePatch]);
+
+  /** 电池图标风格（简约=默认 / 描边 / 分段 / 填充）→ binding.batteryStyle。 */
+  const setBatteryStyle = useCallback(
+    (styleId: string) => {
+      const target = (project.design.components ?? []).find((component: any) => component.type === 'battery');
+      if (!target) {
+        say('先加一个电量元素');
+        return {ok: false as const};
+      }
+      const binding = {...(target.binding ?? {}), batteryStyle: styleId};
+      return patchComponent(target.id, {binding}, '电池图标');
+    },
+    [project, patchComponent, say],
+  );
+
+  /** 实时数据：心率用 heartRate 组件，其它指标用 number + binding.metric。 */
+  const addLiveMetric = useCallback(
+    (metric: string) => {
+      const existing = (project.design.components ?? []).filter((component: any) =>
+        component.type === 'heartRate' || component.type === 'number',
+      ).length;
+      if (existing >= 10) {
+        say('最多 10 项实时数据（C-LINK 同）');
+        return {ok: false as const};
+      }
+      const component = createComponent({type: metric === 'heartRate' ? 'heartRate' : 'number', existing: (project.design.components ?? []) as any[]});
+      if (!component) return {ok: false as const};
+      component.binding = {...(component.binding ?? {}), metric};
+      const result = command(`添加 ${{heartRate: '心率', steps: '步数', kcal: '卡路里', exercise: '锻炼时长', stress: '压力', stamina: '体能', sleepScore: '睡眠评分', todayRun: '今日跑步', todayBike: '今日骑行', todaySwim: '今日游泳', todayElev: '今日爬升', weekRun: '本周跑步', weekBike: '本周骑行'}[metric] ?? metric}`, [
+        {op: 'add_component', component},
+      ]);
+      if (result.ok) setSelection(component.id);
+      return result;
+    },
+    [project, command, say],
+  );
+
+  /** 状态 spot（蓝牙/飞行、勿扰/睡眠、久坐）。 */
+  const addStatusSpot = useCallback(
+    (kind: string) => {
+      const component = createComponent({type: 'stateIcon', existing: (project.design.components ?? []) as any[]});
+      if (!component) return {ok: false as const};
+      component.binding = {...(component.binding ?? {}), kind};
+      const result = command(`添加 ${{bluetooth: '蓝牙', noDisturb: '勿扰', sedentary: '久坐'}[kind] ?? kind}`, [
+        {op: 'add_component', component},
+      ]);
+      if (result.ok) setSelection(component.id);
+      return result;
+    },
+    [project, command, setSelection],
+  );
+
+  /** 角色颜色（表盘/时间/日期/实时数据）：内核唯一入口 set_role_color。 */
+  const setRoleColor = useCallback(
+    (role: string, color: string | null) =>
+      command(`颜色：${role}`, [{op: 'set_role_color', role, color}]),
+    [command],
+  );
+
+  /** 套用内置模板（C-LINK 的「从模板开始」）。整份 design 替换 = 一条撤销。 */
+  const applyTemplate = useCallback(
+    (templateId: string) => {
+      const built = buildTemplate(templateId as any, {name: project.name, seed: Date.now() % 100000});
+      if (!built?.design) {
+        say('这个模板不可用');
+        return {ok: false as const};
+      }
+      return commit(`模板：${built.label ?? templateId}`, ({applyCommands}) =>
+        applyCommands([{op: 'replace_design', design: built.design}]).ok,
+      );
+    },
+    [project.name, commit, say],
+  );
+
+  /** 背景：颜色 / 渐变（都写 design.background，编译与预览同一份）。 */
+  const setBackground = useCallback(
+    (patch: Record<string, unknown>, label = '改背景') => {
+      const current = (project.design.background ?? {}) as Record<string, unknown>;
+      const next = {...current, ...patch};
+      return commit(label, ({applyCommands}) =>
+        applyCommands([{op: 'set', path: '/design/background', value: next}]).ok,
+      );
+    },
+    [project, commit],
+  );
+
+  const templates = useCallback(() => TEMPLATE_CHOICES, []);
 
   const addComponent = useCallback(
     (type: string) => {
@@ -424,11 +656,35 @@ export function useProEditor(options: Options = {}) {
     toggleLock,
     duplicateSelected,
     removeSelected,
+    removeComponent,
+    aodDim,
+    setAodDim,
     renameLayer,
     reorderLayer,
     setStyleValue,
     setBindingValue,
     applyClockStyle,
+    applyTemplate,
+    setBackground,
+    templates,
+    patchComponent,
+    setStylePatch,
+    timeComponent,
+    applyFont,
+    applyOfficialFont,
+    clearOfficialFont,
+    officialFontFrames,
+    officialFontName,
+    officialFontId,
+    officialFontKind,
+    setBatteryStyle,
+    addLiveMetric,
+    addStatusSpot,
+    setRoleColor,
+    arrangeLiveData,
+    groupWith,
+    installedOnce,
+    markInstalled,
     addComponent,
     undo,
     redo,

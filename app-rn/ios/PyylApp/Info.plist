@@ -52,5 +52,13 @@
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<false/>
+  <key>LSApplicationQueriesSchemes</key>
+  <array>
+    <string>weixin</string>
+    <string>weixinma</string>
+    <string>snssdk1128</string>
+    <string>douyinopensdk</string>
+    <string>douyinlite</string>
+  </array>
 </dict>
 </plist>

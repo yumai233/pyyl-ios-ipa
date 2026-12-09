@@ -22,6 +22,37 @@ export type ConnectedWatch = {
 
 type Listener = () => void;
 
+/** 连接整体超时：discoverServices 对非 COROS 设备会一直不返回（站长 2026-12-09「卡住」）。 */
+const CONNECT_TIMEOUT_MS = 18000;
+
+function withTimeout<T>(task: Promise<T>, ms: number, onTimeout: () => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try {
+        onTimeout();
+      } catch {}
+      reject(new Error(`连接超时（${Math.round(ms / 1000)} 秒）：这台设备可能不是高驰手表`));
+    }, ms);
+    task.then(
+      value => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 class BleSession {
   readonly transport = new BleTransport();
   private info: ConnectedWatch | null = null;
@@ -49,8 +80,11 @@ class BleSession {
   }
 
   async connect(id: string, fallbackName: string): Promise<ConnectedWatch> {
-    const watchInfo = await this.transport.connect(id);
-    const battery = await this.transport.readBattery();
+    const watchInfo = await withTimeout(this.transport.connect(id), CONNECT_TIMEOUT_MS, () => {
+      void this.transport.disconnect().catch(() => {});
+    });
+    /* 电量只是锦上添花：读不到不影响连接（以前这里会一起卡住）。 */
+    const battery = await this.transport.readBattery().catch(() => null);
     const resolved = resolveWatchModel(watchInfo.deviceName, watchInfo.modelNumber);
     this.info = {
       id,

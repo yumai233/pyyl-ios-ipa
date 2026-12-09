@@ -74,7 +74,39 @@ export function buildScene(project, options = {}) {
   for (const layer of project.design.backgroundElements ?? []) components.set(layer.id, layer);
   for (const layer of project.design.nativeData ?? []) components.set(layer.id, layer);
 
+  /* 背景：颜色 / 渐变 / 包内背景图（C-LINK 的「背景」卡就是改这三样）。 */
+  const rawBackground = project.design.background && typeof project.design.background === "object" ? project.design.background : {};
+  const backgroundImage = rawBackground.imageId ? resolveAsset(project, rawBackground.imageId) : null;
+  const background = {
+    color: String(rawBackground.color || "#000000"),
+    opacity: Number.isFinite(Number(rawBackground.opacity)) ? Number(rawBackground.opacity) : 1,
+    gradient: rawBackground.gradient && typeof rawBackground.gradient === "object" ? rawBackground.gradient : null,
+    imageUri:
+      rawBackground.dataUri && options.withImages !== false
+        ? String(rawBackground.dataUri)
+        : backgroundImage && options.withImages !== false
+          ? dataUriOf(backgroundImage.data)
+          : null,
+  };
+
   const withImages = options.withImages !== false;
+  const official = options.officialFont && options.officialFont.id ? options.officialFont : null;
+  const sampleDate = (() => {
+    const raw = options.sample && options.sample.at ? options.sample.at : null;
+    const at = raw ? new Date(raw) : new Date(0);
+    return Number.isNaN(at.getTime()) ? new Date(0) : at;
+  })();
+  const weekdayIndex = (sampleDate.getUTCDay() + 6) % 7; /* Monday = 0 */
+  const monthIndex = sampleDate.getUTCMonth(); /* 0–11 */
+  function officialFrameIndexFor(component) {
+    if (!official) return null;
+    const binding = component && component.binding ? component.binding : {};
+    const kind = String(official.kind || "");
+    const part = binding.showWeekday === true ? "weekday" : String(binding.part || "");
+    if (kind === "week" && part === "weekday") return { index: weekdayIndex, kind };
+    if (kind === "month" && part === "month" && String(binding.monthFormat || "") === "words") return { index: monthIndex, kind };
+    return null;
+  }
   const layers = scene.layers.map((layer) => {
     const component = components.get(layer.id) ?? null;
     const asset = layer.asset || assetIdOf(component);
@@ -101,9 +133,16 @@ export function buildScene(project, options = {}) {
       // design 里 opacity 是 0..1（DesignComponents.createComponent 的默认值），画布直接用它
       opacity: Number(component?.opacity ?? 1),
       locked: Boolean(component?.locked),
+      /* 官方字模：同一字段（style.officialFont.id）命中时把整帧交给画布。 */
+      glyphFrames:
+        official && String(component?.style?.officialFont?.id || "") === official.id ? official.frames : null,
+      glyphFrameIndex:
+        official && String(component?.style?.officialFont?.id || "") === official.id
+          ? officialFrameIndexFor(component)?.index ?? null
+          : null,
     };
   });
-  return { target, mode, master: scene.master ?? EDITOR_MASTER, layers, scene };
+  return { target, mode, master: scene.master ?? EDITOR_MASTER, layers, background, scene };
 }
 
 /** 画布坐标（已按 scale 映射到 target）→ 命中的 layer（最上层优先）。 */

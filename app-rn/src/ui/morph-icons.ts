@@ -63,13 +63,13 @@ const PLUS_TEMPLATE = 'M $ $ H $ V $ H $ V $ H $ V $ H $ V $ H $ Z';
 /** + 形：竖条 11–13，横条 11–13。 */
 export const PLUS_SHAPE: MorphShape = {
   template: PLUS_TEMPLATE,
-  values: [11, 4, 13, 11, 20, 13, 13, 20, 11, 13, 4, 11, 11],
+  values: [10.5, 4, 13.5, 10.5, 20, 13.5, 13.5, 20, 10.5, 13.5, 4, 10.5, 10.5],
 };
 
 /** − 形：把竖条的四个点压到同一高度（拓扑不变，形变连续）。 */
 export const MINUS_SHAPE: MorphShape = {
   template: PLUS_TEMPLATE,
-  values: [11, 11, 13, 11, 20, 13, 13, 11, 11, 11, 4, 11, 11],
+  values: [10.5, 10.5, 13.5, 10.5, 20, 13.5, 13.5, 10.5, 10.5, 10.5, 4, 10.5, 10.5],
 };
 
 /** × 形 = + 形整体转 45°（站长原话：旋转就能得到）。 */

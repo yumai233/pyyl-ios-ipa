@@ -89,12 +89,23 @@ export type SceneLayer = {
   rotation: number;
   opacity: number;
   locked: boolean;
+  /** 官方字模整帧（数字 0-9），有就按帧渲染文字。 */
+  glyphFrames: {dataUrl: string; w: number; h: number}[] | null;
+  /** 星期/月份单帧索引（Monday=0 / 月份 0–11）。 */
+  glyphFrameIndex: number | null;
+};
+export type SceneBackground = {
+  color: string;
+  opacity: number;
+  gradient: {enabled?: boolean; kind?: 'linear' | 'radial' | 'mirror'; from?: string; to?: string; angle?: number} | null;
+  imageUri: string | null;
 };
 export type Scene = {
   target: number;
   mode: 'bright' | 'aod';
   master: {width: number; height: number};
   layers: SceneLayer[];
+  background: SceneBackground;
   scene: Record<string, any>;
 };
 
@@ -170,7 +181,7 @@ export const inspectorGroupsFor = panels.inspectorGroupsFor as (type: string) =>
 export const readPath = panels.readPath as (target: any, path: string) => any;
 export const writePath = panels.writePath as (target: any, path: string, value: any) => any;
 
-export const buildScene = scene.buildScene as (project: EditorProject, options?: {target?: number; mode?: 'bright' | 'aod'; sample?: Record<string, any>; withImages?: boolean}) => Scene;
+export const buildScene = scene.buildScene as (project: EditorProject, options?: {target?: number; mode?: 'bright' | 'aod'; sample?: Record<string, any>; withImages?: boolean; officialFont?: {id: string; kind?: string; frames: {dataUrl: string; w: number; h: number}[]} | null}) => Scene;
 export const buildAodScene = scene.buildAodScene as (project: EditorProject, options?: Record<string, any>) => Scene;
 export const hitTest = scene.hitTest as (scene: Scene, x: number, y: number) => SceneLayer | null;
 export const selectionBox = scene.selectionBox as (scene: Scene, id: string) => Record<string, any> | null;

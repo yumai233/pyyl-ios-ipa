@@ -8,8 +8,9 @@
  */
 import React, {useMemo, useRef, useState} from 'react';
 import {PanResponder, StyleSheet, View} from 'react-native';
-import Svg, {Circle, Ellipse, G, Image as SvgImage, Line, Rect, Text as SvgText} from 'react-native-svg';
+import Svg, {Circle, Defs, Ellipse, G, ClipPath, Image as SvgImage, Line, LinearGradient, RadialGradient, Rect, Stop, Text as SvgText} from 'react-native-svg';
 import {snapMove} from '../../../../src/watchfaces/editor/EditorSnap.mjs';
+import {glyphLayout} from '../../data/remote/officialFonts';
 import {hitTest, type Scene, type SceneLayer} from '../../editor-core';
 import {colors} from '../../design/tokens';
 
@@ -21,6 +22,12 @@ type Props = {
   onSelect: (id: string | null) => void;
   onDragEnd: (dx: number, dy: number) => void;
   onZoom: (zoom: number) => void;
+  /** 长按部件（C-LINK：长按锁定/解锁）。 */
+  onLongPress?: (id: string) => void;
+  /** 点 A 再双击 B（C-LINK：依次双击编组）。 */
+  onGroup?: (baseId: string, otherId: string) => void;
+  /** 常亮预览亮度 0.25–1（只影响预览）。 */
+  aodDim?: number;
 };
 
 const MASTER = 800;
@@ -87,6 +94,64 @@ function layerNode(layer: SceneLayer, scale: number) {
   if (layer.type === 'shape') return renderShape(layer, scale);
   const text = String(layer.text ?? '');
   if (!text) return null;
+
+  /* 官方字模：按帧渲染（数字 0-9 用图，冒号仍用文字），与网页的「字模」一致 */
+  if (layer.glyphFrameIndex != null && layer.glyphFrames && layer.glyphFrames[layer.glyphFrameIndex]) {
+    const frame = layer.glyphFrames[layer.glyphFrameIndex];
+    const height = Math.max(6, Math.min(layer.box.h, layer.box.w)) * 0.9;
+    const width = frame.h ? (frame.w / frame.h) * height : height;
+    return (
+      <SvgImage
+        x={layer.box.x + (layer.box.w - width) / 2}
+        y={layer.box.y + (layer.box.h - height) / 2}
+        width={width}
+        height={height}
+        href={{uri: frame.dataUrl}}
+        preserveAspectRatio="xMidYMid meet"
+        opacity={Math.max(0, Math.min(1, layer.opacity))}
+      />
+    );
+  }
+
+  if (layer.glyphFrames && layer.glyphFrames.length && /^[0-9:]+$/.test(text)) {
+    const glyphHeight = Math.max(6, Number(layer.style?.fontSize ?? 40) * scale);
+    const boxes = glyphLayout(text, layer.glyphFrames, glyphHeight);
+    const colonWidth = glyphHeight * 0.34;
+    const total = boxes.reduce((sum, box) => sum + (box ? box.w : colonWidth), 0);
+    const anchorX =
+      layer.style?.align === 'left' ? layer.box.x : layer.style?.align === 'right' ? layer.box.x + layer.box.w : layer.box.x + layer.box.w / 2;
+    let cursor = anchorX - total / 2;
+    if (layer.style?.align === 'left') cursor = layer.box.x;
+    if (layer.style?.align === 'right') cursor = layer.box.x + layer.box.w - total;
+    const top = layer.box.y + (layer.box.h - glyphHeight) / 2;
+    return (
+      <G opacity={Math.max(0, Math.min(1, layer.opacity))}>
+        {boxes.map((box, index) => {
+          const at = cursor;
+          cursor += box ? box.w : colonWidth;
+          if (!box) {
+            const char = text[index];
+            return char === ':' ? (
+              <SvgText key={`g${index}`} x={at + colonWidth / 2} y={top + glyphHeight * 0.68} fill={layer.color ?? '#ffffff'} fontSize={glyphHeight * 0.9} textAnchor="middle">
+                :
+              </SvgText>
+            ) : null;
+          }
+          return (
+            <SvgImage
+              key={`g${index}`}
+              x={at}
+              y={top}
+              width={box.w}
+              height={glyphHeight}
+              href={{uri: layer.glyphFrames![box.index].dataUrl}}
+              preserveAspectRatio="xMidYMid meet"
+            />
+          );
+        })}
+      </G>
+    );
+  }
   const style = layer.style ?? {};
   const fontSize = Math.max(4, Number(style.fontSize ?? 40) * scale);
   const weight = String(style.fontWeight ?? '600');
@@ -108,10 +173,17 @@ function layerNode(layer: SceneLayer, scale: number) {
   );
 }
 
-export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, onZoom}: Props) {
+export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup}: Props) {
   const [drag, setDrag] = useState<{dx: number; dy: number; guides: {v: number[]; h: number[]}} | null>(null);
+  const tapRef = useRef<{id: string; at: number} | null>(null);
+  const longTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragRef = useRef({started: false, dx: 0, dy: 0, pinch: 0, zoom});
   const selected = scene.layers.find(layer => layer.id === selectedId) ?? null;
+  const bg = scene.background ?? {color: "#000000", opacity: 1, gradient: null, imageUri: null};
+  const gradient = bg.gradient && bg.gradient.enabled !== false ? bg.gradient : null;
+  const faceFrom = gradient ? String(gradient.from || bg.color) : String(bg.color);
+  const faceTo = gradient ? String(gradient.to || bg.color) : String(bg.color);
+  const radial = Boolean(gradient && gradient.kind === 'radial');
   const scale = (size / scene.target) * zoom;
 
   const responder = useMemo(
@@ -124,6 +196,21 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
           const hit = hitTest(scene, touch.locationX / scale, touch.locationY / scale);
           onSelect(hit?.id ?? null);
           dragRef.current = {started: Boolean(hit), dx: 0, dy: 0, pinch: 0, zoom};
+          if (hit?.id) {
+            const now = Date.now();
+            const last = tapRef.current;
+            if (last && last.id !== hit.id && now - last.at < 320 && onGroup) {
+              onGroup(last.id, hit.id);
+              tapRef.current = null;
+            } else {
+              tapRef.current = {id: hit.id, at: now};
+            }
+            if (longTimer.current) clearTimeout(longTimer.current);
+            longTimer.current = setTimeout(() => {
+              const still = dragRef.current;
+              if (still.started && Math.abs(still.dx) < 3 && Math.abs(still.dy) < 3) onLongPress?.(hit.id);
+            }, 550);
+          }
         },
         onPanResponderMove: (event, gesture) => {
           const touches = event.nativeEvent.touches;
@@ -136,6 +223,10 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
             return;
           }
           if (!dragRef.current.started || !selected) return;
+          if (longTimer.current && (Math.abs(gesture.dx) > 6 || Math.abs(gesture.dy) > 6)) {
+            clearTimeout(longTimer.current);
+            longTimer.current = null;
+          }
           // 画布像素 → scene 坐标（ParityScene 的目标坐标），再交给唯一吸附实现
           const snapped = snapDrag(scene, selected, gesture.dx / scale, gesture.dy / scale);
           dragRef.current.dx = snapped.dx;
@@ -143,6 +234,10 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
           setDrag({dx: snapped.dx, dy: snapped.dy, guides: snapped.guides});
         },
         onPanResponderRelease: () => {
+          if (longTimer.current) {
+            clearTimeout(longTimer.current);
+            longTimer.current = null;
+          }
           if (dragRef.current.started && (Math.abs(dragRef.current.dx) > 0.4 || Math.abs(dragRef.current.dy) > 0.4)) {
             onDragEnd(dragRef.current.dx, dragRef.current.dy);
           }
@@ -150,6 +245,10 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
           setDrag(null);
         },
         onPanResponderTerminate: () => {
+          if (longTimer.current) {
+            clearTimeout(longTimer.current);
+            longTimer.current = null;
+          }
           dragRef.current = {started: false, dx: 0, dy: 0, pinch: 0, zoom};
           setDrag(null);
         },
@@ -160,7 +259,51 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
   return (
     <View style={[styles.wrap, {width: size, height: size}]} {...responder.panHandlers}>
       <Svg width={size} height={size}>
-        <Circle cx={size / 2} cy={size / 2} r={size / 2 - 1} fill="#0B0F14" />
+        <Defs>
+          <LinearGradient id="faceBg" x1="0" y1="0" x2="1" y2="1">
+            <Stop offset="0" stopColor={faceFrom} />
+            <Stop offset="1" stopColor={faceTo} />
+          </LinearGradient>
+          <RadialGradient id="faceGlow" cx="50%" cy="45%" r="70%">
+            <Stop offset="0" stopColor={faceFrom} />
+            <Stop offset="1" stopColor={faceTo} />
+          </RadialGradient>
+          <ClipPath id="faceClip">
+            <Circle cx={size / 2} cy={size / 2} r={size / 2 - size * 0.035} />
+          </ClipPath>
+        </Defs>
+        {/* 表圈 */}
+        <Circle cx={size / 2} cy={size / 2} r={size / 2 - 1} fill="#111417" />
+        <Circle cx={size / 2} cy={size / 2} r={size / 2 - size * 0.035} fill={radial ? 'url(#faceGlow)' : 'url(#faceBg)'} />
+        {bg.imageUri ? (
+          <SvgImage
+            x={size * 0.035}
+            y={size * 0.035}
+            width={size * 0.93}
+            height={size * 0.93}
+            href={{uri: bg.imageUri}}
+            preserveAspectRatio="xMidYMid slice"
+            clipPath="url(#faceClip)"
+          />
+        ) : null}
+
+        {/* 60 格刻度（与真表一致，让空白稿也有「表盘」） */}
+        {Array.from({length: 60}, (_, i) => {
+          const angle = (i / 60) * Math.PI * 2 - Math.PI / 2;
+          const outer = size / 2 - size * 0.055;
+          const inner = outer - (i % 5 === 0 ? size * 0.035 : size * 0.016);
+          return (
+            <Line
+              key={`tick-${i}`}
+              x1={size / 2 + Math.cos(angle) * inner}
+              y1={size / 2 + Math.sin(angle) * inner}
+              x2={size / 2 + Math.cos(angle) * outer}
+              y2={size / 2 + Math.sin(angle) * outer}
+              stroke="rgba(255,255,255,0.55)"
+              strokeWidth={i % 5 === 0 ? 2 : 1}
+            />
+          );
+        })}
         <G transform={`scale(${scale / 1})`}>
           {scene.layers
             .slice()
@@ -168,6 +311,9 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
             .map(layer => (
               <G key={layer.id}>{layerNode(layer, scene.target / 800)}</G>
             ))}
+          {scene.mode === 'aod' ? (
+            <Circle cx={size / 2} cy={size / 2} r={size / 2 - size * 0.035} fill="#000000" opacity={Math.max(0, 1 - aodDim)} />
+          ) : null}
           {selected ? (
             <Rect
               x={selected.box.x}

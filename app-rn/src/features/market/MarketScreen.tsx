@@ -22,6 +22,7 @@ import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Sheet} from '../../ui/Sheet';
 import {Skeleton} from '../../ui/Skeleton';
+import {CardSkeleton} from '../../ui/CardSkeleton';
 import {EmptyState} from '../../ui/EmptyState';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
@@ -198,9 +199,7 @@ export function MarketScreen() {
       {showLoading && !isFavFilter ? (
         <View style={styles.grid}>
           {Array.from({length: 6}, (_, i) => (
-            <View key={i} style={{width: cardWidth}}>
-              <Skeleton height={cardSkeletonH} borderRadius={radius.card} />
-            </View>
+            <CardSkeleton key={i} width={cardWidth} />
           ))}
         </View>
       ) : emptyMode === 'offline' ? (

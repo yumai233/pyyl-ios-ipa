@@ -17,6 +17,11 @@ import {readDrafts, saveDraft} from '../../data/local/drafts';
 import {editorDesignFromPackage} from '../../engine/bridge';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import {targetById} from '../editor/wizard/createDesign';
+import {createProject} from '../../editor-core';
+import {saveProProject} from '../../data/local/proProject';
+import {entriesFromSourceFiles} from '../../data/remote/officialEntries';
+import {ProCanvas} from '../editor-pro/ProCanvas';
+import {buildScene, createBlankProject} from '../../editor-core';
 import {bleSession} from '../../ble/session';
 import type {RootStackParamList} from '../../app/navigation/types';
 
@@ -30,6 +35,23 @@ type GalleryItem = {
   firmwareType?: string;
 };
 
+
+/** 完整模式草稿缩略图：用 scene 真渲染（与编辑器同一套几何）。 */
+function ProDraftThumb({design, size}: {design: any; size: number}) {
+  const scene = React.useMemo(() => {
+    try {
+      return buildScene(createBlankProject({design}), {target: 120, withImages: false});
+    } catch {
+      return null;
+    }
+  }, [design]);
+  if (!scene) return <View style={[styles.draftProPreview, {width: size, height: size}]} />;
+  return (
+    <View pointerEvents="none">
+      <ProCanvas scene={scene} size={size} selectedId={null} zoom={1} onSelect={() => {}} onDragEnd={() => {}} onZoom={() => {}} />
+    </View>
+  );
+}
 
 const dateText = (iso: string) => {
   const d = new Date(iso);
@@ -126,21 +148,29 @@ export function CreateTabScreen() {
         const designRaw = res.body.design as Record<string, unknown> | undefined;
         if (!designRaw) throw new Error('返回里没有设计数据。');
         const targetId = bleSession.connected?.target?.id || 'pace-4';
-        const imported = editorDesignFromPackage({}, designRaw, targetId);
-        if (!imported.layers.length) throw new Error('这个起点没有可编辑元素。');
-        imported.name = item.name || imported.name;
+        const size = targetById(targetId)?.width || 390;
+        const meta = (res.body.meta ?? {}) as Record<string, any>;
+        const design = designRaw as Record<string, any>;
+        const dir = String(design.importMeta?.sourceDir || meta.sourceDir || `watchface_${size}x${size}`);
+        const background = res.body.background as {dataUrl?: string} | null | undefined;
+        const withBackground = background?.dataUrl
+          ? {...design, background: {...(design.background ?? {}), dataUri: background.dataUrl}}
+          : design;
+        const entries = entriesFromSourceFiles(res.body.sourceFiles as any[], dir);
+        const id = `pro-${Date.now().toString(36)}`;
+        const name = item.name || '官方表盘';
+        await saveProProject(id, createProject({entries, design: withBackground, name}));
         await saveDraft({
-          id: imported.id,
-          name: imported.name,
-          targetId: imported.targetId,
+          id,
+          name,
+          targetId,
           updatedAt: new Date().toISOString(),
-          design: imported,
-          editorMode: 'wizard',
-          wizardStep: 'model',
+          design: withBackground as any,
+          editorMode: 'advanced',
         });
         setGalleryOpen(false);
         setModeOpen(false);
-        afterClose(() => nav.navigate('Wizard', {designId: imported.id}));
+        afterClose(() => nav.navigate('EditorPro', {designId: id}));
       } catch (e) {
         toast.show(e instanceof Error ? e.message : '导入失败', 'err');
       } finally {
@@ -255,9 +285,7 @@ export function CreateTabScreen() {
                   style={[styles.draftCard, {width: cardWidth}]}>
                   <View style={styles.draftPreview}>
                     {advanced ? (
-                      <View style={styles.draftProPreview}>
-                        <Icon name="sliders" size={22} color="accent" />
-                      </View>
+                      <ProDraftThumb design={d.design} size={previewSize} />
                     ) : (
                       <WatchCanvas design={d.design} size={previewSize} flat />
                     )}

@@ -269,10 +269,10 @@ export function EngageScreen() {
 
       <ScrollView
         style={styles.scroll}
-        contentContainerStyle={{paddingBottom: insets.bottom + 40}}
+        contentContainerStyle={{paddingBottom: insets.bottom + 40, width: '100%'}}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
-        <TabPanel activeKey={tab}>
+        <TabPanel activeKey={tab} style={{width: '100%'}}>
         {loading ? (
           <View style={styles.pad}>
             <Skeleton height={92} borderRadius={radius.xl} />
@@ -607,10 +607,7 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  header: {
-    backgroundColor: colors.bg,
-    zIndex: 3,
-  },
+  header: {backgroundColor: colors.bg},
   tabs: {
     flexDirection: 'row',
     alignItems: 'stretch',
@@ -635,6 +632,7 @@ const styles = StyleSheet.create({
   tabCount: {marginLeft: 4},
   tabLine: {position: 'absolute', bottom: -1, height: 2.5, width: 28, borderRadius: 2, backgroundColor: colors.accent},
   card: {
+    width: '100%',
     marginHorizontal: space.screenPadding,
     marginTop: space.m,
     backgroundColor: colors.panel,

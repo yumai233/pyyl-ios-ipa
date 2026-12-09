@@ -46,7 +46,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [scanVisible, setScanVisible] = useState(false);
   /* 默认列出**全部**蓝牙设备：COROS 排最前。只显示 COROS 会导致
      「广播里没有名字/服务 UUID 时一台都看不见」（站长 2026-12-09 真机反馈）。 */
-  const [showAll, setShowAll] = useState(true);
+  const [showAll, setShowAll] = useState(false);
   const [seenCount, setSeenCount] = useState(0);
   const [installing, setInstalling] = useState(false);
   const [installStage, setInstallStage] = useState('');
@@ -438,9 +438,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               </View>
             </View>
             <Text variant="caption" color="muted" align="center" style={styles.scanHint}>
-              {scanning
-                ? `正在扫描… 已发现 ${seenCount} 台（高驰 ${corosCount} 台）`
-                : '高驰手表排在最前；识别不出来时也可以点「显示全部设备」。手表需打开「系统 → 配对手表」。'}
+              {scanning ? `正在扫描…（${corosCount} 台高驰）` : '请打开手表「系统 → 配对手表」'}
             </Text>
             <View style={styles.scanFilterRow}>
               <Pressable onPress={() => setShowAll(false)} style={[styles.scanChip, !showAll && styles.scanChipOn]}>
@@ -454,9 +452,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 </Text>
               </Pressable>
             </View>
-            <Text variant="label" color="muted2" align="center" style={styles.scanLoginNote}>
-              扫描不需要登录高驰账号；只有「安装表盘」时才用账号做绑定认证。
-            </Text>
             <View style={styles.scanList}>
               {listed.map(d => (
                 <Pressable key={d.id} scaleTo={0.98} onPress={() => void connect(d)} style={styles.scanRow}>
@@ -485,9 +480,17 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                   {scanning
                     ? '正在扫描…'
                     : seenCount === 0
-                      ? '一台蓝牙设备都没扫到：确认手机蓝牙已开、系统「位置信息」已开；手表不要连着官方 COROS App。'
-                      : `扫到 ${seenCount} 台，但没有识别出高驰：点上面的「显示全部」按名字（如 COROS PACE 4）手选。`}
+                      ? '没扫到设备：检查蓝牙和定位是否打开。'
+                      : '没识别到高驰，点下面「显示全部设备」手动找。'}
                 </Text>
+              ) : null}
+              {!scanning && !showAll && seenCount > 0 ? (
+                <Button
+                  label={`显示全部设备（${devices.length}）`}
+                  variant="ghost"
+                  full
+                  onPress={() => setShowAll(true)}
+                />
               ) : null}
               {!scanning ? (
                 <Button label="重新扫描" variant="secondary" full onPress={() => void startScan()} style={styles.rescan} />
