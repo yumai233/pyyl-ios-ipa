@@ -593,6 +593,8 @@ function BannerCarousel({
 }) {
   const scRef = useRef<ScrollView | null>(null);
   const [index, setIndex] = useState(0);
+  const [waiting, setWaiting] = useState(true);
+  useEffect(() => { const t = setTimeout(() => setWaiting(false), 1200); return () => clearTimeout(t); }, []);
   const list = banners.slice(0, 8);
   const pageWidth = width;
   const cardWidth = width - space.screenPadding * 2;
@@ -611,7 +613,13 @@ function BannerCarousel({
     return () => clearInterval(timer);
   }, [list.length, pageWidth]);
 
-  if (!list.length) return null;
+  if (!list.length) {
+    return waiting ? (
+      <View style={styles.bannerBlock}>
+        <Skeleton height={cardHeight} style={{marginHorizontal: space.screenPadding}} borderRadius={radius.lg} />
+      </View>
+    ) : null;
+  }
 
   return (
     <View style={styles.bannerBlock}>

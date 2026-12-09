@@ -241,6 +241,7 @@ export function DetailScreen() {
     [siblings, route.params.designId, nav],
   );
   const swipe = Gesture.Pan()
+    .enabled(false)
     .activeOffsetX([-24, 24])
     .failOffsetY([-18, 18])
     .onEnd(e => {
@@ -410,11 +411,6 @@ export function DetailScreen() {
           <Pressable onPress={closeDetail} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="返回">
             <Icon name="back" size={20} color="ink" />
           </Pressable>
-          <View style={styles.topRight}>
-            <Pressable onPress={closeDetail} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="关闭">
-              <Icon name="close" size={19} color="ink" />
-            </Pressable>
-          </View>
         </View>
 
         <ScrollView contentContainerStyle={{paddingBottom: 132 + insets.bottom}} showsVerticalScrollIndicator={false}>

@@ -1,6 +1,6 @@
 {
   "name": "PyylApp",
-  "version": "3.42.25",
+  "version": "3.42.26",
   "private": true,
   "scripts": {
     "android": "react-native run-android",
@@ -14,7 +14,8 @@
     "build:apk": "node scripts/build-apk.mjs",
     "ios:prepare": "node scripts/ios-prepare.mjs",
     "build:release": "cd android && gradlew.bat assembleRelease",
-    "verify": "tsc --noEmit && jest --silent"
+    "verify": "tsc --noEmit && jest --silent",
+    "postinstall": "node scripts/patch-blur-android.mjs"
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "^2.1.0",

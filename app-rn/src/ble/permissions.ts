@@ -11,8 +11,13 @@ let inflight: Promise<boolean> | null = null;
 
 function blePermissions(): Permission[] {
   return Number(Platform.Version) >= 31
-    ? [PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN, PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT]
-    : [PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION];
+    ? [
+        PermissionsAndroid.PERMISSIONS.BLUETOOTH_SCAN,
+        PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
+        /* 部分国产 ROM 仍要求定位权限才给 BLE 扫描结果。 */
+        PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
+      ]
+    : [PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION, PermissionsAndroid.PERMISSIONS.ACCESS_COARSE_LOCATION];
 }
 
 export async function hasBlePermissions(): Promise<boolean> {

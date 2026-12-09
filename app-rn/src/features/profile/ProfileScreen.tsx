@@ -1,10 +1,11 @@
 import React, {useState} from 'react';
-import {Linking, ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {KeyboardAvoidingView, Linking, Modal, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import Animated from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
+import {isIOS} from '../../design/platform';
 import {Text} from '../../ui/Text';
 import {Avatar} from '../../ui/Avatar';
 import {Icon, type IconName} from '../../ui/Icon';
@@ -197,77 +198,84 @@ export function ProfileScreen() {
         ) : null}
       </ScrollView>
 
-      <Sheet visible={loginVisible} onClose={() => setLoginVisible(false)} heightRatio={0.55}>
-        <View style={styles.loginBody}>
-          <Text variant="headline" weight="700" style={styles.loginTitle}>
-            登录引力号
-          </Text>
-          <Text variant="caption" color="muted" style={styles.loginHint}>
-            用你的引力号登录。
-          </Text>
-          <TextInput
-            value={handle}
-            onChangeText={setHandle}
-            placeholder="账号或邮箱"
-            placeholderTextColor={colors.muted2}
-            autoCapitalize="none"
-            textContentType="none"
-            autoComplete="off"
-            style={styles.input}
-          />
-          <TextInput
-            value={password}
-            onChangeText={setPassword}
-            placeholder="密码"
-            placeholderTextColor={colors.muted2}
-            secureTextEntry
-            /* iOS 26 的密码 AutoFill 走 SafariServices，已知会在手势阶段崩（RN #54658）。 */
-            textContentType="oneTimeCode"
-            autoComplete="off"
-            style={styles.input}
-          />
-          <Button
-            label={logging ? '正在登录…' : '登录'}
-            loading={logging}
-            disabled={!handle.trim() || !password}
-            onPress={() => {
-              setLogging(true);
-              account
-                .login(handle, password)
-                .then(u => {
-                  setLoginVisible(false);
-                  setPassword('');
-                  toast.show(`已登录：${u.displayName}`, 'ok');
-                })
-                .catch(e => toast.show(e instanceof Error ? e.message : '登录失败', 'err'))
-                .finally(() => setLogging(false));
-            }}
-            full
-          />
-          <View style={styles.authLinks}>
-            <Pressable
-              onPress={() => {
-                setLoginVisible(false);
-                nav.navigate('Register');
-              }}
-              scaleTo={0.98}>
-              <Text variant="caption" color="accent">
-                注册账号
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                setLoginVisible(false);
-                nav.navigate('Forgot');
-              }}
-              scaleTo={0.98}>
-              <Text variant="caption" color="muted">
-                忘记密码
-              </Text>
-            </Pressable>
+      <Modal transparent visible={loginVisible} animationType="fade" onRequestClose={() => setLoginVisible(false)}>
+        <KeyboardAvoidingView
+          behavior={isIOS ? 'padding' : 'height'}
+          style={styles.loginStage}>
+          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={() => setLoginVisible(false)} />
+          <View style={styles.loginCard}>
+<View style={styles.loginBody}>
+                <Text variant="headline" weight="700" style={styles.loginTitle}>
+                  登录引力号
+                </Text>
+                <Text variant="caption" color="muted" style={styles.loginHint}>
+                  用你的引力号登录。
+                </Text>
+                <TextInput
+                  value={handle}
+                  onChangeText={setHandle}
+                  placeholder="账号或邮箱"
+                  placeholderTextColor={colors.muted2}
+                  autoCapitalize="none"
+                  textContentType="none"
+                  autoComplete="off"
+                  style={styles.input}
+                />
+                <TextInput
+                  value={password}
+                  onChangeText={setPassword}
+                  placeholder="密码"
+                  placeholderTextColor={colors.muted2}
+                  secureTextEntry
+                  /* iOS 26 的密码 AutoFill 走 SafariServices，已知会在手势阶段崩（RN #54658）。 */
+                  textContentType="oneTimeCode"
+                  autoComplete="off"
+                  style={styles.input}
+                />
+                <Button
+                  label={logging ? '正在登录…' : '登录'}
+                  loading={logging}
+                  disabled={!handle.trim() || !password}
+                  onPress={() => {
+                    setLogging(true);
+                    account
+                      .login(handle, password)
+                      .then(u => {
+                        setLoginVisible(false);
+                        setPassword('');
+                        toast.show(`已登录：${u.displayName}`, 'ok');
+                      })
+                      .catch(e => toast.show(e instanceof Error ? e.message : '登录失败', 'err'))
+                      .finally(() => setLogging(false));
+                  }}
+                  full
+                />
+                <View style={styles.authLinks}>
+                  <Pressable
+                    onPress={() => {
+                      setLoginVisible(false);
+                      nav.navigate('Register');
+                    }}
+                    scaleTo={0.98}>
+                    <Text variant="caption" color="accent">
+                      注册账号
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => {
+                      setLoginVisible(false);
+                      nav.navigate('Forgot');
+                    }}
+                    scaleTo={0.98}>
+                    <Text variant="caption" color="muted">
+                      忘记密码
+                    </Text>
+                  </Pressable>
+                </View>
           </View>
-        </View>
-      </Sheet>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </Animated.View>
   );
 }
@@ -359,6 +367,8 @@ const styles = StyleSheet.create({
   menuHint: {marginTop: 2},
   countRow: {paddingHorizontal: space.screenPadding, paddingTop: space.l, alignItems: 'center'},
   legal: {marginTop: space.xxl, alignItems: 'center', paddingHorizontal: space.screenPadding},
+  loginStage: {flex: 1, backgroundColor: 'rgba(31,24,18,0.38)', alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.xl},
+  loginCard: {width: '100%', maxWidth: 420, backgroundColor: colors.surface, borderRadius: radius.xl, padding: space.xl, ...shadow.card},
   loginBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
   loginTitle: {marginBottom: space.xs},
   loginHint: {marginBottom: space.m},

@@ -289,7 +289,7 @@ function FloatingTabBar({
   const {width} = useWindowDimensions();
   const barWidth = Math.min(width - 32, 520);
   /* iOS 才加载 BlurView；Android 包不链它（见 react-native.config.js）。 */
-  const BlurView = Platform.OS === 'ios' ? require('@react-native-community/blur').BlurView : null;
+  const BlurView = require('@react-native-community/blur').BlurView;
   const tabs = state.routes.filter(route => !TAB_META[route.name as keyof TabParamList].studio);
 
   const renderTab = (route: (typeof state.routes)[number]) => {
@@ -318,17 +318,18 @@ function FloatingTabBar({
 
   return (
     <View pointerEvents="box-none" style={[styles.floatWrap, {paddingBottom: insets.bottom + 8}]}>
-      <View style={[styles.floatShadow, Platform.OS !== 'ios' && styles.floatShadowSolid, {width: barWidth}]}>
+      <View style={[styles.floatShadow, {width: barWidth}]}>
         <View style={[styles.floatBar, Platform.OS !== 'ios' && styles.floatBarSolid]}>
-          {Platform.OS === 'ios' && BlurView ? (
-            <BlurView
-              style={StyleSheet.absoluteFill}
-              blurType="light"
-              blurAmount={30}
-              reducedTransparencyFallbackColor={colors.surface}
-            />
-          ) : null}
-          <View pointerEvents="none" style={[styles.glassTint, Platform.OS !== 'ios' && styles.glassTintSolid]} />
+          <BlurView
+            style={StyleSheet.absoluteFill}
+            blurType="light"
+            blurAmount={30}
+            blurRadius={24}
+            downsampleFactor={5}
+            overlayColor="rgba(255,255,255,0.16)"
+            reducedTransparencyFallbackColor={colors.surface}
+          />
+          <View pointerEvents="none" style={styles.glassTint} />
           <View pointerEvents="none" style={styles.glassRim} />
 
           <View style={styles.barRow}>
@@ -445,7 +446,7 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
 const styles = StyleSheet.create({
   root: {flex: 1},
   floatWrap: {position: 'absolute', left: 0, right: 0, bottom: 0, alignItems: 'center'},
-  floatShadowSolid: {backgroundColor: colors.surface, elevation: 8},
+
   floatShadow: {
     borderRadius: 32,
     backgroundColor: 'transparent',
@@ -455,7 +456,7 @@ const styles = StyleSheet.create({
     shadowOffset: {width: 0, height: 10},
     elevation: 0,
   },
-  floatBarSolid: {backgroundColor: colors.surface, borderColor: colors.line},
+  floatBarSolid: {backgroundColor: 'rgba(255,255,255,0.42)', borderColor: 'rgba(255,255,255,0.72)', elevation: 8},
   floatBar: {
     height: FLOATING_BAR_HEIGHT,
     borderRadius: FLOATING_BAR_HEIGHT / 2,
@@ -468,7 +469,6 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     backgroundColor: 'rgba(255,255,255,0.30)',
   },
-  glassTintSolid: {backgroundColor: 'rgba(255,255,255,0.86)'},
   glassRim: {
     position: 'absolute',
     left: 14,

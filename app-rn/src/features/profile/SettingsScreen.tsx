@@ -190,6 +190,8 @@ export function SettingsScreen({version}: {version: string}) {
               </Text>
             </View>
             <Switch
+              trackColor={{false: colors.sandDeep, true: colors.accent}}
+              thumbColor={colors.surface}
               value={devMode}
               onValueChange={v => {
                 setDevMode(v);

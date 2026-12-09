@@ -46,7 +46,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [scanVisible, setScanVisible] = useState(false);
   /* 默认列出**全部**蓝牙设备：COROS 排最前。只显示 COROS 会导致
      「广播里没有名字/服务 UUID 时一台都看不见」（站长 2026-12-09 真机反馈）。 */
-  const [showAll, setShowAll] = useState(false);
+  const [showAll, setShowAll] = useState(true);
   const [seenCount, setSeenCount] = useState(0);
   const [installing, setInstalling] = useState(false);
   const [installStage, setInstallStage] = useState('');
