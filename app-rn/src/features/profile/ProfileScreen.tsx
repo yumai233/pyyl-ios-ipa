@@ -280,12 +280,14 @@ const styles = StyleSheet.create({
   brandLogo: {width: 108, height: 34},
   profileCard: {
     marginHorizontal: space.screenPadding,
+    marginBottom: space.m,
     flexDirection: 'row',
     alignItems: 'flex-start',
     backgroundColor: colors.panel,
     borderRadius: radius.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
     padding: space.l,
-    ...shadow.sm,
   },
   profileMeta: {flex: 1, marginLeft: space.m},
   guestCard: {

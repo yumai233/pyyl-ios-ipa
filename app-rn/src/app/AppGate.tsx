@@ -6,8 +6,10 @@ import {Text} from '../ui/Text';
 import {Button} from '../ui/Button';
 import {kv} from '../data/local/kv';
 import {RootNavigator} from './navigation/RootNavigator';
+import {OnboardingScreen} from '../features/onboarding/OnboardingScreen';
 
 const POLICY_KEY = 'app:version-policy';
+const ONBOARDING_KEY = 'onboarding:done';
 const API = 'https://pyyl.club';
 
 type Policy = {
@@ -38,6 +40,14 @@ const navTheme = {
 export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVersionCode: number}) {
   const [state, setState] = useState<'checking' | 'ok' | 'blocked'>('checking');
   const [policy, setPolicy] = useState<Policy | null>(null);
+  const [onboarded, setOnboarded] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    void kv
+      .get<boolean>(ONBOARDING_KEY)
+      .then(v => setOnboarded(v === true))
+      .catch(() => setOnboarded(true));
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -121,6 +131,18 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
           更新后覆盖安装，不会丢数据。
         </Text>
       </View>
+    );
+  }
+
+  /* 首次进入（或开发者模式重走）：先走一遍「连接手表」引导。 */
+  if (onboarded === false) {
+    return (
+      <OnboardingScreen
+        onDone={() => {
+          setOnboarded(true);
+          void kv.set(ONBOARDING_KEY, true).catch(() => {});
+        }}
+      />
     );
   }
 

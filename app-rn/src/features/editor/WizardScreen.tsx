@@ -506,10 +506,10 @@ export function WizardScreen() {
         <View style={styles.stage}>
           <View style={styles.brandRow}>
             <Text variant="label" weight="700" color="accent">
-              高驰表盘 · 跑有引力
+              高驰表盘 · 引力表盘
             </Text>
             <Text variant="label" color="muted2">
-              微信公众号 跑有引力
+              微信公众号 引力表盘
             </Text>
           </View>
           <View style={styles.canvasWrap}>

@@ -1,0 +1,386 @@
+/**
+ * ExtrasPanels.tsx — AOD / 模拟 / 发布 / 导入 / 装机 / 自动化
+ *
+ * 这些面板共用一条纪律：**能做的走真实链路，做不到的当场写原因**（不伪造成功）。
+ * 具体：
+ *   · AOD：同一份 design + `DesignModes` / `AodLimits`（上游唯一实现）；
+ *   · 模拟：`EditorSimulation.SIMULATION_SCENES`（唯一场景表），只改 sample 不改模型；
+ *   · 发布：编译走 EngineHost 的 `compilePackage`，上架走 `/api/editor/publish-bin`（带账号 Bearer）；
+ *   · 导入：分享链接走 `/api/editor/import-share`（带账号 Bearer），本机 ZIP 需要引擎 build_package（BLOCKED）；
+ *   · 装机：`ble/writeWatchface`（与设备页同一条协议）。
+ */
+import React, {useMemo, useState} from 'react';
+import {ScrollView, StyleSheet, View} from 'react-native';
+import {colors, radius, space} from '../../../design/tokens';
+import {Pressable} from '../../../ui/Pressable';
+import {Text} from '../../../ui/Text';
+import {Button} from '../../../ui/Button';
+import {SectionTitle, TextField} from '../ui/controls';
+import {SIMULATION_SCENES} from '../../../../../src/watchfaces/editor/EditorSimulation.mjs';
+import {AOD_LIVE_VALUE_LIMIT, aodLiveValueCount} from '../../../../../src/watchfaces/editor/AodLimits.mjs';
+import {publishRightsOf} from '../../../../../src/watchfaces/editor/PublishRights.mjs';
+import {aodDiffers} from '../../../../../src/watchfaces/editor/DesignModes.mjs';
+import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
+import {buildZip} from '../../../engine/zip';
+import {compilePackage} from '../../../engine/bridge';
+import {publishBin} from '../../../data/remote/binPublish';
+import {accountCall} from '../../../web/account/client';
+import {bleSession} from '../../../ble/session';
+import {writeWatchface} from '../../../ble/transport';
+import RNFS from 'react-native-fs';
+import {encodeBase64} from '../../../data/local/base64';
+import type {ProEditor} from '../useProEditor';
+import {ConfigPanel} from './ConfigPanel';
+
+/** 导出文件到 App 沙盒（工程 ZIP / BIN）：路径回传给界面显示，失败如实抛出。 */
+async function saveBlob(name: string, bytes: Uint8Array): Promise<string> {
+  const dir = `${RNFS.DocumentDirectoryPath}/exports`;
+  if (!(await RNFS.exists(dir))) await RNFS.mkdir(dir);
+  const path = `${dir}/${name}`;
+  await RNFS.writeFile(path, encodeBase64(bytes), 'base64');
+  return path;
+}
+
+function Notice({text, tone = 'info'}: {text: string; tone?: 'info' | 'warn'}) {
+  return (
+    <View style={[styles.notice, tone === 'warn' && styles.noticeWarn]}>
+      <Text variant="caption" color={tone === 'warn' ? 'warn' : 'muted'}>
+        {text}
+      </Text>
+    </View>
+  );
+}
+
+/* ---------------- AOD ---------------- */
+
+export function AodPanel({editor}: {editor: ProEditor}) {
+  const count = aodLiveValueCount(editor.project.design);
+  const differs = aodDiffers(editor.project.design);
+  return (
+    <ScrollView contentContainerStyle={styles.content}>
+      <SectionTitle title="常亮（AOD）" subtitle="C-LINK：独立位置/缩放/改色/移除；最多 4 个实时值 + 蓝牙/勿扰 + 数字秒" />
+      <View style={styles.row}>
+        <Button label={editor.aodMode ? '回到亮屏' : '切到常亮'} variant="secondary" onPress={() => editor.setAodMode(!editor.aodMode)} />
+        <Button label="清空常亮覆盖" variant="ghost" onPress={() => editor.command('清空常亮覆盖', [{op: 'set_mode_overrides', mode: 'aod', overrides: null}])} />
+      </View>
+      <Notice text={`常亮实时值：${count} / ${AOD_LIVE_VALUE_LIMIT}${count > AOD_LIVE_VALUE_LIMIT ? '（已超限，发布前会被 FaceCheck 拦下）' : ''}`} />
+      <Notice text={differs ? '当前 AOD 与亮屏不同（有独立版式）。' : '当前 AOD 跟随亮屏（没有独立覆盖）。'} />
+      <SectionTitle title="AODconfig（模板包自带键）" subtitle="只改被点名的键，其余字节原样" />
+      <ConfigPanel editor={editor} zone="canvas" />
+      <View style={{height: 60}} />
+    </ScrollView>
+  );
+}
+
+/* ---------------- 模拟 ---------------- */
+
+export function SimulatePanel({editor}: {editor: ProEditor}) {
+  return (
+    <ScrollView contentContainerStyle={styles.content}>
+      <SectionTitle title="模拟" subtitle="场景表来自 EditorSimulation（唯一来源）：时间 / 电量 / 步数 / 心率" count={SIMULATION_SCENES.length} />
+      <View style={styles.wrap}>
+        {SIMULATION_SCENES.map((scene: Record<string, any>) => {
+          const active = editor.sample.sceneId === scene.id;
+          return (
+            <Pressable
+              key={scene.id}
+              accessibilityRole="button"
+              accessibilityState={{selected: active}}
+              onPress={() => {
+                editor.setSample({
+                  at: String(scene.at ?? new Date().toISOString()),
+                  values: (scene.values as Record<string, number>) ?? {},
+                  sceneId: String(scene.id),
+                });
+                editor.say(`模拟：${scene.label}`);
+              }}
+              style={[styles.chip, active && styles.chipActive]}>
+              <Text variant="caption" weight={active ? '700' : '500'} color={active ? 'accent' : 'text'}>
+                {String(scene.label)}
+              </Text>
+              {scene.note ? (
+                <Text variant="caption" color="muted2">
+                  {String(scene.note)}
+                </Text>
+              ) : null}
+            </Pressable>
+          );
+        })}
+      </View>
+      <Notice text="图表页/控件槽逐项模拟（C-LINK §15）需要按页切场景 —— 本轮只在 sample.values 里给数值；翻页预览 PENDING_DEVICE。" />
+      <View style={{height: 60}} />
+    </ScrollView>
+  );
+}
+
+/* ---------------- 发布 ---------------- */
+
+export function PublishPanel({editor}: {editor: ProEditor}) {
+  const [name, setName] = useState(editor.project.name);
+  const [description, setDescription] = useState('');
+  const [busy, setBusy] = useState('');
+  const [message, setMessage] = useState('');
+  const rights = useMemo(() => {
+    try {
+      return publishRightsOf(editor.project.design);
+    } catch (error) {
+      return {ok: false, reason: String((error as Error).message)};
+    }
+  }, [editor.project, editor.version]);
+  const entries = exportEntries(editor.project);
+
+  const compile = async () => {
+    setBusy('compile');
+    setMessage('');
+    try {
+      if (!entries.length) {
+        setMessage('新建稿没有模板包：需要引擎 build_package（docs/APP-EDITOR-BLOCKERS.md B-W15-01）。可以先「导出工程」到网页发布。');
+        return;
+      }
+      const zip = buildZip(entries.map(entry => ({name: entry.path, data: entry.data})));
+      const result = await compilePackage(zip, editor.targetId);
+      editor.setBin({bytes: result.bytes, sha256: result.sha256, magic: result.magic, model: editor.targetId});
+      setMessage(`编译完成：${result.magic} · ${result.bytes.length} B · ${result.sha256.slice(0, 12)}`);
+    } catch (error) {
+      setMessage(`编译失败：${String((error as Error).message ?? error)}`);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const publish = async () => {
+    setBusy('publish');
+    setMessage('');
+    try {
+      if (!editor.bin) throw new Error('先编译 BIN');
+      const result = await publishBin({
+        name: name.trim() || editor.project.name,
+        authorName: '',
+        description: description.trim(),
+        targetId: editor.targetId,
+        bytes: editor.bin.bytes,
+      });
+      setMessage(`已提交：${result.key || result.id} · ${result.message}`);
+    } catch (error) {
+      setMessage(`发布失败：${String((error as Error).message ?? error)}`);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  return (
+    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      <SectionTitle title="发布" subtitle="C-LINK Send：机型 / 名称 / 描述 / 权属 / 分享链接" />
+      <TextField value={name} placeholder="表盘名称" onCommit={setName} />
+      <View style={{height: 8}} />
+      <TextField value={description} placeholder="描述（可选）" onCommit={setDescription} />
+      <Notice text={`目标机型：${editor.targetId} · ${editor.target}px（机型切换在顶栏）`} />
+      <Notice
+        tone={rights.ok === false ? 'warn' : 'info'}
+        text={rights.ok === false ? `发布权属：${rights.reason ?? '不可发布'}` : '发布权属：通过（origin=made）'}
+      />
+      <Notice text={`工程条目：${entries.length} 个；当前设计 ${editor.scene.layers.length} 层。`} />
+      <View style={styles.row}>
+        <Button label="编译 BIN" onPress={compile} loading={busy === 'compile'} />
+        <Button label="发布到市场" variant="secondary" onPress={publish} loading={busy === 'publish'} disabled={!editor.bin} />
+      </View>
+      <View style={styles.row}>
+        <Button
+          label="导出工程 ZIP"
+          variant="ghost"
+          onPress={async () => {
+            try {
+              if (!entries.length) throw new Error('没有模板包条目（新建稿），先导入一个表盘');
+              const zip = buildZip(entries.map(entry => ({name: entry.path, data: entry.data})));
+              const path = await saveBlob(`${Date.now()}-${editor.project.name || 'watchface'}.zip`, zip);
+              setMessage(`已导出工程：${path}（${zip.length} B）`);
+            } catch (error) {
+              setMessage(`导出失败：${String((error as Error).message ?? error)}`);
+            }
+          }}
+        />
+        <Button
+          label="导出 BIN"
+          variant="ghost"
+          disabled={!editor.bin}
+          onPress={async () => {
+            try {
+              if (!editor.bin) throw new Error('先编译 BIN');
+              const path = await saveBlob(`${Date.now()}-${editor.bin.magic}.bin`, editor.bin.bytes);
+              setMessage(`已导出 BIN：${path}`);
+            } catch (error) {
+              setMessage(`导出失败：${String((error as Error).message ?? error)}`);
+            }
+          }}
+        />
+      </View>
+      {editor.bin ? <Notice text={`BIN：${editor.bin.magic} · ${editor.bin.bytes.length} B · ${editor.bin.sha256}`} /> : null}
+      {message ? <Notice text={message} /> : null}
+      <View style={{height: 60}} />
+    </ScrollView>
+  );
+}
+
+/* ---------------- 导入 ---------------- */
+
+export function ImportPanel({editor}: {editor: ProEditor}) {
+  const [link, setLink] = useState('');
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const importShare = async () => {
+    setBusy(true);
+    setMessage('');
+    try {
+      const res = await accountCall('POST', '/api/editor/import-share', {url: link.trim()}, 60000);
+      if (res.status !== 200 || res.body?.ok !== true) throw new Error(String(res.body?.message ?? res.body?.code ?? '导入失败'));
+      const design = res.body.design as Record<string, any> | undefined;
+      if (!design) throw new Error('服务端没有返回 design');
+      await editor.importPackage({name: String(res.body.name ?? '导入的表盘'), design});
+      setMessage('已导入分享链接');
+    } catch (error) {
+      setMessage(`导入失败：${String((error as Error).message ?? error)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      <SectionTitle title="导入" subtitle="分享链接 / .corosface / ZIP / DAT / BIN（C-LINK §17）" />
+      <TextField value={link} placeholder="粘贴作品分享链接" onCommit={setLink} />
+      <View style={styles.row}>
+        <Button label="导入分享链接" onPress={importShare} loading={busy} disabled={!link.trim()} />
+      </View>
+      <Notice
+        tone="warn"
+        text="本机 ZIP/DAT/BIN 直接导入：Hermes 没有 zlib，引擎舱也没有 build/parse COROS 包的 op（现有只有 parsePackage=设计包）。见 docs/APP-EDITOR-BLOCKERS.md B-W14-01；当前请用分享链接或网页端导入。"
+      />
+      <Notice text="导入后：键全部原样保留（configText passthrough）；不改任何东西导出 = 原包字节一致（已由 test/fx2310 钉住）。" />
+      {message ? <Notice text={message} /> : null}
+      <View style={{height: 60}} />
+    </ScrollView>
+  );
+}
+
+/* ---------------- 装机 ---------------- */
+
+export function InstallPanel({editor}: {editor: ProEditor}) {
+  const [slots, setSlots] = useState<number[] | null>(null);
+  const [progress, setProgress] = useState('');
+  const [message, setMessage] = useState('');
+  const watch = bleSession.connected;
+
+  const readSlots = async () => {
+    setMessage('');
+    try {
+      const ids = await bleSession.transport.readSlots();
+      setSlots(ids);
+      setMessage(`槽位：${ids.map(id => (id === 0xffffffff ? '空' : id.toString(16))).join(' / ')}`);
+    } catch (error) {
+      setMessage(`读槽位失败：${String((error as Error).message ?? error)}`);
+    }
+  };
+
+  const install = async (slot: number) => {
+    if (!editor.bin) {
+      setMessage('先到「发布」里编译 BIN');
+      return;
+    }
+    setMessage('');
+    try {
+      await writeWatchface(bleSession.transport, editor.bin.bytes, slot, p => setProgress(`${p.stage} ${Math.round(p.ratio * 100)}% ${p.message}`));
+      setMessage(`已写入槽位 ${slot}`);
+    } catch (error) {
+      setMessage(`安装失败：${String((error as Error).message ?? error)}`);
+    } finally {
+      setProgress('');
+    }
+  };
+
+  return (
+    <ScrollView contentContainerStyle={styles.content}>
+      <SectionTitle title="装机" subtitle="0x96 读列表 / 空槽 0xFFFFFFFF / 4KB 块 / 8×500ms 校验（与设备页同一份协议）" />
+      <Notice text={watch ? `已连接：${watch.name}${watch.battery != null ? ` · ${watch.battery}%` : ''}` : '未连接手表：先去设备页/引导页连上（编辑器内不重复扫描）'} />
+      <View style={styles.row}>
+        <Button label="读槽位" variant="secondary" onPress={readSlots} disabled={!watch} />
+      </View>
+      {slots ? (
+        <View style={styles.wrap}>
+          {slots.map((id, index) => (
+            <Pressable key={`${id}-${index}`} accessibilityRole="button" onPress={() => install(index)} style={styles.chip}>
+              <Text variant="caption" weight="700">
+                槽 {index + 1} · {id === 0xffffffff ? '空' : id.toString(16)}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+      {progress ? <Notice text={progress} /> : null}
+      {message ? <Notice text={message} /> : null}
+      <Notice tone="warn" text="真机写入未验证（无 adb/模拟器）：装机手感与结果列 PENDING_DEVICE。" />
+      <View style={{height: 60}} />
+    </ScrollView>
+  );
+}
+
+/* ---------------- 自动化 ---------------- */
+
+export function AutomationPanel({editor}: {editor: ProEditor}) {
+  const [output, setOutput] = useState('');
+  const run = (label: string, fn: () => unknown) => {
+    try {
+      const result = fn();
+      setOutput(`${label}\n${JSON.stringify(result, null, 2).slice(0, 4000)}`);
+    } catch (error) {
+      setOutput(`${label}\n${String((error as Error).message ?? error)}`);
+    }
+  };
+  return (
+    <ScrollView contentContainerStyle={styles.content}>
+      <SectionTitle title="自动化" subtitle="C-LINK 的 broker：get_document / apply_commands / undo / render_preview / validate / save" />
+      <View style={styles.row}>
+        <Button label="get_document" variant="secondary" onPress={() => run('get_document', () => ({name: editor.project.name, design: editor.project.design}))} />
+        <Button label="validate" variant="secondary" onPress={() => run('validate', () => editor.validation)} />
+        <Button label="undo" variant="ghost" onPress={() => run('undo', () => editor.host.undo())} />
+      </View>
+      <SectionTitle title="可用域" count={AUTOMATION_DOMAINS.length} />
+      {AUTOMATION_DOMAINS.map(domain => (
+        <View key={domain.id} style={styles.domainRow}>
+          <Text variant="caption" weight="700">
+            {domain.title}
+          </Text>
+          <Text variant="caption" color="muted2">
+            {domain.summary}
+          </Text>
+        </View>
+      ))}
+      <SectionTitle title="已实现命令" count={IMPLEMENTED_OPS.length} />
+      <Text variant="caption" color="muted">
+        {IMPLEMENTED_OPS.join(' · ')}
+      </Text>
+      <Notice tone="warn" text="HTTP / MCP 入口（127.0.0.1 + bearer）在手机 App 里没有服务进程 ⇒ BLOCKED B-W17-01；应用内只做同一套命令总线。" />
+      {output ? <Notice text={output} /> : null}
+      <View style={{height: 60}} />
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  content: {paddingHorizontal: space.l},
+  row: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: space.s},
+  wrap: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: space.s},
+  chip: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    backgroundColor: colors.sand,
+    maxWidth: '100%',
+  },
+  chipActive: {backgroundColor: colors.accentPill},
+  notice: {padding: space.s, borderRadius: radius.md, backgroundColor: colors.panel2, marginVertical: 4},
+  noticeWarn: {backgroundColor: colors.accentSoft},
+  domainRow: {paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line},
+});
+
+export type {EditorProject};

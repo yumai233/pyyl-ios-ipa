@@ -1,0 +1,135 @@
+/* ============================================================
+   editor-core/scene.mjs — 画布渲染模型（原生 UI 只画这份）
+   ------------------------------------------------------------
+   唯一几何真源：`ParityScene.mjs`（预览与编译共用同一个 scene，G34C/D/E）。
+   这里不重算坐标，只做三件事：
+     1. 把 scene 的 layer 与 design 的 component 对上（拿样式/绑定）；
+     2. 把包内 PNG 解析成 data URI（SVG/Image 能直接画）；
+     3. 提供命中测试（点选）与选中框（手柄）。
+   AOD = 同一函数换 mode；不另写一套几何（任务书 §3.1「唯一真源」）。
+   ============================================================ */
+import { buildParityScene } from "../../../src/watchfaces/editor/ParityScene.mjs";
+import { designAssetPath } from "../../../src/watchfaces/editor/DesignValidate.mjs";
+import { boundsContainsPoint } from "../../../src/watchfaces/editor/DesignHitTest.mjs";
+import { DESIGN_MASTER } from "../../../src/watchfaces/editor/DesignSchema.mjs";
+import { EDITOR_MASTER } from "../../../src/watchfaces/editor/EditorMaster.mjs";
+import { dataUriOf } from "./bytes.mjs";
+
+export { DESIGN_MASTER, EDITOR_MASTER };
+
+function entryIndex(project) {
+  const byPath = new Map();
+  const bySuffix = new Map();
+  for (const entry of project.entries) {
+    byPath.set(entry.path, entry);
+    bySuffix.set(entry.path, entry);
+  }
+  return {
+    find(asset) {
+      if (!asset) return null;
+      const text = String(asset).replace(/\\/g, "/");
+      if (byPath.has(text)) return byPath.get(text);
+      for (const [path, entry] of byPath) {
+        if (path.endsWith(`/${text}`) || path.endsWith(text)) return entry;
+      }
+      return null;
+    },
+  };
+}
+
+function assetIdOf(component) {
+  const binding = component?.binding ?? {};
+  const style = component?.style ?? {};
+  return String(binding.imageId || style.iconAssetId || style.fontId || "");
+}
+
+/** 把 design 的素材 id 解析成包内条目（图片 → data URI）。 */
+export function resolveAsset(project, asset) {
+  const index = entryIndex(project);
+  const text = String(asset ?? "");
+  if (!text) return null;
+  const direct = index.find(text);
+  if (direct) return direct;
+  for (const kind of ["images", "fonts"]) {
+    const path = designAssetPath(kind, text);
+    if (!path) continue;
+    const entry = index.find(path);
+    if (entry) return entry;
+  }
+  return null;
+}
+
+/**
+ * 生成画布模型。
+ * @param {object} project
+ * @param {{target?:number, mode?:'bright'|'aod', sample?:object, withImages?:boolean}} [options]
+ */
+export function buildScene(project, options = {}) {
+  const target = Number(options.target ?? 390) || 390;
+  const mode = options.mode === "aod" ? "aod" : "bright";
+  const scene = buildParityScene(project.design, { target, mode, sample: options.sample, master: DESIGN_MASTER });
+  const components = new Map();
+  for (const component of project.design.components ?? []) components.set(component.id, component);
+  for (const layer of project.design.sprites ?? []) components.set(layer.id, layer);
+  for (const layer of project.design.backgroundElements ?? []) components.set(layer.id, layer);
+  for (const layer of project.design.nativeData ?? []) components.set(layer.id, layer);
+
+  const withImages = options.withImages !== false;
+  const layers = scene.layers.map((layer) => {
+    const component = components.get(layer.id) ?? null;
+    const asset = layer.asset || assetIdOf(component);
+    let imageUri = null;
+    if (withImages && asset && (layer.type === "image" || layer.type === "progress" || layer.type === "stateIcon")) {
+      const entry = resolveAsset(project, asset);
+      if (entry) imageUri = dataUriOf(entry.data);
+    }
+    return {
+      id: layer.id,
+      type: layer.type,
+      box: layer.box,
+      visible: layer.visible !== false,
+      order: layer.order,
+      text: layer.text ?? "",
+      color: layer.color ?? null,
+      role: layer.role ?? null,
+      effects: layer.effects ?? null,
+      asset,
+      imageUri,
+      style: component?.style ?? null,
+      binding: component?.binding ?? null,
+      rotation: Number(component?.rotation ?? 0) || 0,
+      // design 里 opacity 是 0..1（DesignComponents.createComponent 的默认值），画布直接用它
+      opacity: Number(component?.opacity ?? 1),
+      locked: Boolean(component?.locked),
+    };
+  });
+  return { target, mode, master: scene.master ?? EDITOR_MASTER, layers, scene };
+}
+
+/** 画布坐标（已按 scale 映射到 target）→ 命中的 layer（最上层优先）。 */
+export function hitTest(scene, x, y) {
+  const ordered = [...scene.layers].filter((layer) => layer.visible).sort((a, b) => b.order - a.order);
+  for (const layer of ordered) {
+    const box = layer.box;
+    if (!box) continue;
+    if (boundsContainsPoint({ x0: box.x, y0: box.y, x1: box.x + box.w, y1: box.y + box.h }, x, y)) return layer;
+  }
+  return null;
+}
+
+/** 选中框（含旋转后的包围盒只用于显示，编辑仍按未旋转盒子，和 Web 端一致）。 */
+export function selectionBox(scene, id) {
+  const layer = scene.layers.find((item) => item.id === id);
+  if (!layer) return null;
+  return { ...layer.box, rotation: layer.rotation, opacity: layer.opacity };
+}
+
+/** AOD 预览用的同一份 scene（亮屏 → 常亮只换 mode）。 */
+export function buildAodScene(project, options = {}) {
+  return buildScene(project, { ...options, mode: "aod" });
+}
+
+/** 画布显示的宽高比固定 1:1（COROS 全系圆形屏；C-LINK 同）。 */
+export function sceneSize(scene, viewWidth) {
+  return { width: viewWidth, height: viewWidth, scale: viewWidth / scene.target };
+}

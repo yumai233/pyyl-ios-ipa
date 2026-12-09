@@ -28,6 +28,33 @@ const FALLBACK_RATIO = 1659 / 395;
 const FLOW_COLORS: readonly string[] = contract.BRAND_FLOW_COLORS;
 
 /**
+ * 网页的流光是一条连续渐变（`linear-gradient`）；RN 没有渐变，只能把渐变**采样**成一排细片。
+ * 之前直接用 8 个色标切片 ⇒ 相邻色块硬切，看起来就是「断层」（站长 2026-12-09）。
+ * 这里按 20 片在色标之间做线性插值，接缝小到看不见，看上去就是一条连续流光。
+ */
+const SLICES = 20;
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map(c => c + c).join('') : clean;
+  const n = parseInt(full, 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function sampleFlow(t: number): string {
+  const stops = FLOW_COLORS;
+  const x = Math.min(1, Math.max(0, t)) * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(x));
+  const f = x - i;
+  const a = hexToRgb(stops[i]);
+  const b = hexToRgb(stops[i + 1]);
+  const mix = a.map((v, k) => Math.round(v + (b[k] - v) * f));
+  return `rgb(${mix[0]},${mix[1]},${mix[2]})`;
+}
+
+const FLOW_SLICES = Array.from({length: SLICES}, (_, i) => sampleFlow(i / (SLICES - 1)));
+
+/**
  * 动态 Logo —— 与网页 `dynamic-logo.js` / `brand-loader.js` 同一形态：
  *   · 字形完全不动（上传图只当遮罩用，一个字都不挪）；
  *   · 底层是品牌色（流光）或灰色（扫光）；
@@ -114,7 +141,7 @@ export function DynamicBrand({brand, height, align = 'left', style}: Props) {
   const fallbackText = useMemo(
     () => (
       <Text variant="headline" weight="700" color={brand?.title ? 'text' : 'accent'} numberOfLines={1}>
-        {brand?.title || '跑有引力'}
+        {brand?.title || '引力表盘'}
       </Text>
     ),
     [brand?.title],
@@ -127,7 +154,7 @@ export function DynamicBrand({brand, height, align = 'left', style}: Props) {
     return <View style={style}>{fallbackText}</View>;
   }
 
-  const sliceWidth = width / FLOW_COLORS.length;
+  const sliceWidth = width / FLOW_SLICES.length;
 
   return (
     <View
@@ -137,7 +164,7 @@ export function DynamicBrand({brand, height, align = 'left', style}: Props) {
         style,
       ]}
       accessibilityRole="image"
-      accessibilityLabel={brand?.title || '跑有引力'}>
+      accessibilityLabel={brand?.title || '引力表盘'}>
       <Animated.View style={[{width, height: h, opacity: ready ? 1 : 0}, bodyStyle]}>
         {sweeps ? (
           <>
@@ -151,14 +178,14 @@ export function DynamicBrand({brand, height, align = 'left', style}: Props) {
                 resizeMode="contain"
               />
             ) : (
-              FLOW_COLORS.map((color, i) => (
+              FLOW_SLICES.map((color, i) => (
                 <View
-                  key={color}
-                  style={[styles.slice, {left: Math.round(i * sliceWidth), width: sliceWidth, height: h}]}>
+                  key={`${color}-${i}`}
+                  style={[styles.slice, {left: i * sliceWidth, width: sliceWidth + 0.6, height: h}]}>
                   <Image
                     source={{uri: image}}
                     tintColor={color}
-                    style={[styles.image, {position: 'absolute', left: -Math.round(i * sliceWidth), top: 0, width, height: h}]}
+                    style={[styles.image, {position: 'absolute', left: -i * sliceWidth, top: 0, width, height: h}]}
                     resizeMode="contain"
                   />
                 </View>

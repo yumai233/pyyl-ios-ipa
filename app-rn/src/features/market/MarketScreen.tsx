@@ -46,6 +46,9 @@ const FILTERS = [
 
 export function MarketScreen() {
   const {width} = useWindowDimensions();
+  /* 两列卡片：左右各 12、列间 8 ⇒ 比之前的 20 边距更大张，封面是 5:6 竖版。 */
+  const cardWidth = Math.floor((width - 12 * 2 - 8) / 2);
+  const cardSkeletonH = Math.round(cardWidth - 16) + 88;
   const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const route = useRoute<RouteProp<RootStackParamList, 'Market'>>();
@@ -77,7 +80,6 @@ export function MarketScreen() {
 
   const renderItem: ListRenderItem<Design> = useCallback(
     ({item, index}) => {
-      const cardWidth = Math.floor((width - space.screenPadding * 2 - space.m) / 2);
       return (
         <DesignCard
           design={item}
@@ -153,6 +155,7 @@ export function MarketScreen() {
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
+        style={styles.filtersScroll}
         contentContainerStyle={styles.filters}>
         {FILTERS.map(f => (
           <Chip
@@ -195,11 +198,8 @@ export function MarketScreen() {
       {showLoading && !isFavFilter ? (
         <View style={styles.grid}>
           {Array.from({length: 6}, (_, i) => (
-            <View key={i} style={{width: Math.floor((width - space.screenPadding * 2 - space.m) / 2)}}>
-              <Skeleton
-                height={Math.floor((width - space.screenPadding * 2 - space.m) / 2) - 28 + 92}
-                borderRadius={radius.card}
-              />
+            <View key={i} style={{width: cardWidth}}>
+              <Skeleton height={cardSkeletonH} borderRadius={radius.card} />
             </View>
           ))}
         </View>
@@ -325,6 +325,8 @@ const styles = StyleSheet.create({
   },
   input: {flex: 1, marginLeft: space.s, fontSize: 15, color: colors.text, paddingVertical: 0},
   filters: {flexDirection: 'row', paddingHorizontal: space.screenPadding, paddingBottom: space.m},
+  /* 横向 ScrollView 是 flex 列的直接子级时会纵向撑开，吃掉半屏 —— 必须把高度钉死。 */
+  filtersScroll: {flexGrow: 0, height: 44},
   chip: {marginRight: space.s},
   devBar: {
     marginHorizontal: space.screenPadding,
@@ -337,14 +339,14 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   grid: {
-    paddingHorizontal: space.screenPadding,
+    paddingHorizontal: 12,
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-    rowGap: space.l,
+    rowGap: 8,
   },
   listWrap: {flex: 1},
-  column: {paddingHorizontal: space.screenPadding, justifyContent: 'space-between', marginBottom: space.l},
+  column: {paddingHorizontal: 12, justifyContent: 'space-between', marginBottom: 8},
   footer: {alignItems: 'center', paddingVertical: space.xl},
   example: {marginTop: space.xs},
   sheetBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xxl},

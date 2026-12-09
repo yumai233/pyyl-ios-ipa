@@ -15,6 +15,8 @@ type Props = {
   rounded?: boolean | number;
   style?: ViewStyle | ViewStyle[];
   detail?: boolean;
+  /** 图片填充方式：表盘是正圆，用 cover 会切边；需要完整圆形时传 contain。 */
+  fit?: 'cover' | 'contain';
 };
 
 /**
@@ -36,6 +38,7 @@ export function Cover({
   rounded = true,
   style,
   detail = false,
+  fit = 'cover',
 }: Props) {
   const [failed, setFailed] = useState(false);
   const fade = useSharedValue(0);
@@ -55,7 +58,7 @@ export function Cover({
           <Image
             source={{uri: coverUrl}}
             style={StyleSheet.absoluteFill}
-            resizeMode="cover"
+            resizeMode={fit}
             blurRadius={18}
             fadeDuration={0}
             resizeMethod="resize"
@@ -65,7 +68,7 @@ export function Cover({
         <Animated.Image
           source={{uri: coverUrl}}
           style={[StyleSheet.absoluteFill, fadeStyle]}
-          resizeMode="cover"
+          resizeMode={fit}
           fadeDuration={0}
           resizeMethod="resize"
           onLoad={() => {

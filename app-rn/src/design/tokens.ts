@@ -15,6 +15,8 @@ export const colors = {
   accent: '#FF5A1F',
   accent2: '#FF8A4D',
   accentSoft: 'rgba(255,90,31,0.10)',
+  /** 底栏选中胶囊 / 需要比 accentSoft 更明显一档的浅橙底 */
+  accentPill: 'rgba(255,90,31,0.16)',
   /** 动态 logo 流光的高光端（与网页 `#fdc711` 同一档）。 */
   brandGold: '#FDC711',
   onAccent: '#FFFFFF',

@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>跑有引力表盘</string>
+	<string>引力表盘</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>连接 COROS 手表以安装表盘</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>

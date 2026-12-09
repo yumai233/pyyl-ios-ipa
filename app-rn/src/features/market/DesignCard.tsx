@@ -1,12 +1,15 @@
-import React from 'react';
+import React, {useRef} from 'react';
 import {Platform, StyleSheet, View} from 'react-native';
-import Animated from 'react-native-reanimated';
+import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import type {Design} from '../../domain/types';
 import {colors, radius, shadow, space} from '../../design/tokens';
+import {shape} from '../../design/platform';
 import {Cover} from '../../ui/Cover';
 import {Pressable} from '../../ui/Pressable';
+import {setHeroFrame} from '../../ui/hero';
 import {Text} from '../../ui/Text';
-import {Icon} from '../../ui/Icon';
+import {MorphIcon} from '../../ui/MorphIcon';
+import {motionMs, dur} from '../../design/motion';
 
 type Props = {
   design: Design;
@@ -32,13 +35,38 @@ type Props = {
 function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPress, onToggleFavorite}: Props) {
   void index;
   const likes = design.stats?.likes ?? 0;
-  const coverSize = Math.max(90, width - 28);
-  /* 卡片高度写死：封面 + 固定两行文字（作者 / 名称各一行）。
+  const coverW = Math.max(90, width - 16);
+  /* 封面按主流信息流的 5:6 竖版（小红书 / BeReal 一类），比正方形更有内容感；
+     卡片高度写死：封面 + 固定两行文字（作者 / 名称各一行）。
      名称再长也只截断，不会把卡片撑高 —— 两列才能对齐（站长 2026-12-09）。 */
-  const cardHeight = coverSize + 92;
+  const coverH = coverW; // 正圆：封面必须正方，5:6 会切掉圆的左右两边
+  const cardHeight = coverH + 88;
+  const thumbRef = useRef<View>(null);
+  /* 收藏态：空心心 → 实心心，用同一个 MorphIcon 过渡（站长要的「图标到图标之间形变」）。 */
+  const favP = useSharedValue(favorite ? 1 : 0);
+  React.useEffect(() => {
+    favP.value = withTiming(favorite ? 1 : 0, {duration: motionMs(dur.detail)});
+  }, [favorite, favP]);
+  const likeStyle = useAnimatedStyle(() => ({transform: [{scale: 0.92 + 0.08 * favP.value}]}));
+
+  /* 先把封面在窗口里的位置记下来，再导航；详情挂载后由 HeroOverlay 从这块补间到头图圆。 */
+  const press = () => {
+    const node = thumbRef.current;
+    if (!node) {
+      onPress();
+      return;
+    }
+    node.measureInWindow((x, y, w, h) => {
+      if (w > 0 && h > 0) {
+        setHeroFrame({x, y, w, h, coverUrl: design.coverUrl, palette: design.palette, seed: design.id, at: Date.now()});
+      }
+      onPress();
+    });
+  };
+
   return (
     <Pressable
-      onPress={onPress}
+      onPress={press}
       scaleTo={0.985}
       ripple
       containerStyle={styles.clip}
@@ -52,8 +80,8 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
         </View>
       ) : null}
 
-      <View style={[styles.thumb, {width: coverSize, height: coverSize}]}>
-        <Cover coverUrl={design.coverUrl} palette={design.palette} seed={design.id} size={coverSize} rounded />
+      <View ref={thumbRef} style={[styles.thumb, {width: coverW, height: coverH}]}>
+        <Cover coverUrl={design.coverUrl} palette={design.palette} seed={design.id} size={coverW} height={coverH} rounded={coverW / 2} fit="cover" />
       </View>
 
       <View style={styles.footer}>
@@ -71,7 +99,9 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
           hitSlop={10}
           style={styles.like}
           accessibilityLabel={favorite ? '取消收藏' : '收藏'}>
-          <Icon name="heart" size={15} color={favorite ? 'accent' : 'muted2'} filled={favorite} />
+          <Animated.View style={likeStyle}>
+            <MorphIcon from="heart" to="heartFilled" progress={favP} size={15} color={favorite ? 'accent' : 'muted2'} />
+          </Animated.View>
           <Text variant="label" weight="600" color={favorite ? 'accent' : 'muted2'} style={styles.likeText}>
             {likes}
           </Text>
@@ -97,12 +127,12 @@ const cardChrome =
     : ({borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line} as const);
 
 const styles = StyleSheet.create({
-  clip: {borderRadius: radius.card, overflow: 'hidden'},
+  clip: {borderRadius: shape.card, overflow: 'hidden'},
   wrap: {
     backgroundColor: colors.surface,
-    borderRadius: radius.card,
-    paddingTop: 6,
-    paddingHorizontal: 6,
+    borderRadius: shape.card,
+    paddingTop: 8,
+    paddingHorizontal: 8,
     overflow: 'hidden',
     ...cardChrome,
   },

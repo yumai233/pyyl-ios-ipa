@@ -50,6 +50,10 @@ export const dur = {
   /** 图标旋转 / 骨架 shimmer */
   spinner: 900,
   shimmer: 1200,
+  /** 连接成功的礼花（一次性） */
+  confetti: 1100,
+  /** 扫描虚线环转一圈 */
+  spin: 9000,
 } as const;
 
 export const easing = {

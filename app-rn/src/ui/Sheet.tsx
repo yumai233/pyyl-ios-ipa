@@ -3,6 +3,7 @@ import {Modal, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} 
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {colors, radius, space} from '../design/tokens';
+import {shape} from '../design/platform';
 import {distance, dur, easing, motionEnabled, motionMs} from '../design/motion';
 
 type Props = {
@@ -98,8 +99,8 @@ const styles = StyleSheet.create({
   backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(26,26,26,0.28)'},
   sheet: {
     backgroundColor: colors.panel,
-    borderTopLeftRadius: radius.xl,
-    borderTopRightRadius: radius.xl,
+    borderTopLeftRadius: shape.sheet,
+    borderTopRightRadius: shape.sheet,
     paddingTop: space.s,
     overflow: 'hidden',
   },

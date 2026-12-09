@@ -241,16 +241,26 @@ export function CreateTabScreen() {
             {list.map(d => {
               const target = targetById(d.targetId);
               const wizard = d.editorMode === 'wizard';
+              /* 完整模式草稿 = 内核 design（components），没有简易模式的 layers；
+                 这里只做「安全预览 + 正确入口」，不改简易模式的任何行为。 */
+              const advanced = Array.isArray((d.design as any)?.components) && !Array.isArray((d.design as any)?.layers);
+              const elementCount = advanced ? (d.design as any).components.length : d.design.layers.length;
               return (
                 <Pressable
                   key={d.id}
                   onPress={() =>
-                    nav.navigate(wizard ? 'Wizard' : 'Editor', {designId: d.id})
+                    nav.navigate(advanced ? 'EditorPro' : wizard ? 'Wizard' : 'Editor', {designId: d.id})
                   }
                   scaleTo={0.985}
                   style={[styles.draftCard, {width: cardWidth}]}>
                   <View style={styles.draftPreview}>
-                    <WatchCanvas design={d.design} size={previewSize} flat />
+                    {advanced ? (
+                      <View style={styles.draftProPreview}>
+                        <Icon name="sliders" size={22} color="accent" />
+                      </View>
+                    ) : (
+                      <WatchCanvas design={d.design} size={previewSize} flat />
+                    )}
                   </View>
                   <Pressable
                     onPress={() => nav.navigate('Drafts')}
@@ -263,7 +273,7 @@ export function CreateTabScreen() {
                     {d.name}
                   </Text>
                   <Text variant="label" color="muted2" numberOfLines={1}>
-                    {wizard ? '简易模式' : '完整模式'} · {d.design.layers.length} 个元素
+                    {advanced ? '完整编辑器' : wizard ? '简易模式' : '完整模式'} · {elementCount} 个元素
                   </Text>
                   <Text variant="label" color="muted2">
                     {dateText(d.updatedAt)} · {target.label}
@@ -354,7 +364,7 @@ export function CreateTabScreen() {
           <Pressable
             onPress={() => {
               setModeOpen(false);
-              afterClose(() => nav.navigate('Editor'));
+              afterClose(() => nav.navigate('EditorPro'));
             }}
             scaleTo={0.98}
             style={styles.modeRow}>
@@ -540,6 +550,16 @@ const styles = StyleSheet.create({
     ...shadow.sm,
   },
   draftPreview: {alignItems: 'center', justifyContent: 'center', marginBottom: space.m},
+  draftProPreview: {
+    width: 96,
+    height: 96,
+    borderRadius: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.accentSoft,
+    borderWidth: 1,
+    borderColor: colors.line,
+  },
   draftMore: {position: 'absolute', top: space.s, right: space.s, width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   draftName: {marginBottom: 2},
   empty: {paddingVertical: space.xxl, alignItems: 'center', gap: space.m},

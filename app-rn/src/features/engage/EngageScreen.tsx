@@ -1,8 +1,9 @@
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {Pressable as RNPressable, ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
 import {colors, radius, shadow, space} from '../../design/tokens';
+import {chipPop} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Icon, type IconName} from '../../ui/Icon';
@@ -13,6 +14,8 @@ import {Button} from '../../ui/Button';
 import {Sheet} from '../../ui/Sheet';
 import {DynamicBrand} from '../../ui/DynamicBrand';
 import {TabPanel} from '../../ui/Motion';
+import {usePopOnChange} from '../../ui/Motion';
+import {hapticTap} from '../../design/platform';
 import {useToast} from '../../ui/Toast';
 import {accountCall} from '../../web/account/client';
 import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
@@ -112,8 +115,8 @@ export function EngageScreen() {
   const [myVotes, setMyVotes] = useState<Record<string, string>>({});
   const [device, setDevice] = useState(WATCH_TARGETS[0]?.label || 'PACE 4');
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     const results = await Promise.allSettled([
       getJson('/api/public/wishes'),
@@ -154,20 +157,32 @@ export function EngageScreen() {
       toast.show('登录后才能点赞 / 投票', 'normal');
       return;
     }
-    const next = myVotes[id] === dir ? 'cancel' : dir;
+    const prev = myVotes[id];
+    const next = prev === dir ? 'cancel' : dir;
+    const delta = next === 'cancel' ? -1 : prev ? 0 : 1;
+    const adjust = (list: {id: string; votes: number}[]) =>
+      list.map(x => (x.id === id ? {...x, votes: Math.max(0, x.votes + delta)} : x));
+    /* 本地先加/减一：不等服务端、不整页重载，滚动位置也不会跳回顶部。 */
+    if (kind === 'wish') setWishes(prevList => adjust(prevList) as typeof prevList);
+    else setBugs(prevList => adjust(prevList) as typeof prevList);
+    setMyVotes(map => ({...map, [id]: next === 'cancel' ? '' : next}));
+    hapticTap();
     try {
       const path =
         kind === 'wish'
           ? `/api/account/wishes/${encodeURIComponent(id)}/support`
           : `/api/account/bugs/${encodeURIComponent(id)}/encounter`;
-      const body = kind === 'wish' ? {action: next} : {action: next};
-      const res = await accountCall('POST', path, body);
+      const res = await accountCall('POST', path, {action: next});
       if (res.status !== 200 || res.body?.ok !== true) {
         throw new Error(String(res.body?.message || res.error || '操作失败'));
       }
-      setMyVotes(prev => ({...prev, [id]: next === 'cancel' ? '' : next}));
-      await load();
     } catch (e) {
+      /* 失败才回滚，并保留滚动位置。 */
+      const revert = (list: {id: string; votes: number}[]) =>
+        list.map(x => (x.id === id ? {...x, votes: Math.max(0, x.votes - delta)} : x));
+      if (kind === 'wish') setWishes(prevList => revert(prevList) as typeof prevList);
+      else setBugs(prevList => revert(prevList) as typeof prevList);
+      setMyVotes(map => ({...map, [id]: prev ?? ''}));
       toast.show(e instanceof Error ? e.message : '操作失败', 'err');
     }
   };
@@ -206,27 +221,40 @@ export function EngageScreen() {
 
   return (
     <Animated.View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.topbar}>
-        <DynamicBrand brand={site.brand} height={34} />
-        <Pressable onPress={() => setSearchOpen(v => !v)} scaleTo={0.94} style={styles.searchBtn} accessibilityLabel="搜索">
-          <Icon name="search" size={19} color="text" />
-        </Pressable>
-      </View>
+      <View style={styles.header}>
+        <View style={styles.topbar}>
+          <DynamicBrand brand={site.brand} height={34} />
+          <Pressable onPress={() => setSearchOpen(v => !v)} scaleTo={0.94} style={styles.searchBtn} accessibilityLabel="搜索">
+            <Icon name="search" size={19} color="text" />
+          </Pressable>
+        </View>
 
-      <View style={styles.tabs}>
+        <View style={styles.tabs}>
         {TABS.map(t => {
           const on = tab === t.id;
           return (
-            <RNPressable key={t.id} onPress={() => setTab(t.id)} style={styles.tab}>
+            <Pressable
+              key={t.id}
+              onPress={() => {
+                hapticTap();
+                setTab(t.id);
+              }}
+              style={styles.tab}>
               <Icon name={t.icon} size={18} color={on ? 'accent' : 'muted'} />
-              <Text variant="label" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'} style={styles.tabText}>
+              <Text
+                variant="label"
+                weight={on ? '700' : '600'}
+                color={on ? 'accent' : 'muted'}
+                numberOfLines={1}
+                style={styles.tabText}>
                 {t.label}
                 {counts[t.id] ? ` ${counts[t.id]}` : ''}
               </Text>
               {on ? <View style={styles.tabLine} /> : null}
-            </RNPressable>
+            </Pressable>
           );
         })}
+        </View>
       </View>
 
       {searchOpen ? (
@@ -240,6 +268,7 @@ export function EngageScreen() {
       ) : null}
 
       <ScrollView
+        style={styles.scroll}
         contentContainerStyle={{paddingBottom: insets.bottom + 40}}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
@@ -263,7 +292,7 @@ export function EngageScreen() {
               <View style={styles.terms}>
                 {terms.length ? (
                   terms.map(t => (
-                    <RNPressable
+                    <Pressable
                       key={t.word}
                       onPress={() => {
                         setQuery(t.word);
@@ -276,7 +305,7 @@ export function EngageScreen() {
                       <Text variant="label" color="muted2" style={styles.termCount}>
                         {t.n}
                       </Text>
-                    </RNPressable>
+                    </Pressable>
                   ))
                 ) : (
                   <Text variant="label" color="muted2">
@@ -325,16 +354,16 @@ export function EngageScreen() {
             </View>
 
             {query ? (
-              <RNPressable onPress={() => setQuery('')} style={styles.queryChip}>
+              <Pressable onPress={() => setQuery('')} style={styles.queryChip}>
                 <Text variant="label" weight="600" color="accent">
                   筛选：{query} · 点这里清除
                 </Text>
-              </RNPressable>
+              </Pressable>
             ) : null}
 
             <View style={styles.filters}>
               {FILTERS.map(f => (
-                <RNPressable
+                <Pressable
                   key={f.id}
                   onPress={() => setFilter(f.id)}
                   style={[styles.filter, filter === f.id && styles.filterOn]}>
@@ -342,7 +371,7 @@ export function EngageScreen() {
                     {f.label}
                     {f.id === 'latest' ? ' ↓' : ''}
                   </Text>
-                </RNPressable>
+                </Pressable>
               ))}
             </View>
 
@@ -372,14 +401,12 @@ export function EngageScreen() {
                         ) : null}
                       </View>
                     </View>
-                    <RNPressable
+                    <VoteButton
+                      label="想要"
+                      votes={w.votes}
+                      active={myVotes[w.id] === 'up'}
                       onPress={() => void vote('wish', w.id, 'up')}
-                      style={[styles.voteBtn, myVotes[w.id] === 'up' && styles.voteOn]}>
-                      <Icon name="heart" size={14} color="accent" />
-                      <Text variant="label" weight="600" color="accent" style={styles.voteText}>
-                        想要 {w.votes}
-                      </Text>
-                    </RNPressable>
+                    />
                   </View>
                   <Text variant="caption" style={styles.wishBody} numberOfLines={3}>
                     {w.body || w.title}
@@ -399,14 +426,12 @@ export function EngageScreen() {
                     <Text variant="secondary" weight="600" style={styles.entryTitle}>
                       {e.title}
                     </Text>
-                    <RNPressable
+                    <VoteButton
+                      label="顶"
+                      votes={e.votes}
+                      active={myVotes[e.id] === 'up'}
                       onPress={() => void vote('bug', e.id, 'up')}
-                      style={[styles.voteBtn, myVotes[e.id] === 'up' && styles.voteOn]}>
-                      <Icon name="heart" size={14} color="accent" />
-                      <Text variant="label" weight="600" color="accent" style={styles.voteText}>
-                        顶 {e.votes}
-                      </Text>
-                    </RNPressable>
+                    />
                   </View>
                   {e.body ? (
                     <Text variant="caption" color="muted" style={styles.entryBody}>
@@ -426,15 +451,19 @@ export function EngageScreen() {
         </TabPanel>
       </ScrollView>
 
-      <RNPressable
-        onPress={() => setWriteVisible(true)}
-        style={({pressed}) => [styles.fab, {bottom: insets.bottom + 24}, pressed && {opacity: 0.9}]}
+      <Pressable
+        onPress={() => {
+          hapticTap();
+          setWriteVisible(true);
+        }}
+        scaleTo={0.95}
+        style={[styles.fab, {bottom: insets.bottom + 24}]}
         accessibilityLabel={tab === 'wishes' ? '提一条心愿' : tab === 'bugs' ? '提一个 Bug' : '提一条建议'}>
         <Icon name="plus" size={18} color="onAccent" strokeWidth={2.2} />
         <Text variant="caption" weight="700" color="onAccent" style={styles.fabText}>
           {tab === 'wishes' ? '提一条心愿' : tab === 'bugs' ? '提一个 Bug' : '提一条建议'}
         </Text>
-      </RNPressable>
+      </Pressable>
 
       <Sheet visible={writeVisible} onClose={() => setWriteVisible(false)} heightRatio={0.6}>
         <View style={styles.writeBody}>
@@ -453,16 +482,20 @@ export function EngageScreen() {
               <Text variant="label" color="muted2" style={styles.writeHint}>
                 机型
               </Text>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.deviceRow}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={styles.deviceScroll}
+                contentContainerStyle={styles.deviceRow}>
                 {WATCH_TARGETS.slice(0, 8).map(t => (
-                  <RNPressable
+                  <Pressable
                     key={t.id}
                     onPress={() => setDevice(t.label)}
                     style={[styles.deviceChip, device === t.label && styles.deviceChipOn]}>
                     <Text variant="label" weight="600" color={device === t.label ? 'accent' : 'muted'}>
                       {t.label}
                     </Text>
-                  </RNPressable>
+                  </Pressable>
                 ))}
               </ScrollView>
             </>
@@ -506,7 +539,7 @@ export function EngageScreen() {
                   setWriteTitle('');
                   setWriteBody('');
                   setWriteVisible(false);
-                  void load();
+                  void load(true);
                 })
                 .catch(e => toast.show(e instanceof Error ? e.message : '提交失败', 'err'))
                 .finally(() => setSending(false));
@@ -515,6 +548,31 @@ export function EngageScreen() {
         </View>
       </Sheet>
     </Animated.View>
+  );
+}
+
+/** 点赞按钮：按下缩放 + 数字弹一下（不重载页面、不回到顶部）。 */
+function VoteButton({
+  label,
+  votes,
+  active,
+  onPress,
+}: {
+  label: string;
+  votes: number;
+  active: boolean;
+  onPress: () => void;
+}) {
+  const pop = usePopOnChange(votes, chipPop);
+  return (
+    <Pressable onPress={onPress} scaleTo={0.9} style={[styles.voteBtn, active && styles.voteOn]}>
+      <Icon name="heart" size={14} color="accent" filled={active} />
+      <Animated.View style={pop}>
+        <Text variant="label" weight="600" color="accent" style={styles.voteText}>
+          {label} {votes}
+        </Text>
+      </Animated.View>
+    </Pressable>
   );
 }
 
@@ -549,14 +607,29 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
+  header: {
+    backgroundColor: colors.bg,
+    zIndex: 3,
+  },
   tabs: {
     flexDirection: 'row',
+    alignItems: 'stretch',
+    height: 58,
     paddingHorizontal: space.screenPadding,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.line,
     marginTop: space.s,
   },
-  tab: {flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 56, paddingTop: 8, paddingBottom: 10},
+  tab: {
+    flex: 1,
+    height: 58,
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingTop: 6,
+    paddingBottom: 8,
+  },
+  scroll: {flex: 1},
   tabLabelRow: {flexDirection: 'row', alignItems: 'center'},
   tabText: {marginTop: 4, includeFontPadding: false},
   tabCount: {marginLeft: 4},
@@ -663,6 +736,7 @@ const styles = StyleSheet.create({
   fabText: {marginLeft: space.xs},
   writeBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
   deviceRow: {gap: space.s, paddingVertical: space.s},
+  deviceScroll: {flexGrow: 0, height: 52},
   deviceChip: {
     paddingHorizontal: space.m,
     paddingVertical: 7,

@@ -11,7 +11,12 @@ import {
   Linking,
   useWindowDimensions,
 } from 'react-native';
-import Animated, {FadeIn} from 'react-native-reanimated';
+import Animated, {
+  FadeIn,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
@@ -93,6 +98,34 @@ export function HomeScreen() {
   const [tab, setTab] = useState<HomeTab>('featured');
   const [sort, setSort] = useState<HomeSort>('recommend');
   const [author, setAuthor] = useState<string | null>(null);
+
+  /* 分类高亮：一块滑动的胶囊在按钮之间丝滑移动（不是每个按钮自己换底色）。 */
+  const chipPos = useRef<Record<string, {x: number; w: number}>>({});
+  const chipX = useSharedValue(0);
+  const chipW = useSharedValue(0);
+  const chipPlaced = useRef(false);
+  const placeChip = useCallback((id: HomeTab, animate: boolean) => {
+    const p = chipPos.current[id];
+    if (!p) return;
+    if (!animate || !chipPlaced.current) {
+      chipX.value = p.x;
+      chipW.value = p.w;
+      chipPlaced.current = true;
+    } else {
+      chipX.value = withTiming(p.x, {duration: motionMs(dur.normal), easing: easing.decel});
+      chipW.value = withTiming(p.w, {duration: motionMs(dur.normal), easing: easing.decel});
+    }
+  }, [chipX, chipW]);
+
+  useEffect(() => {
+    placeChip(tab, true);
+  }, [tab, placeChip]);
+
+  const chipPillStyle = useAnimatedStyle(() => ({
+    width: chipW.value,
+    transform: [{translateX: chipX.value}],
+    opacity: chipW.value > 0 ? 1 : 0,
+  }));
   const [groups, setGroups] = useState<MarketGroup[]>([]);
   const [authors, setAuthors] = useState<AuthorRow[]>([]);
   const [rankBy, setRankBy] = useState<RankBy>('likes');
@@ -151,9 +184,13 @@ export function HomeScreen() {
     [repo, setFirstPage],
   );
 
+  const lastFocusLoad = useRef(0);
   useFocusEffect(
     useCallback(() => {
-      /* 从后台上架/改资料回来时强制重取，不吃 60s 内存缓存。 */
+      /* 从详情返回不该整页重载：60 秒内且有数据就跳过；
+         真正需要刷新（下拉、上架后回来）走 RefreshControl / 手动。 */
+      if (itemsRef.current.length && Date.now() - lastFocusLoad.current < 60_000) return;
+      lastFocusLoad.current = Date.now();
       (repo as unknown as {clearCache?: () => void}).clearCache?.();
       void load();
     }, [repo, load]),
@@ -182,7 +219,8 @@ export function HomeScreen() {
     }
   }, [tab, rankBy, items, favMap, installMap]);
 
-  const cardWidth = Math.floor((width - space.screenPadding * 2 - space.m) / 2);
+  const cardWidth = Math.floor((width - 12 * 2 - 8) / 2);
+  const cardSkeletonH = Math.round(cardWidth - 16) + 88;
 
   const sorted = useMemo(() => {
     const arr = items.filter(d => !author || (d.author || '未署名') === author);
@@ -252,12 +290,6 @@ export function HomeScreen() {
         </Pressable>
       </View>
 
-      {refreshing ? (
-        <Animated.View entering={FadeIn.duration(motionMs(dur.normal)).easing(easing.standard)} style={styles.progress}>
-          <View style={styles.progressBar} />
-        </Animated.View>
-      ) : null}
-
       <View style={styles.fill}>
         <FlatList
           key={gridKey}
@@ -286,16 +318,25 @@ export function HomeScreen() {
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={styles.chipRow}
           style={styles.chipScroll}>
+          <Animated.View pointerEvents="none" style={[styles.chipPill, chipPillStyle]} />
           {HOME_TABS.map(t => {
             const on = tab === t.id;
             return (
               <Pressable
                 key={t.id}
-                onPress={() => setTab(t.id)}
+                onPress={() => {
+                  setTab(t.id);
+                  placeChip(t.id, true);
+                }}
                 scaleTo={0.97}
                 ripple
                 containerStyle={styles.chipClip}
-                style={[styles.chip, on && styles.chipOn]}>
+                onLayout={e => {
+                  const {x, width: w} = e.nativeEvent.layout;
+                  chipPos.current[t.id] = {x, w};
+                  if (tab === t.id) placeChip(t.id, false);
+                }}
+                style={[styles.chip, on ? styles.chipClear : null]}>
                 <Icon name={t.icon} size={13} color={on ? 'onAccent' : 'cocoa'} />
                 <Text variant="label" weight="700" color={on ? 'onAccent' : 'cocoa'}>
                   {t.label}
@@ -367,12 +408,12 @@ export function HomeScreen() {
         {loading ? (
           <View style={styles.loading}>
             <View style={styles.skeletonRow}>
-              <Skeleton width={cardWidth} height={cardWidth - 28 + 92} style={{borderRadius: radius.card}} />
-              <Skeleton width={cardWidth} height={cardWidth - 28 + 92} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardSkeletonH} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardSkeletonH} style={{borderRadius: radius.card}} />
             </View>
             <View style={styles.skeletonRow}>
-              <Skeleton width={cardWidth} height={cardWidth - 28 + 92} style={{borderRadius: radius.card}} />
-              <Skeleton width={cardWidth} height={cardWidth - 28 + 92} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardSkeletonH} style={{borderRadius: radius.card}} />
+              <Skeleton width={cardWidth} height={cardSkeletonH} style={{borderRadius: radius.card}} />
             </View>
           </View>
         ) : error ? (
@@ -683,6 +724,14 @@ const styles = StyleSheet.create({
   },
   chipScroll: {marginTop: space.s},
   chipRow: {flexDirection: 'row', gap: 8, paddingHorizontal: space.screenPadding, paddingBottom: 2},
+  chipPill: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: colors.accent,
+  },
   chip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -693,8 +742,9 @@ const styles = StyleSheet.create({
     backgroundColor: colors.sand,
   },
   chipOn: {backgroundColor: colors.accent},
-  chipClip: {borderRadius: radius.pill, overflow: 'hidden'},
-  cardClip: {borderRadius: radius.card, overflow: 'hidden'},
+  /* 选中项透明：真正的橙色由下面那块滑动胶囊负责，否则实色底会把胶囊盖住。 */
+  chipClear: {backgroundColor: 'transparent'},
+  chipClip: {borderRadius: 17, overflow: 'hidden'},  cardClip: {borderRadius: radius.card, overflow: 'hidden'},
   sortBar: {paddingHorizontal: space.screenPadding, paddingTop: space.m, paddingBottom: space.s},
   sortPill: {
     flexDirection: 'row',
@@ -859,11 +909,11 @@ const styles = StyleSheet.create({
   /* 虚拟化列表（FlatList）版本：一行两列，列距 = space.m，与卡片宽度算法一致。 */
   fill: {flex: 1},
   gridRow: {
-    paddingHorizontal: space.screenPadding,
+    paddingHorizontal: 12,
     justifyContent: 'space-between',
-    marginBottom: space.l,
+    marginBottom: 8,
   },
-  gridPad: {height: space.l},
+  gridPad: {height: 12},
   explore: {marginTop: space.xl},
   example: {alignItems: 'center', paddingVertical: space.l},
 });

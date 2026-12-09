@@ -1,12 +1,23 @@
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {ScrollView, StyleSheet, View, useWindowDimensions, Share, TextInput, Alert, Linking} from 'react-native';
-import Animated, {FadeIn, runOnJS, useAnimatedStyle, useSharedValue, withSpring, withTiming} from 'react-native-reanimated';
+import {
+  Alert,
+  BackHandler,
+  Image,
+  Linking,
+  ScrollView,
+  Share,
+  StyleSheet,
+  TextInput,
+  View,
+  useWindowDimensions,
+} from 'react-native';
+import Animated, {FadeIn, interpolate, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, useFocusEffect, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
-import {dur, easing, motionMs, spring} from '../../design/motion';
+import {dur, easing, motionMs} from '../../design/motion';
 import type {Design} from '../../domain/types';
 import {Cover} from '../../ui/Cover';
 import {Text} from '../../ui/Text';
@@ -17,6 +28,7 @@ import {Avatar} from '../../ui/Avatar';
 import {Chip} from '../../ui/Chip';
 import {Divider} from '../../ui/Divider';
 import {Skeleton} from '../../ui/Skeleton';
+import {takeHeroFrame} from '../../ui/hero';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
@@ -133,13 +145,74 @@ export function DetailScreen() {
     }, []),
   );
 
-  /* 进详情：不是横滑，而是「从 0.9 弹到 1 + 淡入」（站长 2026-12-09 要 Q 弹、要连贯）。 */
-  const heroScale = useSharedValue(0.9);
-  const heroOpacity = useSharedValue(0);
-  const heroStyle = useAnimatedStyle(() => ({
-    opacity: heroOpacity.value,
-    transform: [{scale: heroScale.value}],
+  /*
+   * 卡片 → 详情：整页从卡片那块矩形（现在是正圆）长到全屏，返回时原路缩回去。
+   * 原理与 Android SharedElementTransition / iOS 18 .zoom 一致：目标页从「源视图的矩形」开始，
+   * 到「自己的全屏矩形」结束；这里用 Reanimated 在 UI 线程做 bounds 插值（无 JS 逐帧），
+   * 不再额外叠一层圆片补间（旧的 HeroReveal 已删除）。
+   */
+  const [heroFrame] = useState(() => takeHeroFrame());
+  const progress = useSharedValue(heroFrame ? 0 : 1);
+  /* 没有来源卡片的入口（收藏 / 投稿 / 合集）没有可缩放的起点：用一次很短的淡入兜底。 */
+  const fallback = useSharedValue(heroFrame ? 1 : 0);
+  const screenH = useWindowDimensions().height;
+
+  useEffect(() => {
+    if (heroFrame) {
+      progress.value = withTiming(1, {duration: motionMs(dur.transition), easing: easing.decel});
+    } else {
+      fallback.value = withTiming(1, {duration: motionMs(dur.fast), easing: easing.decel});
+    }
+  }, [heroFrame, progress, fallback]);
+
+  /* 卡片封面本身随页面一起放大；接近全屏时淡出，交给真正的内容（与 iOS zoom 的 crossfade 同思路）。 */
+  const coverLayer = useAnimatedStyle(() => ({
+    opacity: heroFrame ? interpolate(progress.value, [0, 0.55, 0.85], [1, 1, 0]) : 0,
   }));
+
+  /* 内容比页面晚一点出现：像 iOS zoom 那样，外框先到位、内容再落定。 */
+  const contentStyle = useAnimatedStyle(() => ({
+    opacity: heroFrame ? interpolate(progress.value, [0.35, 1], [0, 1]) : 1,
+  }));
+
+  const heroRoot = useAnimatedStyle(() => {
+    const p = progress.value;
+    if (!heroFrame) return {opacity: fallback.value};
+    const sx = (heroFrame.w + (width - heroFrame.w) * p) / width;
+    const sy = (heroFrame.h + (screenH - heroFrame.h) * p) / screenH;
+    return {
+      opacity: interpolate(p, [0, 0.25, 1], [0.6, 1, 1]),
+      borderRadius: (width / 2) * (1 - p),
+      transform: [
+        {translateX: (heroFrame.x + heroFrame.w / 2 - width / 2) * (1 - p)},
+        {translateY: (heroFrame.y + heroFrame.h / 2 - screenH / 2) * (1 - p)},
+        {scaleX: sx},
+        {scaleY: sy},
+      ],
+    };
+  });
+
+  /* 返回：先缩回卡片，再真正 goBack（页面转场设成 none，所以只有这一层动画）。 */
+  const closeDetail = useCallback(() => {
+    if (!heroFrame) {
+      nav.goBack();
+      return;
+    }
+    progress.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel}, finished => {
+      if (finished) runOnJS(nav.goBack)();
+    });
+  }, [heroFrame, nav, progress]);
+
+  /* 只在详情处于前台时接管返回：跳到编辑器等子页后必须把返回还给系统。 */
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        closeDetail();
+        return true;
+      });
+      return () => sub.remove();
+    }, [closeDetail]),
+  );
 
   /* 左右滑：在同一个详情里换下一款/上一款（不新开页面，所以没有"卡一下"的转场）。 */
   const siblings = useMemo(
@@ -181,12 +254,8 @@ export function DetailScreen() {
   }, [repo, route.params.designId]);
 
   useEffect(() => {
-    heroScale.value = 0.9;
-    heroOpacity.value = 0;
-    heroScale.value = withSpring(1, spring);
-    heroOpacity.value = withTiming(1, {duration: motionMs(dur.fast)});
     void load();
-  }, [load, heroScale, heroOpacity]);
+  }, [load]);
 
   const loadComments = useCallback(async (key: string) => {
     try {
@@ -307,7 +376,7 @@ export function DetailScreen() {
   if (error || !design) {
     return (
       <View style={[styles.root, {paddingTop: insets.top + 40}]}>
-        <Pressable onPress={() => nav.goBack()} style={styles.floatingBack} accessibilityLabel="返回">
+        <Pressable onPress={closeDetail} style={styles.floatingBack} accessibilityLabel="返回">
           <Icon name="back" size={20} color="text" />
         </Pressable>
         <ErrorState reason={error ?? '没有找到这款表盘'} onRetry={() => void load()} />
@@ -321,22 +390,22 @@ export function DetailScreen() {
 
   return (
     <GestureDetector gesture={swipe}>
-      <View style={styles.root}>
+      <Animated.View style={[styles.root, heroRoot]}>
         <OfflineBanner visible={offline} />
         {/* 顶栏：左返回，右分享 / 更多（36 圆，和全站关闭按钮同形）。 */}
         <View style={[styles.topBar, {paddingTop: insets.top + 8}]}>
-          <Pressable onPress={() => nav.goBack()} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="返回">
+          <Pressable onPress={closeDetail} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="返回">
             <Icon name="back" size={20} color="ink" />
           </Pressable>
           <View style={styles.topRight}>
-            <Pressable onPress={() => nav.goBack()} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="关闭">
+            <Pressable onPress={closeDetail} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="关闭">
               <Icon name="close" size={19} color="ink" />
             </Pressable>
           </View>
         </View>
 
         <ScrollView contentContainerStyle={{paddingBottom: 132 + insets.bottom}} showsVerticalScrollIndicator={false}>
-          <Animated.View style={[styles.hero, {paddingTop: insets.top + 56}, heroStyle]}>
+          <Animated.View style={[styles.hero, {paddingTop: insets.top + 56}, contentStyle]}>
             <View style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
               <Cover
                 coverUrl={design.coverUrl}
@@ -503,8 +572,22 @@ export function DetailScreen() {
         </View>
       </ScrollView>
 
+      {/* 卡片封面随整页一起放大；到接近全屏时淡出（同一套 progress，无额外组件） */}
+      {heroFrame ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[styles.coverLayer, {width, height: width, top: (screenH - width) / 2}, coverLayer]}>
+          {/* 正方形画布：和卡片同比例，展开起点与卡片封面严丝合缝（不是整屏 cover 的横向裁切） */}
+          {heroFrame.coverUrl ? (
+            <Image source={{uri: heroFrame.coverUrl}} style={StyleSheet.absoluteFill} resizeMode="cover" fadeDuration={0} />
+          ) : (
+            <View style={[StyleSheet.absoluteFill, {backgroundColor: heroFrame.palette?.[0] ?? colors.sand}]} />
+          )}
+        </Animated.View>
+      ) : null}
+
       <Pressable
-        onPress={() => nav.goBack()}
+        onPress={closeDetail}
         accessibilityLabel="返回"
         scaleTo={0.92}
         style={[styles.floatingBack, {top: insets.top + space.s}]}>
@@ -530,7 +613,7 @@ export function DetailScreen() {
         <Pressable
           onPress={() =>
             void Share.share({
-              message: `${design.name} · 跑有引力表盘\nhttps://pyyl.club/#d=${encodeURIComponent(design.key || design.id)}`,
+              message: `${design.name} · 引力表盘\nhttps://pyyl.club/#d=${encodeURIComponent(design.key || design.id)}`,
             })
           }
           accessibilityLabel="分享这款表盘"
@@ -577,13 +660,15 @@ export function DetailScreen() {
           style={styles.secondary}
         />
       </View>
-      </View>
+
+      </Animated.View>
     </GestureDetector>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {flex: 1, backgroundColor: colors.bg},
+  root: {flex: 1, backgroundColor: colors.bg, overflow: 'hidden'},
+  coverLayer: {position: 'absolute', left: 0, zIndex: 40, backgroundColor: colors.bg, overflow: 'hidden'},
   topBar: {
     position: 'absolute',
     left: 0,

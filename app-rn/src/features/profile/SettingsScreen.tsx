@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, Linking, ScrollView, StyleSheet, View} from 'react-native';
+import {Alert, Modal, ScrollView, StyleSheet, Switch, View} from 'react-native';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
@@ -11,16 +11,17 @@ import {Slider} from '../../ui/Slider';
 import {Divider} from '../../ui/Divider';
 import {kv} from '../../data/local/kv';
 import {getMotionLevel, setMotionLevel, type MotionLevel} from '../../design/motion';
-import {Chip} from '../../ui/Chip';
 import {files} from '../../data/local/files';
 import {clearCache} from '../../data/local/cache';
 import type {RootStackParamList} from '../../app/navigation/types';
-import {API_BASE} from '../../data/remote/RemoteMarketRepository';
+import {bleSession} from '../../ble/session';
+import {OnboardingScreen} from '../onboarding/OnboardingScreen';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 const LIMIT_KEY = 'settings:cacheLimitMb';
 const MOTION_KEY = 'settings:motionLevel';
+const DEV_KEY = 'settings:developerMode';
 
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function SettingsScreen({version}: {version: string}) {
@@ -29,8 +30,12 @@ export function SettingsScreen({version}: {version: string}) {
   const [limit, setLimit] = useState(300);
   const [usage, setUsage] = useState({files: 0, bytes: 0});
   const [motionLevel, setLevel] = useState<MotionLevel>(getMotionLevel());
-  const [latest, setLatest] = useState<{version: string; versionCode: number; size: number; sha256: string} | null>(null);
-  const [checking, setChecking] = useState(false);
+  const [devMode, setDevMode] = useState(false);
+  const [guide, setGuide] = useState(false);
+
+  useEffect(() => {
+    void kv.get<boolean>(DEV_KEY).then(v => setDevMode(v === true));
+  }, []);
 
   useEffect(() => {
     void kv.get<number>(LIMIT_KEY).then(v => {
@@ -104,35 +109,6 @@ export function SettingsScreen({version}: {version: string}) {
 
         <View style={styles.card}>
           <Text variant="caption" weight="600" style={styles.cardTitle}>
-            动效
-          </Text>
-          <View style={styles.motionRow}>
-            {(
-              [
-                ['standard', '标准'],
-                ['minimal', '轻量'],
-                ['off', '关闭'],
-              ] as [MotionLevel, string][]
-            ).map(([value, label]) => (
-              <Chip
-                key={value}
-                label={label}
-                selected={motionLevel === value}
-                onPress={() => {
-                  setMotionLevel(value);
-                  setLevel(value);
-                  void kv.set(MOTION_KEY, value);
-                }}
-              />
-            ))}
-          </View>
-          <Text variant="label" color="muted2" style={styles.note}>
-            与网页同一套：切页 180ms 横移 18px、卡片进场 260ms、按钮按压 0.965。
-          </Text>
-        </View>
-
-        <View style={styles.card}>
-          <Text variant="caption" weight="600" style={styles.cardTitle}>
             离线缓存上限
           </Text>
           <View style={styles.sliderRow}>
@@ -162,91 +138,61 @@ export function SettingsScreen({version}: {version: string}) {
             存储
           </Text>
           <Button label={`清空缓存（释放约 ${mb} MB）`} variant="danger" onPress={confirmClear} full />
-          <View style={styles.gap} />
-          <Button
-            label="重新进入「连接手表」引导"
-            variant="secondary"
-            onPress={() =>
-              Alert.alert('重新配对', '下次启动 App 会重新进入连接手表的引导页。', [
-                {text: '取消', style: 'cancel'},
-                {
-                  text: '确定',
-                  onPress: () => {
-                    void kv.set('onboarding:done', false);
-                  },
-                },
-              ])
-            }
-            full
-          />
-        </View>
-
-        <View style={styles.card}>
-          <Text variant="caption" weight="600" style={styles.cardTitle}>
-            版本更新
-          </Text>
-          <Row label="当前版本" value={version} />
-          {latest ? (
-            <Row label="云端最新" value={`v${latest.version}（${latest.versionCode}）`} />
-          ) : null}
-          {latest && latest.version !== version ? (
-            <Text variant="caption" color="accent" style={styles.note}>
-              有新版本可用，直接下载覆盖安装，不会丢数据。
-            </Text>
-          ) : null}
-          <View style={styles.gap} />
-          <Button
-            label={checking ? '正在检查…' : '检查更新'}
-            variant="secondary"
-            loading={checking}
-            full
-            onPress={() => {
-              setChecking(true);
-              void (async () => {
-                try {
-                  const res = await fetch(`${API_BASE}/api/public/app/latest`, {headers: {Accept: 'application/json'}});
-                  const body = await res.json();
-                  if (!res.ok || body?.ok !== true) throw new Error(String(body?.message || `HTTP ${res.status}`));
-                  setLatest({
-                    version: String(body.version || ''),
-                    versionCode: Number(body.versionCode) || 0,
-                    size: Number(body.size) || 0,
-                    sha256: String(body.sha256 || ''),
-                  });
-                  Alert.alert(
-                    '检查完成',
-                    body.version === version
-                      ? `已经是最新版 v${body.version}。`
-                      : `云端最新 v${body.version}（versionCode ${body.versionCode}），可以下载覆盖安装。`,
-                  );
-                } catch (e) {
-                  Alert.alert('检查失败', e instanceof Error ? e.message : String(e));
-                } finally {
-                  setChecking(false);
-                }
-              })();
-            }}
-          />
-          <View style={styles.gap} />
-          <Button
-            label="打开下载页"
-            full
-            onPress={() => {
-              void Linking.openURL(`${API_BASE}/download`);
-            }}
-          />
-          <Text variant="label" color="muted2" style={styles.note}>
-            固定下载地址：{API_BASE}/download/latest.apk
-          </Text>
         </View>
 
         <View style={styles.card}>
           <Text variant="caption" weight="600" style={styles.cardTitle}>
             关于
           </Text>
+          <Row label="应用" value="引力表盘" />
           <Row label="版本" value={version} />
-          <Row label="构建时间" value="内置" />
-          <Row label="包名" value="club.pyyl.watchface" />
+          <Text variant="label" color="muted2" style={styles.note}>
+            与网页端同一账号、同一套表盘。
+          </Text>
+          <View style={styles.gap} />
+          <View style={styles.themeRow}>
+            <View style={styles.themeMeta}>
+              <Text variant="secondary">开发者模式</Text>
+              <Text variant="label" color="muted2">
+                打开后可重走一次蓝牙引导
+              </Text>
+            </View>
+            <Switch
+              value={devMode}
+              onValueChange={v => {
+                setDevMode(v);
+                void kv.set(DEV_KEY, v);
+              }}
+            />
+          </View>
+          {devMode ? (
+            <>
+              <Divider style={styles.divider} />
+              <Pressable
+                onPress={() => {
+                  void bleSession.disconnect().catch(() => {});
+                  setGuide(true);
+                }}
+                scaleTo={0.98}
+                style={styles.themeRow}>
+                <View style={styles.themeMeta}>
+                  <Text variant="secondary" weight="600">
+                    重走蓝牙引导
+                  </Text>
+                  <Text variant="label" color="muted2">
+                    断开当前手表并重新扫描，用来验收引导流程
+                  </Text>
+                </View>
+                <Icon name="chevronRight" size={18} color="muted2" />
+              </Pressable>
+            </>
+          ) : null}
+        </View>
+
+        <View style={styles.card}>
+          <Text variant="caption" weight="600" style={styles.cardTitle}>
+            诊断
+          </Text>
           <Pressable onPress={() => nav.navigate('Diagnostics')} scaleTo={0.98} style={styles.linkRow}>
             <Text variant="caption" color="accent">
               诊断日志
@@ -258,6 +204,10 @@ export function SettingsScreen({version}: {version: string}) {
           </Text>
         </View>
       </ScrollView>
+
+      <Modal visible={guide} animationType="slide" onRequestClose={() => setGuide(false)} statusBarTranslucent>
+        <OnboardingScreen onDone={() => setGuide(false)} />
+      </Modal>
     </View>
   );
 }

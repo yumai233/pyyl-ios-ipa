@@ -1,6 +1,13 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {ActivityIndicator, InteractionManager, Linking, ScrollView, StyleSheet, View} from 'react-native';
-import Animated, {FadeIn} from 'react-native-reanimated';
+import {ActivityIndicator, AppState, InteractionManager, Linking, ScrollView, StatusBar, StyleSheet, View} from 'react-native';
+import Animated, {
+  FadeIn,
+  useAnimatedStyle,
+  useSharedValue,
+  withDelay,
+  withRepeat,
+  withTiming,
+} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import {dur, easing, enterDelay, motionMs} from '../../design/motion';
@@ -14,7 +21,9 @@ import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {Skeleton} from '../../ui/Skeleton';
-import {RadarWatch} from './RadarWatch';
+import {WatchIcon} from '../../ui/WatchIcon';
+import {Confetti} from './Confetti';
+import Svg, {Circle} from 'react-native-svg';
 
 type Phase = 'checking' | 'scanning' | 'found' | 'empty' | 'connecting' | 'connected' | 'denied';
 
@@ -30,6 +39,8 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const alive = useRef(true);
   const lastScanTap = useRef(0);
+  const phaseRef = useRef<Phase>('checking');
+  phaseRef.current = phase;
 
   const stopScan = useCallback(() => {
     bleSession.transport.stopScan();
@@ -54,6 +65,8 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
       bleSession.transport.scan(
         d => {
           if (!alive.current) return;
+          /* 引导页只展示高驰手表。 */
+          if (!d.coros) return;
           setDevices(prev => {
             if (prev.some(x => x.id === d.id)) return prev;
             return [...prev, d].sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999));
@@ -80,6 +93,10 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
 
   useEffect(() => {
     alive.current = true;
+    /* 用户去系统设置开完蓝牙/权限回来：自动再扫一次，不用他再点按钮。 */
+    const appState = AppState.addEventListener('change', s => {
+      if (s === 'active' && alive.current && phaseRef.current !== 'connected') void startScan();
+    });
     void kv.get<{id: string; name: string}>(LAST_KEY).then(v => {
       if (alive.current) setLastDevice(v);
     });
@@ -91,6 +108,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
     });
     return () => {
       alive.current = false;
+      appState.remove();
       task.cancel();
       if (timer) clearTimeout(timer);
       stopScan();
@@ -118,12 +136,15 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
   };
 
   const connectedInfo = bleSession.connected;
+  /* 引导页可能被放进全屏 Modal（开发者模式重走）：Modal 窗口里 insets.top 有时是 0，
+     用状态栏高度兜底，保证标题永远不被任务栏压住。 */
+  const topPad = Math.max(insets.top, StatusBar.currentHeight ?? 0) + 6;
 
   return (
-    <View style={[styles.root, {paddingTop: insets.top}]}>
+    <View style={[styles.root, {paddingTop: topPad}]}>
       <View style={styles.topbar}>
         <Text variant="headline" weight="700">
-          跑有引力
+          引力表盘
         </Text>
         <View style={styles.step}>
           <Text variant="label" color="muted">
@@ -143,7 +164,22 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         </Text>
 
         <View style={styles.radar}>
-          <RadarWatch scanning={phase === 'scanning' || phase === 'found'} connected={phase === 'connected'} />
+          {phase !== 'connected' ? (
+            <>
+              <SpinRing active />
+              <ScanPulse delay={0} />
+              <ScanPulse delay={700} />
+            </>
+          ) : null}
+          <View style={[styles.radarCore, phase === 'connected' ? styles.radarCoreOn : null]}>
+            <Icon
+              name={phase === 'connected' ? 'check' : 'bluetooth'}
+              size={phase === 'connected' ? 44 : 34}
+              color={phase === 'connected' ? colors.onAccent : colors.accent}
+              strokeWidth={phase === 'connected' ? 2.6 : undefined}
+            />
+          </View>
+          {phase === 'connected' ? <Confetti size={210} /> : null}
         </View>
 
         <View style={styles.status}>
@@ -169,7 +205,6 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
               </Text>
               <Text variant="label" color="muted2" style={styles.pillMeta}>
                 {connectedInfo.target ? connectedInfo.target.label : '机型未识别'}
-                {' · '}电量 {connectedInfo.battery !== null ? `${connectedInfo.battery}%` : '—'}
               </Text>
             </Animated.View>
           ) : phase === 'connecting' && connecting ? (
@@ -199,6 +234,23 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
           ) : null}
         </View>
 
+        {/* 超时 / 被拒：明确告诉用户下一步，并给「重新授权」「去设置」两个出口。 */}
+        {(phase === 'empty' || phase === 'denied') && !devices.length ? (
+          <View style={styles.helpCard}>
+            <Text variant="caption" color="text" weight="600">
+              没找到手表？按顺序检查一下：
+            </Text>
+            <Text variant="label" color="muted" style={styles.helpLine}>
+              · 手表蓝牙已打开，并且没有被官方 COROS App 连着{'\n'}· 手机「附近设备 / 蓝牙」权限已允许{'\n'}
+              · 手表就在手机旁边（1 米内）
+            </Text>
+            <View style={styles.helpActions}>
+              <Button label="重新授权并扫描" size="small" onPress={() => void startScan()} />
+              <Button label="打开权限设置" variant="secondary" size="small" onPress={() => void Linking.openSettings()} />
+            </View>
+          </View>
+        ) : null}
+
         {phase !== 'connected' ? (
           <View style={styles.list}>
             {phase === 'scanning' && !devices.length ? (
@@ -220,7 +272,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
                     style={styles.device}
                     accessibilityLabel={`连接 ${d.name}`}>
                     <View style={styles.deviceIcon}>
-                      <Icon name="device" size={22} color="text" />
+                      <WatchIcon size={26} color={colors.cocoa} />
                     </View>
                     <View style={styles.deviceMeta}>
                       <View style={styles.nameRow}>
@@ -242,15 +294,17 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
                         </Text>
                       </View>
                     </View>
-                    {busy ? (
-                      <ActivityIndicator size="small" color={colors.accent} />
-                    ) : (
-                      <View style={styles.connectBtn}>
-                        <Text variant="caption" weight="600" color="accent">
-                          连接
-                        </Text>
-                      </View>
-                    )}
+                    <View style={styles.connectSlot}>
+                      {busy ? (
+                        <ActivityIndicator size="small" color={colors.accent} />
+                      ) : (
+                        <View style={styles.connectBtn}>
+                          <Text variant="caption" weight="600" color="accent">
+                            连接
+                          </Text>
+                        </View>
+                      )}
+                    </View>
                   </Pressable>
                 </FadeUp>
               );
@@ -267,7 +321,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
 
         {phase === 'connected' ? (
           <FadeUp style={styles.done}>
-            <Button label="进入跑有引力" onPress={onDone} full />
+            <Button label="进入引力表盘" onPress={onDone} full />
             <Text variant="label" color="muted2" align="center" style={styles.doneHint}>
               装表盘时如果登录态过期，会再让你登录一次 COROS。
             </Text>
@@ -284,8 +338,43 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
   );
 }
 
-function Signal({rssi}: {rssi: number | null}) {
-  const level = rssi === null ? 0 : rssi > -60 ? 4 : rssi > -72 ? 3 : rssi > -84 ? 2 : 1;
+function SpinRing({active}: {active: boolean}) {
+  const p = useSharedValue(0);
+  useEffect(() => {
+    if (!active) {
+      p.value = 0;
+      return;
+    }
+    p.value = 0;
+    p.value = withRepeat(withTiming(1, {duration: motionMs(dur.spin), easing: easing.linear}), -1, false);
+  }, [active, p]);
+  const style = useAnimatedStyle(() => ({
+    opacity: active ? 0.55 : 0,
+    transform: [{rotate: `${p.value * 360}deg`}],
+  }));
+  return (
+    <Animated.View pointerEvents="none" style={[styles.spinRing, style]}>
+      <Svg width={124} height={124}>
+        <Circle cx={62} cy={62} r={58} stroke={colors.accent} strokeWidth={2} strokeDasharray="5 9" fill="none" />
+      </Svg>
+    </Animated.View>
+  );
+}
+
+function ScanPulse({delay}: {delay: number}) {
+  const p = useSharedValue(0);
+  useEffect(() => {
+    p.value = 0;
+    p.value = withDelay(delay, withRepeat(withTiming(1, {duration: motionMs(1800)}), -1, false));
+  }, [delay, p]);
+  const style = useAnimatedStyle(() => ({
+    opacity: 0.45 * (1 - p.value),
+    transform: [{scale: 0.5 + p.value * 1.1}],
+  }));
+  return <Animated.View pointerEvents="none" style={[styles.pulse, style]} />;
+}
+
+function Signal({rssi}: {rssi: number | null}) {  const level = rssi === null ? 0 : rssi > -60 ? 4 : rssi > -72 ? 3 : rssi > -84 ? 2 : 1;
   return (
     <View style={styles.signal}>
       {[0, 1, 2, 3].map(i => (
@@ -311,7 +400,34 @@ const styles = StyleSheet.create({
   body: {paddingHorizontal: space.screenPadding, paddingTop: space.m},
   title: {marginTop: space.m},
   subtitle: {marginTop: space.s, paddingHorizontal: space.l, lineHeight: 20},
-  radar: {alignItems: 'center', marginTop: space.s, marginBottom: space.s},
+  radar: {height: 200, alignItems: 'center', justifyContent: 'center', marginTop: space.s, marginBottom: space.s},
+  radarCore: {
+    width: 76,
+    height: 76,
+    borderRadius: 38,
+    backgroundColor: colors.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  radarCoreOn: {width: 96, height: 96, borderRadius: 48, backgroundColor: colors.accent},
+  spinRing: {position: 'absolute', width: 124, height: 124},
+  pulse: {
+    position: 'absolute',
+    width: 150,
+    height: 150,
+    borderRadius: 75,
+    borderWidth: 2,
+    borderColor: colors.accent,
+  },
+  helpCard: {
+    marginTop: space.m,
+    backgroundColor: colors.panel2,
+    borderRadius: radius.lg,
+    padding: space.m,
+    gap: space.s,
+  },
+  helpLine: {lineHeight: 20},
+  helpActions: {flexDirection: 'row', gap: space.s, marginTop: space.xs},
   status: {minHeight: 52, alignItems: 'center', justifyContent: 'center'},
   notice: {
     flexDirection: 'row',
@@ -370,6 +486,7 @@ const styles = StyleSheet.create({
   signalBar: {width: 3, borderRadius: 1, backgroundColor: colors.panel3},
   signalOn: {backgroundColor: colors.accent},
   signalText: {marginLeft: space.s},
+  connectSlot: {width: 64, alignItems: 'center', justifyContent: 'center', marginLeft: space.s},
   connectBtn: {
     paddingHorizontal: space.l,
     paddingVertical: space.s,

@@ -61,7 +61,7 @@ const DEFAULT_PERMISSIONS: AppPermissions = {
 };
 
 const DEFAULTS: BrandConfig = {
-  title: '跑有引力',
+  title: '引力表盘',
   subtitle: '',
   logo: '',
   logoImage: '',
