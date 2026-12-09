@@ -9,6 +9,7 @@ import {Platform, Vibration} from 'react-native';
  * 这里只放**数值**，不放逻辑；组件读这些值，调用点不用关心平台。
  */
 export const isAndroid = Platform.OS === 'android';
+export const isIOS = !isAndroid;
 
 /** 圆角：M3 是 8 / 12 / 16 / 28 阶梯；iOS 保持我们原来的 22 / 30。 */
 export const shape = {

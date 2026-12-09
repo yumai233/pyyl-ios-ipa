@@ -17,6 +17,7 @@ import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, useFocusEffect, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
+import {isIOS} from '../../design/platform';
 import {dur, easing, motionMs} from '../../design/motion';
 import type {Design} from '../../domain/types';
 import {Cover} from '../../ui/Cover';
@@ -28,7 +29,7 @@ import {Avatar} from '../../ui/Avatar';
 import {Chip} from '../../ui/Chip';
 import {Divider} from '../../ui/Divider';
 import {Skeleton} from '../../ui/Skeleton';
-import {getHeroFrame, playHeroClose, setHeroTarget} from '../../ui/hero';
+import {getHeroFrame} from '../../ui/hero';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
@@ -51,7 +52,7 @@ export function DetailScreen() {
   const nav = useNavigation<Nav>();
   const route = useRoute<RouteProp<RootStackParamList, 'Detail'>>();
   const insets = useSafeAreaInsets();
-  const {width} = useWindowDimensions();
+  const {width, height} = useWindowDimensions();
 
   const {repo, offline, isExample} = useDataSource();
   const {isFavorite, toggle} = useFavorites();
@@ -65,8 +66,9 @@ export function DetailScreen() {
 
   /* 共享封面：起点是卡片（hero.ts），终点是详情页这颗封面圆。 */
   const coverSize = Math.min(240, Math.round(width * 0.6));
-  const [hasHero] = useState(() => Boolean(getHeroFrame()));
-  const reveal = useSharedValue(hasHero ? 0 : 1);
+  const [heroFrame] = useState(() => (isIOS ? null : getHeroFrame()));
+  const reveal = useSharedValue(heroFrame ? 0 : 1);
+  const progress = useSharedValue(heroFrame ? 0 : 1);
   const backdropStyle = useAnimatedStyle(() => ({opacity: reveal.value}));
   const contentRootStyle = useAnimatedStyle(() => ({
     opacity: reveal.value,
@@ -85,13 +87,35 @@ export function DetailScreen() {
       }
     : null;
   useEffect(() => {
-    if (!heroTarget) {
-      setHeroTarget(null);
-      return;
-    }
-    setHeroTarget(heroTarget);
+    if (!heroTarget) return;
     reveal.value = withTiming(1, {duration: motionMs(dur.transition), easing: easing.decel});
+    if (heroFrame) {
+      progress.value = withTiming(1, {duration: motionMs(dur.transition), easing: easing.decel});
+    }
   }, [design?.id]);
+
+  const coverStyle = useAnimatedStyle(() => {
+    if (!heroFrame || !heroTarget) return {opacity: 0};
+    const p = progress.value;
+    const w = heroFrame.w + (heroTarget.w - heroFrame.w) * p;
+    const h = heroFrame.h + (heroTarget.h - heroFrame.h) * p;
+    const fromCx = heroFrame.x + heroFrame.w / 2;
+    const fromCy = heroFrame.y + heroFrame.h / 2;
+    const toCx = heroTarget.x + heroTarget.w / 2;
+    const toCy = heroTarget.y + heroTarget.h / 2;
+    const cx = fromCx + (toCx - fromCx) * p;
+    const cy = fromCy + (toCy - fromCy) * p;
+    return {
+      opacity: 1,
+      borderRadius: width / 2,
+      transform: [
+        {translateX: cx - width / 2},
+        {translateY: cy - height / 2},
+        {scaleX: w / width},
+        {scaleY: h / height},
+      ],
+    };
+  }, [heroFrame, heroTarget, width, height]);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -182,9 +206,15 @@ export function DetailScreen() {
    * 详情页只负责「已经到全屏」之后的内容，所以不会闪。
    */
   const closeDetail = useCallback(() => {
+    if (isIOS || !heroFrame) {
+      nav.goBack();
+      return;
+    }
     reveal.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel});
-    playHeroClose(() => nav.goBack());
-  }, [nav, reveal]);
+    progress.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel}, finished => {
+      if (finished) runOnJS(nav.goBack)();
+    });
+  }, [nav, reveal, progress, heroFrame, isIOS]);
 
   /* 只在详情处于前台时接管返回：跳到编辑器等子页后必须把返回还给系统。 */
   useFocusEffect(
@@ -371,7 +401,7 @@ export function DetailScreen() {
 
   return (
     <GestureDetector gesture={swipe}>
-      <Animated.View style={styles.root}>
+      <Animated.View style={[styles.root, isIOS && styles.rootOpaque]}>
         <Animated.View pointerEvents="none" style={[styles.backdrop, backdropStyle]} />
         <Animated.View style={[styles.contentRoot, contentRootStyle]}>
         <OfflineBanner visible={offline} />
@@ -632,6 +662,20 @@ export function DetailScreen() {
       </View>
 
         </Animated.View>
+
+        {!isIOS && heroFrame && heroTarget ? (
+          <Animated.View
+            pointerEvents="none"
+            renderToHardwareTextureAndroid
+            shouldRasterizeIOS
+            style={[styles.coverOverlay, {width, height}, coverStyle]}>
+            {heroFrame.coverUrl ? (
+              <Image source={{uri: heroFrame.coverUrl}} style={StyleSheet.absoluteFill} resizeMode="cover" fadeDuration={0} />
+            ) : (
+              <View style={[StyleSheet.absoluteFill, {backgroundColor: heroFrame.palette?.[0] ?? colors.sand}]} />
+            )}
+          </Animated.View>
+        ) : null}
       </Animated.View>
     </GestureDetector>
   );
@@ -639,8 +683,10 @@ export function DetailScreen() {
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: 'transparent', overflow: 'hidden'},
+  rootOpaque: {backgroundColor: colors.bg},
   backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: colors.bg},
   contentRoot: {flex: 1},
+  coverOverlay: {position: 'absolute', left: 0, top: 0, zIndex: 40, overflow: 'hidden', backgroundColor: colors.bg},
   topBar: {
     position: 'absolute',
     left: 0,

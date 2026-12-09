@@ -19,7 +19,6 @@ import {colors, shadow, space} from '../../design/tokens';
 import {KEYLINE_VIEWBOX, keylinePaintOf} from '../../ui/keyline-icons';
 import {Icon, type IconName} from '../../ui/Icon';
 import {MorphIcon} from '../../ui/MorphIcon';
-import {HeroTransitionHost} from '../../ui/HeroTransitionHost';
 import {Pressable} from '../../ui/Pressable';
 import {Text} from '../../ui/Text';
 import type {RootStackParamList, TabParamList} from './types';
@@ -305,15 +304,14 @@ function FloatingTabBar({
           if (!focused && !event.defaultPrevented) navigation.navigate(route.name as never);
         }}
         containerStyle={styles.floatItem}
+        style={styles.floatInner}
         accessibilityLabel={meta.label}>
-        <View style={styles.floatInner}>
         <View style={styles.floatIconBox}>
           <TabMorphIcon name={meta.icon} color={focused ? colors.accent : colors.muted2} focused={focused} size={22} />
         </View>
         <Text variant="label" weight="700" color={focused ? 'accent' : 'muted2'} numberOfLines={1} style={styles.floatLabel} align="center">
           {meta.label}
         </Text>
-        </View>
       </Pressable>
     );
   };
@@ -396,13 +394,13 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
         component={DetailScreen}
         options={{
           /*
-           * 详情页透明：全局 HeroTransitionHost 把封面从卡片补到详情封面圆，
-           * 页面背景/内容同时淡入；返回反向，goBack 发生在缩回完成之后。
+           * iOS：直接用系统原生 push（UIKit 官方转场 + 侧滑返回），不自绘。
+           * Android：透明页 + 自绘封面补间（Android 没有等价的官方组件）。
            */
-          presentation: 'transparentModal',
-          contentStyle: {backgroundColor: 'transparent'},
-          animation: 'none',
-          gestureEnabled: false,
+          presentation: Platform.OS === 'ios' ? 'card' : 'transparentModal',
+          contentStyle: {backgroundColor: Platform.OS === 'ios' ? colors.bg : 'transparent'},
+          animation: Platform.OS === 'ios' ? 'default' : 'none',
+          gestureEnabled: Platform.OS === 'ios',
         }}
       />
       <Stack.Screen
@@ -440,7 +438,6 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
       <Stack.Screen name="Settings">{() => <SettingsScreen version={appVersion} />}</Stack.Screen>
       <Stack.Screen name="Diagnostics" component={DiagnosticsScreen} />
       </Stack.Navigator>
-      <HeroTransitionHost />
     </View>
   );
 }

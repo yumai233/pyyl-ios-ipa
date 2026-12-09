@@ -12,6 +12,7 @@ type Props = {
   /** 松手提交一次（写历史 / 持久化）。 */
   onCommit: (v: number) => void;
   accessibilityLabel?: string;
+  /** 固定宽度；不传 = 填满父容器（表单行默认）。 */
   width?: number;
 };
 
@@ -31,11 +32,11 @@ export function Slider({
   onLive,
   onCommit,
   accessibilityLabel,
-  width = 200,
+  width,
 }: Props) {
   return (
     <NativeSlider
-      style={{width, height: 40}}
+      style={width ? {width, height: 40} : {flex: 1, height: 40}}
       value={value}
       minimumValue={min}
       maximumValue={max}
