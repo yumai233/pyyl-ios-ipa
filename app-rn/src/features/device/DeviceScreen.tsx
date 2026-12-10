@@ -80,10 +80,13 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
     // 连点「重新扫描」会把原生扫描反复重启；500ms 内只放行一次。
     if (Date.now() - lastScanTap.current < 500) return;
     lastScanTap.current = Date.now();
+    setScanning(true);
+    setDevices([]);
+    setSeenCount(0);
     try {
       const ok = await requestBlePermissions();
       setPermissionDenied(!ok);
-      if (!ok) return;
+      if (!ok) { setScanning(false); return; }
       /* 手表连着的时候不会广播（原生 App 也是先断开再扫）。 */
       if (bleSession.connected) {
         await bleSession.disconnect().catch(() => {});
@@ -331,9 +334,18 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
 
             </View>
           ) : (
-            <Text variant="caption" color="muted" align="center" style={styles.pairHint}>
-              打开手表蓝牙，放在手机旁边。
-            </Text>
+            <>
+              <Text variant="caption" color="muted" align="center" style={styles.pairHint}>
+                打开手表蓝牙，放在手机旁边。
+              </Text>
+              <Button
+                label={scanning ? '正在扫描…' : '扫描附近的高驰手表'}
+                full
+                style={{marginTop: space.m}}
+                disabled={scanning}
+                onPress={() => { setScanVisible(true); void startScan(); }}
+              />
+            </>
           )}
 
           {hasWatch ? (

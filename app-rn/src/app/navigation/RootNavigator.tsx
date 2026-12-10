@@ -369,7 +369,7 @@ function FloatingTabBar({
           </View>
         </View>
         {/* 圆钮挂在胶囊容器里、按胶囊宽度算中点：屏幕宽度和胶囊宽度不一致时也不会偏。 */}
-        <View pointerEvents="box-none" style={[styles.centerSlot, {left: (barWidth - 52) / 2}]}>
+        <View pointerEvents="box-none" style={styles.centerSlot}>
           <Pressable onPress={onOpenCreate} containerStyle={styles.centerFab} scaleTo={0.9} accessibilityLabel="创作">
             <PlusCloseIcon progress={launchProgress} size={24} color={colors.onAccent} />
           </Pressable>
@@ -531,7 +531,15 @@ const styles = StyleSheet.create({
   },
   floatLabel: {fontSize: 10, lineHeight: 13, marginTop: 2, alignSelf: 'stretch'},
   centerGap: {width: 66},
-  centerSlot: {position: 'absolute', top: (FLOATING_BAR_HEIGHT - 52) / 2, width: 52, height: 52, alignItems: 'center', justifyContent: 'center'},
+  centerSlot: {
+    position: 'absolute',
+    top: (FLOATING_BAR_HEIGHT - 52) / 2,
+    left: 0,
+    right: 0,
+    height: 52,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   revealRoot: {...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60},
   revealCircle: {position: 'absolute', backgroundColor: colors.accent},
   revealContent: {backgroundColor: colors.bg},

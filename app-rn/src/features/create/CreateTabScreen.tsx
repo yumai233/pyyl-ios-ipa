@@ -5,7 +5,7 @@ import {useFocusEffect, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, shadow, space} from '../../design/tokens';
-import type {Draft} from '../../domain/types';
+import type {Draft, EditorDesign} from '../../domain/types';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Button} from '../../ui/Button';
@@ -14,8 +14,11 @@ import {Sheet} from '../../ui/Sheet';
 import {useToast} from '../../ui/Toast';
 import {WatchCanvas} from '../editor/canvas/WatchCanvas';
 import {deleteDraft, readDrafts, saveDraft} from '../../data/local/drafts';
+import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
+import RNFS from 'react-native-fs';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import {targetById} from '../editor/wizard/createDesign';
+import {WATCH_TARGETS} from '../../domain/fixtures';
 import {createProject} from '../../editor-core';
 import {saveProProject} from '../../data/local/proProject';
 import {entriesFromSourceFiles} from '../../data/remote/officialEntries';
@@ -81,13 +84,17 @@ export function CreateTabScreen({
     setTimeout(fn, 240);
   }, []);
   const [galleryOpen, setGalleryOpen] = useState(false);
+  const [galleryModel, setGalleryModel] = useState('');
   const [importPickOpen, setImportPickOpen] = useState(false);
+  const [importLinkOpen, setImportLinkOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
   const [catalog, setCatalog] = useState<'editable' | 'official'>('editable');
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
   const [galleryLoading, setGalleryLoading] = useState(false);
   const [galleryError, setGalleryError] = useState('');
   const [importingKey, setImportingKey] = useState('');
-  const targetLabel = bleSession.connected?.target?.label || 'PACE 4';
+  const targetLabel = galleryModel || bleSession.connected?.target?.label || 'PACE 4';
 
   useFocusEffect(
     useCallback(() => {
@@ -105,13 +112,13 @@ export function CreateTabScreen({
   }, [drafts, query, sort]);
 
   const openGallery = useCallback(
-    async (kind: 'editable' | 'official') => {
+    async (kind: 'editable' | 'official', modelLabel = targetLabel) => {
       setCatalog(kind);
       setGalleryOpen(true);
       setGalleryLoading(true);
       setGalleryError('');
       setGalleryItems([]);
-      const path = `/api/editor/official-faces?model=${encodeURIComponent(targetLabel)}&catalog=${encodeURIComponent(kind)}`;
+      const path = `/api/editor/official-faces?model=${encodeURIComponent(modelLabel)}&catalog=${encodeURIComponent(kind)}`;
       const res = await accountCall('GET', path, undefined, 30000).catch(() => null);
       setGalleryLoading(false);
       if (!res || res.status !== 200 || res.body?.ok !== true) {
@@ -187,6 +194,66 @@ export function CreateTabScreen({
     },
     [catalog, nav, targetLabel, toast],
   );
+
+  const commitImportLink = useCallback(() => {
+    const raw = importText.trim();
+    if (!raw) return;
+    const m = raw.match(/[#&]d=([^&]+)/);
+    let key = raw;
+    if (m) {
+      try { key = decodeURIComponent(m[1]); } catch {}
+    }
+    setImportLinkOpen(false);
+    setImportText('');
+    nav.navigate('Editor', {designId: key});
+  }, [importText, nav]);
+
+  const importBundleNow = useCallback(async () => {
+    setImportPickOpen(false);
+    setImportBusy(true);
+    try {
+      const [picked] = await pick({type: ['application/json', 'application/octet-stream', '*/*'], mode: 'import'});
+      if (!picked) return;
+      const copies = await keepLocalCopy({
+        files: [{uri: picked.uri, fileName: picked.name || 'draft.corosface'}],
+        destination: 'cachesDirectory',
+      });
+      const copy = copies[0];
+      if (!copy || copy.status !== 'success') throw new Error('读取文件失败');
+      const text = await RNFS.readFile(copy.localUri.replace(/^file:\/\//, ''), 'utf8');
+      const bundle = JSON.parse(text) as {format?: string; drafts?: {list?: Record<string, unknown>[]}};
+      if (bundle.format !== 'coros-editor-storage' || !Array.isArray(bundle.drafts?.list)) {
+        throw new Error('不是表盘编辑器的备份文件');
+      }
+      let firstId = '';
+      let added = 0;
+      const list = bundle.drafts?.list ?? [];
+      for (const row of list) {
+        if (!row || typeof row.id !== 'string' || !row.design) continue;
+        const design = row.design as EditorDesign;
+        if (!Array.isArray(design.layers) || !design.layers.length) continue;
+        await saveDraft({
+          id: String(row.id),
+          name: String(row.name || '导入的草稿'),
+          targetId: String(row.targetId || 'pace-4'),
+          updatedAt: new Date().toISOString(),
+          design,
+          editorMode: row.editorMode === 'advanced' ? 'advanced' : row.editorMode === 'wizard' ? 'wizard' : 'simple',
+          wizardStep: typeof row.wizardStep === 'string' ? row.wizardStep : undefined,
+        });
+        if (!firstId) firstId = String(row.id);
+        added += 1;
+      }
+      if (!added) throw new Error('这份备份里没有可导入的草稿');
+      toast.show(`已导入 ${added} 份草稿`, 'ok');
+      nav.navigate('Editor', {designId: firstId});
+    } catch (e) {
+      if (isErrorWithCode(e) && e.code === errorCodes.OPERATION_CANCELED) return;
+      toast.show(e instanceof Error ? `导入失败：${e.message}` : '导入失败', 'err');
+    } finally {
+      setImportBusy(false);
+    }
+  }, [nav, toast]);
 
   const cardWidth = (width - space.screenPadding * 2 - space.m) / 2;
   const previewSize = Math.max(96, Math.round(cardWidth - space.l));
@@ -482,13 +549,14 @@ export function CreateTabScreen({
             <Button
               label="外部链接（分享链接 / 作品 key）"
               full
-              onPress={() => { setImportPickOpen(false); nav.navigate('Editor', {openSheet: 'importLink'}); }}
+              onPress={() => { setImportPickOpen(false); setImportLinkOpen(true); }}
             />
             <Button
-              label="外部草稿（.corosface 文件）"
+              label={importBusy ? '正在导入…' : '外部草稿（.corosface 文件）'}
               variant="secondary"
               full
-              onPress={() => { setImportPickOpen(false); nav.navigate('Editor', {openSheet: 'importBundle'}); }}
+              disabled={importBusy}
+              onPress={() => void importBundleNow()}
             />
             <Button
               label="外部 ZIP（测试版专用）"
@@ -497,6 +565,30 @@ export function CreateTabScreen({
               onPress={() => { setImportPickOpen(false); nav.navigate('Editor', {openSheet: 'importZip'}); }}
             />
             <Button label="取消" variant="ghost" full onPress={() => setImportPickOpen(false)} />
+          </View>
+        </View>
+      </Sheet>
+
+      {/* 外部链接：在创作中心里直接输入，不先进编辑器。 */}
+      <Sheet visible={importLinkOpen} onClose={() => setImportLinkOpen(false)} heightRatio={0.45}>
+        <View style={styles.sheetBody}>
+          <Text variant="headline" weight="700">
+            从外部链接导入
+          </Text>
+          <Text variant="caption" color="muted" style={styles.sheetHint}>
+            粘贴 COROS 分享链接，或本站作品 key（例如 https://pyyl.club/#d=xxx）。
+          </Text>
+          <TextInput
+            value={importText}
+            onChangeText={setImportText}
+            placeholder="作品链接 / key"
+            placeholderTextColor={colors.muted2}
+            autoCapitalize="none"
+            style={styles.importLinkInput}
+          />
+          <View style={styles.importPickList}>
+            <Button label="导入并打开" full disabled={!importText.trim()} onPress={commitImportLink} />
+            <Button label="取消" variant="ghost" full onPress={() => setImportLinkOpen(false)} />
           </View>
         </View>
       </Sheet>
@@ -514,6 +606,24 @@ export function CreateTabScreen({
             </View>
             <Button label="关闭" variant="ghost" size="small" onPress={() => setGalleryOpen(false)} />
           </View>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.modelRow}>
+            {WATCH_TARGETS.map(t => {
+              const on = targetLabel === t.label;
+              return (
+                <Pressable
+                  key={t.id}
+                  onPress={() => { setGalleryModel(t.label); void openGallery(catalog, t.label); }}
+                  style={[styles.modelChip, on && styles.modelChipOn]}>
+                  <Text variant="label" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
+                    {t.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
           {galleryLoading ? (
             <Text variant="caption" color="muted2" style={styles.galleryStatus}>
               正在读取…
@@ -684,6 +794,14 @@ const styles = StyleSheet.create({
   sheetHint: {marginTop: 4, marginBottom: space.m},
   sheetGap: {marginTop: space.m},
   importPickList: {marginTop: space.s, gap: space.s},
+  importLinkInput: {
+    marginTop: space.s,
+    height: 48,
+    borderRadius: radius.md,
+    paddingHorizontal: space.m,
+    backgroundColor: colors.panel2,
+    color: colors.text,
+  },
   modeRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -718,7 +836,17 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  galleryImg: {width: '100%', height: 96, borderRadius: radius.md, backgroundColor: colors.panel2},
+  galleryImg: {width: '100%', aspectRatio: 1, borderRadius: radius.md, backgroundColor: colors.panel2},
+  modelRow: {paddingTop: space.s, gap: space.s, paddingRight: space.l},
+  modelChip: {
+    paddingHorizontal: space.m,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  modelChipOn: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
   galleryImgEmpty: {alignItems: 'center', justifyContent: 'center'},
   galleryName: {marginTop: 6},
   steps: {marginTop: space.xl},
