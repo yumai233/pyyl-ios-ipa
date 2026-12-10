@@ -27,12 +27,13 @@ type MenuItem = {
   label: string;
   hint: string;
   icon: IconName;
+  params?: Record<string, unknown>;
 };
 
 const CREATE_ITEMS: MenuItem[] = [
   {key: 'AuthorHome', label: '我的作者主页', hint: '别人点进你时看到的主页', icon: 'profile'},
-  {key: 'Submissions', label: '我的投稿', hint: '投稿的审核状态', icon: 'download'},
   {key: 'Drafts', label: '管理我的表盘', hint: '上架、停用、删除', icon: 'dial'},
+  {key: 'Submissions', label: '我的投稿', hint: '审核进度与结果', icon: 'download'},
 ];
 
 const GENERAL_ITEMS: MenuItem[] = [
@@ -41,9 +42,9 @@ const GENERAL_ITEMS: MenuItem[] = [
 
 const CONTENT_ITEMS: MenuItem[] = [
   {key: 'Collections', label: '我的合集', hint: '你建的合集', icon: 'folder'},
-  {key: 'Favorites', label: '我的收藏', hint: '收藏的表盘', icon: 'heart'},
+  {key: 'Favorites', label: '云收藏', hint: '账号里的收藏', icon: 'heart'},
   {key: 'OfflineCenter', label: '离线内容', hint: '下载过的表盘', icon: 'cloud'},
-  {key: 'MeCenter', label: '个人中心', hint: '账号资料、设备、退出登录', icon: 'lock'},
+  {key: 'Sessions', label: '登录设备', hint: '管理正在登录的手机', icon: 'lock'},
 ];
 
 export function ProfileScreen() {
@@ -57,6 +58,7 @@ export function ProfileScreen() {
   const [handle, setHandle] = useState('');
   const [password, setPassword] = useState('');
   const [logging, setLogging] = useState(false);
+  const [loginError, setLoginError] = useState('');
 
   const menuCard = (title: string, icon: IconName, items: MenuItem[]) => (    <View style={styles.card}>
       <View style={styles.cardHead}>
@@ -68,7 +70,7 @@ export function ProfileScreen() {
       {items.map((item, i) => (
         <Pressable
           key={`${item.label}-${i}`}
-          onPress={() => nav.navigate(item.key as never)}
+          onPress={() => nav.navigate(item.key as never, item.params as never)}
           scaleTo={0.99}
           style={[styles.menuRow, i > 0 && styles.menuRowBorder]}>
           <View style={styles.menuIcon}>
@@ -112,29 +114,8 @@ export function ProfileScreen() {
                 @{account.user.handle}
               </Text>
               <Text variant="label" color="muted2" style={styles.line}>
-                {account.user.uid ? `UID ${account.user.uid}` : ''}
-                {account.user.regNo ? `${account.user.uid ? ' · ' : ''}第 ${account.user.regNo} 位注册` : ''}
+                {account.user.regNo ? `第 ${account.user.regNo} 位注册` : ''}
               </Text>
-              {account.user.email ? (
-                <Text variant="label" color="muted2" style={styles.line}>
-                  {account.user.email}
-                  {account.user.emailVerified ? '  ✓ 已验证' : '  · 未验证'}
-                </Text>
-              ) : null}
-              {account.user.authorReview ? (
-                <Text
-                  variant="label"
-                  color={account.user.authorReview.status === 'rejected' ? 'err' : 'muted2'}
-                  style={styles.line}>
-                  作者资料
-                  {account.user.authorReview.status === 'pending'
-                    ? '审核中'
-                    : account.user.authorReview.status === 'rejected'
-                    ? '被退回'
-                    : '已通过'}
-                  {account.user.authorReview.note ? ` · ${account.user.authorReview.note}` : ''}
-                </Text>
-              ) : null}
             </View>
             <Pressable onPress={() => nav.navigate('MeCenter')} scaleTo={0.94} style={styles.settingsPill}>
               <Text variant="label" weight="600" color="muted">
@@ -174,11 +155,7 @@ export function ProfileScreen() {
             {menuCard('创作中心', 'star', CREATE_ITEMS)}
             {menuCard('我的内容', 'heart', CONTENT_ITEMS)}
 
-            <View style={styles.countRow}>
-              <Text variant="label" color="muted2">
-                收藏 {favorites.length} 款
-              </Text>
-            </View>
+
           </>
         ) : null}
 
@@ -213,7 +190,7 @@ export function ProfileScreen() {
                 </Text>
                 <TextInput
                   value={handle}
-                  onChangeText={setHandle}
+                  onChangeText={value => { setHandle(value); setLoginError(''); }}
                   placeholder="账号或邮箱"
                   placeholderTextColor={colors.muted2}
                   autoCapitalize="none"
@@ -223,7 +200,7 @@ export function ProfileScreen() {
                 />
                 <TextInput
                   value={password}
-                  onChangeText={setPassword}
+                  onChangeText={value => { setPassword(value); setLoginError(''); }}
                   placeholder="密码"
                   placeholderTextColor={colors.muted2}
                   secureTextEntry
@@ -232,6 +209,11 @@ export function ProfileScreen() {
                   autoComplete="off"
                   style={styles.input}
                 />
+                {loginError ? (
+                  <Text variant="label" color="err" style={styles.fieldError}>
+                    {loginError}
+                  </Text>
+                ) : null}
                 <Button
                   label={logging ? '正在登录…' : '登录'}
                   loading={logging}
@@ -243,9 +225,10 @@ export function ProfileScreen() {
                       .then(u => {
                         setLoginVisible(false);
                         setPassword('');
+                        setLoginError('');
                         toast.show(`已登录：${u.displayName}`, 'ok');
                       })
-                      .catch(e => toast.show(e instanceof Error ? e.message : '登录失败', 'err'))
+                      .catch(e => setLoginError(e instanceof Error ? e.message : '登录失败'))
                       .finally(() => setLogging(false));
                   }}
                   full
@@ -372,6 +355,7 @@ const styles = StyleSheet.create({
   loginBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
   loginTitle: {marginBottom: space.xs},
   loginHint: {marginBottom: space.m},
+  fieldError: {marginTop: -space.xs, marginBottom: space.s},
   input: {
     height: 46,
     borderRadius: radius.md,

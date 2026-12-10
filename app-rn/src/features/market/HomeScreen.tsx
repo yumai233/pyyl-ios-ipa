@@ -15,6 +15,7 @@ import Animated, {
   FadeIn,
   useAnimatedStyle,
   useSharedValue,
+  withSpring,
   withTiming,
 } from 'react-native-reanimated';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
@@ -30,6 +31,7 @@ import {Chip} from '../../ui/Chip';
 import {Skeleton} from '../../ui/Skeleton';
 import {CardSkeleton} from '../../ui/CardSkeleton';
 import {EmptyState} from '../../ui/EmptyState';
+import {SegmentedControl} from '../../ui/SegmentedControl';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {DynamicBrand} from '../../ui/DynamicBrand';
@@ -57,6 +59,7 @@ type Nav = NativeStackNavigationProp<RootStackParamList>;
 type HomeTab = 'featured' | 'collections' | 'ranking' | 'all' | 'authors';
 type HomeSort = 'recommend' | 'likes' | 'installs' | 'updated';
 type RankBy = 'likes' | 'favs' | 'installs';
+type AuthorSort = 'works' | 'likes' | 'verified';
 
 type AuthorRow = {
   slug: string;
@@ -75,6 +78,18 @@ const HOME_TABS: {id: HomeTab; label: string; icon: 'star' | 'folder' | 'dial' |
   {id: 'ranking', label: '排行榜', icon: 'dial'},
   {id: 'all', label: '全部表盘', icon: 'clock'},
   {id: 'authors', label: '优质作者', icon: 'profile'},
+];
+
+const RANK_SEGMENTS: {id: RankBy; label: string; icon: 'heart' | 'star' | 'download'}[] = [
+  {id: 'likes', label: '最多点赞', icon: 'heart'},
+  {id: 'favs', label: '最多收藏', icon: 'star'},
+  {id: 'installs', label: '最多安装', icon: 'download'},
+];
+
+const AUTHOR_SEGMENTS: {id: AuthorSort; label: string}[] = [
+  {id: 'works', label: '作品数'},
+  {id: 'likes', label: '最多点赞'},
+  {id: 'verified', label: '认证优先'},
 ];
 
 const HOME_SORTS: {id: HomeSort; label: string; icon: 'star' | 'heart' | 'download' | 'refresh'}[] = [
@@ -100,35 +115,38 @@ export function HomeScreen() {
   const [sort, setSort] = useState<HomeSort>('recommend');
   const [author, setAuthor] = useState<string | null>(null);
 
-  /* 分类高亮：一块滑动的胶囊在按钮之间丝滑移动（不是每个按钮自己换底色）。 */
+  /* 分类高亮：橙色胶囊在按钮之间弹性滑动（站长：要明显、Q 弹，不能一闪而过）。 */
   const chipPos = useRef<Record<string, {x: number; w: number}>>({});
   const chipX = useSharedValue(0);
   const chipW = useSharedValue(0);
   const chipPlaced = useRef(false);
-  const placeChip = useCallback((id: HomeTab, animate: boolean) => {
-    const p = chipPos.current[id];
-    if (!p) return;
-    if (!animate || !chipPlaced.current) {
-      chipX.value = p.x;
-      chipW.value = p.w;
-      chipPlaced.current = true;
-    } else {
-      chipX.value = withTiming(p.x, {duration: motionMs(dur.normal), easing: easing.decel});
-      chipW.value = withTiming(p.w, {duration: motionMs(dur.normal), easing: easing.decel});
-    }
-  }, [chipX, chipW]);
-
+  const placeChip = useCallback(
+    (id: HomeTab, animate: boolean) => {
+      const pos = chipPos.current[id];
+      if (!pos) return;
+      if (!animate || !chipPlaced.current) {
+        chipX.value = pos.x;
+        chipW.value = pos.w;
+        chipPlaced.current = true;
+        return;
+      }
+      chipX.value = withSpring(pos.x, {damping: 16, stiffness: 120, mass: 1.05});
+      chipW.value = withSpring(pos.w, {damping: 16, stiffness: 120, mass: 1.05});
+    },
+    [chipX, chipW],
+  );
   useEffect(() => {
     placeChip(tab, true);
   }, [tab, placeChip]);
-
   const chipPillStyle = useAnimatedStyle(() => ({
     width: chipW.value,
     transform: [{translateX: chipX.value}],
     opacity: chipW.value > 0 ? 1 : 0,
   }));
+
   const [groups, setGroups] = useState<MarketGroup[]>([]);
   const [authors, setAuthors] = useState<AuthorRow[]>([]);
+  const [authorSort, setAuthorSort] = useState<AuthorSort>('works');
   const [rankBy, setRankBy] = useState<RankBy>('likes');
   const [favMap, setFavMap] = useState<Record<string, number>>({});
   const [installMap, setInstallMap] = useState<Record<string, number>>({});
@@ -198,15 +216,15 @@ export function HomeScreen() {
   );
 
   useEffect(() => {
-    if (tab !== 'ranking') return;
     const keys = items.map(d => d.key || d.id).filter(Boolean);
-    if (rankBy === 'installs' && !Object.keys(installMap).length) {
+    /* 两个榜单指标进首页就先取，切到「点赞/收藏/热度」时不用再等一次网络。 */
+    if (!Object.keys(installMap).length) {
       void fetch(`${API_BASE}/api/public/installcounts`)
         .then(r => (r.ok ? r.json() : null))
         .then(j => setInstallMap((j && j.counts) || {}))
         .catch(() => {});
     }
-    if (rankBy === 'favs' && !Object.keys(favMap).length) {
+    if (!Object.keys(favMap).length && keys.length) {
       const batches: string[][] = [];
       for (let i = 0; i < keys.length; i += 60) batches.push(keys.slice(i, i + 60));
       void Promise.all(
@@ -271,11 +289,24 @@ export function HomeScreen() {
 
   const rankMax = ranked.length ? rankMetric(ranked[0]) : 0;
 
+  /* 优质作者排序：作品数 / 点赞 / 认证优先。 */
+  const sortedAuthors = useMemo(() => {
+    const list = authors.slice();
+    if (authorSort === 'likes') return list.sort((a, b) => (b.likes || 0) - (a.likes || 0));
+    if (authorSort === 'verified') {
+      return list.sort(
+        (a, b) => Number(Boolean(b.verified)) - Number(Boolean(a.verified)) || (b.likes || 0) - (a.likes || 0),
+      );
+    }
+    return list.sort(
+      (a, b) => (b.works || b.totalWorks || 0) - (a.works || a.totalWorks || 0) || (b.likes || 0) - (a.likes || 0),
+    );
+  }, [authors, authorSort]);
+
   const openDetail = (id: string) => nav.navigate('Detail', {designId: id, ids: items.map(d => d.id)});
 
   /* 只有「精选 / 全部表盘」是无限网格，其余三个 Tab 是少量块，直接放进表头。 */
   const gridItems = tab === 'featured' ? featured : tab === 'all' ? sorted : [];
-  const gridKey = `${tab}:${sort}:${rankBy}:${author || ''}`;
 
   return (
     <Animated.View style={[styles.root, {paddingTop: insets.top}]}>
@@ -293,7 +324,6 @@ export function HomeScreen() {
 
       <View style={styles.fill}>
         <FlatList
-          key={gridKey}
           data={gridItems}
           numColumns={2}
           keyExtractor={d => d.id}
@@ -347,49 +377,9 @@ export function HomeScreen() {
           })}
         </ScrollView>
 
-        {tab === 'all' ? (
-          <View style={styles.sortBar}>
-            <View style={styles.sortPill}>
-              {HOME_SORTS.map(s => {
-                const on = sort === s.id;
-                return (
-                  <Pressable
-                    key={s.id}
-                    onPress={() => setSort(s.id)}
-                    scaleTo={0.97}
-                    style={[styles.sortItem, on && styles.sortItemOn]}>
-                    <Icon name={s.icon} size={13} color={on ? 'ink' : 'tertiary'} />
-                    <Text variant="label" weight={on ? '700' : '500'} color={on ? 'ink' : 'secondary'} style={styles.sortText}>
-                      {s.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-        ) : null}
+        {tab === 'all' ? <SegmentedControl items={HOME_SORTS} value={sort} onChange={setSort} /> : null}
 
-        {tab === 'ranking' ? (
-          <View style={styles.rankTabs}>
-            {(
-              [
-                ['likes', '点赞', 'heart'],
-                ['favs', '收藏', 'star'],
-                ['installs', '热度', 'dial'],
-              ] as const
-            ).map(([id, label, icon]) => {
-              const on = rankBy === id;
-              return (
-                <Pressable key={id} onPress={() => setRankBy(id)} scaleTo={0.97} style={[styles.rankTab, on && styles.rankTabOn]}>
-                  <Icon name={icon} size={13} color={on ? 'onAccent' : 'cocoa'} />
-                  <Text variant="label" weight="700" color={on ? 'onAccent' : 'cocoa'} style={styles.rankTabText}>
-                    {label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : null}
+        {tab === 'ranking' ? <SegmentedControl items={RANK_SEGMENTS} value={rankBy} onChange={setRankBy} /> : null}
 
         {author ? (
           <View style={styles.authorFilter}>
@@ -517,8 +507,10 @@ export function HomeScreen() {
             <EmptyState title="这一档还没有数据" body="换一个维度看看，或者等作品多起来。" />
           )
         ) : tab === 'authors' ? (
-          <View style={styles.authorList}>
-            {authors.map(a => (
+          <>
+            <SegmentedControl items={AUTHOR_SEGMENTS} value={authorSort} onChange={setAuthorSort} style={{paddingHorizontal: 0}} />
+            <View style={styles.authorList}>
+            {sortedAuthors.map(a => (
               <Pressable
                 key={a.slug || a.name}
                 onPress={() => {
@@ -547,7 +539,8 @@ export function HomeScreen() {
             {!authors.length ? (
               <EmptyState title="还没有优质作者" body="作者登记并上架作品后，这里就会出现。" />
             ) : null}
-          </View>
+            </View>
+          </>
         ) : null}
             {gridItems.length ? <View style={styles.gridPad} /> : null}
             </>
@@ -738,7 +731,6 @@ const styles = StyleSheet.create({
     ...cardChrome,
   },
   chipScroll: {marginTop: space.s},
-  chipRow: {flexDirection: 'row', gap: 8, paddingHorizontal: space.screenPadding, paddingBottom: 2},
   chipPill: {
     position: 'absolute',
     left: 0,
@@ -747,6 +739,8 @@ const styles = StyleSheet.create({
     borderRadius: 17,
     backgroundColor: colors.accent,
   },
+  chipClear: {backgroundColor: 'transparent'},
+  chipRow: {flexDirection: 'row', gap: 8, paddingHorizontal: space.screenPadding, paddingBottom: 2},
   chip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -757,8 +751,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.sand,
   },
   chipOn: {backgroundColor: colors.accent},
-  /* 选中项透明：真正的橙色由下面那块滑动胶囊负责，否则实色底会把胶囊盖住。 */
-  chipClear: {backgroundColor: 'transparent'},
   chipClip: {borderRadius: 17, overflow: 'hidden'},  cardClip: {borderRadius: radius.card, overflow: 'hidden'},
   sortBar: {paddingHorizontal: space.screenPadding, paddingTop: space.m, paddingBottom: space.s},
   sortPill: {

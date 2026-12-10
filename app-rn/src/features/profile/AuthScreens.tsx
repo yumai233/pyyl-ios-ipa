@@ -25,9 +25,11 @@ export function RegisterScreen() {
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState('');
 
   const submit = async () => {
     setBusy(true);
+    setFormError('');
     try {
       const res = await accountCall('POST', '/api/account/register', {
         email: email.trim(),
@@ -45,7 +47,7 @@ export function RegisterScreen() {
         toast.show(e instanceof Error ? e.message : '请手动登录', 'normal');
       }
     } catch (e) {
-      toast.show(e instanceof Error ? e.message : '注册失败', 'err');
+      setFormError(e instanceof Error ? e.message : '注册失败');
     } finally {
       setBusy(false);
     }
@@ -69,6 +71,11 @@ export function RegisterScreen() {
         <Field label="邮箱" value={email} onChange={setEmail} placeholder="you@example.com" />
         <Field label="显示名（可选）" value={name} onChange={setName} placeholder="别人看到的名字" />
         <Field label="密码" value={password} onChange={setPassword} placeholder="至少 8 位" secure />
+        {formError ? (
+          <Text variant="label" color="err" style={styles.fieldError}>
+            {formError}
+          </Text>
+        ) : null}
         <Button
           label={busy ? '正在注册…' : '注册'}
           loading={busy}
@@ -170,6 +177,7 @@ const styles = StyleSheet.create({
   back: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
   body: {padding: space.screenPadding, gap: space.m},
   hint: {marginBottom: space.s, lineHeight: 20},
+  fieldError: {marginTop: -space.s, marginBottom: space.m},
   field: {marginBottom: space.s},
   label: {marginBottom: space.xs},
   input: {

@@ -19,6 +19,8 @@ import {bleSession} from '../../ble/session';
 import {OnboardingScreen} from '../onboarding/OnboardingScreen';
 import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../../app/follow-links';
 import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
+import {corosUserStatus} from '../../data/remote/corosAccount';
+import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -35,6 +37,8 @@ export function SettingsScreen({version}: {version: string}) {
   const [motionLevel, setLevel] = useState<MotionLevel>(getMotionLevel());
   const [devMode, setDevMode] = useState(false);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
+  const [corosBound, setCorosBound] = useState<boolean | null>(null);
+  const [corosOpen, setCorosOpen] = useState(false);
   const [guide, setGuide] = useState(false);
 
   useEffect(() => {
@@ -58,7 +62,8 @@ export function SettingsScreen({version}: {version: string}) {
 
   useEffect(() => {
     void getWechatOaQr().then(setWechatQr);
-  }, []);
+    void corosUserStatus().then(status => setCorosBound(Boolean(status.loggedIn))).catch(() => setCorosBound(false));
+  }, [corosOpen]);
 
   const confirmClear = useCallback(() => {
     Alert.alert('清空缓存', `会释放约 ${mb} MB，已下载的表盘文件也会被删除。`, [
@@ -169,6 +174,21 @@ export function SettingsScreen({version}: {version: string}) {
               variant="ghost"
               onPress={() => void Share.share({message: DEFAULT_FOLLOW_CONFIG.wechatName, title: '公众号名称'})}
             />
+          </View>
+        </View>
+
+        <View style={styles.card}>
+          <Text variant="caption" weight="600" style={styles.cardTitle}>
+            账号与设备
+          </Text>
+          <View style={styles.themeRow}>
+            <View style={styles.themeMeta}>
+              <Text variant="secondary">高驰账号</Text>
+              <Text variant="label" color="muted2">
+                {corosBound ? '已绑定，可用于官方表盘、官方模板和装机' : '未绑定；官方表盘/模板与装机需要它'}
+              </Text>
+            </View>
+            <Button label={corosBound ? '管理' : '去绑定'} size="small" onPress={() => setCorosOpen(true)} />
           </View>
         </View>
 
@@ -285,6 +305,8 @@ export function SettingsScreen({version}: {version: string}) {
           </Text>
         </View>
       </ScrollView>
+
+      <CorosLoginModal visible={corosOpen} onClose={() => setCorosOpen(false)} onBound={() => setCorosBound(true)} />
 
       <Modal visible={guide} animationType="slide" onRequestClose={() => setGuide(false)} statusBarTranslucent>
         <OnboardingScreen onDone={() => setGuide(false)} />

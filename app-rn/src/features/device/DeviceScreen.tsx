@@ -1,10 +1,10 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
-import Animated, {useAnimatedStyle, useSharedValue, withDelay, withRepeat, withTiming} from 'react-native-reanimated';
+import {Image, Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
+import Animated, {FadeIn, useAnimatedStyle, useSharedValue, withDelay, withRepeat, withTiming} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {colors, radius, space} from '../../design/tokens';
+import {colors, radius, shadow, space} from '../../design/tokens';
 import {dur, motionMs} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
@@ -12,11 +12,14 @@ import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {useToast} from '../../ui/Toast';
 import {WatchIcon} from '../../ui/WatchIcon';
+import {Confetti} from '../onboarding/Confetti';
+import Svg, {Circle} from 'react-native-svg';
 import {type ScannedDevice} from '../../ble/transport';
 import {bleSession} from '../../ble/session';
 import {requestBlePermissions} from '../../ble/permissions';
 import {scannedLabelOf} from '../../ble/scanMatch';
 import {files} from '../../data/local/files';
+import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 /**
@@ -43,10 +46,18 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [slots, setSlots] = useState<number[] | null>(null);
   const [slotsLoading, setSlotsLoading] = useState(false);
   const [slotsError, setSlotsError] = useState('');
+  const [slotsUnknown, setSlotsUnknown] = useState(false);
+  /* 槽位名/预览图来自 COROS 账号目录（BLE 只回 faceId）。 */
+  const [slotMeta, setSlotMeta] = useState<Record<number, {name: string | null; previewUrl: string | null}>>({});
+  const [slotPreview, setSlotPreview] = useState<Record<number, string>>({});
+  const [slotMetaNote, setSlotMetaNote] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confetti, setConfetti] = useState(false);
   const [scanVisible, setScanVisible] = useState(false);
   /* 默认列出**全部**蓝牙设备：COROS 排最前。只显示 COROS 会导致
      「广播里没有名字/服务 UUID 时一台都看不见」（站长 2026-12-09 真机反馈）。 */
-  const [showAll, setShowAll] = useState(true);
+  const [showAll, setShowAll] = useState(false);
+  const [scanElapsed, setScanElapsed] = useState(false);
   const [seenCount, setSeenCount] = useState(0);
   const [installing, setInstalling] = useState(false);
   const [installStage, setInstallStage] = useState('');
@@ -113,18 +124,68 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
     });
   }, []);
 
+  const loadSlotFaces = useCallback(async (ids: number[]) => {
+    const wanted = ids.filter(id => id > 0 && (id >>> 0) !== 0xffffffff);
+    if (!wanted.length) {
+      setSlotMeta({});
+      setSlotPreview({});
+      return;
+    }
+    const model = bleSession.connected?.target?.id || 'pace-4';
+    const res = await accountCall(
+      'GET',
+      `/api/editor/slot-faces?model=${encodeURIComponent(model)}&ids=${wanted.join(',')}`,
+    ).catch(() => null);
+    if (!res || res.status !== 200 || res.body?.ok !== true) {
+      setSlotMetaNote(res?.body?.needCorosLogin ? '绑定高驰账号后，这里会显示表盘名和预览图。' : '');
+      return;
+    }
+    setSlotMetaNote('');
+    const items = Array.isArray(res.body.items) ? (res.body.items as Record<string, unknown>[]) : [];
+    const meta: Record<number, {name: string | null; previewUrl: string | null}> = {};
+    for (const it of items) {
+      const faceId = Number(it.faceId);
+      if (!Number.isFinite(faceId)) continue;
+      meta[faceId] = {
+        name: it.name ? String(it.name) : null,
+        previewUrl: it.previewUrl ? String(it.previewUrl) : null,
+      };
+    }
+    setSlotMeta(meta);
+    const withPreview = items.filter(it => it.previewUrl);
+    const pairs = await Promise.all(
+      withPreview.map(async it => {
+        const id = Number(it.faceId);
+        const data = await accountGetDataUrl(String(it.previewUrl));
+        return [id, data] as const;
+      }),
+    );
+    const previews: Record<number, string> = {};
+    for (const [id, data] of pairs) if (data) previews[id] = data;
+    setSlotPreview(previews);
+  }, []);
+
   const loadSlots = useCallback(async () => {
     if (!bleSession.connected) return;
     setSlotsLoading(true);
     setSlotsError('');
     try {
-      setSlots(await transport.readSlots());
+      const ids = await transport.readSlots();
+      setSlots(ids);
+      setSlotsUnknown(false);
+      setSlotsError('');
+      void loadSlotFaces(ids);
     } catch (e) {
+      /* 读不到时至少按默认 10 个位置显示，不能让整块空白。 */
+      setSlots(Array.from({length: 10}, () => 0xffffffff));
+      setSlotsUnknown(true);
+      setSlotMeta({});
+      setSlotPreview({});
       setSlotsError(e instanceof Error ? e.message : '读不到手表上的表盘');
     } finally {
       setSlotsLoading(false);
     }
-  }, [transport]);
+  }, [loadSlotFaces, transport]);
 
   useFocusEffect(
     useCallback(() => {
@@ -170,6 +231,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
     try {
       const info = await bleSession.connect(device.id, device.name);
       setConnectedName(info.name);
+      setConfetti(true);
+      setTimeout(() => setConfetti(false), 1600);
       setScanVisible(false);
       transport.stopScan();
       setScanning(false);
@@ -210,9 +273,47 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       <ScrollView contentContainerStyle={{paddingBottom: insets.bottom + 100}} showsVerticalScrollIndicator={false}>
         {/* 连接状态：唯一的大卡，不放账号、不放电量统计。 */}
         <View style={styles.heroCard}>
-          <View style={[styles.watchIcon, hasWatch ? styles.watchIconOn : null]}>
-            <WatchIcon size={48} color={hasWatch ? colors.accent : colors.muted2} />
+          <Pressable onPress={() => setMenuOpen(true)} containerStyle={styles.cardMenuBtn} accessibilityLabel="更多操作">
+            <Icon name="dots" size={18} color="muted" />
+          </Pressable>
+          <View style={styles.watchRing}>
+            <Svg width={104} height={104} style={StyleSheet.absoluteFill}>
+              <Circle cx={52} cy={52} r={46} stroke={colors.panel2} strokeWidth={5} fill="none" />
+              {hasWatch ? (
+                <Circle
+                  cx={52}
+                  cy={52}
+                  r={46}
+                  stroke={
+                    bleSession.connected?.battery == null
+                      ? colors.muted2
+                      : bleSession.connected.battery <= 15
+                        ? colors.err
+                        : bleSession.connected.battery <= 35
+                          ? colors.warn
+                          : colors.ok
+                  }
+                  strokeWidth={5}
+                  fill="none"
+                  strokeLinecap="round"
+                  strokeDasharray={`${2 * Math.PI * 46}`}
+                  strokeDashoffset={`${2 * Math.PI * 46 * (1 - Math.min(100, Math.max(0, bleSession.connected?.battery ?? 0)) / 100)}`}
+                  transform="rotate(-90 52 52)"
+                />
+              ) : null}
+            </Svg>
+            <View style={[styles.watchIcon, hasWatch ? styles.watchIconOn : null]}>
+              {/* 表冠在右，图形重心比外框右偏约 2px；补偿后电量环看起来才是同心的。 */}
+              <View style={{transform: [{translateX: -2}]}}>
+                <WatchIcon size={44} color={hasWatch ? colors.accent : colors.muted2} />
+              </View>
+            </View>
           </View>
+          {confetti ? (
+            <View pointerEvents="none" style={styles.confettiWrap}>
+              <Confetti size={230} />
+            </View>
+          ) : null}
           <Text variant="headline" weight="700" style={styles.watchName}>
             {hasWatch ? bleSession.connected?.target?.label || connectedName : '还没有连接手表'}
           </Text>
@@ -222,11 +323,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               <Text variant="caption" color="text" weight="600">
                 已连接
               </Text>
-              {bleSession.connected?.info?.modelNumber ? (
-                <Text variant="label" color="muted2" numberOfLines={1}>
-                  {bleSession.connected.info.modelNumber}
-                </Text>
-              ) : null}
+
             </View>
           ) : (
             <Text variant="caption" color="muted" align="center" style={styles.pairHint}>
@@ -235,40 +332,10 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           )}
 
           {hasWatch ? (
-            <View style={styles.heroActions}>
-              <View style={styles.heroBtn}>
-                <Button
-                  label={scanning ? '正在扫描…' : '重新扫描'}
-                  loading={scanning}
-                  full
-                  onPress={() => {
-                    setScanVisible(true);
-                    void startScan();
-                  }}
-                />
-              </View>
-              <Button
-                label="断开"
-                variant="ghost"
-                onPress={async () => {
-                  await bleSession.disconnect();
-                  setConnectedName(null);
-                  setSlots(null);
-                }}
-              />
-            </View>
-          ) : (
-            <View style={styles.heroActionsCentered}>
-              <Button
-                label={scanning ? '正在扫描…' : '扫描附近手表'}
-                loading={scanning}
-                onPress={() => {
-                  setScanVisible(true);
-                  void startScan();
-                }}
-              />
-            </View>
-          )}
+            <Text variant="label" color="muted2" style={styles.batteryLabel}>
+              电量 {bleSession.connected?.battery == null ? '未知' : `${bleSession.connected.battery}%`}
+            </Text>
+          ) : null}
         </View>
 
         {/* 只有从详情页「安装到手表」进来时才出现；平时设备页没有安装入口。 */}
@@ -319,52 +386,42 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             <Text variant="secondary" weight="700" style={styles.cardTitle}>
               手表上的表盘
             </Text>
-            <Button
-              label={slotsLoading ? '刷新中…' : '刷新'}
-              variant="ghost"
-              size="small"
-              onPress={() => void loadSlots()}
-            />
           </View>
 
           {!hasWatch ? (
             <Text variant="caption" color="muted2" style={styles.cardHint}>
               连接手表后，这里会显示它现在装了哪些表盘。
             </Text>
-          ) : slotsError ? (
-            <Text variant="caption" color="err" style={styles.cardHint}>
-              {slotsError}
-            </Text>
-          ) : slots ? (
+          ) : (
             <>
-              <Text variant="label" color="muted2" style={styles.cardHint}>
-                已使用 {occupied} / {slots.length} 个位置
-              </Text>
-              <View style={styles.slotList}>
-                {slots.map((id, i) => {
-                  const empty = (id >>> 0) === 0xffffffff;
-                  return (
-                    <View key={i} style={styles.slotRow}>
-                      <View style={[styles.slotNum, empty ? styles.slotNumEmpty : styles.slotNumOn]}>
-                        <Text variant="label" weight="700" color={empty ? 'muted2' : 'onAccent'}>
-                          {i + 1}
-                        </Text>
-                      </View>
-                      <Text variant="caption" weight="600" color={empty ? 'muted2' : 'text'} style={styles.slotName}>
-                        {empty ? '空位置' : 'faceId 0x' + (id >>> 0).toString(16).padStart(8, '0')}
-                      </Text>
-                      <Text variant="label" color="muted2">
-                        {empty ? '可安装' : '已占用'}
-                      </Text>
+              {slotMetaNote ? (
+                <Text variant="label" color="muted2" style={styles.cardHint}>
+                  {slotMetaNote}
+                </Text>
+              ) : null}
+              <View style={styles.slotGrid}>
+              {(slots ?? Array.from({length: 10}, () => 0xffffffff)).map((id, i) => {
+                const unknown = slotsUnknown || !slots;
+                const empty = !unknown && (id >>> 0) === 0xffffffff;
+                const meta = unknown || empty ? null : slotMeta[id];
+                const preview = unknown || empty ? '' : slotPreview[id];
+                return (
+                  <View key={i} style={styles.slotTile}>
+                    <View style={[styles.slotThumb, !empty && styles.slotThumbOn]}>
+                      {preview ? (
+                        <Image source={{uri: preview}} style={styles.slotImage} resizeMode="cover" />
+                      ) : (
+                        <WatchIcon size={26} color={empty ? colors.muted2 : colors.accent} />
+                      )}
                     </View>
-                  );
-                })}
+                    <Text variant="label" align="center" numberOfLines={1} color={empty ? 'muted2' : 'text'}>
+                      {unknown ? `位置 ${i + 1}` : empty ? '空位置' : meta?.name || `表盘 ${i + 1}`}
+                    </Text>
+                  </View>
+                );
+              })}
               </View>
             </>
-          ) : (
-            <Text variant="caption" color="muted2" style={styles.cardHint}>
-              {slotsLoading ? '正在读取…' : '点「刷新」读取手表上的表盘。'}
-            </Text>
           )}
         </View>
 
@@ -375,18 +432,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               <Icon name="info" size={17} color="accent" />
               <Text variant="secondary" weight="700" style={styles.cardTitle}>
                 设备信息
-              </Text>
-            </View>
-            <View style={styles.kvRow}>
-              <Text variant="label" color="muted2">机型</Text>
-              <Text variant="caption" weight="600">
-                {bleSession.connected?.target ? bleSession.connected.target.label : '认不出（不猜）'}
-              </Text>
-            </View>
-            <View style={styles.kvRow}>
-              <Text variant="label" color="muted2">型号串</Text>
-              <Text variant="caption" weight="600" numberOfLines={1} style={styles.kvValue}>
-                {bleSession.connected?.info?.modelNumber || '—'}
               </Text>
             </View>
             <View style={styles.kvRow}>
@@ -402,9 +447,23 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               </Text>
             </View>
             <View style={styles.kvRow}>
-              <Text variant="label" color="muted2">识别方式</Text>
+              <Text variant="label" color="muted2">电量</Text>
+              <Text variant="caption" weight="600">
+                {bleSession.connected?.battery == null ? '读不到' : `${bleSession.connected.battery}%`}
+              </Text>
+            </View>
+            <View style={styles.kvRow}>
+              <Text variant="label" color="muted2">设备地址</Text>
               <Text variant="caption" weight="600" numberOfLines={1} style={styles.kvValue}>
-                {bleSession.connected?.resolvedBy || '未识别'}
+                {bleSession.connected?.id || '—'}
+              </Text>
+            </View>
+            <View style={styles.kvRow}>
+              <Text variant="label" color="muted2">连接时间</Text>
+              <Text variant="caption" weight="600">
+                {bleSession.connected?.connectedAt
+                  ? new Date(bleSession.connected.connectedAt).toLocaleTimeString()
+                  : '—'}
               </Text>
             </View>
           </View>
@@ -421,6 +480,42 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       </ScrollView>
 
       {/* 扫描：只列 COROS 手表。 */}
+      <Modal transparent visible={menuOpen} animationType="fade" onRequestClose={() => setMenuOpen(false)}>
+        <View style={styles.menuStage}>
+          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={() => setMenuOpen(false)} />
+          <Animated.View entering={FadeIn.duration(160)} style={styles.menuCard}>
+            <View style={styles.menuActions}>
+              <Pressable
+                onPress={() => {
+                  setMenuOpen(false);
+                  setScanVisible(true);
+                  void startScan();
+                }}
+                style={styles.menuAction}>
+                <View style={styles.menuActionIcon}><Icon name="refresh" size={18} color="text" /></View>
+                <Text variant="label" weight="600">扫描附近设备</Text>
+              </Pressable>
+              {hasWatch ? (
+                <Pressable
+                  onPress={async () => {
+                    setMenuOpen(false);
+                    await bleSession.disconnect();
+                    setConnectedName(null);
+                    setSlots(null);
+                    setSlotsUnknown(false);
+                    setSlotMeta({});
+                    setSlotPreview({});
+                  }}
+                  style={styles.menuAction}>
+                  <View style={[styles.menuActionIcon, styles.menuActionDanger]}><Icon name="bluetooth" size={18} color="err" /></View>
+                  <Text variant="label" weight="600" color="err">断开连接</Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </Animated.View>
+        </View>
+      </Modal>
+
       <Modal visible={scanVisible} transparent animationType="fade" onRequestClose={closeScan}>
         <View style={styles.scanMask}>
           <View style={[styles.scanSheet, {paddingBottom: insets.bottom + space.l}]}>
@@ -446,11 +541,13 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                   只看高驰（{corosCount}）
                 </Text>
               </Pressable>
-              <Pressable onPress={() => setShowAll(true)} style={[styles.scanChip, showAll && styles.scanChipOn]}>
-                <Text variant="caption" weight={showAll ? '700' : '600'} color={showAll ? 'accent' : 'muted'}>
-                  显示全部（{devices.length}）
-                </Text>
-              </Pressable>
+              {scanElapsed && devices.length > 0 ? (
+                <Pressable onPress={() => setShowAll(true)} style={[styles.scanChip, showAll && styles.scanChipOn]}>
+                  <Text variant="caption" weight={showAll ? '700' : '600'} color={showAll ? 'accent' : 'muted'}>
+                    显示全部（{devices.length}）
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
             <View style={styles.scanList}>
               {listed.map(d => (
@@ -480,11 +577,13 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                   {scanning
                     ? '正在扫描…'
                     : seenCount === 0
-                      ? '没扫到设备：检查蓝牙和定位是否打开。'
-                      : '没识别到高驰，点下面「显示全部设备」手动找。'}
+                      ? scanElapsed
+                        ? '10 秒内没有扫到任何设备：可能是「附近设备/定位」权限没开，或官方 COROS App 正占用蓝牙。请到系统设置检查权限后重试。'
+                        : '正在扫描…'
+                      : '没识别到高驰，可以等 10 秒后点「显示全部设备」手动找。'}
                 </Text>
               ) : null}
-              {!scanning && !showAll && seenCount > 0 ? (
+              {!scanning && scanElapsed && !showAll && seenCount > 0 ? (
                 <Button
                   label={`显示全部设备（${devices.length}）`}
                   variant="ghost"
@@ -540,14 +639,25 @@ const styles = StyleSheet.create({
     padding: space.l,
     alignItems: 'center',
   },
+  watchRing: {width: 104, height: 104, alignItems: 'center', justifyContent: 'center'},
+  confettiWrap: {position: 'absolute', top: -20, left: 0, right: 0, alignItems: 'center', zIndex: 2},
+  batteryLabel: {marginTop: space.s},
+  cardMenuBtn: {position: 'absolute', top: 12, right: 12, width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', zIndex: 3},
+  menuStage: {flex: 1, backgroundColor: 'rgba(23,19,17,0.16)'},
+  menuCard: {position: 'absolute', top: 70, right: 12, backgroundColor: colors.surface, borderRadius: 18, padding: 8, ...shadow.card},
+  menuActions: {flexDirection: 'row', gap: 6},
+  menuAction: {alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 8},
+  menuActionIcon: {width: 38, height: 38, borderRadius: 19, backgroundColor: colors.panel2, alignItems: 'center', justifyContent: 'center'},
+  menuActionDanger: {backgroundColor: '#FBE9E5'},
+  menuRow: {paddingHorizontal: 16, paddingVertical: 12},
+  menuRowInner: {flexDirection: 'row', alignItems: 'center', gap: 10},
   watchIcon: {
-    width: 84,
-    height: 84,
-    borderRadius: 42,
+    width: 72,
+    height: 72,
+    borderRadius: 36,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.panel2,
-    marginTop: space.s,
   },
   watchIconOn: {backgroundColor: colors.accentSoft},
   watchName: {marginTop: space.m, textAlign: 'center'},
@@ -575,8 +685,12 @@ const styles = StyleSheet.create({
     marginTop: space.s,
   },
   progressFill: {height: 6, borderRadius: 3, backgroundColor: colors.accent},
-  slotList: {marginTop: space.s},
-  slotRow: {flexDirection: 'row', alignItems: 'center', paddingVertical: 7, gap: space.m},
+  slotGrid: {marginTop: space.s, flexDirection: 'row', flexWrap: 'wrap', rowGap: space.s},
+  slotTile: {width: '20%', alignItems: 'center', gap: 4},
+  slotThumb: {width: 46, height: 46, borderRadius: 23, backgroundColor: colors.panel2, alignItems: 'center', justifyContent: 'center'},
+  slotThumbOn: {backgroundColor: colors.accentSoft},
+  slotImage: {width: 46, height: 46, borderRadius: 23},
+  slotRow: {flexDirection: 'row', alignItems: 'center', paddingVertical: 7, gap: space.s, width: '48%'},
   slotNum: {width: 26, height: 26, borderRadius: 13, alignItems: 'center', justifyContent: 'center'},
   slotNumOn: {backgroundColor: colors.accent},
   slotNumEmpty: {backgroundColor: colors.panel2},

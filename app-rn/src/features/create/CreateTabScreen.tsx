@@ -13,7 +13,7 @@ import {Icon} from '../../ui/Icon';
 import {Sheet} from '../../ui/Sheet';
 import {useToast} from '../../ui/Toast';
 import {WatchCanvas} from '../editor/canvas/WatchCanvas';
-import {readDrafts, saveDraft} from '../../data/local/drafts';
+import {deleteDraft, readDrafts, saveDraft} from '../../data/local/drafts';
 import {editorDesignFromPackage} from '../../engine/bridge';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import {targetById} from '../editor/wizard/createDesign';
@@ -59,13 +59,21 @@ const dateText = (iso: string) => {
   return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
 };
 
-export function CreateTabScreen() {
+export function CreateTabScreen({
+  embedded = false,
+  onClose,
+}: {
+  embedded?: boolean;
+  onClose?: () => void;
+} = {}) {
   const nav = useNavigation<Nav>();
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<'recent' | 'name'>('recent');
+  const [selectMode, setSelectMode] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
   const toast = useToast();
   const [modeOpen, setModeOpen] = useState(false);
   /* 关掉抽屉再进下一屏/开下一个抽屉：iOS 上连续 present 两个 Modal 时，
@@ -187,7 +195,7 @@ export function CreateTabScreen() {
     <Animated.View style={[{flex: 1}, {paddingTop: insets.top}]}>
       <ScrollView
         style={styles.root}
-        contentContainerStyle={[styles.body, {paddingTop: 8, paddingBottom: insets.bottom + 100}]}
+        contentContainerStyle={[styles.body, {paddingTop: 8, paddingBottom: insets.bottom + (embedded ? 24 : 100)}]}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
         <View style={styles.headRow}>
@@ -199,15 +207,50 @@ export function CreateTabScreen() {
               {drafts.length} 份草稿 · 点一份进入编辑
             </Text>
           </View>
-          <Pressable
-            onPress={() => nav.navigate('Tabs', {screen: 'Home'})}
-            scaleTo={0.94}
-            style={styles.homePill}>
-            <Icon name="dial" size={14} color="muted" />
-            <Text variant="label" weight="600" color="muted" style={styles.homePillText}>
-              回表盘页
-            </Text>
-          </Pressable>
+          {selectMode ? (
+            <View style={{flexDirection: 'row', gap: 8}}>
+              <Pressable onPress={() => {setSelectMode(false); setSelected([]);}} style={styles.homePill}>
+                <Text variant="label" weight="600" color="muted">取消</Text>
+              </Pressable>
+              <Pressable
+                onPress={async () => {
+                  for (const id of selected) await deleteDraft(id);
+                  setDrafts(await readDrafts());
+                  setSelected([]);
+                  setSelectMode(false);
+                  toast.show(`已删除 ${selected.length} 份草稿`, 'ok');
+                }}
+                style={styles.homePill}>
+                <Text variant="label" weight="700" color="err">删除 {selected.length}</Text>
+              </Pressable>
+            </View>
+          ) : (
+            <View style={{flexDirection: 'row', gap: 8}}>
+              {drafts.length ? (
+                <Pressable onPress={() => setSelectMode(true)} scaleTo={0.94} style={styles.homePill}>
+                  <Icon name="check" size={14} color="muted" />
+                  <Text variant="label" weight="600" color="muted" style={styles.homePillText}>
+                    选择
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                onPress={() => {
+                  if (embedded) {
+                    onClose?.();
+                    return;
+                  }
+                  nav.navigate('Tabs', {screen: 'Home'});
+                }}
+                scaleTo={0.94}
+                style={styles.homePill}>
+                <Icon name={embedded ? 'close' : 'dial'} size={14} color="muted" />
+                <Text variant="label" weight="600" color="muted" style={styles.homePillText}>
+                  {embedded ? '关闭' : '回表盘页'}
+                </Text>
+              </Pressable>
+            </View>
+          )}
         </View>
 
         <Pressable
@@ -278,11 +321,24 @@ export function CreateTabScreen() {
               return (
                 <Pressable
                   key={d.id}
-                  onPress={() =>
-                    nav.navigate(advanced ? 'EditorPro' : wizard ? 'Wizard' : 'Editor', {designId: d.id})
-                  }
+                  onPress={() => {
+                    if (selectMode) {
+                      setSelected(prev => prev.includes(d.id) ? prev.filter(x => x !== d.id) : [...prev, d.id]);
+                      return;
+                    }
+                    nav.navigate(advanced ? 'EditorPro' : wizard ? 'Wizard' : 'Editor', {designId: d.id});
+                  }}
+                  onLongPress={() => {
+                    setSelectMode(true);
+                    setSelected(prev => prev.includes(d.id) ? prev : [...prev, d.id]);
+                  }}
                   scaleTo={0.985}
-                  style={[styles.draftCard, {width: cardWidth}]}>
+                  style={[styles.draftCard, {width: cardWidth}, selectMode && selected.includes(d.id) && {borderWidth: 2, borderColor: colors.accent}]}>
+                  {selectMode ? (
+                    <View style={styles.selectMark}>
+                      <Icon name={selected.includes(d.id) ? 'check' : 'plus'} size={14} color={selected.includes(d.id) ? 'onAccent' : 'muted2'} />
+                    </View>
+                  ) : null}
                   <View style={styles.draftPreview}>
                     {advanced ? (
                       <ProDraftThumb design={d.design} size={previewSize} />
@@ -476,6 +532,7 @@ const styles = StyleSheet.create({
   body: {paddingHorizontal: space.screenPadding, paddingTop: space.xxl, paddingBottom: 40},
   headRow: {flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between'},
   sub: {marginTop: 2},
+  selectMark: {position: 'absolute', top: 8, left: 8, zIndex: 3, width: 24, height: 24, borderRadius: 12, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center'},
   homePill: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -1,5 +1,5 @@
 import React from 'react';
-import {Modal, Platform, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
+import {BackHandler, Platform, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useIsFocused, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -11,11 +11,10 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import {distance, dur, easing, motionMs} from '../../design/motion';
-import {shape} from '../../design/platform';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigation/bottom-tabs';
 import Svg, {Path} from 'react-native-svg';
-import {colors, shadow, space} from '../../design/tokens';
+import {colors} from '../../design/tokens';
 import {KEYLINE_VIEWBOX, keylinePaintOf} from '../../ui/keyline-icons';
 import {Icon, type IconName} from '../../ui/Icon';
 import {MorphIcon} from '../../ui/MorphIcon';
@@ -38,6 +37,7 @@ import {OfflineCenterScreen} from '../../features/profile/OfflineCenterScreen';
 import {SettingsScreen} from '../../features/profile/SettingsScreen';
 import {DiagnosticsScreen} from '../../features/profile/DiagnosticsScreen';
 import {MeCenterScreen} from '../../features/profile/MeCenterScreen';
+import {SessionsScreen} from '../../features/profile/SessionsScreen';
 import {AuthorHomeScreen} from '../../features/profile/AuthorHomeScreen';
 import {SubmissionsScreen} from '../../features/profile/SubmissionsScreen';
 import {CollectionsScreen} from '../../features/profile/CollectionsScreen';
@@ -122,123 +122,76 @@ const ProfileTab = () => (
   </TabScene>
 );
 
-/** 中间「创作」：点开是一整屏的「想从哪开始」，不是直接跳进草稿页。 */
-function CreateLaunchModal({visible, onClose}: {visible: boolean; onClose: () => void}) {
-  const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+/** 点底栏加号：橙色圆钮原地扩散成全屏创作中心（草稿就在下面）。 */
+function CreateLaunchOverlay({visible, onClose}: {visible: boolean; onClose: () => void}) {
   const insets = useSafeAreaInsets();
   const {width, height} = useWindowDimensions();
-  const p = useSharedValue(0);
+  const progress = useSharedValue(0);
   const [mounted, setMounted] = React.useState(visible);
 
   React.useEffect(() => {
-    if (visible) {
-      setMounted(true);
-      p.value = 0;
-      p.value = withTiming(1, {duration: motionMs(dur.transition), easing: easing.decel});
-    } else if (mounted) {
-      p.value = withTiming(0, {duration: motionMs(dur.detail), easing: easing.exit}, finished => {
-        if (finished) runOnJS(setMounted)(false);
-      });
-    }
-  }, [visible, mounted, p]);
+    if (!visible) return;
+    setMounted(true);
+    progress.value = 0;
+    progress.value = withTiming(1, {duration: motionMs(420), easing: easing.decel});
+  }, [visible, progress]);
 
-  /* 底栏中间那颗圆钮 → 圆形色块原地放大铺满整屏（不是淡入一个白底弹层）。 */
-  const scaleTo = (2 * Math.hypot(width / 2, height)) / 56;
-  const blobStyle = useAnimatedStyle(() => ({
-    transform: [{scale: Math.max(0, p.value * scaleTo)}],
+  const diameter = Math.hypot(width, height) * 2 + 240;
+  const startScale = 52 / diameter;
+  const centerY = height - insets.bottom - 8 - FLOATING_BAR_HEIGHT / 2;
+
+  const circleStyle = useAnimatedStyle(() => ({
+    transform: [{scale: startScale + (1 - startScale) * progress.value}],
   }));
   const contentStyle = useAnimatedStyle(() => ({
-    opacity: Math.min(1, Math.max(0, (p.value - 0.3) / 0.55)),
-    transform: [{translateY: (1 - p.value) * 18}],
+    opacity: Math.max(0, Math.min(1, (progress.value - 0.62) / 0.38)),
   }));
-  const closeFabStyle = useAnimatedStyle(() => ({
-    opacity: Math.min(1, p.value * 1.8),
-    transform: [{scale: 0.8 + 0.2 * p.value}],
-  }));
-  const go = (fn: () => void) => {
-    onClose();
-    setTimeout(fn, 240);
-  };
 
-  const rows: {title: string; desc: string; icon: IconName; onPress: () => void}[] = [
-    {
-      title: '从空白开始',
-      desc: '一页一页跟着走，走完就有一块表盘。',
-      icon: 'clock',
-      onPress: () => go(() => nav.navigate('Wizard')),
-    },
-    {
-      title: '完整编辑器',
-      desc: '所有元素自己摆，适合有经验的人。',
-      icon: 'sliders',
-      onPress: () => go(() => nav.navigate('EditorPro')),
-    },
-    {
-      title: '草稿与模板',
-      desc: '继续之前的草稿，或从模板开始。',
-      icon: 'folder',
-      onPress: () => go(() => nav.navigate('Tabs', {screen: 'Create'})),
-    },
-  ];
+  const close = React.useCallback(() => {
+    progress.value = withTiming(0, {duration: motionMs(280), easing: easing.decel}, finished => {
+      if (finished) {
+        runOnJS(setMounted)(false);
+        runOnJS(onClose)();
+      }
+    });
+  }, [progress, onClose]);
+
+  /* 没有 Modal，Android 返回键要自己拦截，否则会直接退出 App。 */
+  const closeRef = React.useRef(close);
+  closeRef.current = close;
+  React.useEffect(() => {
+    if (!mounted) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      closeRef.current();
+      return true;
+    });
+    return () => sub.remove();
+  }, [mounted]);
+
+  if (!mounted) return null;
 
   return (
-    <Modal transparent visible={mounted} animationType="none" onRequestClose={onClose} statusBarTranslucent>
-      <View style={styles.launchStage}>
-        <Animated.View
-          pointerEvents="none"
-          style={[styles.launchBlob, {top: height - insets.bottom - 70, left: width / 2 - 29}, blobStyle]}
-        />
-        <Animated.View style={[styles.launchRoot, {paddingTop: insets.top + 12}, contentStyle]}>
-          <View style={styles.launchHead}>
-            <Icon name="plus" size={26} color="accent" />
-            <View style={styles.launchTitleWrap}>
-              <Text variant="headline" weight="700" align="center">
-                开始创作
-              </Text>
-              <Text variant="caption" color="muted" align="center" style={styles.launchSub}>
-                想从哪里开始？
-              </Text>
-            </View>
-          </View>
-
-          <View style={styles.launchList}>
-            {rows.map(row => (
-              <Pressable key={row.title} onPress={row.onPress} style={styles.launchRow} scaleTo={0.98}>
-                <View style={styles.launchIcon}>
-                  <Icon name={row.icon} size={22} color="accent" />
-                </View>
-                <View style={styles.launchMeta}>
-                  <Text variant="secondary" weight="700">
-                    {row.title}
-                  </Text>
-                  <Text variant="label" color="muted2">
-                    {row.desc}
-                  </Text>
-                </View>
-                <Icon name="chevronRight" size={18} color="muted2" />
-              </Pressable>
-            ))}
-          </View>
-
-          {/* 关闭：就是原来那颗「+」——同一个位置、同一个尺寸，点开后在原位变成叉。 */}
-          <Animated.View
-            style={[styles.launchClose, {bottom: insets.bottom + 12, left: width / 2 - 29}, closeFabStyle]}>
-            <Pressable
-              onPress={onClose}
-              accessibilityLabel="关闭"
-              scaleTo={0.9}
-              containerStyle={styles.launchCloseHit}
-              style={styles.launchCloseIcon}>
-              {/* + 与 × 是同一个路径转 45°：progress 由 p 驱动，正好接上「点开—关闭」的动画 */}
-              <PlusCloseIcon progress={p} size={26} color={colors.accent} />
-            </Pressable>
-          </Animated.View>
-        </Animated.View>
-      </View>
-    </Modal>
+    <View style={styles.revealRoot} pointerEvents="auto">
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          styles.revealCircle,
+          {
+            width: diameter,
+            height: diameter,
+            borderRadius: diameter / 2,
+            left: width / 2 - diameter / 2,
+            top: centerY - diameter / 2,
+          },
+          circleStyle,
+        ]}
+      />
+      <Animated.View style={[StyleSheet.absoluteFill, styles.revealContent, contentStyle]}>
+        <CreateTabScreen embedded onClose={close} />
+      </Animated.View>
+    </View>
   );
 }
-
 
 const FLOATING_BAR_HEIGHT = 62;
 const FLOATING_BAR_GAP = 10;
@@ -349,11 +302,13 @@ function FloatingTabBar({
             <View style={styles.centerGap} />
             {tabs.slice(2).map(renderTab)}
           </View>
-
-          <Pressable onPress={onOpenCreate} containerStyle={styles.centerFab} scaleTo={0.9} accessibilityLabel="创作">
-            <PlusCloseIcon progress={launchProgress} size={24} color={colors.accent} />
-          </Pressable>
         </View>
+      </View>
+      {/* 圆钮挂在胶囊外面：不受 overflow:hidden 和内部布局影响，永远对准胶囊中线。 */}
+      <View pointerEvents="box-none" style={[styles.centerSlot, {left: width / 2 - 26}]}>
+        <Pressable onPress={onOpenCreate} containerStyle={styles.centerFab} scaleTo={0.9} accessibilityLabel="创作">
+          <PlusCloseIcon progress={launchProgress} size={24} color={colors.onAccent} />
+        </Pressable>
       </View>
     </View>
   );
@@ -383,7 +338,7 @@ function Tabs() {
         <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
         <Tab.Screen name="Profile" component={ProfileTab} options={{title: '我的'}} />
       </Tab.Navigator>
-      <CreateLaunchModal visible={launch} onClose={() => setLaunch(false)} />
+      <CreateLaunchOverlay visible={launch} onClose={() => setLaunch(false)} />
     </>
   );
 }
@@ -419,7 +374,7 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
       <Stack.Screen
         name="Market"
         component={MarketScreen}
-        options={{animation: 'fade', animationDuration: 200}}
+        options={{animation: 'fade', animationDuration: 240, gestureEnabled: true, contentStyle: {backgroundColor: colors.bg}}}
       />
       <Stack.Screen
         name="Wizard"
@@ -441,6 +396,7 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
       <Stack.Screen name="Favorites" component={FavoritesScreen} />
       <Stack.Screen name="OfflineCenter" component={OfflineCenterScreen} />
       <Stack.Screen name="MeCenter" component={MeCenterScreen} />
+      <Stack.Screen name="Sessions" component={SessionsScreen} />
       <Stack.Screen name="AuthorHome" component={AuthorHomeScreen} />
       <Stack.Screen name="Submissions" component={SubmissionsScreen} />
       <Stack.Screen name="Collections" component={CollectionsScreen} />
@@ -468,7 +424,8 @@ const styles = StyleSheet.create({
     shadowOffset: {width: 0, height: 10},
     elevation: 0,
   },
-  floatBarSolid: {backgroundColor: 'rgba(255,255,255,0.22)', borderColor: 'rgba(255,255,255,0.62)', elevation: 8},
+  /* 不再给玻璃条加 elevation：Android 会在橙色圆钮后面投出一圈阴影，看起来像光晕。 */
+  floatBarSolid: {backgroundColor: 'rgba(255,255,255,0.22)', borderColor: 'rgba(255,255,255,0.62)', elevation: 0},
   floatBar: {
     height: FLOATING_BAR_HEIGHT,
     borderRadius: FLOATING_BAR_HEIGHT / 2,
@@ -496,13 +453,15 @@ const styles = StyleSheet.create({
   floatIconBox: {height: 24, alignItems: 'center', justifyContent: 'center'},
   floatLabel: {fontSize: 10, lineHeight: 13, marginTop: 2, alignSelf: 'stretch'},
   centerGap: {width: 66},
+  centerSlot: {position: 'absolute', top: (FLOATING_BAR_HEIGHT - 52) / 2, width: 52, height: 52, alignItems: 'center', justifyContent: 'center'},
+  revealRoot: {...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60},
+  revealCircle: {position: 'absolute', backgroundColor: colors.accent},
+  revealContent: {backgroundColor: colors.bg},
   centerFab: {
-    position: 'absolute',
-    left: '50%',
-    marginLeft: -22,
-    top: (FLOATING_BAR_HEIGHT - 44) / 2,
-    width: 44,
-    height: 44,
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -539,61 +498,4 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accentPill,
   },
   centerBtn: {flex: 1, alignItems: 'center', justifyContent: 'center'},
-  launchStage: {flex: 1, backgroundColor: colors.bg},
-  launchBlob: {position: 'absolute', width: 58, height: 58, borderRadius: 29, backgroundColor: colors.accent},
-  launchClose: {
-    position: 'absolute',
-    width: 58,
-    height: 58,
-    borderRadius: 29,
-    backgroundColor: colors.surface,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    ...shadow.card,
-  },
-  launchCloseHit: {width: 58, height: 58, borderRadius: 29},
-  launchCloseIcon: {width: 58, height: 58, alignItems: 'center', justifyContent: 'center'},
-  launchRoot: {
-    flex: 1,
-    backgroundColor: colors.bg,
-    paddingHorizontal: space.screenPadding,
-    paddingBottom: 96,
-    justifyContent: 'center',
-  },
-  launchHead: {alignItems: 'center', marginBottom: space.xl},
-  launchTitleWrap: {alignSelf: 'stretch', marginTop: space.m},
-  launchTitleRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
-  launchTitle: {flex: 1},
-  launchSub: {marginTop: 4},
-  launchList: {gap: space.m},
-  launchRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.m,
-    backgroundColor: colors.surface,
-    borderRadius: shape.card,
-    padding: 16,
-    ...shadow.card,
-  },
-  launchIcon: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: colors.accentSoft,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  launchMeta: {flex: 1, minWidth: 0},
-  centerItem: {justifyContent: 'center', paddingTop: 0, paddingBottom: 0},
-  centerIcon: {marginTop: 0},
-  tabLabel: {fontSize: 10.5, fontWeight: '600', marginTop: 3},
-  studioIconHidden: {opacity: 0},
-  studioIcon: {
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    backgroundColor: colors.accent,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
 });

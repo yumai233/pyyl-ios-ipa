@@ -70,7 +70,7 @@ export async function __resetAccountForTests(): Promise<void> {
 /** 带 Bearer 取二进制（官方模板/表盘预览图需要账号，React Native <Image> 不会带 token）。 */
 export async function accountGetDataUrl(path: string): Promise<string> {
   const token = await getAccountToken();
-  const headers: Record<string, string> = {Accept: 'image/*'};
+  const headers: Record<string, string> = {Accept: 'image/*', 'X-App-Client': 'pyyl-app'};
   if (token) headers.Authorization = `Bearer ${token}`;
   try {
     const res = await fetch(`${API_BASE}${path}`, {headers});

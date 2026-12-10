@@ -24,6 +24,7 @@ export type RootStackParamList = {
   Settings: undefined;
   Diagnostics: undefined;
   MeCenter: undefined;
+  Sessions: undefined;
   AuthorHome: undefined;
   Submissions: undefined;
   Collections: undefined;

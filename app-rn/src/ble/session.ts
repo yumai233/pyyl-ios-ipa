@@ -5,6 +5,8 @@
  * 如果每个页面各自 `new BleTransport()`，引导页一卸载连接就丢了。
  */
 import {BleTransport, type WatchInfo} from './transport';
+import {authenticateWatch} from './authFlow';
+import {auth} from './auth';
 import {resolveWatchModel, binMagicFor, type ResolvedWatch} from './models';
 import type {WatchTarget} from '../domain/types';
 
@@ -83,6 +85,15 @@ class BleSession {
     const watchInfo = await withTimeout(this.transport.connect(id), CONNECT_TIMEOUT_MS, () => {
       void this.transport.disconnect().catch(() => {});
     });
+    /* COROS SystemBind：读槽位/检查表盘需要先认证。未登录高驰时跳过，
+       槽位会按默认 10 位兜底显示。 */
+    if (auth.isLoggedIn()) {
+      try {
+        await authenticateWatch(this.transport, watchInfo.deviceName, () => {});
+      } catch {
+        /* 认证失败不阻断连接；后续读槽位会回退到默认 10 位。 */
+      }
+    }
     /* 电量只是锦上添花：读不到不影响连接（以前这里会一起卡住）。 */
     const battery = await this.transport.readBattery().catch(() => null);
     const resolved = resolveWatchModel(watchInfo.deviceName, watchInfo.modelNumber);
