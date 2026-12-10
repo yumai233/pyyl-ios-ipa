@@ -18,6 +18,7 @@ import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigatio
 import Svg, {Path} from 'react-native-svg';
 import {colors} from '../../design/tokens';
 import {getTabBarTone, subscribeTabBarTone} from '../../design/barTone';
+import {probeTabBarTone} from '../../design/barToneProbe';
 import {KEYLINE_VIEWBOX, keylinePaintOf} from '../../ui/keyline-icons';
 import {Icon, type IconName} from '../../ui/Icon';
 import {MorphIcon} from '../../ui/MorphIcon';
@@ -71,6 +72,16 @@ function TabScene({children, index}: {children: React.ReactNode; index: number})
   const progress = useSharedValue(1);
   const dx = useSharedValue(0);
   const [settled, setSettled] = React.useState(true);
+  const shotRef = React.useRef<React.ComponentRef<typeof Animated.View> | null>(null);
+
+  /* 切到这一页后取一次底色，决定底栏深/浅（黑底自动反白）。只取一次，不跟滚动。 */
+  React.useEffect(() => {
+    if (!focused) return;
+    const timer = setTimeout(() => {
+      void probeTabBarTone(shotRef.current);
+    }, 380);
+    return () => clearTimeout(timer);
+  }, [focused]);
 
   React.useEffect(() => {
     if (!focused) return;
@@ -93,7 +104,7 @@ function TabScene({children, index}: {children: React.ReactNode; index: number})
   }));
 
   return (
-    <Animated.View style={[{flex: 1}, settled ? null : anim]}>
+    <Animated.View ref={shotRef} collapsable={false} style={[{flex: 1}, settled ? null : anim]}>
       {children}
     </Animated.View>
   );

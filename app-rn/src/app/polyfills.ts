@@ -36,3 +36,5 @@ const g = global as unknown as {structuredClone?: (value: Cloneable) => Cloneabl
 if (typeof g.structuredClone !== 'function') {
   g.structuredClone = (value: Cloneable) => clonePlain(value);
 }
+
+/* FX-2165：底栏取样不再需要 Buffer（改用 raw 像素数组，避免 PNG 解码依赖 zlib）。 */
