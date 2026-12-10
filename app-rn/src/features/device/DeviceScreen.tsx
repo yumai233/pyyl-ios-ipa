@@ -9,6 +9,7 @@ import {dur, motionMs} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
+import {listKnownDevices, rememberDevice, type KnownDevice} from '../../ble/knownDevices';
 import {Pressable} from '../../ui/Pressable';
 import {useToast} from '../../ui/Toast';
 import {WatchIcon} from '../../ui/WatchIcon';
@@ -40,6 +41,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
 
   const [scanning, setScanning] = useState(false);
   const [devices, setDevices] = useState<ScannedDevice[]>([]);
+  const [known, setKnown] = useState<KnownDevice[]>([]);
   const [connectingId, setConnectingId] = useState<string | null>(null);
   const [connectedName, setConnectedName] = useState<string | null>(bleSession.connected?.name ?? null);
   const [permissionDenied, setPermissionDenied] = useState(false);
@@ -119,6 +121,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   };
 
   useEffect(() => {
+    void listKnownDevices().then(setKnown);
     return bleSession.subscribe(() => {
       setConnectedName(bleSession.connected?.name ?? null);
     });
@@ -236,6 +239,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       setScanVisible(false);
       transport.stopScan();
       setScanning(false);
+      /* 记住这只表：下次退出再进来可以直接连，不用先扫描（手表连着手机时扫描也扫不到）。 */
+      void rememberDevice(device.id, info.name || device.name).then(setKnown);
       void loadSlots();
     } catch (e) {
       toast.show(e instanceof Error ? `连接失败：${e.message}` : '连接失败', 'err');
@@ -534,6 +539,36 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             <Text variant="caption" color="muted" align="center" style={styles.scanHint}>
               {scanning ? `正在扫描…（${corosCount} 台高驰）` : '请打开手表「系统 → 配对手表」'}
             </Text>
+            {known.length ? (
+              <View style={styles.knownBox}>
+                <Text variant="label" color="muted2">
+                  连接过的手表（不用扫描，直接连）
+                </Text>
+                {known.slice(0, 3).map(k => {
+                  const busy = connectingId === k.id;
+                  return (
+                    <Pressable
+                      key={k.id}
+                      scaleTo={0.98}
+                      onPress={() => void connect({id: k.id, name: k.name, coros: true, rssi: null} as unknown as ScannedDevice)}
+                      style={styles.scanRow}>
+                      <View style={styles.scanDeviceIcon}>
+                        <WatchIcon size={22} />
+                      </View>
+                      <View style={{flex: 1}}>
+                        <Text variant="caption" weight="600" numberOfLines={1}>
+                          {k.name || k.id}
+                        </Text>
+                        <Text variant="label" color="muted2" numberOfLines={1}>
+                          {busy ? '正在连接…' : '上次连过 · 直接连接'}
+                        </Text>
+                      </View>
+                      <Icon name="chevronRight" size={16} color="muted2" />
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
             <View style={styles.scanFilterRow}>
               <Pressable onPress={() => setShowAll(false)} style={[styles.scanChip, !showAll && styles.scanChipOn]}>
                 <Text variant="caption" weight={!showAll ? '700' : '600'} color={!showAll ? 'accent' : 'muted'}>
@@ -736,6 +771,7 @@ const styles = StyleSheet.create({
   },
   scanHint: {marginTop: space.s},
   scanFilterRow: {flexDirection: 'row', gap: 8, justifyContent: 'center', paddingBottom: 6},
+  knownBox: {gap: 6, marginBottom: space.s},
   scanLoginNote: {paddingBottom: 8},
   scanChip: {
     paddingHorizontal: 12,

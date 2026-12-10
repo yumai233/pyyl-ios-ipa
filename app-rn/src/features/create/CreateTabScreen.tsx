@@ -81,6 +81,7 @@ export function CreateTabScreen({
     setTimeout(fn, 240);
   }, []);
   const [galleryOpen, setGalleryOpen] = useState(false);
+  const [importPickOpen, setImportPickOpen] = useState(false);
   const [catalog, setCatalog] = useState<'editable' | 'official'>('editable');
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
   const [galleryLoading, setGalleryLoading] = useState(false);
@@ -271,7 +272,7 @@ export function CreateTabScreen({
         </Pressable>
 
         <Pressable
-          onPress={() => nav.navigate('Editor', {openSheet: 'import'})}
+          onPress={() => setImportPickOpen(true)}
           scaleTo={0.985}
           style={styles.importBanner}
           accessibilityLabel="从外部导入">
@@ -468,6 +469,38 @@ export function CreateTabScreen({
         </View>
       </Sheet>
 
+      {/* 先问「从哪里导入」，再去编辑器 —— 不再先进工具再弹框。 */}
+      <Sheet visible={importPickOpen} onClose={() => setImportPickOpen(false)} heightRatio={0.5}>
+        <View style={styles.sheetBody}>
+          <Text variant="headline" weight="700">
+            从哪里导入
+          </Text>
+          <Text variant="caption" color="muted" style={styles.sheetHint}>
+            选好来源后直接进入编辑器对应的导入面板。
+          </Text>
+          <View style={styles.importPickList}>
+            <Button
+              label="外部链接（分享链接 / 作品 key）"
+              full
+              onPress={() => { setImportPickOpen(false); nav.navigate('Editor', {openSheet: 'importLink'}); }}
+            />
+            <Button
+              label="外部草稿（.corosface 文件）"
+              variant="secondary"
+              full
+              onPress={() => { setImportPickOpen(false); nav.navigate('Editor', {openSheet: 'importBundle'}); }}
+            />
+            <Button
+              label="外部 ZIP（测试版专用）"
+              variant="secondary"
+              full
+              onPress={() => { setImportPickOpen(false); nav.navigate('Editor', {openSheet: 'importZip'}); }}
+            />
+            <Button label="取消" variant="ghost" full onPress={() => setImportPickOpen(false)} />
+          </View>
+        </View>
+      </Sheet>
+
       <Sheet visible={galleryOpen} onClose={() => setGalleryOpen(false)} heightRatio={0.86}>
         <View style={styles.sheetBody}>
           <View style={styles.galleryHead}>
@@ -650,6 +683,7 @@ const styles = StyleSheet.create({
   sheetBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
   sheetHint: {marginTop: 4, marginBottom: space.m},
   sheetGap: {marginTop: space.m},
+  importPickList: {marginTop: space.s, gap: space.s},
   modeRow: {
     flexDirection: 'row',
     alignItems: 'center',

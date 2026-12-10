@@ -17,6 +17,7 @@ import {scannedLabelOf} from '../../ble/scanMatch';
 import {bleSession} from '../../ble/session';
 import {hasBlePermissions, requestBlePermissions} from '../../ble/permissions';
 import {auth} from '../../ble/auth';
+import {rememberDevice} from '../../ble/knownDevices';
 import {kv} from '../../data/local/kv';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
@@ -156,6 +157,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
     try {
       const info = await bleSession.connect(device.id, device.name);
       await kv.set(LAST_KEY, {id: device.id, name: device.name});
+      void rememberDevice(device.id, info.name || device.name);
       setLastDevice({id: device.id, name: device.name});
       setConnecting(null);
       setPhase('connected');
@@ -366,9 +368,38 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
               </>
             ) : null}
 
+            {/* 手表正连着手机/官方 App 时扫描扫不到 —— 记住的那只直接连。 */}
+            {lastDevice && !devices.some(d => d.id === lastDevice.id) ? (
+              <Pressable
+                onPress={() => void connect({id: lastDevice.id, name: lastDevice.name, coros: true, rssi: null} as unknown as ScannedDevice)}
+                disabled={Boolean(connecting)}
+                scaleTo={0.985}
+                style={styles.device}
+                accessibilityLabel={`直接连接上次的手表 ${lastDevice.name || lastDevice.id}`}>
+                <View style={styles.deviceIcon}>
+                  <WatchIcon size={26} color={colors.cocoa} />
+                </View>
+                <View style={styles.deviceMeta}>
+                  <Text variant="secondary" weight="600" numberOfLines={1}>
+                    上次连过：{lastDevice.name || lastDevice.id}
+                  </Text>
+                  <Text variant="label" color="muted2">
+                    不用扫描，直接连回这只表
+                  </Text>
+                </View>
+                <View style={styles.connectSlot}>
+                  {connecting ? <ActivityIndicator size="small" color={colors.accent} /> : (
+                    <Text variant="caption" weight="700" color="accent">
+                      连接
+                    </Text>
+                  )}
+                </View>
+              </Pressable>
+            ) : null}
+
             {devices.slice(0, 6).map((d, i) => {
-              const isLast = lastDevice?.id === d.id;
               const busy = connecting?.id === d.id;
+              const isLast = lastDevice?.id === d.id;
               return (
                 <FadeUp key={d.id} delay={enterDelay(i)}>
                   <Pressable

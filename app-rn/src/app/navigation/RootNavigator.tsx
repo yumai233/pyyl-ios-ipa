@@ -15,10 +15,11 @@ import Animated, {
 import {distance, dur, easing, motionMs} from '../../design/motion';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigation/bottom-tabs';
-import Svg, {Path} from 'react-native-svg';
+import Svg, {Circle, Defs, Path, RadialGradient, Stop} from 'react-native-svg';
 import {colors} from '../../design/tokens';
 import {getTabBarTone, subscribeTabBarTone} from '../../design/barTone';
 import {probeTabBarTone} from '../../design/barToneProbe';
+import {ErrorBoundary} from '../../ui/ErrorBoundary';
 import {KEYLINE_VIEWBOX, keylinePaintOf} from '../../ui/keyline-icons';
 import {Icon, type IconName} from '../../ui/Icon';
 import {MorphIcon} from '../../ui/MorphIcon';
@@ -314,8 +315,22 @@ function FloatingTabBar({
         style={styles.floatInner}
         accessibilityLabel={meta.label}>
         <View style={styles.floatIconBox}>
-          {/* 站长：选中的 Tab 在图标后面加一圈光晕；加号那颗圆钮不加。 */}
-          {focused ? <View pointerEvents="none" style={[styles.iconHalo, dark && styles.iconHaloDark]} /> : null}
+          {/* 站长：选中的 Tab 在图标后面加**橙色光晕**（径向渐变，中心浓、边缘透明）；
+              加号那颗圆钮不加光。 */}
+          {focused ? (
+            <View pointerEvents="none" style={styles.iconHalo}>
+              <Svg width={52} height={52}>
+                <Defs>
+                  <RadialGradient id="tabHalo" cx="50%" cy="50%" r="50%">
+                    <Stop offset="0%" stopColor={colors.accent} stopOpacity={dark ? 0.55 : 0.42} />
+                    <Stop offset="55%" stopColor={colors.accent} stopOpacity={dark ? 0.22 : 0.16} />
+                    <Stop offset="100%" stopColor={colors.accent} stopOpacity={0} />
+                  </RadialGradient>
+                </Defs>
+                <Circle cx={26} cy={26} r={26} fill="url(#tabHalo)" />
+              </Svg>
+            </View>
+          ) : null}
           <TabMorphIcon name={meta.icon} color={focused ? inkOn : inkIdle} focused={focused} size={22} />
         </View>
         <Text
@@ -395,7 +410,8 @@ function Tabs() {
 
 export function RootNavigator({appVersion}: {appVersion: string}) {
   return (
-    <View style={styles.root}>
+    <ErrorBoundary>
+      <View style={styles.root}>
       <Stack.Navigator
         screenOptions={{
           headerShown: false,
@@ -457,7 +473,8 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
       <Stack.Screen name="Settings">{() => <SettingsScreen version={appVersion} />}</Stack.Screen>
       <Stack.Screen name="Diagnostics" component={DiagnosticsScreen} />
       </Stack.Navigator>
-    </View>
+      </View>
+    </ErrorBoundary>
   );
 }
 
@@ -504,20 +521,14 @@ const styles = StyleSheet.create({
   floatItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
   floatInner: {flex: 1, alignItems: 'center', justifyContent: 'center'},
   floatIconBox: {height: 24, alignItems: 'center', justifyContent: 'center'},
-  /* 选中 Tab 的图标光晕：36px 柔和圆，不吃布局、不盖住文字。 */
+  /* 选中 Tab 的光晕：52px 径向渐变（中心橙、边缘全透明），不吃布局。 */
   iconHalo: {
     position: 'absolute',
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: 'rgba(255,90,31,0.14)',
-    shadowColor: colors.accent,
-    shadowOpacity: 0.45,
-    shadowRadius: 9,
-    shadowOffset: {width: 0, height: 0},
-    elevation: 0,
+    width: 52,
+    height: 52,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  iconHaloDark: {backgroundColor: 'rgba(255,120,60,0.24)'},
   floatLabel: {fontSize: 10, lineHeight: 13, marginTop: 2, alignSelf: 'stretch'},
   centerGap: {width: 66},
   centerSlot: {position: 'absolute', top: (FLOATING_BAR_HEIGHT - 52) / 2, width: 52, height: 52, alignItems: 'center', justifyContent: 'center'},

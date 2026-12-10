@@ -113,10 +113,17 @@ export function EditorScreen() {
   const [aod, setAod] = useState(false);
   const [sheet, setSheet] = useState<SheetKind>('none');
 
-  /* 从创作中心「从外部导入」进来时直接打开导入面板。 */
+  /* 从创作中心「从外部导入」进来时直接打开导入面板；「外部草稿」直接拉起文件选择。 */
+  const importBundleRef = useRef<() => void>(() => {});
   useEffect(() => {
     const want = route.params?.openSheet;
-    if (want) setSheet(want as SheetKind);
+    if (!want) return;
+    if (want === 'importBundle') {
+      /* 等编辑器挂载完再拉起系统文件选择。 */
+      const timer = setTimeout(() => importBundleRef.current(), 350);
+      return () => clearTimeout(timer);
+    }
+    setSheet(want as SheetKind);
   }, [route.params?.openSheet]);
   const [history, setHistory] = useState<EditorDesign[]>([]);
   const [future, setFuture] = useState<EditorDesign[]>([]);
@@ -554,6 +561,8 @@ export function EditorScreen() {
       toast.show(e instanceof Error ? `导入失败：${e.message}` : '导入失败', 'err');
     }
   };
+  /* 供路由参数「importBundle」在挂载后直接拉起文件选择。 */
+  importBundleRef.current = () => void importBundleFile();
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
