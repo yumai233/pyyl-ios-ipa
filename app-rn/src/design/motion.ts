@@ -80,6 +80,27 @@ export const distance = {
   toast: 8,
 } as const;
 
+/** 淡入上移（Fade in up）：站长 2026-12-10 指定的 800ms / 30px / cubic-bezier(0.33, 1, 0.68, 1)。 */
+export const fadeInUp = {
+  duration: 800,
+  distance: 30,
+  easing: Easing.bezier(0.33, 1, 0.68, 1).factory(),
+} as const;
+
+/** Material 3 明快动效（Android 优先；iOS 能复用就复用）。 */
+export const material = {
+  /** 触控涟漪：从点击坐标扩散到覆盖按钮。 */
+  ripple: 420,
+  /** 居中弹层：微缩放 + 淡入。 */
+  dialog: 180,
+  /** 通知叠层：进入/收起。 */
+  notification: 220,
+  /** 背景有机色块：一个完整呼吸周期。 */
+  blob: 16000,
+  /** 弹层起始缩放（0.96 = 轻微放大感，不是从 0 弹）。 */
+  dialogScale: 0.96,
+} as const;
+
 /** 旧调用点仍用 withSpring(spring)；数值与网页弹簧视觉一致。 */
 export const spring: WithSpringConfig = {
   damping: 18,

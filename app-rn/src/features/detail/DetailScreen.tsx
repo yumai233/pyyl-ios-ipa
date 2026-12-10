@@ -11,7 +11,7 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import Animated, {FadeIn, interpolate, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import Animated, {FadeIn, interpolate, runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, useFocusEffect, type RouteProp} from '@react-navigation/native';
@@ -32,6 +32,7 @@ import {Skeleton} from '../../ui/Skeleton';
 import {getHeroFrame} from '../../ui/hero';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
+import {RevealOnScroll} from '../../ui/RevealOnScroll';
 import {useToast} from '../../ui/Toast';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
@@ -68,6 +69,11 @@ export function DetailScreen() {
   const coverSize = Math.min(240, Math.round(width * 0.6));
   const [heroFrame] = useState(() => (isIOS ? null : getHeroFrame()));
   const reveal = useSharedValue(heroFrame ? 0 : 1);
+  /* 正文「淡入上移」用的滚动偏移；只观察，不改布局。 */
+  const scrollY = useSharedValue(0);
+  const onScroll = useAnimatedScrollHandler(e => {
+    scrollY.value = e.contentOffset.y;
+  });
   const progress = useSharedValue(heroFrame ? 0 : 1);
   const backdropStyle = useAnimatedStyle(() => ({opacity: reveal.value}));
   const contentRootStyle = useAnimatedStyle(() => ({
@@ -413,7 +419,11 @@ export function DetailScreen() {
           </Pressable>
         </View>
 
-        <ScrollView contentContainerStyle={{paddingBottom: 132 + insets.bottom}} showsVerticalScrollIndicator={false}>
+        <Animated.ScrollView
+          contentContainerStyle={{paddingBottom: 132 + insets.bottom}}
+          showsVerticalScrollIndicator={false}
+          onScroll={onScroll}
+          scrollEventThrottle={16}>
           <Animated.View style={[styles.hero, {paddingTop: insets.top + 56}]}>
             <View style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
               <Cover
@@ -506,13 +516,15 @@ export function DetailScreen() {
 
           <Divider style={styles.divider} />
 
-          <Text
-            variant="secondary"
-            color="muted"
-            numberOfLines={expanded ? undefined : 3}
-            style={styles.summary}>
-            {design.summary ?? '作者还没写简介。'}
-          </Text>
+          <RevealOnScroll scrollY={scrollY}>
+            <Text
+              variant="secondary"
+              color="muted"
+              numberOfLines={expanded ? undefined : 3}
+              style={styles.summary}>
+              {design.summary ?? '作者还没写简介。'}
+            </Text>
+          </RevealOnScroll>
           {(design.summary?.length ?? 0) > 60 ? (
             <Pressable onPress={() => setExpanded(v => !v)} scaleTo={0.98} style={styles.expand}>
               <Text variant="caption" color="accent" weight="600">
@@ -579,7 +591,7 @@ export function DetailScreen() {
             </Animated.View>
           ) : null}
         </View>
-      </ScrollView>
+      </Animated.ScrollView>
 
 
       <Pressable

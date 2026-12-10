@@ -26,8 +26,12 @@ import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {accountCall} from '../../web/account/client';
 import {getDraft, saveDraft} from '../../data/local/drafts';
+import {createProject} from '../../editor-core';
+import {saveProProject} from '../../data/local/proProject';
 import {files} from '../../data/local/files';
-import {publishBin} from '../../data/remote/binPublish';
+import {publishDesign} from '../../data/remote/designPublish';
+import {buildPackageFromEditor} from '../../data/remote/publishFromEditor';
+import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {kv} from '../../data/local/kv';
 import {listFonts, prepareDesignFonts, previewFontFamily, type FontEntry} from '../../data/local/fonts';
 import {encodeBase64} from '../../data/local/base64';
@@ -142,6 +146,7 @@ export function EditorScreen() {
   const [roleColor, setRoleColor] = useState('#1A1A1A');
   const [dragActive, setDragActive] = useState(false);
   const canvasRef = useRef<View | null>(null);
+  const staticArt = useStaticArtwork(design);
 
   const canvasSize = Math.round((fullscreen ? width - 8 : width - 96) * zoom);
   const target = design ? targetById(design.targetId) : WATCH_TARGETS[0];
@@ -291,7 +296,7 @@ export function EditorScreen() {
       targetId: design.targetId,
       updatedAt: new Date().toISOString(),
       design,
-      editorMode: 'advanced',
+      editorMode: 'simple',
     });
     if (notify) toast.show('已保存到草稿', 'ok');
   };
@@ -333,28 +338,9 @@ export function EditorScreen() {
     }
     setPublishBusy(true);
     try {
-      /* 新后台的表盘全是 BIN：一次编译所有支持机型，服务端按机型直接存。 */
+      /* 服务端 starter 链：只上传设计包 + 静态层背景；BIN 由服务端按模板编译。 */
       toast.show('正在发布…', 'normal');
-      const bins: {targetId: string; label: string; bytes: Uint8Array; sha256: string; magic: string}[] = [];
-      const failures: string[] = [];
-      for (const model of WATCH_TARGETS) {
-        try {
-          const r = await compile({...design, targetId: model.id}, model.id);
-          bins.push({targetId: model.id, label: model.label, bytes: r.bytes, sha256: r.sha256, magic: r.magic});
-        } catch (e) {
-          failures.push(model.label);
-        }
-      }
-      if (!bins.length) throw new Error('这次没有生成成功，稍后再试');
-      const current = bins.find(b => b.targetId === design.targetId) ?? bins[0];
-      await files.savePackage(design.id, current.bytes);
-      await kv.set(`package:target:${design.id}`, current.targetId);
-      setExported({
-        path: files.pathFor(design.id),
-        bytes: current.bytes.length,
-        sha256: current.sha256,
-        magic: current.magic,
-      });
+      const coverArtwork = await staticArt.capture();
       let coverDataUrl: string | undefined;
       if (canvasRef.current) {
         try {
@@ -363,18 +349,22 @@ export function EditorScreen() {
           /* 截图失败不影响上架 */
         }
       }
-      const out = await publishBin({
+      const pkg = await buildPackageFromEditor(design, {
+        name,
+        author: publishAuthor,
+        targetId: design.targetId,
+      });
+      if (!pkg.ok || !pkg.zip) throw new Error(pkg.message || '打包失败');
+      const out = await publishDesign({
+        designZip: pkg.zip,
         name,
         authorName: publishAuthor,
         description: publishDesc,
-        targetId: current.targetId,
-        bins,
+        artworkBase64: coverArtwork,
         coverDataUrl,
+        model: design.targetId,
       });
-      toast.show(
-        `${out.message}${failures.length ? `（${failures.length} 个机型未编出：${failures.join('、')}）` : ''}`,
-        out.status === 'listed' ? 'ok' : 'normal',
-      );
+      toast.show(out.message, out.status === 'listed' ? 'ok' : 'normal');
     } catch (e) {
       toast.show(e instanceof Error ? `上架失败：${e.message}` : '上架失败', 'err');
     } finally {
@@ -482,13 +472,37 @@ export function EditorScreen() {
       return design.layers.indexOf(a) - design.layers.indexOf(b);
     });
 
+  /* 完整编辑器（components / R01）的包不进简易编辑器：直接存成完整草稿并开 EditorPro。
+     两套编辑器模型完全独立，避免 800 ↔ 466 转换造成错位。 */
+  const openFullDesign = async (design: Record<string, any>, name: string) => {
+    const id = `pro-${Date.now().toString(36)}`;
+    const targetId = target?.id || "pace-4";
+    await saveProProject(id, createProject({design, name}));
+    await saveDraft({
+      id,
+      name,
+      targetId,
+      updatedAt: new Date().toISOString(),
+      design: design as any,
+      editorMode: 'advanced',
+    });
+    nav.navigate("EditorPro", {designId: id});
+  };
+
   const importFromShare = async (url: string) => {
     const res = await accountCall('POST', '/api/editor/import-share', {shareUrl: url}, 120000);
     if (res.status !== 200 || res.body?.ok !== true) {
       throw new Error(String(res.body?.message || res.error || '导入失败'));
     }
-    const payload = res.body as {design?: Record<string, unknown>};
+    const payload = res.body as {design?: Record<string, unknown>; name?: string};
     if (!payload.design) throw new Error('导入结果里没有设计数据');
+    if (Array.isArray((payload.design as any).components) && !Array.isArray((payload.design as any).layers)) {
+      await openFullDesign(payload.design as Record<string, any>, String(payload.name || "导入的表盘"));
+      setImportKey('');
+      setSheet('none');
+      toast.show('已交给完整编辑器打开', 'ok');
+      return;
+    }
     const imported = editorDesignFromPackage({}, payload.design, target.id);
     if (!imported.layers.length) throw new Error('这份表盘没有可识别的元素');
     commit(imported);
@@ -529,7 +543,7 @@ export function EditorScreen() {
           targetId: String(row.targetId || target.id),
           updatedAt: new Date().toISOString(),
           design: imported,
-          editorMode: row.editorMode === 'advanced' ? 'advanced' : row.editorMode === 'wizard' ? 'wizard' : undefined,
+          editorMode: row.editorMode === 'advanced' ? 'advanced' : row.editorMode === 'wizard' ? 'wizard' : 'simple',
           wizardStep: typeof row.wizardStep === 'string' ? row.wizardStep : undefined,
         });
         added += 1;
@@ -543,6 +557,7 @@ export function EditorScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
+      {staticArt.node}
       <View style={styles.top}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回草稿列表" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />
@@ -1819,6 +1834,13 @@ export function EditorScreen() {
                   if (!res.ok) throw new Error(`HTTP ${res.status}`);
                   const bytes = new Uint8Array(await res.arrayBuffer());
                   const parsed = await parseDesignPackage(bytes);
+                  if (Array.isArray((parsed.design as any).components) && !Array.isArray((parsed.design as any).layers)) {
+                    await openFullDesign(parsed.design as Record<string, any>, String(parsed.manifest?.name || "导入的完整设计"));
+                    setPackageUrl('');
+                    setSheet('none');
+                    toast.show('已交给完整编辑器打开', 'ok');
+                    return;
+                  }
                   const imported = editorDesignFromPackage(parsed.manifest, parsed.design, target.id);
                   if (!imported.layers.length) throw new Error('包里没有可识别的元素');
                   commit(imported);

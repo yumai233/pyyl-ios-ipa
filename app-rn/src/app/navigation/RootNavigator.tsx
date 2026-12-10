@@ -5,7 +5,9 @@ import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {
   runOnJS,
+  useAnimatedReaction,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withSpring,
   withTiming,
@@ -15,6 +17,7 @@ import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigation/bottom-tabs';
 import Svg, {Path} from 'react-native-svg';
 import {colors} from '../../design/tokens';
+import {getTabBarTone, subscribeTabBarTone} from '../../design/barTone';
 import {KEYLINE_VIEWBOX, keylinePaintOf} from '../../ui/keyline-icons';
 import {Icon, type IconName} from '../../ui/Icon';
 import {MorphIcon} from '../../ui/MorphIcon';
@@ -126,19 +129,32 @@ const ProfileTab = () => (
 function CreateLaunchOverlay({visible, onClose}: {visible: boolean; onClose: () => void}) {
   const insets = useSafeAreaInsets();
   const {width, height} = useWindowDimensions();
+  const reduceMotion = useReducedMotion();
   const progress = useSharedValue(0);
   const [mounted, setMounted] = React.useState(visible);
+  const [showContent, setShowContent] = React.useState(false);
 
   React.useEffect(() => {
     if (!visible) return;
     setMounted(true);
+    setShowContent(false);
     progress.value = 0;
-    progress.value = withTiming(1, {duration: motionMs(420), easing: easing.decel});
-  }, [visible, progress]);
+    progress.value = reduceMotion
+      ? 1
+      : withTiming(1, {duration: motionMs(300), easing: easing.decel});
+  }, [visible, progress, reduceMotion]);
 
-  const diameter = Math.hypot(width, height) * 2 + 240;
-  const startScale = 52 / diameter;
+  /* 内容等圆圈铺到一半再挂载：动画期间只跑一个 transform，不渲染整棵创作页。 */
+  useAnimatedReaction(
+    () => progress.value > 0.5,
+    (ready, prev) => {
+      if (ready && ready !== prev) runOnJS(setShowContent)(true);
+    },
+  );
+
   const centerY = height - insets.bottom - 8 - FLOATING_BAR_HEIGHT / 2;
+  const diameter = 2 * (Math.hypot(width / 2, centerY) + 24);
+  const startScale = 52 / diameter;
 
   const circleStyle = useAnimatedStyle(() => ({
     transform: [{scale: startScale + (1 - startScale) * progress.value}],
@@ -148,13 +164,20 @@ function CreateLaunchOverlay({visible, onClose}: {visible: boolean; onClose: () 
   }));
 
   const close = React.useCallback(() => {
-    progress.value = withTiming(0, {duration: motionMs(280), easing: easing.decel}, finished => {
+    if (reduceMotion) {
+      setMounted(false);
+      setShowContent(false);
+      onClose();
+      return;
+    }
+    setShowContent(false);
+    progress.value = withTiming(0, {duration: motionMs(220), easing: easing.decel}, finished => {
       if (finished) {
         runOnJS(setMounted)(false);
         runOnJS(onClose)();
       }
     });
-  }, [progress, onClose]);
+  }, [progress, onClose, reduceMotion]);
 
   /* 没有 Modal，Android 返回键要自己拦截，否则会直接退出 App。 */
   const closeRef = React.useRef(close);
@@ -174,6 +197,8 @@ function CreateLaunchOverlay({visible, onClose}: {visible: boolean; onClose: () 
     <View style={styles.revealRoot} pointerEvents="auto">
       <Animated.View
         pointerEvents="none"
+        renderToHardwareTextureAndroid
+        shouldRasterizeIOS
         style={[
           styles.revealCircle,
           {
@@ -186,9 +211,11 @@ function CreateLaunchOverlay({visible, onClose}: {visible: boolean; onClose: () 
           circleStyle,
         ]}
       />
-      <Animated.View style={[StyleSheet.absoluteFill, styles.revealContent, contentStyle]}>
-        <CreateTabScreen embedded onClose={close} />
-      </Animated.View>
+      {showContent || reduceMotion ? (
+        <Animated.View style={[StyleSheet.absoluteFill, styles.revealContent, contentStyle]}>
+          <CreateTabScreen embedded onClose={close} />
+        </Animated.View>
+      ) : null}
     </View>
   );
 }
@@ -255,6 +282,10 @@ function FloatingTabBar({
   const barWidth = Math.min(width - 32, 520);
   /* iOS 才加载 BlurView；Android 包不链它（见 react-native.config.js）。 */
   const BlurView = require('@react-native-community/blur').BlurView;
+  const tone = React.useSyncExternalStore(subscribeTabBarTone, getTabBarTone, getTabBarTone);
+  const dark = tone === 'dark';
+  const inkIdle = dark ? 'rgba(255,255,255,0.76)' : colors.muted2;
+  const inkOn = dark ? '#FFFFFF' : colors.accent;
   const tabs = state.routes.filter(route => !TAB_META[route.name as keyof TabParamList].studio);
 
   const renderTab = (route: (typeof state.routes)[number]) => {
@@ -272,9 +303,15 @@ function FloatingTabBar({
         style={styles.floatInner}
         accessibilityLabel={meta.label}>
         <View style={styles.floatIconBox}>
-          <TabMorphIcon name={meta.icon} color={focused ? colors.accent : colors.muted2} focused={focused} size={22} />
+          <TabMorphIcon name={meta.icon} color={focused ? inkOn : inkIdle} focused={focused} size={22} />
         </View>
-        <Text variant="label" weight="700" color={focused ? 'accent' : 'muted2'} numberOfLines={1} style={styles.floatLabel} align="center">
+        <Text
+          variant="label"
+          weight="700"
+          color="text"
+          numberOfLines={1}
+          style={[styles.floatLabel, {color: focused ? inkOn : inkIdle}]}
+          align="center">
           {meta.label}
         </Text>
       </Pressable>
@@ -287,15 +324,15 @@ function FloatingTabBar({
         <View style={[styles.floatBar, Platform.OS !== 'ios' && styles.floatBarSolid]}>
           <BlurView
             style={StyleSheet.absoluteFill}
-            blurType="light"
+            blurType={dark ? 'dark' : 'light'}
             blurAmount={30}
             blurRadius={24}
             downsampleFactor={5}
-            overlayColor="rgba(255,255,255,0.08)"
-            reducedTransparencyFallbackColor={colors.surface}
+            overlayColor={dark ? 'rgba(0,0,0,0.22)' : 'rgba(255,255,255,0.08)'}
+            reducedTransparencyFallbackColor={dark ? 'rgba(20,20,20,0.9)' : colors.surface}
           />
-          <View pointerEvents="none" style={styles.glassTint} />
-          <View pointerEvents="none" style={styles.glassRim} />
+          <View pointerEvents="none" style={[styles.glassTint, dark && styles.glassTintDark]} />
+          <View pointerEvents="none" style={[styles.glassRim, dark && styles.glassRimDark]} />
 
           <View style={styles.barRow}>
             {tabs.slice(0, 2).map(renderTab)}
@@ -303,12 +340,12 @@ function FloatingTabBar({
             {tabs.slice(2).map(renderTab)}
           </View>
         </View>
-      </View>
-      {/* 圆钮挂在胶囊外面：不受 overflow:hidden 和内部布局影响，永远对准胶囊中线。 */}
-      <View pointerEvents="box-none" style={[styles.centerSlot, {left: width / 2 - 26}]}>
-        <Pressable onPress={onOpenCreate} containerStyle={styles.centerFab} scaleTo={0.9} accessibilityLabel="创作">
-          <PlusCloseIcon progress={launchProgress} size={24} color={colors.onAccent} />
-        </Pressable>
+        {/* 圆钮挂在胶囊容器里、按胶囊宽度算中点：屏幕宽度和胶囊宽度不一致时也不会偏。 */}
+        <View pointerEvents="box-none" style={[styles.centerSlot, {left: (barWidth - 52) / 2}]}>
+          <Pressable onPress={onOpenCreate} containerStyle={styles.centerFab} scaleTo={0.9} accessibilityLabel="创作">
+            <PlusCloseIcon progress={launchProgress} size={24} color={colors.onAccent} />
+          </Pressable>
+        </View>
       </View>
     </View>
   );
@@ -418,10 +455,11 @@ const styles = StyleSheet.create({
   floatShadow: {
     borderRadius: 32,
     backgroundColor: 'transparent',
-    shadowColor: '#5B4633',
-    shadowOpacity: 0.16,
-    shadowRadius: 22,
-    shadowOffset: {width: 0, height: 10},
+    /* 站长 2026-12-10：不要光晕。胶囊的阴影会在橙色圆钮后面投出一圈光，
+       选中项更明显 —— 直接去掉，只留胶囊自己的 1px 高光边。 */
+    shadowOpacity: 0,
+    shadowRadius: 0,
+    shadowOffset: {width: 0, height: 0},
     elevation: 0,
   },
   /* 不再给玻璃条加 elevation：Android 会在橙色圆钮后面投出一圈阴影，看起来像光晕。 */
@@ -438,6 +476,7 @@ const styles = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     backgroundColor: 'rgba(255,255,255,0.12)',
   },
+  glassTintDark: {backgroundColor: 'rgba(0,0,0,0.30)'},
   glassRim: {
     position: 'absolute',
     left: 14,
@@ -447,6 +486,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255,255,255,0.9)',
     borderRadius: 1,
   },
+  glassRimDark: {backgroundColor: 'rgba(255,255,255,0.28)'},
   barRow: {flexDirection: 'row', alignItems: 'center', height: FLOATING_BAR_HEIGHT},
   floatItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
   floatInner: {flex: 1, alignItems: 'center', justifyContent: 'center'},
@@ -462,8 +502,15 @@ const styles = StyleSheet.create({
     height: 52,
     borderRadius: 26,
     backgroundColor: colors.accent,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.55)',
     alignItems: 'center',
     justifyContent: 'center',
+    /* 圆钮自己也不投阴影：之前 Android elevation / iOS shadow 会在玻璃上糊一圈光。 */
+    shadowOpacity: 0,
+    shadowRadius: 0,
+    shadowOffset: {width: 0, height: 0},
+    elevation: 0,
   },
   tabBar: {
     backgroundColor: colors.surface,

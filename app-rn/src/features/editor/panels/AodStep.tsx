@@ -16,11 +16,11 @@ type Props = {
   mip: boolean;
 };
 
-const AOD_KINDS: {kind: LayerKind; label: string; hint: string}[] = [
-  {kind: 'steps', label: '步数', hint: '实时'},
-  {kind: 'heart', label: '心率', hint: '实时'},
-  {kind: 'battery', label: '电量', hint: '百分比'},
-  {kind: 'slot', label: '控件槽', hint: '可切换'},
+const AOD_KINDS: {kind: LayerKind; label: string; hint: string; icon: 'dial' | 'heart' | 'battery' | 'sliders'}[] = [
+  {kind: 'steps', label: '步数', hint: '实时', icon: 'dial'},
+  {kind: 'heart', label: '心率', hint: '实时', icon: 'heart'},
+  {kind: 'battery', label: '电量', hint: '百分比', icon: 'battery'},
+  {kind: 'slot', label: '控件槽', hint: '可切换', icon: 'sliders'},
 ];
 
 export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, onDelete, mip}: Props) {
@@ -28,9 +28,14 @@ export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, 
 
   return (
     <View style={styles.root}>
-      <View style={styles.aodBadge}>
-        <Text variant="label" weight="700" color="onAccent">
-          息屏
+      <View style={styles.aodCurrent}>
+        <View style={styles.aodBadge}>
+          <Text variant="label" weight="800" color="onAccent">
+            息屏
+          </Text>
+        </View>
+        <Text variant="label" color="onAccent" style={styles.aodCurrentText}>
+          正在编辑息屏
         </Text>
       </View>
       {mip ? (
@@ -70,7 +75,7 @@ export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, 
               style={[styles.chip, exists && styles.chipOn]}>
               <View style={styles.chipMain}>
                 <View style={[styles.chipIcon, exists && styles.chipIconOn]}>
-                  <Icon name={exists ? 'check' : 'plus'} size={14} color={exists ? 'onAccent' : 'accent'} />
+                  <Icon name={k.icon} size={14} color={exists ? 'onAccent' : 'accent'} />
                 </View>
                 <Text variant="caption" weight="600" style={[styles.chipLabel, exists && styles.chipLabelOn]}>
                   {k.label}
@@ -97,15 +102,10 @@ export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, 
 }
 
 const styles = StyleSheet.create({
-  root: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
-  aodBadge: {
-    alignSelf: 'flex-start',
-    paddingHorizontal: space.m,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: '#000000',
-    marginBottom: space.m,
-  },
+  root: {paddingHorizontal: 12, paddingTop: 10},
+  aodCurrent: {flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: space.m, padding: 10, borderRadius: radius.sm, backgroundColor: '#000000'},
+  aodBadge: {paddingHorizontal: space.m, paddingVertical: 3, borderRadius: radius.pill, backgroundColor: colors.accent},
+  aodCurrentText: {opacity: 0.86},
   mipNote: {
     flexDirection: 'row',
     alignItems: 'center',

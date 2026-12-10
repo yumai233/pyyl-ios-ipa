@@ -312,7 +312,9 @@ export function editorDesignFromPackage(
   targetId: string,
 ): EditorDesign {
   const components = Array.isArray(design.components) ? (design.components as Record<string, unknown>[]) : [];
-  const master = 466;
+  /* R01 设计包母版是 800；简单编辑器画布是 466。x/y/w/h 归一化，几何 px 统一乘 466/800。 */
+  const master = 800;
+  const geomScale = 466 / 800;
   const background = (design.background as Record<string, unknown>) ?? {};
   const bgColor = typeof background.color === 'string' ? background.color : '#FBF8F2';
   const layers: Layer[] = [];
@@ -349,23 +351,23 @@ export function editorDesignFromPackage(
       rotation: Number(c.rotation ?? 0),
       opacity: Number(c.opacity ?? 1),
       visible: c.visible !== false,
-      fontSize: Number(style.fontSize ?? 32),
+      fontSize: Number(style.fontSize ?? 32) * geomScale,
       color: String(style.color ?? '#1A1A1A'),
       align: (style.align === 'left' || style.align === 'right' ? style.align : 'center') as Layer['align'],
-      strokeWidth: Number(style.strokeWidth ?? 0) || 0,
+      strokeWidth: (Number(style.strokeWidth ?? 0) || 0) * geomScale,
       strokeColor: typeof style.strokeColor === 'string' ? style.strokeColor : undefined,
       fontWeight: Number(style.fontWeight ?? 0) || undefined,
-      letterSpacing: Number(style.letterSpacing ?? 0) || undefined,
-      shadowBlur: Number(style.shadowBlur ?? 0) || undefined,
+      letterSpacing: (Number(style.letterSpacing ?? 0) || 0) * geomScale || undefined,
+      shadowBlur: (Number(style.shadowBlur ?? 0) || 0) * geomScale || undefined,
       shadowColor: typeof style.shadowColor === 'string' ? style.shadowColor : undefined,
       shadowAlpha: Number(style.shadowAlpha ?? 0) || undefined,
-      glow: Number(style.glow ?? 0) || undefined,
+      glow: (Number(style.glow ?? 0) || 0) * geomScale || undefined,
       glowColor: typeof style.glowColor === 'string' ? style.glowColor : undefined,
       glowAlpha: Number(style.glowAlpha ?? 0) || undefined,
       iconColor: typeof style.iconColor === 'string' ? style.iconColor : undefined,
       iconScale: Number(style.iconScale ?? 1) || 1,
-      iconOffsetX: Number(style.iconOffsetX ?? 0) || 0,
-      iconOffsetY: Number(style.iconOffsetY ?? 0) || 0,
+      iconOffsetX: (Number(style.iconOffsetX ?? 0) || 0) * geomScale,
+      iconOffsetY: (Number(style.iconOffsetY ?? 0) || 0) * geomScale,
       italicAngle: Number(style.italicAngle ?? 0) || 0,
       skewX: Number(style.skewX ?? 0) || 0,
       skewY: Number(style.skewY ?? 0) || 0,

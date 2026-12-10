@@ -47,18 +47,22 @@ export function StyleStep({
 
   return (
     <View style={styles.root}>
-      <View style={styles.chips}>
-        {layers.map(l => (
-          <Chip
-            key={l.id}
-            label={l.name}
-            selected={selectedId === l.id}
-            onPress={() => onSelect(l.id)}
-            style={styles.chip}
-            tone={scope === 'aod' ? 'quiet' : 'default'}
-          />
-        ))}
-      </View>
+      {selected ? (
+        <View style={styles.currentRow}>
+          <Text variant="caption" color="muted2" numberOfLines={1} style={styles.currentName}>
+            正在改：{selected.name}
+          </Text>
+          <Pressable onPress={() => onDelete(selected.id)} scaleTo={0.94} style={styles.currentDel}>
+            <Text variant="label" color="err">
+              删掉
+            </Text>
+          </Pressable>
+        </View>
+      ) : (
+        <Text variant="caption" color="muted2" style={styles.empty}>
+          先在画布上点一个元素。
+        </Text>
+      )}
 
       <StyleControls
         layer={selected}
@@ -70,72 +74,17 @@ export function StyleStep({
         layoutProblems={layoutProblems}
         onFixLayout={onFixLayout}
       />
-
-      <Text variant="caption" weight="600" style={styles.listTitle}>
-        图层（从上到下 = 从后到前）
-      </Text>
-      {layers
-        .slice()
-        .reverse()
-        .map(l => (
-          <View key={l.id} style={styles.layerRow}>
-            <Pressable
-              onPress={() => onToggleVisible(l.id)}
-              scaleTo={0.9}
-              accessibilityLabel={l.visible ? `隐藏${l.name}` : `显示${l.name}`}
-              style={styles.iconBtn}>
-              <Icon name={l.visible ? 'eye' : 'eyeOff'} size={18} color={l.visible ? 'text' : 'muted2'} />
-            </Pressable>
-            <Pressable onPress={() => onSelect(l.id)} scaleTo={0.98} style={styles.layerNameWrap}>
-              <Text variant="caption" color={l.visible ? 'text' : 'muted2'}>
-                {l.name}
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => onCommit(l.id, {locked: !l.locked})}
-              scaleTo={0.9}
-              style={styles.iconBtn}
-              accessibilityLabel={l.locked ? `解锁${l.name}` : `锁定${l.name}`}>
-              <Icon name="lock" size={16} color={l.locked ? 'accent' : 'muted2'} />
-            </Pressable>
-            <Pressable
-              onPress={() => onMove(l.id, 1)}
-              scaleTo={0.9}
-              style={styles.iconBtn}
-              accessibilityLabel="上移一层">
-              <Icon name="chevronDown" size={16} color="muted" />
-            </Pressable>
-            <Pressable
-              onPress={() => onMove(l.id, -1)}
-              scaleTo={0.9}
-              style={styles.iconBtn}
-              accessibilityLabel="下移一层">
-              <Icon name="chevronRight" size={16} color="muted" />
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                onDelete(l.id);
-              }}
-              scaleTo={0.9}
-              style={styles.iconBtn}
-              accessibilityLabel={`删除${l.name}`}>
-              <Icon name="trash" size={16} color="err" />
-            </Pressable>
-          </View>
-        ))}
-      {!layers.length ? (
-        <Text variant="caption" color="muted2">
-          {scope === 'aod' ? '还没有息屏图层：可以在上一步选「自定义息屏」再添加。' : '还没有图层。'}
-        </Text>
-      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
+  root: {paddingHorizontal: 12, paddingTop: 10},
   chips: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginBottom: space.l},
+  currentRow: {flexDirection: 'row', alignItems: 'center', marginBottom: space.m},
+  currentName: {flex: 1, minWidth: 0},
+  currentDel: {paddingHorizontal: space.s, paddingVertical: 4},
+  empty: {marginBottom: space.m},
   chip: {marginRight: space.s},
   listTitle: {marginBottom: space.s},
   layerRow: {

@@ -14,7 +14,6 @@ import {Sheet} from '../../ui/Sheet';
 import {useToast} from '../../ui/Toast';
 import {WatchCanvas} from '../editor/canvas/WatchCanvas';
 import {deleteDraft, readDrafts, saveDraft} from '../../data/local/drafts';
-import {editorDesignFromPackage} from '../../engine/bridge';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import {targetById} from '../editor/wizard/createDesign';
 import {createProject} from '../../editor-core';
@@ -357,7 +356,7 @@ export function CreateTabScreen({
                     {d.name}
                   </Text>
                   <Text variant="label" color="muted2" numberOfLines={1}>
-                    {advanced ? '完整编辑器' : wizard ? '简易模式' : '完整模式'} · {elementCount} 个元素
+                    {advanced ? '完整编辑器' : wizard ? '简易模式' : '简易编辑器'} · {elementCount} 个元素
                   </Text>
                   <Text variant="label" color="muted2">
                     {dateText(d.updatedAt)} · {target.label}

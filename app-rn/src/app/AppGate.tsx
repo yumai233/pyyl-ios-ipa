@@ -11,11 +11,14 @@ import {OnboardingScreen} from '../features/onboarding/OnboardingScreen';
 const POLICY_KEY = 'app:version-policy';
 const ONBOARDING_KEY = 'onboarding:done';
 const API = 'https://pyyl.club';
+/* 站长 2026-12-10：强制更新只引导去公众号，不再给网页下载页。 */
+const APP_UPDATE_URL = 'https://weixin.qq.com/r/mp/OBFyatLEkI-vrZYJ90Qq';
 
 type Policy = {
   mustUpdate: boolean;
   latest: {version: string; versionCode: number; size: number; notes?: string[]} | null;
-  policy: {forceUpdate: boolean; minVersionCode: number; note: string};
+  policy: {forceUpdate: boolean; minVersionCode: number; note: string; disabled?: boolean};
+  updateUrl?: string;
   message: string;
 };
 
@@ -72,7 +75,8 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
         if (!alive) return;
         clearTimeout(timer);
         const required = Number(cached?.policy?.minVersionCode) || 0;
-        const must = Boolean(cached?.latest && appVersionCode > 0 && appVersionCode < required);
+        const disabled = cached?.policy?.disabled === true;
+        const must = disabled || Boolean(cached?.latest && appVersionCode > 0 && appVersionCode < required);
         if (must) {
           setPolicy(cached);
           setState('blocked');
@@ -120,15 +124,15 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
           </View>
         ) : null}
         <Button
-          label="去下载更新"
+          label="去公众号下载最新版"
           full
           onPress={() => {
-            void Linking.openURL(`${API}/download`);
+            void Linking.openURL(policy?.updateUrl || APP_UPDATE_URL);
           }}
           style={styles.blockedBtn}
         />
         <Text variant="label" color="muted2" align="center" style={styles.blockedHint}>
-          更新后覆盖安装，不会丢数据。
+          在微信里打开「引力表盘」公众号，下载最新版覆盖安装，不会丢数据。
         </Text>
       </View>
     );

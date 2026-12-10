@@ -12,7 +12,7 @@ import { buildParityScene } from "../../../src/watchfaces/editor/ParityScene.mjs
 import { designAssetPath } from "../../../src/watchfaces/editor/DesignValidate.mjs";
 import { boundsContainsPoint } from "../../../src/watchfaces/editor/DesignHitTest.mjs";
 import { DESIGN_MASTER } from "../../../src/watchfaces/editor/DesignSchema.mjs";
-import { EDITOR_MASTER } from "../../../src/watchfaces/editor/EditorMaster.mjs";
+import { EDITOR_MASTER, toEditorCoords } from "../../../src/watchfaces/editor/EditorMaster.mjs";
 import { dataUriOf } from "./bytes.mjs";
 
 export { DESIGN_MASTER, EDITOR_MASTER };
@@ -67,7 +67,19 @@ export function resolveAsset(project, asset) {
 export function buildScene(project, options = {}) {
   const target = Number(options.target ?? 390) || 390;
   const mode = options.mode === "aod" ? "aod" : "bright";
-  const scene = buildParityScene(project.design, { target, mode, sample: options.sample, master: DESIGN_MASTER });
+  /* 与编译链（DesignCorosCompile）**同一条口径**：
+     源包本来就是 800 母版（importMeta.sourceConfig.screen === 800）⇒ 直接 800；
+     其它 App 设计 ⇒ 先转 466 编辑器坐标再算 scene。
+     这样预览和装到表上的盒子是同一套取整，不会出现「编辑里对、装机偏 1px」。 */
+  const importSrc = project.design?.importMeta?.sourceConfig || null;
+  const authoringNative = Boolean(importSrc && Number(importSrc.screen) === 800);
+  const sceneDesign = authoringNative ? project.design : toEditorCoords(project.design);
+  const scene = buildParityScene(sceneDesign, {
+    target,
+    mode,
+    sample: options.sample,
+    master: authoringNative ? DESIGN_MASTER : EDITOR_MASTER,
+  });
   const components = new Map();
   for (const component of project.design.components ?? []) components.set(component.id, component);
   for (const layer of project.design.sprites ?? []) components.set(layer.id, layer);

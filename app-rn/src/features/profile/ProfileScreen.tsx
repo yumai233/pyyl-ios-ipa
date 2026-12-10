@@ -1,10 +1,21 @@
-import React, {useState} from 'react';
-import {KeyboardAvoidingView, Linking, Modal, ScrollView, StyleSheet, TextInput, View} from 'react-native';
-import Animated from 'react-native-reanimated';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {
+  AccessibilityInfo,
+  findNodeHandle,
+  KeyboardAvoidingView,
+  Linking,
+  Modal,
+  ScrollView,
+  StyleSheet,
+  TextInput,
+  View,
+} from 'react-native';
+import Animated, {useAnimatedStyle, useReducedMotion, useSharedValue, withTiming} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
+import {easing, material, motionMs} from '../../design/motion';
 import {isIOS} from '../../design/platform';
 import {Text} from '../../ui/Text';
 import {Avatar} from '../../ui/Avatar';
@@ -55,6 +66,31 @@ export function ProfileScreen() {
   const site = useSiteConfig();
   const toast = useToast();
   const [loginVisible, setLoginVisible] = useState(false);
+  const loginAnchor = useRef<View>(null);
+  const reduceMotion = useReducedMotion();
+  const dialogOpacity = useSharedValue(0);
+  const dialogScale = useSharedValue<number>(material.dialogScale);
+  useEffect(() => {
+    if (loginVisible) {
+      dialogOpacity.value = withTiming(1, {duration: motionMs(material.dialog), easing: easing.decel});
+      dialogScale.value = withTiming(1, {duration: motionMs(material.dialog), easing: easing.decel});
+    } else {
+      dialogOpacity.value = 0;
+      dialogScale.value = material.dialogScale;
+    }
+  }, [loginVisible, dialogOpacity, dialogScale]);
+  const dialogStyle = useAnimatedStyle(() => ({
+    opacity: reduceMotion ? 1 : dialogOpacity.value,
+    transform: [{scale: reduceMotion ? 1 : dialogScale.value}],
+  }));
+  /* Android 返回键 / Esc 同一件事；关闭后把焦点还给「登录」入口。 */
+  const closeLogin = useCallback(() => {
+    setLoginVisible(false);
+    setTimeout(() => {
+      const node = findNodeHandle(loginAnchor.current);
+      if (node) AccessibilityInfo.setAccessibilityFocus(node);
+    }, 320);
+  }, []);
   const [handle, setHandle] = useState('');
   const [password, setPassword] = useState('');
   const [logging, setLogging] = useState(false);
@@ -139,7 +175,9 @@ export function ProfileScreen() {
               </View>
             </View>
             <View style={styles.guestActions}>
-              <Button label="登录" onPress={() => setLoginVisible(true)} style={styles.guestAction} />
+              <View ref={loginAnchor} collapsable={false}>
+                <Button label="登录" onPress={() => setLoginVisible(true)} style={styles.guestAction} />
+              </View>
               <Button
                 label="注册"
                 variant="secondary"
@@ -175,12 +213,12 @@ export function ProfileScreen() {
         ) : null}
       </ScrollView>
 
-      <Modal transparent visible={loginVisible} animationType="fade" onRequestClose={() => setLoginVisible(false)}>
+      <Modal transparent visible={loginVisible} animationType="none" onRequestClose={closeLogin}>
         <KeyboardAvoidingView
           behavior={isIOS ? 'padding' : 'height'}
           style={styles.loginStage}>
-          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={() => setLoginVisible(false)} />
-          <View style={styles.loginCard}>
+          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={closeLogin} />
+          <Animated.View accessible accessibilityViewIsModal style={[styles.loginCard, dialogStyle]}>
 <View style={styles.loginBody}>
                 <Text variant="headline" weight="700" style={styles.loginTitle}>
                   登录引力号
@@ -223,7 +261,7 @@ export function ProfileScreen() {
                     account
                       .login(handle, password)
                       .then(u => {
-                        setLoginVisible(false);
+                        closeLogin();
                         setPassword('');
                         setLoginError('');
                         toast.show(`已登录：${u.displayName}`, 'ok');
@@ -236,7 +274,7 @@ export function ProfileScreen() {
                 <View style={styles.authLinks}>
                   <Pressable
                     onPress={() => {
-                      setLoginVisible(false);
+                      closeLogin();
                       nav.navigate('Register');
                     }}
                     scaleTo={0.98}>
@@ -246,7 +284,7 @@ export function ProfileScreen() {
                   </Pressable>
                   <Pressable
                     onPress={() => {
-                      setLoginVisible(false);
+                      closeLogin();
                       nav.navigate('Forgot');
                     }}
                     scaleTo={0.98}>
@@ -256,7 +294,7 @@ export function ProfileScreen() {
                   </Pressable>
                 </View>
           </View>
-          </View>
+          </Animated.View>
         </KeyboardAvoidingView>
       </Modal>
     </Animated.View>

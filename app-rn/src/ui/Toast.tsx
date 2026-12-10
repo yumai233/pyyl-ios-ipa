@@ -1,8 +1,9 @@
-import React, {createContext, useCallback, useContext, useMemo, useRef, useState} from 'react';
+import React, {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {StyleSheet, View} from 'react-native';
-import Animated, {FadeInDown, FadeOutDown} from 'react-native-reanimated';
+import Animated, {FadeInDown, FadeOutDown, useReducedMotion} from 'react-native-reanimated';
 import {colors, radius, shadow, space} from '../design/tokens';
-import {distance, dur, easing, motionMs} from '../design/motion';
+import {distance, easing, material, motionMs} from '../design/motion';
+import {Pressable} from './Pressable';
 import {Text} from './Text';
 
 type ToastTone = 'normal' | 'ok' | 'err';
@@ -19,18 +20,51 @@ export function useToast(): ToastApi {
   return useContext(ToastContext);
 }
 
-/** 全站唯一 Toast：底部一句短话，1.8s 自动消失。 */
+const TONE_WEIGHT: Record<ToastTone, number> = {normal: 1, ok: 2, err: 3};
+const TONE_MS: Record<ToastTone, number> = {normal: 1800, ok: 2400, err: 3200};
+
+/**
+ * Material 通知叠层：最多 3 条，按优先级（错误 > 成功 > 普通）叠在一起；
+ * 点一下展开，再点收回。读屏用 aria-live（RN accessibilityLiveRegion）。
+ */
 export function ToastProvider({children}: {children: React.ReactNode}) {
-  const [message, setMessage] = useState<ToastMessage | null>(null);
+  const reduceMotion = useReducedMotion();
+  const [messages, setMessages] = useState<ToastMessage[]>([]);
+  const [expanded, setExpanded] = useState(false);
   const seq = useRef(0);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+
+  const remove = useCallback((id: number) => {
+    setMessages(prev => prev.filter(m => m.id !== id));
+    const t = timers.current.get(id);
+    if (t) clearTimeout(t);
+    timers.current.delete(id);
+  }, []);
 
   const show = useCallback((text: string, tone: ToastTone = 'normal') => {
     seq.current += 1;
     const id = seq.current;
-    setMessage({id, text, tone});
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setMessage(cur => (cur?.id === id ? null : cur)), 1800);
+    setMessages(prev => {
+      const next = [...prev.filter(m => m.text !== text), {id, text, tone}];
+      next.sort((a, b) => TONE_WEIGHT[b.tone] - TONE_WEIGHT[a.tone] || b.id - a.id);
+      /* 只留 3 条；被挤掉的计时器一并清掉。 */
+      for (const gone of next.slice(3)) {
+        const t = timers.current.get(gone.id);
+        if (t) clearTimeout(t);
+        timers.current.delete(gone.id);
+      }
+      return next.slice(0, 3);
+    });
+    const timer = setTimeout(() => remove(id), TONE_MS[tone]);
+    timers.current.set(id, timer);
+  }, [remove]);
+
+  useEffect(() => {
+    const map = timers.current;
+    return () => {
+      for (const t of map.values()) clearTimeout(t);
+      map.clear();
+    };
   }, []);
 
   const api = useMemo(() => ({show}), [show]);
@@ -38,36 +72,59 @@ export function ToastProvider({children}: {children: React.ReactNode}) {
   return (
     <ToastContext.Provider value={api}>
       {children}
-      {message ? (
-        <Animated.View
-          key={message.id}
-          entering={FadeInDown.withInitialValues({transform: [{translateY: distance.toast}]})
-            .duration(motionMs(dur.normal))
-            .easing(easing.standard)}
-          exiting={FadeOutDown.withInitialValues({transform: [{translateY: distance.toast}]})
-            .duration(motionMs(dur.normal))
-            .easing(easing.standard)}
-          pointerEvents="none"
-          style={styles.wrap}>
-          <View style={[styles.toast, message.tone === 'err' && styles.err, message.tone === 'ok' && styles.ok]}>
-            <Text variant="caption" color={message.tone === 'normal' ? 'text' : 'onAccent'} weight="600">
-              {message.text}
-            </Text>
-          </View>
-        </Animated.View>
+      {messages.length ? (
+        <View pointerEvents="box-none" style={styles.stack}>
+          {messages.map((message, index) => {
+            const toneStyle = message.tone === 'err' ? styles.err : message.tone === 'ok' ? styles.ok : null;
+            return (
+              <Pressable
+                key={message.id}
+                containerStyle={[styles.row, !expanded && index > 0 ? styles.overlap : null]}
+                onPress={() => setExpanded(v => !v)}
+                onHoverIn={() => setExpanded(true)}
+                onHoverOut={() => setExpanded(false)}
+                accessibilityRole="alert"
+                accessibilityLiveRegion={message.tone === 'err' ? 'assertive' : 'polite'}>
+                <Animated.View
+                  entering={
+                    reduceMotion
+                      ? undefined
+                      : FadeInDown.withInitialValues({transform: [{translateY: distance.toast}]})
+                          .duration(motionMs(material.notification))
+                          .easing(easing.standard)
+                  }
+                  exiting={
+                    reduceMotion
+                      ? undefined
+                      : FadeOutDown.withInitialValues({transform: [{translateY: distance.toast}]})
+                          .duration(motionMs(material.notification))
+                          .easing(easing.standard)
+                  }
+                  style={[styles.toast, toneStyle]}>
+                  <Text variant="caption" color={message.tone === 'normal' ? 'text' : 'onAccent'} weight="600">
+                    {message.text}
+                  </Text>
+                </Animated.View>
+              </Pressable>
+            );
+          })}
+        </View>
       ) : null}
     </ToastContext.Provider>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: {
+  stack: {
     position: 'absolute',
     left: space.xl,
     right: space.xl,
     bottom: 96,
     alignItems: 'center',
   },
+  row: {maxWidth: 420, alignSelf: 'center'},
+  /* 叠层：收起时后面的通知压在第一条下面，只露出一条；点一下展开。 */
+  overlap: {marginTop: -10},
   toast: {
     backgroundColor: colors.panel,
     borderColor: colors.line2,
@@ -76,7 +133,6 @@ const styles = StyleSheet.create({
     paddingVertical: space.m,
     borderRadius: radius.md,
     ...shadow.float,
-    maxWidth: 420,
   },
   ok: {backgroundColor: colors.ok},
   err: {backgroundColor: colors.err},

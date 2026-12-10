@@ -12,6 +12,8 @@ import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {useToast} from '../../ui/Toast';
 import {WatchIcon} from '../../ui/WatchIcon';
+import {MenuMorphIcon} from '../../ui/MenuMorphIcon';
+import {ProgressRing} from '../../ui/ProgressRing';
 import {Confetti} from '../onboarding/Confetti';
 import Svg, {Circle} from 'react-native-svg';
 import {type ScannedDevice} from '../../ble/transport';
@@ -273,8 +275,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       <ScrollView contentContainerStyle={{paddingBottom: insets.bottom + 100}} showsVerticalScrollIndicator={false}>
         {/* 连接状态：唯一的大卡，不放账号、不放电量统计。 */}
         <View style={styles.heroCard}>
-          <Pressable onPress={() => setMenuOpen(true)} containerStyle={styles.cardMenuBtn} accessibilityLabel="更多操作">
-            <Icon name="dots" size={18} color="muted" />
+          <Pressable onPress={() => setMenuOpen(true)} containerStyle={styles.cardMenuBtn} accessibilityLabel={menuOpen ? '关闭更多操作' : '更多操作'}>
+            <MenuMorphIcon open={menuOpen} size={18} color={colors.muted} />
           </Pressable>
           <View style={styles.watchRing}>
             <Svg width={104} height={104} style={StyleSheet.absoluteFill}>
@@ -365,15 +367,12 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               </Text>
             ) : (
               <>
-                <Text variant="caption" color="muted" style={styles.cardHint}>
-                  {installStage || '准备中…'}
-                </Text>
-                <View style={styles.progressTrack}>
-                  <View style={[styles.progressFill, {width: `${Math.max(3, installPct)}%`}]} />
+                <View style={styles.installProgressRow}>
+                  <ProgressRing progress={installPct} size={56} label={`${installPct}%`} />
+                  <Text variant="caption" color="muted" style={styles.installStage}>
+                    {installStage || '准备中…'}
+                  </Text>
                 </View>
-                <Text variant="label" color="muted2" style={styles.cardHint}>
-                  {installPct}%
-                </Text>
               </>
             )}
           </View>
@@ -677,6 +676,8 @@ const styles = StyleSheet.create({
   cardTitle: {flex: 1},
   cardHint: {marginTop: space.s},
   retryBtn: {marginTop: space.m, alignSelf: 'flex-start'},
+  installProgressRow: {flexDirection: 'row', alignItems: 'center', gap: space.m, marginTop: space.s},
+  installStage: {flex: 1},
   progressTrack: {
     height: 6,
     borderRadius: 3,

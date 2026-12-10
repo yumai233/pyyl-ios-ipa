@@ -31,7 +31,9 @@ import {files} from '../../data/local/files';
 import {listFonts, prepareDesignFonts, type FontEntry} from '../../data/local/fonts';
 import {kv} from '../../data/local/kv';
 import {compile, validationErrors} from '../../engine/bridge';
-import {publishBin} from '../../data/remote/binPublish';
+import {publishDesign} from '../../data/remote/designPublish';
+import {buildPackageFromEditor} from '../../data/remote/publishFromEditor';
+import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {bleSession} from '../../ble/session';
 import {ModelStep, ElementsStep} from './panels/BasicSteps';
 import {StyleStep} from './panels/StyleStep';
@@ -113,6 +115,7 @@ export function WizardScreen() {
   const [fonts, setFonts] = useState<FontEntry[]>([]);
 
   const canvasRef = useRef<View | null>(null);
+  const staticArt = useStaticArtwork(design);
   const latest = useRef<{design: EditorDesign | null; step: StepId}>({design: null, step: 'model'});
 
   /* ---------------- 载入草稿 ---------------- */
@@ -313,32 +316,10 @@ export function WizardScreen() {
     setSelectedAod(layer.id);
   };
 
+  /* 换机型只换目标；网页 wizardPickModel 不缩放字号、不重排元素。
+     所有机型都是 1:1 方屏，画布大小固定，机型只影响导出分辨率/有无息屏。 */
   const changeModel = (patch: Partial<EditorDesign>) => {
-    if (!design || !patch.targetId || patch.targetId === design.targetId) {
-      patchDesign(patch);
-      return;
-    }
-    const oldScreen = targetById(design.targetId).screen || targetById(design.targetId).width;
-    const newScreen = targetById(patch.targetId).screen || targetById(patch.targetId).width;
-    const ratio = newScreen / Math.max(1, oldScreen);
-    const scaleLayers = (layers: Layer[]) =>
-      layers.map(l => ({...l, fontSize: Math.round(Math.max(8, Math.min(200, l.fontSize * ratio)))}));
-    Alert.alert(
-      '换机型？',
-      '换机型会按新屏幕重新排版，元素都会保留。',
-      [
-        {text: '取消', style: 'cancel'},
-        {
-          text: '换',
-          onPress: () =>
-            patchDesign({
-              ...patch,
-              layers: scaleLayers(design.layers),
-              aod: {...design.aod, layers: scaleLayers(design.aod.layers)},
-            }),
-        },
-      ],
-    );
+    patchDesign(patch);
   };
 
   /* ---------------- 步骤与硬闸 ---------------- */
@@ -419,33 +400,23 @@ export function WizardScreen() {
     }
     setPublishing(true);
     try {
-      await prepareDesignFonts(design, () => {});
-      const bins: {targetId: string; label: string; bytes: Uint8Array}[] = [];
-      const failures: string[] = [];
-      for (const model of WATCH_TARGETS) {
-        try {
-          const r = await compile({...design, targetId: model.id}, model.id);
-          bins.push({targetId: model.id, label: model.label, bytes: r.bytes});
-        } catch {
-          failures.push(model.label);
-        }
-      }
-      if (!bins.length) throw new Error('这次没有生成成功，稍后再试');
+      /* 服务端 starter 链：设计包 + 静态层背景，BIN 由服务端按模板编译。 */
+      const artwork = await staticArt.capture();
       const coverDataUrl = await captureCover();
-      const out = await publishBin({
+      const pkg = await buildPackageFromEditor(design, {name, author: publishAuthor, targetId: design.targetId});
+      if (!pkg.ok || !pkg.zip) throw new Error(pkg.message || '打包失败');
+      const out = await publishDesign({
+        designZip: pkg.zip,
         name,
         authorName: publishAuthor,
         description: publishDesc,
-        targetId: design.targetId,
-        bins,
+        artworkBase64: artwork,
         coverDataUrl,
+        model: design.targetId,
       });
       setPublishOpen(false);
       setPublishReady(true);
-      toast.show(
-        `${out.message}${failures.length ? `（${failures.length} 个机型这次没成功：${failures.join('、')}）` : ''}`,
-        'ok',
-      );
+      toast.show(out.message, 'ok');
       await persistDraft(false);
     } catch (e) {
       toast.show(e instanceof Error ? `发布失败：${e.message}` : '发布失败', 'err');
@@ -467,10 +438,11 @@ export function WizardScreen() {
 
   const errors = validationErrors(design);
   const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, 320);
-  const showCanvas = step !== 'model' && step !== 'publish';
+  const showCanvas = step !== 'publish';
 
   return (
     <View style={styles.root}>
+      {staticArt.node}
       <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.headCircle}>
           <Icon name="back" size={20} color="text" />
@@ -487,17 +459,6 @@ export function WizardScreen() {
           style={styles.saveBtn}>
           <Text variant="label" weight="600" color="accent">
             保存
-          </Text>
-        </Pressable>
-        <Pressable
-          onPress={() => {
-            void persistDraft(false).then(() => nav.replace('Editor', {designId: design.id}));
-          }}
-          accessibilityLabel="完整模式"
-          scaleTo={0.94}
-          style={styles.modeBtn}>
-          <Text variant="label" weight="600" color="muted">
-            完整模式
           </Text>
         </Pressable>
       </View>
@@ -572,7 +533,7 @@ export function WizardScreen() {
 
         <View style={styles.stepHeadRow}>
           <View style={styles.stepHeadLeft}>
-            <Text variant="headline" weight="700">
+            <Text variant="secondary" weight="800">
               {current.title}
             </Text>
             <Text variant="label" color="muted2">
@@ -580,11 +541,13 @@ export function WizardScreen() {
             </Text>
           </View>
           <View style={styles.stepHeadActions}>
+            {['elements', 'style', 'aod', 'aodStyle'].includes(step) ? (
             <Pressable onPress={() => setHandles(v => !v)} scaleTo={0.94} style={styles.handlesBtn}>
               <Text variant="label" weight="600" color="muted">
                 {handles ? '隐藏把手' : '显示把手'}
               </Text>
             </Pressable>
+            ) : null}
             <Pressable
               onPress={undo}
               disabled={!history.length}
@@ -1044,15 +1007,15 @@ const styles = StyleSheet.create({
   rail: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: space.screenPadding,
+    paddingHorizontal: 12,
     paddingTop: space.l,
   },
   railLine: {flex: 1, height: 2, backgroundColor: colors.line2},
   railLineOn: {backgroundColor: colors.accent},
   railDot: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+    width: 26,
+    height: 26,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.panel,
@@ -1066,7 +1029,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: space.screenPadding,
+    paddingHorizontal: 12,
     paddingTop: space.l,
     gap: space.s,
   },

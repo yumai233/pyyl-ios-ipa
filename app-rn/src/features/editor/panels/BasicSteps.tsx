@@ -39,7 +39,9 @@ export function ModelStep({
   onChange: (patch: Partial<EditorDesign>) => void;
 }) {
   const {width} = useWindowDimensions();
-  const itemWidth = (width - space.screenPadding * 2 - space.l * 2) / 3;
+  const gap = 8;
+  const columns = Math.max(2, Math.floor((width - 24 + gap) / (132 + gap)));
+  const chipWidth = (width - 24 - gap * (columns - 1)) / columns;
   const [models, setModels] = useState<ModelRow[]>(modelCache);
 
   useEffect(() => {
@@ -83,38 +85,26 @@ export function ModelStep({
           <Text variant="label" weight="600" color="muted2" style={styles.modelGroupTitle}>
             {group.family}
           </Text>
-          <View style={styles.grid}>
-            {group.items.map((t, i) => {
+          <View style={styles.modelGrid}>
+            {group.items.map(t => {
               const active = design.targetId === t.id;
               return (
-                <Animated.View key={t.id} entering={FadeInUp.delay(i * 25).duration(180)} style={{width: itemWidth}}>
-                  <Pressable
-                    onPress={() => onChange({targetId: t.id})}
-                    scaleTo={0.96}
-                    accessibilityLabel={t.label}
-                    accessibilityState={{selected: active}}
-                    style={[styles.modelCard, active && styles.modelCardActive]}>
-                    <CoverArt palette={design.palette} seed={t.id} size={itemWidth - 24} />
-                    <Text variant="caption" weight="600" align="center" style={styles.modelName} numberOfLines={1}>
-                      {t.label}
-                    </Text>
-                    {active ? (
-                      <Animated.View entering={FadeIn.duration(120)} style={styles.check}>
-                        <Icon name="check" size={12} color="onAccent" strokeWidth={2.4} />
-                      </Animated.View>
-                    ) : null}
-                  </Pressable>
-                </Animated.View>
+                <Pressable
+                  key={t.id}
+                  onPress={() => onChange({targetId: t.id})}
+                  scaleTo={0.97}
+                  accessibilityLabel={t.label}
+                  accessibilityState={{selected: active}}
+                  style={[styles.modelChip, {width: chipWidth}, active && styles.modelChipActive]}>
+                  <Text variant="caption" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'} numberOfLines={1}>
+                    {t.label}
+                  </Text>
+                </Pressable>
               );
             })}
           </View>
         </View>
       ))}
-      {targetById(design.targetId).mip ? (
-        <Text variant="caption" color="muted2" style={styles.note}>
-          这台没有息屏，后面会跳过息屏两步。
-        </Text>
-      ) : null}
     </View>
   );
 }
@@ -387,7 +377,7 @@ export function ElementsStep({
      最小 132pt 自动分列（手机上两列），不再是整行长条。 */
   const {width} = useWindowDimensions();
   const gap = 8;
-  const available = width - space.screenPadding * 2;
+  const available = width - 24;
   const columns = Math.max(2, Math.floor((available + gap) / (132 + gap)));
   const chipWidth = (available - gap * (columns - 1)) / columns;
   const [formatKind, setFormatKind] = useState<'time' | 'date' | null>(null);
@@ -562,31 +552,21 @@ export function ElementsStep({
 }
 
 const styles = StyleSheet.create({
-  step: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
+  step: {paddingHorizontal: 12, paddingTop: 10},
   modelGroup: {marginBottom: space.l},
   modelGroupTitle: {marginBottom: space.s},
-  grid: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: space.l},
-  modelCard: {
-    alignItems: 'center',
-    padding: space.s,
-    borderRadius: radius.lg,
-    backgroundColor: colors.panel,
+  modelGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
+  modelChip: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: radius.sm,
     borderWidth: 1,
-    borderColor: colors.line,
-  },
-  modelCardActive: {borderColor: colors.accent, borderWidth: 1.5},
-  modelName: {marginTop: space.s, marginBottom: 2},
-  check: {
-    position: 'absolute',
-    top: 6,
-    right: 6,
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    backgroundColor: colors.accent,
-    alignItems: 'center',
+    borderColor: colors.line2,
+    backgroundColor: colors.panel2,
     justifyContent: 'center',
   },
+  modelChipActive: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
   note: {marginTop: space.l, marginBottom: space.m},
   swatches: {flexDirection: 'row', flexWrap: 'wrap', gap: space.m, marginBottom: space.l},
   swatchWrap: {padding: 3, borderRadius: radius.pill, borderWidth: 2, borderColor: 'transparent'},

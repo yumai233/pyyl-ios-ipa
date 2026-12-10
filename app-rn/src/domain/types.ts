@@ -214,7 +214,7 @@ export type Draft = {
   updatedAt: string;
   design: EditorDesign;
   /** 与网页 draft 同字段：简易模式 / 完整模式。 */
-  editorMode?: 'wizard' | 'advanced';
+  editorMode?: 'wizard' | 'simple' | 'advanced';
   /** 简易模式停在哪一步（与网页 wizardStep 同名）。 */
   wizardStep?: string;
 };

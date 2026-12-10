@@ -1,6 +1,9 @@
-import React from 'react';
+import React, {useCallback, useState} from 'react';
 import {ActivityIndicator, StyleSheet, View, type TextStyle, type ViewStyle} from 'react-native';
 import {colors, radius, space} from '../design/tokens';
+import {isAndroid} from '../design/platform';
+import {useReducedMotion} from 'react-native-reanimated';
+import {MaterialRipple} from './MaterialRipple';
 import {Pressable} from './Pressable';
 import {Text} from './Text';
 
@@ -34,6 +37,13 @@ export function Button({
 }: Props) {
   const isDisabled = disabled || loading;
   const palette = VARIANTS[isDisabled && variant === 'primary' ? 'disabled' : variant];
+  const reduceMotion = useReducedMotion();
+  const [ripple, setRipple] = useState<{key: number; x: number; y: number} | null>(null);
+  const [box, setBox] = useState({w: 0, h: 0});
+  /* Material：波纹只在 Android 的实心/描边按钮上出现；ghost 不铺底色，不扩散。 */
+  const rippleEnabled = isAndroid && !reduceMotion && !isDisabled && variant !== 'ghost';
+  const clearRipple = useCallback(() => setRipple(null), []);
+  const rippleColor = variant === 'primary' ? 'rgba(255,255,255,0.75)' : 'rgba(255,90,31,0.55)';
   return (
     <Pressable
       accessibilityRole="button"
@@ -41,6 +51,12 @@ export function Button({
       accessibilityHint={accessibilityHint}
       disabled={isDisabled}
       onPress={onPress}
+      onLayout={e => setBox({w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height})}
+      onPressIn={e => {
+        if (!rippleEnabled) return;
+        const {locationX, locationY} = e.nativeEvent;
+        setRipple({key: Date.now(), x: locationX, y: locationY});
+      }}
       scaleTo={0.985}
       style={[
         styles.base,
@@ -49,6 +65,16 @@ export function Button({
         full && styles.full,
         style,
       ]}>
+      {ripple && box.w > 0 ? (
+        <MaterialRipple
+          key={ripple.key}
+          x={ripple.x}
+          y={ripple.y}
+          size={Math.ceil(Math.hypot(box.w, box.h))}
+          color={rippleColor}
+          onDone={clearRipple}
+        />
+      ) : null}
       {loading ? (
         <ActivityIndicator size="small" color={palette.text.color} />
       ) : (
@@ -96,6 +122,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: space.xxl,
+    overflow: 'hidden',
   },
   small: {height: 36, paddingHorizontal: space.l},
   smallText: {fontSize: 13},

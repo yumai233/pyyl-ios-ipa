@@ -1,0 +1,190 @@
+/* ============================================================
+   editor-core/designFromEditor.mjs —— 简单编辑器模型 → R01 design.json（FX-2160）
+   ------------------------------------------------------------
+   为什么需要它：新 App 的发布走服务端 starter 链（`/api/editor/publish-design`），
+   服务端只认 R01 设计包（manifest + design.json + assets）。简单编辑器 / 向导的
+   `EditorDesign` 不是 design.json，所以要有这个**反向映射**。
+
+   口径与 `engine/bridge.ts#editorDesignFromPackage` 严格互为逆运算：
+     · 几何：App 归一化 x/y/w/h（0–1，中心点）↔ 母版 800 的左上角 + 宽高；
+     · 字号/描边/发光：App 是 466 画布 px，网页是 800 母版 px ⇒ ×800/466；
+     · 未建模的字段一律**不写**（design.json 未知键会直接报错）。
+   ============================================================ */
+
+const MASTER = 800;
+const EDITOR_CANVAS = 466;
+const K = MASTER / EDITOR_CANVAS; // 1.716
+
+const clamp01 = (v, fallback = 0.5) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : fallback;
+};
+
+const px = (v) => Math.round(Number(v) * K * 100) / 100;
+
+const TIME_PARTS = {hours: 'hours', minutes: 'minutes'};
+const NUMBER_METRICS = {steps: 'steps', calories: 'calories'};
+
+function componentOfLayer(layer, index) {
+  const kind = String(layer?.kind || '');
+  let type = '';
+  const binding = {};
+  switch (kind) {
+    case 'time': type = 'time'; break;
+    case 'hours': type = 'time'; binding.part = 'hours'; break;
+    case 'minutes': type = 'time'; binding.part = 'minutes'; break;
+    case 'date': type = 'date'; break;
+    case 'weekday': type = 'date'; binding.part = 'weekday'; break;
+    case 'heart': type = 'heartRate'; break;
+    case 'battery': type = 'battery'; break;
+    case 'progress': type = 'progress'; break;
+    case 'steps': type = 'number'; binding.metric = 'steps'; break;
+    case 'calories': type = 'number'; binding.metric = 'calories'; break;
+    case 'slot': type = 'number'; binding.metric = 'complication'; break;
+    case 'text': type = 'text'; break;
+    case 'shape': type = 'shape'; break;
+    case 'image': type = 'image'; break;
+    default: return null;
+  }
+
+  const w = Math.max(0.01, clamp01(layer.w, 0.3)) * MASTER;
+  const h = Math.max(0.01, clamp01(layer.h, 0.12)) * MASTER;
+  const cx = clamp01(layer.x, 0.5) * MASTER;
+  const cy = clamp01(layer.y, 0.5) * MASTER;
+
+  const style = {
+    fontSize: px(layer.fontSize ?? 28),
+    color: String(layer.color || '#1A1A1A'),
+    align: layer.align === 'left' || layer.align === 'right' ? layer.align : 'center',
+    fontWeight: Number(layer.fontWeight ?? 400) || 400,
+  };
+  if (Number(layer.strokeWidth)) {
+    style.strokeWidth = px(layer.strokeWidth);
+    if (layer.strokeColor) style.strokeColor = String(layer.strokeColor);
+  }
+  if (Number(layer.letterSpacing)) style.letterSpacing = px(layer.letterSpacing);
+  if (Number(layer.shadowBlur)) {
+    style.shadowBlur = px(layer.shadowBlur);
+    if (layer.shadowColor) style.shadowColor = String(layer.shadowColor);
+    if (layer.shadowAlpha !== undefined) style.shadowAlpha = Number(layer.shadowAlpha);
+  }
+  if (Number(layer.glow)) {
+    style.glow = px(layer.glow);
+    if (layer.glowColor) style.glowColor = String(layer.glowColor);
+    if (layer.glowAlpha !== undefined) style.glowAlpha = Number(layer.glowAlpha);
+  }
+  if (layer.iconColor) style.iconColor = String(layer.iconColor);
+  if (Number(layer.iconScale) && Number(layer.iconScale) !== 1) style.iconScale = Number(layer.iconScale);
+  if (Number(layer.iconOffsetX)) style.iconOffsetX = px(layer.iconOffsetX);
+  if (Number(layer.iconOffsetY)) style.iconOffsetY = px(layer.iconOffsetY);
+  if (Number(layer.skewX)) style.skewX = Number(layer.skewX);
+  if (Number(layer.skewY)) style.skewY = Number(layer.skewY);
+  if (Number(layer.italicAngle)) style.italicAngle = Number(layer.italicAngle);
+  if (layer.fontSource) style.fontSource = String(layer.fontSource);
+  if (layer.textGradient?.enabled) style.gradient = {from: layer.textGradient.from, to: layer.textGradient.to, angle: layer.textGradient.angle};
+
+  if (type === 'text') binding.content = String(layer.text || '');
+  if (type === 'image' && layer.imageId) binding.imageId = String(layer.imageId);
+  if (type === 'image' && layer.imageLayer) binding.layer = layer.imageLayer;
+  if (type === 'shape') {
+    binding.shape = layer.shape === 'circle' ? 'circle' : 'rect';
+    if (Number(layer.radius)) binding.radius = Number(layer.radius);
+    if (layer.fillColor) binding.fillColor = String(layer.fillColor);
+    if (Number(layer.shapeStrokeWidth)) {
+      binding.strokeWidth = px(layer.shapeStrokeWidth);
+      if (layer.shapeStrokeColor) binding.strokeColor = String(layer.shapeStrokeColor);
+    }
+  }
+  if (type === 'time') {
+    if (layer.showSeconds) binding.showSeconds = true;
+    binding.timeFormat = layer.timeFormat === '12' ? '12' : '24';
+  }
+  if (type === 'date') {
+    if (layer.dateFormat) binding.dateFormat = String(layer.dateFormat);
+    if (layer.showWeekday) binding.showWeekday = true;
+  }
+  if (type === 'number' && kind === 'slot') {
+    binding.controlMetrics = Array.isArray(layer.slotMetrics) ? layer.slotMetrics.map(String) : ['steps', 'heartRate', 'calories'];
+    binding.controlPreview = String(layer.slotPreview || 'steps');
+    binding.showIcon = layer.slotShowIcon !== false;
+  }
+
+  return {
+    id: String(layer.id || `c${index}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80) || `c${index}`,
+    type,
+    name: String(layer.name || kind || type).slice(0, 60),
+    box: {
+      x: Math.round((cx - w / 2) * 100) / 100,
+      y: Math.round((cy - h / 2) * 100) / 100,
+      w: Math.round(w * 100) / 100,
+      h: Math.round(h * 100) / 100,
+    },
+    rotation: Number(layer.rotation || 0),
+    opacity: layer.opacity === undefined ? 1 : Math.min(1, Math.max(0, Number(layer.opacity))),
+    visible: true,
+    locked: false,
+    z: index,
+    style,
+    binding,
+  };
+}
+
+/**
+ * @param {object} design App 的 EditorDesign
+ * @param {{name?:string, author?:string, targetId?:string}} options
+ * @returns {{ok:boolean, design?:object, backgroundAsset?:boolean, imageIds:string[], message?:string}}
+ */
+export function designJsonFromEditor(design, options = {}) {
+  if (!design || !Array.isArray(design.layers)) return {ok: false, message: '没有可发布的设计'};
+
+  const components = [];
+  const imageIds = [];
+  design.layers.forEach((layer, index) => {
+    if (!layer || layer.visible === false) return;
+    const built = componentOfLayer(layer, index);
+    if (!built) return;
+    if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
+    components.push(built);
+  });
+  if (!components.length) return {ok: false, message: '这一版没有任何可发布的元素'};
+
+  const palette = Array.isArray(design.palette) ? design.palette : ['#101418', '#F5F5F5'];
+  const background = {color: String(palette[0] || '#101418'), opacity: 1};
+  let backgroundAsset = false;
+  if (design.backgroundImage) {
+    background.imageId = 'bgphoto';
+    backgroundAsset = true;
+  }
+  if (Number(design.backgroundZoom) && Number(design.backgroundZoom) !== 1) background.zoom = Number(design.backgroundZoom);
+  if (Number(design.backgroundX)) background.offsetX = Math.round(Number(design.backgroundX) * MASTER);
+  if (Number(design.backgroundY)) background.offsetY = Math.round(Number(design.backgroundY) * MASTER);
+
+  const out = {
+    version: 1,
+    background,
+    components,
+  };
+
+  if (design.aod && design.aod.mode === 'custom' && Array.isArray(design.aod.layers)) {
+    const known = new Set(components.map((c) => c.id));
+    const aodComponents = [];
+    design.aod.layers.forEach((layer, index) => {
+      if (!layer || layer.visible === false) return;
+      const id = String(layer.id || `aod${index}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80) || `aod${index}`;
+      /* 亮屏已有的组件在 AOD 里只写 {id}（覆盖），AOD 专属元素才写完整对象。 */
+      if (known.has(id)) { aodComponents.push({id}); return; }
+      const built = componentOfLayer(layer, index);
+      if (!built) return;
+      if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
+      aodComponents.push(built);
+    });
+    out.modeOverrides = {
+      aod: {
+        background: {color: String(design.aod.backgroundColor || '#000000'), opacity: 1},
+        components: aodComponents,
+      },
+    };
+  }
+
+  return {ok: true, design: out, backgroundAsset, imageIds};
+}
