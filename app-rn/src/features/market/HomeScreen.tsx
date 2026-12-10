@@ -31,7 +31,6 @@ import {Chip} from '../../ui/Chip';
 import {Skeleton} from '../../ui/Skeleton';
 import {CardSkeleton} from '../../ui/CardSkeleton';
 import {EmptyState} from '../../ui/EmptyState';
-import {MorphingBlob} from '../../ui/MorphingBlob';
 import {SegmentedControl} from '../../ui/SegmentedControl';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
@@ -311,7 +310,6 @@ export function HomeScreen() {
 
   return (
     <Animated.View style={[styles.root, {paddingTop: insets.top}]}>
-      <MorphingBlob />
       <OfflineBanner visible={offline} />
       <View style={styles.topbar}>
         <BrandMark />

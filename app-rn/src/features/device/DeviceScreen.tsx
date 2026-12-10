@@ -12,8 +12,6 @@ import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {useToast} from '../../ui/Toast';
 import {WatchIcon} from '../../ui/WatchIcon';
-import {MenuMorphIcon} from '../../ui/MenuMorphIcon';
-import {ProgressRing} from '../../ui/ProgressRing';
 import {Confetti} from '../onboarding/Confetti';
 import Svg, {Circle} from 'react-native-svg';
 import {type ScannedDevice} from '../../ble/transport';
@@ -276,7 +274,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         {/* 连接状态：唯一的大卡，不放账号、不放电量统计。 */}
         <View style={styles.heroCard}>
           <Pressable onPress={() => setMenuOpen(true)} containerStyle={styles.cardMenuBtn} accessibilityLabel={menuOpen ? '关闭更多操作' : '更多操作'}>
-            <MenuMorphIcon open={menuOpen} size={18} color={colors.muted} />
+            <Icon name={menuOpen ? 'close' : 'more'} size={18} color={colors.muted} />
           </Pressable>
           <View style={styles.watchRing}>
             <Svg width={104} height={104} style={StyleSheet.absoluteFill}>
@@ -368,9 +366,11 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             ) : (
               <>
                 <View style={styles.installProgressRow}>
-                  <ProgressRing progress={installPct} size={56} label={`${installPct}%`} />
+                  <View style={styles.installBarTrack}>
+                    <View style={[styles.installBarFill, {width: `${installPct}%`}]} />
+                  </View>
                   <Text variant="caption" color="muted" style={styles.installStage}>
-                    {installStage || '准备中…'}
+                    {installPct}% · {installStage || '准备中…'}
                   </Text>
                 </View>
               </>
@@ -677,6 +677,8 @@ const styles = StyleSheet.create({
   cardHint: {marginTop: space.s},
   retryBtn: {marginTop: space.m, alignSelf: 'flex-start'},
   installProgressRow: {flexDirection: 'row', alignItems: 'center', gap: space.m, marginTop: space.s},
+  installBarTrack: {flex: 1, height: 8, borderRadius: 4, backgroundColor: colors.panel2, overflow: 'hidden'},
+  installBarFill: {height: 8, borderRadius: 4, backgroundColor: colors.accent},
   installStage: {flex: 1},
   progressTrack: {
     height: 6,

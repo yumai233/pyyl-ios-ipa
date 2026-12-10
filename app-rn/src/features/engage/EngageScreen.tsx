@@ -1,7 +1,7 @@
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
-import Animated, {useAnimatedScrollHandler, useSharedValue} from 'react-native-reanimated';
+import Animated from 'react-native-reanimated';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import {chipPop} from '../../design/motion';
 import {Text} from '../../ui/Text';
@@ -14,7 +14,6 @@ import {Button} from '../../ui/Button';
 import {Sheet} from '../../ui/Sheet';
 import {DynamicBrand} from '../../ui/DynamicBrand';
 import {TabPanel} from '../../ui/Motion';
-import {RevealOnScroll} from '../../ui/RevealOnScroll';
 import {usePopOnChange} from '../../ui/Motion';
 import {hapticTap} from '../../design/platform';
 import {useToast} from '../../ui/Toast';
@@ -205,12 +204,6 @@ export function EngageScreen() {
     return arr;
   }, [list, filter]);
 
-  /* 正文「淡入上移」用的滚动偏移。 */
-  const scrollY = useSharedValue(0);
-  const onScroll = useAnimatedScrollHandler(e => {
-    scrollY.value = e.contentOffset.y;
-  });
-
   const ranking = useMemo(() => wishes.slice().sort((a, b) => b.votes - a.votes).slice(0, 3), [wishes]);
   const terms = useMemo(() => {
     return wishes
@@ -275,13 +268,11 @@ export function EngageScreen() {
         />
       ) : null}
 
-      <Animated.ScrollView
+      <ScrollView
         style={styles.scroll}
         contentContainerStyle={{paddingBottom: insets.bottom + 100, width: '100%'}}
         showsVerticalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled"
-        onScroll={onScroll}
-        scrollEventThrottle={16}>
+        keyboardShouldPersistTaps="handled">
         <TabPanel activeKey={tab} style={{width: '100%'}}>
         {loading ? (
           <View style={styles.pad}>
@@ -418,11 +409,9 @@ export function EngageScreen() {
                       onPress={() => void vote('wish', w.id, 'up')}
                     />
                   </View>
-                  <RevealOnScroll scrollY={scrollY}>
-                    <Text variant="caption" style={styles.wishBody} numberOfLines={3}>
-                      {w.body || w.title}
-                    </Text>
-                  </RevealOnScroll>
+                  <Text variant="caption" style={styles.wishBody} numberOfLines={3}>
+                    {w.body || w.title}
+                  </Text>
                 </Pressable>
               ))
             ) : (
@@ -446,11 +435,9 @@ export function EngageScreen() {
                     />
                   </View>
                   {e.body ? (
-                    <RevealOnScroll scrollY={scrollY}>
-                      <Text variant="caption" color="muted" style={styles.entryBody}>
-                        {e.body}
-                      </Text>
-                    </RevealOnScroll>
+                    <Text variant="caption" color="muted" style={styles.entryBody}>
+                      {e.body}
+                    </Text>
                   ) : null}
                   <Text variant="label" color="muted2" style={styles.entryDate}>
                     {dateText(e.createdAt)}
@@ -463,7 +450,7 @@ export function EngageScreen() {
           </View>
         )}
         </TabPanel>
-      </Animated.ScrollView>
+      </ScrollView>
 
       <Pressable
         onPress={() => {

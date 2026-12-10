@@ -3,7 +3,6 @@ import {StyleSheet, View} from 'react-native';
 import Animated, {FadeInDown, FadeOutDown, useReducedMotion} from 'react-native-reanimated';
 import {colors, radius, shadow, space} from '../design/tokens';
 import {distance, easing, material, motionMs} from '../design/motion';
-import {Pressable} from './Pressable';
 import {Text} from './Text';
 
 type ToastTone = 'normal' | 'ok' | 'err';
@@ -20,50 +19,28 @@ export function useToast(): ToastApi {
   return useContext(ToastContext);
 }
 
-const TONE_WEIGHT: Record<ToastTone, number> = {normal: 1, ok: 2, err: 3};
 const TONE_MS: Record<ToastTone, number> = {normal: 1800, ok: 2400, err: 3200};
 
-/**
- * Material 通知叠层：最多 3 条，按优先级（错误 > 成功 > 普通）叠在一起；
- * 点一下展开，再点收回。读屏用 aria-live（RN accessibilityLiveRegion）。
- */
+/** 单条通知（还原：不做叠层、不按优先级排序、不展开）。 */
 export function ToastProvider({children}: {children: React.ReactNode}) {
   const reduceMotion = useReducedMotion();
-  const [messages, setMessages] = useState<ToastMessage[]>([]);
-  const [expanded, setExpanded] = useState(false);
+  const [message, setMessage] = useState<ToastMessage | null>(null);
   const seq = useRef(0);
-  const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
-
-  const remove = useCallback((id: number) => {
-    setMessages(prev => prev.filter(m => m.id !== id));
-    const t = timers.current.get(id);
-    if (t) clearTimeout(t);
-    timers.current.delete(id);
-  }, []);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const show = useCallback((text: string, tone: ToastTone = 'normal') => {
     seq.current += 1;
     const id = seq.current;
-    setMessages(prev => {
-      const next = [...prev.filter(m => m.text !== text), {id, text, tone}];
-      next.sort((a, b) => TONE_WEIGHT[b.tone] - TONE_WEIGHT[a.tone] || b.id - a.id);
-      /* 只留 3 条；被挤掉的计时器一并清掉。 */
-      for (const gone of next.slice(3)) {
-        const t = timers.current.get(gone.id);
-        if (t) clearTimeout(t);
-        timers.current.delete(gone.id);
-      }
-      return next.slice(0, 3);
-    });
-    const timer = setTimeout(() => remove(id), TONE_MS[tone]);
-    timers.current.set(id, timer);
-  }, [remove]);
+    setMessage({id, text, tone});
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => {
+      setMessage(current => (current && current.id === id ? null : current));
+    }, TONE_MS[tone]);
+  }, []);
 
   useEffect(() => {
-    const map = timers.current;
     return () => {
-      for (const t of map.values()) clearTimeout(t);
-      map.clear();
+      if (timer.current) clearTimeout(timer.current);
     };
   }, []);
 
@@ -72,42 +49,30 @@ export function ToastProvider({children}: {children: React.ReactNode}) {
   return (
     <ToastContext.Provider value={api}>
       {children}
-      {messages.length ? (
-        <View pointerEvents="box-none" style={styles.stack}>
-          {messages.map((message, index) => {
-            const toneStyle = message.tone === 'err' ? styles.err : message.tone === 'ok' ? styles.ok : null;
-            return (
-              <Pressable
-                key={message.id}
-                containerStyle={[styles.row, !expanded && index > 0 ? styles.overlap : null]}
-                onPress={() => setExpanded(v => !v)}
-                onHoverIn={() => setExpanded(true)}
-                onHoverOut={() => setExpanded(false)}
-                accessibilityRole="alert"
-                accessibilityLiveRegion={message.tone === 'err' ? 'assertive' : 'polite'}>
-                <Animated.View
-                  entering={
-                    reduceMotion
-                      ? undefined
-                      : FadeInDown.withInitialValues({transform: [{translateY: distance.toast}]})
-                          .duration(motionMs(material.notification))
-                          .easing(easing.standard)
-                  }
-                  exiting={
-                    reduceMotion
-                      ? undefined
-                      : FadeOutDown.withInitialValues({transform: [{translateY: distance.toast}]})
-                          .duration(motionMs(material.notification))
-                          .easing(easing.standard)
-                  }
-                  style={[styles.toast, toneStyle]}>
-                  <Text variant="caption" color={message.tone === 'normal' ? 'text' : 'onAccent'} weight="600">
-                    {message.text}
-                  </Text>
-                </Animated.View>
-              </Pressable>
-            );
-          })}
+      {message ? (
+        <View pointerEvents="none" style={styles.stack}>
+          <Animated.View
+            entering={
+              reduceMotion
+                ? undefined
+                : FadeInDown.withInitialValues({transform: [{translateY: distance.toast}]})
+                    .duration(motionMs(material.notification))
+                    .easing(easing.standard)
+            }
+            exiting={
+              reduceMotion
+                ? undefined
+                : FadeOutDown.withInitialValues({transform: [{translateY: distance.toast}]})
+                    .duration(motionMs(material.notification))
+                    .easing(easing.standard)
+            }
+            accessibilityRole="alert"
+            accessibilityLiveRegion={message.tone === 'err' ? 'assertive' : 'polite'}
+            style={[styles.toast, message.tone === 'err' ? styles.err : message.tone === 'ok' ? styles.ok : null]}>
+            <Text variant="caption" color={message.tone === 'normal' ? 'text' : 'onAccent'} weight="600">
+              {message.text}
+            </Text>
+          </Animated.View>
         </View>
       ) : null}
     </ToastContext.Provider>

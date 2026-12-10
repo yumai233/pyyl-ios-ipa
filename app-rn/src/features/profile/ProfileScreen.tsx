@@ -67,22 +67,6 @@ export function ProfileScreen() {
   const toast = useToast();
   const [loginVisible, setLoginVisible] = useState(false);
   const loginAnchor = useRef<View>(null);
-  const reduceMotion = useReducedMotion();
-  const dialogOpacity = useSharedValue(0);
-  const dialogScale = useSharedValue<number>(material.dialogScale);
-  useEffect(() => {
-    if (loginVisible) {
-      dialogOpacity.value = withTiming(1, {duration: motionMs(material.dialog), easing: easing.decel});
-      dialogScale.value = withTiming(1, {duration: motionMs(material.dialog), easing: easing.decel});
-    } else {
-      dialogOpacity.value = 0;
-      dialogScale.value = material.dialogScale;
-    }
-  }, [loginVisible, dialogOpacity, dialogScale]);
-  const dialogStyle = useAnimatedStyle(() => ({
-    opacity: reduceMotion ? 1 : dialogOpacity.value,
-    transform: [{scale: reduceMotion ? 1 : dialogScale.value}],
-  }));
   /* Android 返回键 / Esc 同一件事；关闭后把焦点还给「登录」入口。 */
   const closeLogin = useCallback(() => {
     setLoginVisible(false);
@@ -213,12 +197,12 @@ export function ProfileScreen() {
         ) : null}
       </ScrollView>
 
-      <Modal transparent visible={loginVisible} animationType="none" onRequestClose={closeLogin}>
+      <Modal transparent visible={loginVisible} animationType="fade" onRequestClose={closeLogin}>
         <KeyboardAvoidingView
           behavior={isIOS ? 'padding' : 'height'}
           style={styles.loginStage}>
           <Pressable containerStyle={StyleSheet.absoluteFill} onPress={closeLogin} />
-          <Animated.View accessible accessibilityViewIsModal style={[styles.loginCard, dialogStyle]}>
+          <View accessible accessibilityViewIsModal style={styles.loginCard}>
 <View style={styles.loginBody}>
                 <Text variant="headline" weight="700" style={styles.loginTitle}>
                   登录引力号
@@ -294,7 +278,7 @@ export function ProfileScreen() {
                   </Pressable>
                 </View>
           </View>
-          </Animated.View>
+          </View>
         </KeyboardAvoidingView>
       </Modal>
     </Animated.View>
