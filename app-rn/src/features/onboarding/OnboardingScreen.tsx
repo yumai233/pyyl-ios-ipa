@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {ActivityIndicator, AppState, InteractionManager, Linking, ScrollView, StatusBar, StyleSheet, View} from 'react-native';
+import {ActivityIndicator, AppState, InteractionManager, Linking, ScrollView, StatusBar, StyleSheet, TextInput, View} from 'react-native';
 import Animated, {
   FadeIn,
   useAnimatedStyle,
@@ -16,6 +16,7 @@ import type {ScannedDevice} from '../../ble/transport';
 import {scannedLabelOf} from '../../ble/scanMatch';
 import {bleSession} from '../../ble/session';
 import {hasBlePermissions, requestBlePermissions} from '../../ble/permissions';
+import {auth} from '../../ble/auth';
 import {kv} from '../../data/local/kv';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
@@ -34,8 +35,12 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
   const insets = useSafeAreaInsets();
   const [phase, setPhase] = useState<Phase>('checking');
   const [devices, setDevices] = useState<ScannedDevice[]>([]);
-  /* 引导页默认也只看高驰；识别不出来时给一个「显示全部」出口。 */
-  const [showAll, setShowAll] = useState(true);
+  /* 站长 2026-12-10：引导页只看高驰手表；连接前先登录高驰账号（手表用账号密钥做 SystemBind）。 */
+  const [loginGate, setLoginGate] = useState(!auth.isLoggedIn());
+  const [account, setAccount] = useState('');
+  const [password, setPassword] = useState('');
+  const [logging, setLogging] = useState(false);
+  const [loginError, setLoginError] = useState('');
   /* 先解释权限，再弹系统框；否则用户不知道为什么要给。 */
   const [permissionGate, setPermissionGate] = useState(false);
   const [connecting, setConnecting] = useState<ScannedDevice | null>(null);
@@ -70,12 +75,11 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
       bleSession.transport.scan(
         d => {
           if (!alive.current) return;
-          /* 不再只留 COROS：识别不出来时用户至少要能看到并手动点选；高驰排最前。 */
+          /* 只收高驰手表：名字/型号或 6e400001- 服务前缀，和设备页同一判据。 */
+          if (!d.coros) return;
           setDevices(prev => {
             if (prev.some(x => x.id === d.id)) return prev;
-            return [...prev, d].sort(
-              (a, b) => Number(Boolean(b.coros)) - Number(Boolean(a.coros)) || (b.rssi ?? -999) - (a.rssi ?? -999),
-            );
+            return [...prev, d].sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999));
           });
           setPhase('found');
         },
@@ -101,7 +105,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
     alive.current = true;
     /* 用户去系统设置开完蓝牙/权限回来：自动再扫一次，不用他再点按钮。 */
     const appState = AppState.addEventListener('change', s => {
-      if (s === 'active' && alive.current && phaseRef.current !== 'connected') void startScan();
+      if (s === 'active' && alive.current && phaseRef.current !== 'connected' && auth.isLoggedIn()) void startScan();
     });
     void kv.get<{id: string; name: string}>(LAST_KEY).then(v => {
       if (alive.current) setLastDevice(v);
@@ -111,6 +115,8 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
       timer = setTimeout(() => {
         void hasBlePermissions().then(granted => {
           if (!alive.current) return;
+          /* 没登录高驰账号就先停在登录卡上：手表认证要用账号密钥，先扫也没用。 */
+          if (!auth.isLoggedIn()) { setPhase('checking'); return; }
           if (granted) void startScan();
           else setPermissionGate(true);
         });
@@ -124,6 +130,23 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
       stopScan();
     };
   }, [startScan, stopScan]);
+
+  const submitLogin = async () => {
+    if (logging) return;
+    if (!account.trim() || !password) { setLoginError('请输入高驰账号（邮箱）与密码'); return; }
+    setLogging(true);
+    setLoginError('');
+    try {
+      await auth.login(account, password);
+      setPassword('');
+      setLoginGate(false);
+      void startScan();
+    } catch (e) {
+      setLoginError(e instanceof Error ? e.message : '登录失败');
+    } finally {
+      setLogging(false);
+    }
+  };
 
   const connect = async (device: ScannedDevice) => {
     stopScan();
@@ -150,6 +173,62 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
      用状态栏高度兜底，保证标题永远不被任务栏压住。 */
   const topPad = Math.max(insets.top, StatusBar.currentHeight ?? 0) + 6;
 
+  /* 第一步：登录高驰账号（C-LINK 同款：没有账号密钥，手表 SystemBind 认证过不了）。 */
+  if (loginGate) {
+    return (
+      <View style={[styles.root, {paddingTop: topPad}]}>
+        <View style={styles.topbar}>
+          <Text variant="headline" weight="700">
+            引力表盘
+          </Text>
+          <View style={styles.step}>
+            <Text variant="label" color="muted">
+              首次设置 · 登录高驰
+            </Text>
+          </View>
+        </View>
+        <ScrollView contentContainerStyle={[styles.body, {paddingBottom: insets.bottom + 24}]} showsVerticalScrollIndicator={false}>
+          <Text variant="title" weight="700" align="center" style={styles.title}>
+            先登录高驰账号
+          </Text>
+          <Text variant="caption" color="muted" align="center" style={styles.subtitle}>
+            手表连接后要用你的高驰账号做一次认证（账号密钥）；不登录只能连上，读槽位/装表盘会受限。
+          </Text>
+          <View style={styles.loginCard}>
+            <TextInput
+              value={account}
+              onChangeText={v => { setAccount(v); setLoginError(''); }}
+              placeholder="高驰账号（邮箱或手机号）"
+              placeholderTextColor={colors.muted2}
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={styles.input}
+            />
+            <TextInput
+              value={password}
+              onChangeText={v => { setPassword(v); setLoginError(''); }}
+              placeholder="密码"
+              placeholderTextColor={colors.muted2}
+              secureTextEntry
+              style={styles.input}
+            />
+            {loginError ? (
+              <Text variant="label" color="err">
+                {loginError}
+              </Text>
+            ) : null}
+            <Button label={logging ? '登录中…' : '登录并继续'} full disabled={logging} onPress={() => void submitLogin()} />
+            <Pressable onPress={() => { setLoginGate(false); void startScan(); }} scaleTo={0.98} style={styles.skipLogin}>
+              <Text variant="caption" color="muted">
+                先跳过，只连手表
+              </Text>
+            </Pressable>
+          </View>
+        </ScrollView>
+      </View>
+    );
+  }
+
   return (
     <View style={[styles.root, {paddingTop: topPad}]}>
       <View style={styles.topbar}>
@@ -170,7 +249,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         <Text variant="caption" color="muted" align="center" style={styles.subtitle}>
           {phase === 'connected'
             ? '之后装表盘都走蓝牙，不用再打开浏览器。'
-            : '打开手表的蓝牙，放在手机旁边；下面会自动出现。'}
+            : '打开手表的蓝牙，放在手机旁边；这里只显示高驰手表。'}
         </Text>
 
         <View style={styles.radar}>
@@ -251,7 +330,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
             </Text>
           ) : phase === 'empty' ? (
             <Text variant="caption" color="muted" align="center">
-              暂时没发现手表。确认手表已开机并靠近手机；若官方 COROS App 正连接手表，请先断开它，再重新扫描。
+              暂时没发现高驰手表。确认手表已开机并靠近手机；若官方 COROS App 正连接手表，请先断开它，再重新扫描。
             </Text>
           ) : (
             <Text variant="caption" color="muted">
@@ -269,7 +348,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         {(phase === 'empty' || phase === 'denied') && !devices.length ? (
           <View style={styles.helpCard}>
             <Text variant="caption" color="text" weight="600">
-              没找到手表？确认蓝牙已开，且官方 App 没连着它。
+              没找到高驰手表？确认蓝牙已开，且官方 App 没连着它。
             </Text>
             <View style={styles.helpActions}>
               <Button label="重新授权并扫描" size="small" onPress={() => void startScan()} />
@@ -287,16 +366,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
               </>
             ) : null}
 
-            {!showAll && !devices.some(d => d.coros) && devices.length > 0 ? (
-              <Button
-                label={`显示全部设备（${devices.length}）`}
-                variant="ghost"
-                full
-                onPress={() => setShowAll(true)}
-              />
-            ) : null}
-
-            {(showAll ? devices : devices.filter(d => d.coros)).slice(0, 6).map((d, i) => {
+            {devices.slice(0, 6).map((d, i) => {
               const isLast = lastDevice?.id === d.id;
               const busy = connecting?.id === d.id;
               return (
@@ -436,6 +506,24 @@ const styles = StyleSheet.create({
   body: {paddingHorizontal: space.screenPadding, paddingTop: space.m},
   title: {marginTop: space.m},
   subtitle: {marginTop: space.s, paddingHorizontal: space.l, lineHeight: 20},
+  loginCard: {
+    marginTop: space.l,
+    marginHorizontal: space.s,
+    padding: space.l,
+    borderRadius: radius.lg,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    gap: space.s,
+  },
+  input: {
+    height: 48,
+    borderRadius: radius.md,
+    paddingHorizontal: space.m,
+    backgroundColor: colors.panel2,
+    color: colors.text,
+  },
+  skipLogin: {alignSelf: 'center', paddingVertical: space.xs},
   radar: {height: 200, alignItems: 'center', justifyContent: 'center', marginTop: space.s, marginBottom: space.s},
   radarCore: {
     width: 76,

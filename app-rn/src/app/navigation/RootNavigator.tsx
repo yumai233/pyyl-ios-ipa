@@ -303,6 +303,8 @@ function FloatingTabBar({
         style={styles.floatInner}
         accessibilityLabel={meta.label}>
         <View style={styles.floatIconBox}>
+          {/* 站长：选中的 Tab 在图标后面加一圈光晕；加号那颗圆钮不加。 */}
+          {focused ? <View pointerEvents="none" style={[styles.iconHalo, dark && styles.iconHaloDark]} /> : null}
           <TabMorphIcon name={meta.icon} color={focused ? inkOn : inkIdle} focused={focused} size={22} />
         </View>
         <Text
@@ -491,6 +493,20 @@ const styles = StyleSheet.create({
   floatItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
   floatInner: {flex: 1, alignItems: 'center', justifyContent: 'center'},
   floatIconBox: {height: 24, alignItems: 'center', justifyContent: 'center'},
+  /* 选中 Tab 的图标光晕：36px 柔和圆，不吃布局、不盖住文字。 */
+  iconHalo: {
+    position: 'absolute',
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255,90,31,0.14)',
+    shadowColor: colors.accent,
+    shadowOpacity: 0.45,
+    shadowRadius: 9,
+    shadowOffset: {width: 0, height: 0},
+    elevation: 0,
+  },
+  iconHaloDark: {backgroundColor: 'rgba(255,120,60,0.24)'},
   floatLabel: {fontSize: 10, lineHeight: 13, marginTop: 2, alignSelf: 'stretch'},
   centerGap: {width: 66},
   centerSlot: {position: 'absolute', top: (FLOATING_BAR_HEIGHT - 52) / 2, width: 52, height: 52, alignItems: 'center', justifyContent: 'center'},
