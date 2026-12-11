@@ -1,5 +1,6 @@
 import React, {useEffect, useMemo, useState} from 'react';
 import {Image, StyleSheet, View, type ImageStyle, type StyleProp, type ViewStyle} from 'react-native';
+import {useIsFocused} from '@react-navigation/native';
 import Animated, {
   interpolate,
   useAnimatedStyle,
@@ -105,7 +106,10 @@ export function DynamicBrand({brand, height, align = 'left', style}: Props) {
   }, [image]);
 
   const t = useSharedValue(0);
-  const animate = enabled && !failed && motionEnabled() && effect !== 'static';
+  /* FX-2172：tab 页常驻内存，DynamicBrand 的 20 层扫光原本在**所有** tab 上永久跑。
+     只在当前页可见时才动，切走就停 —— 否则每个 tab 都在后台耗 CPU/GPU。 */
+  const focused = useIsFocused();
+  const animate = enabled && focused && !failed && motionEnabled() && effect !== 'static';
   const sweeps = effect === 'flow' || effect === 'sweep';
 
   useEffect(() => {

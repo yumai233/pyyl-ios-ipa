@@ -39,7 +39,7 @@ function clampName(name) {
 /**
  * 把工程打成设计包。
  * @param {{design:object, entries?:Array<{path:string,data:Uint8Array}>, name?:string}} project
- * @param {{targetId:string, author?:string, name?:string, id?:string, extraAssets?:Array<{id:string,ext:string,bytes:Uint8Array}>, now?:Date}} options
+ * @param {{targetId:string, author?:string, name?:string, id?:string, extraAssets?:Array<{id:string,ext:string,bytes:Uint8Array}>, fonts?:Array<{id:string,frames:Array<{name:string,bytes:Uint8Array}>}>, now?:Date}} options
  * @returns {{ok:boolean, zip?:Uint8Array, entries?:string[], missing?:string[], message?:string}}
  */
 export function buildProjectPackage(project, options = {}) {
@@ -124,6 +124,7 @@ export function buildProjectPackage(project, options = {}) {
     design,
     previewPng: options.previewPng ?? PLACEHOLDER_PREVIEW_PNG,
     assets: [...assets.values()],
+    fonts: Array.isArray(options.fonts) ? options.fonts : [],
     refs,
   });
   return {...built, dropped: droppedFonts.dropped};

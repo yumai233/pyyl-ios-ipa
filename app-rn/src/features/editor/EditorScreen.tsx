@@ -35,11 +35,12 @@ import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {kv} from '../../data/local/kv';
 import {listFonts, prepareDesignFonts, previewFontFamily, type FontEntry} from '../../data/local/fonts';
 import {encodeBase64} from '../../data/local/base64';
-import {compile, designIdForListing, validationErrors, parseDesignPackage, editorDesignFromPackage} from '../../engine/bridge';
+import {compile, designIdForListing, validationErrors, parseDesignPackage, editorDesignFromPackage, normalizeOfficialFont} from '../../engine/bridge';
 import {EditorCanvas} from './canvas/EditorCanvas';
 import {WatchCanvas} from './canvas/WatchCanvas';
 import {StyleControls} from './panels/StyleControls';
 import {createBlankDesign, makeLayer, targetById, WALLPAPER_COLORS} from './wizard/createDesign';
+import {bleSession} from '../../ble/session';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -115,6 +116,7 @@ export function EditorScreen() {
 
   /* 从创作中心「从外部导入」进来时直接打开导入面板；「外部草稿」直接拉起文件选择。 */
   const importBundleRef = useRef<() => void>(() => {});
+  const importUrlRef = useRef<(url: string) => void>(() => {});
   useEffect(() => {
     const want = route.params?.openSheet;
     if (!want) return;
@@ -125,6 +127,18 @@ export function EditorScreen() {
     }
     setSheet(want as SheetKind);
   }, [route.params?.openSheet]);
+
+  /* FX-2175：ZIP 地址已在创作中心输入，这里挂载后自动解析导入，不再多弹一层。 */
+  useEffect(() => {
+    const url = route.params?.openPackageUrl;
+    if (!url) return;
+    const timer = setTimeout(() => {
+      importUrlRef.current(url);
+      /* 清掉参数：下次再导入同一个地址也会重新触发。 */
+      nav.setParams({openPackageUrl: undefined});
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [route.params?.openPackageUrl, nav]);
   const [history, setHistory] = useState<EditorDesign[]>([]);
   const [future, setFuture] = useState<EditorDesign[]>([]);
   const [step, setStep] = useState(1);
@@ -181,24 +195,56 @@ export function EditorScreen() {
     let alive = true;
     const id = route.params?.designId;
     void (async () => {
+      if (!alive) return;
       if (!id) {
-        if (alive) setDesign(createBlankDesign('pace-4'));
+        /* ZIP 导入要先解析，不能在这里跳到空白向导。 */
+        if (route.params?.openPackageUrl) return;
+        /* FX-2181：旧的单页编辑器不再对外；没有指定草稿时直接进「简易模式」向导。 */
+        const blank = createBlankDesign(bleSession.connected?.target?.id);
+        const newId = `simple-${Date.now().toString(36)}`;
+        await saveDraft({
+          id: newId,
+          name: blank.name,
+          targetId: blank.targetId,
+          updatedAt: new Date().toISOString(),
+          design: blank,
+          editorMode: 'wizard',
+          wizardStep: 'model',
+        }).catch(() => {});
+        nav.replace('Wizard', {designId: newId});
         return;
       }
       const draft = await getDraft(id);
       if (!alive) return;
       if (draft) {
-        setDesign(draft.design);
+        /* 草稿统一用新的简易模式（Wizard）打开；旧的 EditorScreen 只保留导入逻辑。 */
+        nav.replace('Wizard', {designId: id});
         return;
       }
       const remote = await repo.getDesign(id);
       if (!alive) return;
-      setDesign(remote ? designIdForListing(remote, remote.models?.[0]?.targetId ?? 'pace-4') : null);
+      if (!remote) {
+        setDesign(null);
+        return;
+      }
+      const seed = designIdForListing(remote, remote.models?.[0]?.targetId ?? 'pace-4');
+      const newId = `simple-${Date.now().toString(36)}`;
+      await saveDraft({
+        id: newId,
+        name: seed.name,
+        targetId: seed.targetId,
+        updatedAt: new Date().toISOString(),
+        design: seed,
+        editorMode: 'wizard',
+        wizardStep: 'model',
+      }).catch(() => {});
+      /* 子页（简易 / 完整）都由同一份草稿打开，旧界面不再出现在用户面前。 */
+      nav.replace('Wizard', {designId: newId});
     })();
     return () => {
       alive = false;
     };
-  }, [route.params?.designId, repo]);
+  }, [nav, repo, route.params?.designId]);
 
   const commit = useCallback(
     (next: EditorDesign) => {
@@ -381,7 +427,6 @@ export function EditorScreen() {
 
   useEffect(() => {
     if (sheet === 'storage') void files.storageUsage().then(setStorageInfo);
-    if (sheet === 'fonts') void listFonts().then(setFonts);
   }, [sheet]);
 
   /** 编译前把设计里用到的字体按需下载并注册进引擎；失败的记录后继续（回退内置字体）。 */
@@ -563,6 +608,44 @@ export function EditorScreen() {
   };
   /* 供路由参数「importBundle」在挂载后直接拉起文件选择。 */
   importBundleRef.current = () => void importBundleFile();
+
+  /* ZIP URL 导入：创作中心输入完地址后由这里自动执行（与面板按钮同一份实现）。 */
+  const importPackageUrl = async (raw: string) => {
+    const url = String(raw || '').trim();
+    if (!url) return;
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const parsed = await parseDesignPackage(bytes);
+      if (Array.isArray((parsed.design as any).components) && !Array.isArray((parsed.design as any).layers)) {
+        await openFullDesign(parsed.design as Record<string, any>, String(parsed.manifest?.name || '导入的完整设计'));
+        setPackageUrl('');
+        setSheet('none');
+        toast.show('已交给完整编辑器打开', 'ok');
+        return;
+      }
+      const imported = editorDesignFromPackage(parsed.manifest, parsed.design, target.id);
+      if (!imported.layers.length) throw new Error('包里没有可识别的元素');
+      const newId = `simple-${Date.now().toString(36)}`;
+      await saveDraft({
+        id: newId,
+        name: imported.name,
+        targetId: imported.targetId,
+        updatedAt: new Date().toISOString(),
+        design: imported,
+        editorMode: 'wizard',
+        wizardStep: 'model',
+      });
+      setPackageUrl('');
+      setSheet('none');
+      nav.replace('Wizard', {designId: newId});
+      toast.show('已导入，进入简易模式', 'ok');
+    } catch (e) {
+      toast.show(e instanceof Error ? `导入失败：${e.message}` : '导入失败', 'err');
+    }
+  };
+  importUrlRef.current = (url: string) => void importPackageUrl(url);
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
@@ -1836,33 +1919,7 @@ export function EditorScreen() {
           <Button
             label="解析并导入"
             disabled={!packageUrl.trim()}
-            onPress={() => {
-              void (async () => {
-                try {
-                  const res = await fetch(packageUrl.trim());
-                  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                  const bytes = new Uint8Array(await res.arrayBuffer());
-                  const parsed = await parseDesignPackage(bytes);
-                  if (Array.isArray((parsed.design as any).components) && !Array.isArray((parsed.design as any).layers)) {
-                    await openFullDesign(parsed.design as Record<string, any>, String(parsed.manifest?.name || "导入的完整设计"));
-                    setPackageUrl('');
-                    setSheet('none');
-                    toast.show('已交给完整编辑器打开', 'ok');
-                    return;
-                  }
-                  const imported = editorDesignFromPackage(parsed.manifest, parsed.design, target.id);
-                  if (!imported.layers.length) throw new Error('包里没有可识别的元素');
-                  commit(imported);
-                  setSelectedId(imported.layers[0]?.id ?? null);
-                  setSelectedIds(imported.layers[0] ? [imported.layers[0].id] : []);
-                  setPackageUrl('');
-                  setSheet('none');
-                  toast.show('旧稿已导入', 'ok');
-                } catch (e) {
-                  toast.show(e instanceof Error ? `导入失败：${e.message}` : '导入失败', 'err');
-                }
-              })();
-            }}
+            onPress={() => void importPackageUrl(packageUrl)}
             full
             style={styles.gap}
           />
@@ -2174,6 +2231,27 @@ const styles = StyleSheet.create({
   templateCard: {borderRadius: radius.lg, overflow: 'hidden'},
   templateImage: {width: 96, height: 96, borderRadius: radius.lg, backgroundColor: colors.panel2},
   fontList: {marginTop: space.s, maxHeight: 320},
+  fontTabs: {flexDirection: 'row', gap: space.s, marginTop: space.s},
+  fontTab: {
+    paddingHorizontal: space.m,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    backgroundColor: colors.panel,
+  },
+  fontTabOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  fontKinds: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.s},
+  fontKind: {
+    paddingHorizontal: space.m,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    backgroundColor: colors.panel2,
+  },
+  fontKindOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  fontPreview: {width: 64, height: 28},
   fontRow: {
     flexDirection: 'row',
     alignItems: 'center',

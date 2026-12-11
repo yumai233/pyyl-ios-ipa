@@ -77,11 +77,11 @@ export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, 
                 <View style={[styles.chipIcon, exists && styles.chipIconOn]}>
                   <Icon name={k.icon} size={14} color={exists ? 'onAccent' : 'accent'} />
                 </View>
-                <Text variant="caption" weight="600" style={[styles.chipLabel, exists && styles.chipLabelOn]}>
+                <Text variant="caption" weight="600" numberOfLines={1} style={[styles.chipLabel, exists && styles.chipLabelOn]}>
                   {k.label}
                 </Text>
               </View>
-              <Text variant="label" color={exists ? 'text' : 'muted2'} style={styles.chipHint}>
+              <Text variant="label" color={exists ? 'text' : 'muted2'} numberOfLines={1} style={styles.chipHint}>
                 {exists ? '已添加' : k.hint}
               </Text>
             </Pressable>
@@ -125,8 +125,11 @@ const styles = StyleSheet.create({
   currentDel: {paddingHorizontal: space.s, paddingVertical: 4},
   grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
   chip: {
-    width: '48%',
-    minHeight: 68,
+    /* 不用固定百分比：容器再窄也先保住 150pt，宁可一行一张，也不许四张挤在一起重叠。 */
+    flexGrow: 1,
+    flexBasis: '47%',
+    minWidth: 150,
+    minHeight: 72,
     justifyContent: 'center',
     paddingHorizontal: space.m,
     paddingVertical: space.m,

@@ -10,6 +10,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import {captureRef} from 'react-native-view-shot';
+import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -23,6 +24,7 @@ import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Chip} from '../../ui/Chip';
 import {Sheet} from '../../ui/Sheet';
+import {SIMULATION_SCENES} from '../../../../src/watchfaces/editor/EditorSimulation.mjs';
 import {useToast} from '../../ui/Toast';
 import {Slider} from '../../ui/Slider';
 import {useAccount} from '../../app/providers/AccountProvider';
@@ -30,7 +32,10 @@ import {getDraft, saveDraft} from '../../data/local/drafts';
 import {files} from '../../data/local/files';
 import {listFonts, prepareDesignFonts, type FontEntry} from '../../data/local/fonts';
 import {kv} from '../../data/local/kv';
-import {compile, validationErrors} from '../../engine/bridge';
+import {compile, validationErrors, normalizeTargetId} from '../../engine/bridge';
+import {designJsonFromEditor} from '../../editor-core/designFromEditor.mjs';
+import {createProject} from '../../editor-core';
+import {saveProProject} from '../../data/local/proProject';
 import {publishDesign} from '../../data/remote/designPublish';
 import {buildPackageFromEditor} from '../../data/remote/publishFromEditor';
 import {useStaticArtwork} from '../../components/StaticArtworkCapture';
@@ -44,6 +49,7 @@ import {WatchCanvas} from './canvas/WatchCanvas';
 import {
   createBlankDesign,
   makeLayer,
+  placeLayer,
   SINGLETON_KINDS,
   targetById,
 } from './wizard/createDesign';
@@ -102,7 +108,6 @@ export function WizardScreen() {
 
   const [busy, setBusy] = useState(false);
   const [installed, setInstalled] = useState(false);
-  const [simTouched, setSimTouched] = useState(false);
 
   const [publishOpen, setPublishOpen] = useState(false);
   const [publishName, setPublishName] = useState('');
@@ -125,7 +130,9 @@ export function WizardScreen() {
     (async () => {
       const id = route.params?.designId;
       const draft = id ? await getDraft(id).catch(() => null) : null;
-      const base = draft?.design ?? createBlankDesign(bleSession.connected?.target?.id);
+      const baseRaw = draft?.design ?? createBlankDesign(bleSession.connected?.target?.id);
+      /* 官方导入的草稿 targetId 可能是 W336 这类硬件码，先收敛成 App 的机型 id。 */
+      const base = {...baseRaw, targetId: normalizeTargetId(baseRaw.targetId)};
       if (!alive) return;
       setDesign(base);
       setPublishName(base.name);
@@ -140,10 +147,6 @@ export function WizardScreen() {
   useEffect(() => {
     latest.current = {design, step};
   }, [design, step]);
-
-  useEffect(() => {
-    if (step !== 'publish') setSimTouched(false);
-  }, [step]);
 
   /* 装没装到手表：由设备页（真正写完 BLE 之后）落的标记决定。
      发布到市场只在装完之后出现。 */
@@ -253,7 +256,9 @@ export function WizardScreen() {
   };
 
   const addLayer = (kind: LayerKind, extra?: Partial<Layer>): Layer => {
-    const layer: Layer = {...makeLayer(kind, design ? design.layers.length + 1 : 1), ...extra};
+    const base: Layer = {...makeLayer(kind, design ? design.layers.length + 1 : 1), ...extra};
+    /* FX-2178：自动避开已有元素，不再全叠在中间。 */
+    const layer: Layer = design ? placeLayer(design.layers, base) : base;
     if (!design) return layer;
     if (SINGLETON_KINDS.includes(kind) && design.layers.some(l => l.kind === kind)) {
       toast.show('这个元素只能有一个', 'normal');
@@ -355,6 +360,54 @@ export function WizardScreen() {
   const prev = nextStepId(step, mip, -1);
   const allOk = check(step).ok;
 
+  /* FX-2178：第 2 步选完照片后，直接在表盘上拖动 / 双指缩放（与网页同一套字段）。 */
+  const patchRef = useRef(patchDesign);
+  patchRef.current = patchDesign;
+  const photoState = useRef({x: 0, y: 0, z: 1});
+  photoState.current = {
+    x: design?.backgroundX ?? 0,
+    y: design?.backgroundY ?? 0,
+    z: design?.backgroundZoom ?? 1,
+  };
+  const photoBase = useRef({x: 0, y: 0, z: 1});
+  const canvasSizeRef = useRef(236);
+  const photoEnabled = step === 'background' && Boolean(design?.backgroundImage);
+  const photoGesture = useMemo(
+    () =>
+      Gesture.Simultaneous(
+        Gesture.Pan()
+          .enabled(photoEnabled)
+          .runOnJS(true)
+          .onBegin(() => {
+            photoBase.current = {...photoState.current};
+          })
+          .onUpdate(e => {
+            const size = Math.max(1, canvasSizeRef.current);
+            const lim = Math.max(0, (photoBase.current.z - 1) / 2);
+            patchRef.current({
+              backgroundX: Math.max(-lim, Math.min(lim, photoBase.current.x + e.translationX / size)),
+              backgroundY: Math.max(-lim, Math.min(lim, photoBase.current.y + e.translationY / size)),
+            });
+          }),
+        Gesture.Pinch()
+          .enabled(photoEnabled)
+          .runOnJS(true)
+          .onBegin(() => {
+            photoBase.current = {...photoState.current};
+          })
+          .onUpdate(e => {
+            const z = Math.min(2.25, Math.max(1, photoBase.current.z * e.scale));
+            const lim = (z - 1) / 2;
+            patchRef.current({
+              backgroundZoom: z,
+              backgroundX: Math.max(-lim, Math.min(lim, photoState.current.x)),
+              backgroundY: Math.max(-lim, Math.min(lim, photoState.current.y)),
+            });
+          }),
+      ),
+    [photoEnabled],
+  );
+
   /* ---------------- 编译 / 导出 / 安装 / 发布 ---------------- */
   const compileCurrent = async (): Promise<{bytes: Uint8Array; sha256: string; magic: string}> => {
     if (!design) throw new Error('没有设计稿');
@@ -363,6 +416,34 @@ export function WizardScreen() {
     await files.savePackage(design.id, result.bytes);
     await kv.set(`package:target:${design.id}`, design.targetId);
     return result;
+  };
+
+  /**
+   * FX-2181：官方字模只在**完整编辑器**里实现（读官方字库、取帧、进包）。
+   * 简易模式的「官方字库」不再拿开源字体冒充，而是把当前设计转成完整项目后打开 EditorPro。
+   */
+  const openOfficialFontsInPro = async () => {
+    if (!design) return;
+    const mapped = designJsonFromEditor(design);
+    if (!mapped?.ok || !mapped.design) {
+      toast.show(mapped?.message || '这一步的内容还不能转到完整编辑器', 'err');
+      return;
+    }
+    try {
+      const id = `pro-${Date.now().toString(36)}`;
+      await saveProProject(id, createProject({design: mapped.design, name: design.name}));
+      await saveDraft({
+        id,
+        name: design.name,
+        targetId: design.targetId,
+        updatedAt: new Date().toISOString(),
+        design,
+        editorMode: 'advanced',
+      });
+      nav.navigate('EditorPro', {designId: id});
+    } catch (e) {
+      toast.show(e instanceof Error ? `打开完整编辑器失败：${e.message}` : '打开完整编辑器失败', 'err');
+    }
   };
 
   const install = async () => {
@@ -438,7 +519,8 @@ export function WizardScreen() {
   }
 
   const errors = validationErrors(design);
-  const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, 320);
+  const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, ['elements', 'style', 'aod', 'aodStyle'].includes(step) ? 236 : 280);
+  canvasSizeRef.current = canvasSize;
   const showCanvas = step !== 'publish';
 
   return (
@@ -474,32 +556,35 @@ export function WizardScreen() {
               微信公众号 引力表盘
             </Text>
           </View>
-          <View style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
-            {step === 'style' || step === 'elements' ? (
-              <>
-                {/* 壁纸由 WatchCanvas 画在最底层，EditorCanvas 只画可拖动元素（否则第二步背景/边框会消失）。 */}
-                <View style={StyleSheet.absoluteFillObject}>
-                  <WatchCanvas design={{...design, layers: []}} size={canvasSize} />
-                </View>
-                <EditorCanvas
+          <GestureDetector gesture={photoGesture}>
+            <View style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
+              {step === 'style' || step === 'elements' ? (
+                <>
+                  {/* 壁纸由 WatchCanvas 画在最底层，EditorCanvas 只画可拖动元素（否则第二步背景/边框会消失）。 */}
+                  <View style={StyleSheet.absoluteFillObject}>
+                    <WatchCanvas design={{...design, layers: []}} size={canvasSize} flat />
+                  </View>
+                  <EditorCanvas
+                    design={design}
+                    size={canvasSize}
+                    transparentBase
+                    selectedId={selectedLight}
+                    handles={handles}
+                    onSelect={setSelectedLight}
+                    onChange={(id, patch) => patchLayer(id, patch, 'light', true)}
+                  />
+                </>
+              ) : (
+                <WatchCanvas
                   design={design}
                   size={canvasSize}
-                  transparentBase
-                  selectedId={selectedLight}
-                  handles={handles}
-                  onSelect={setSelectedLight}
-                  onChange={(id, patch) => patchLayer(id, patch, 'light', true)}
+                  aod={step === 'aod' || step === 'aodStyle'}
+                  selectedId={step === 'aodStyle' ? selectedAod : undefined}
+                  flat
                 />
-              </>
-            ) : (
-              <WatchCanvas
-                design={design}
-                size={canvasSize}
-                aod={step === 'aod' || step === 'aodStyle'}
-                selectedId={step === 'aodStyle' ? selectedAod : undefined}
-              />
-            )}
-          </View>
+              )}
+            </View>
+          </GestureDetector>
           <View style={styles.captionRow}>
             <Text variant="caption" weight="600">
               {design.name}
@@ -596,7 +681,11 @@ export function WizardScreen() {
             onSelect={setSelectedLight}
             onLive={(id, patch) => patchLayer(id, patch, 'light', false)}
             onCommit={(id, patch) => patchLayer(id, patch, 'light', true)}
-            onOpenFonts={() => {
+            onOpenFonts={kind => {
+              if (kind === 'official') {
+                void openOfficialFontsInPro();
+                return;
+              }
               setFontOpen(true);
               void listFonts().then(setFonts).catch(() => setFonts([]));
             }}
@@ -668,8 +757,6 @@ export function WizardScreen() {
             summary={`机型：${target?.label || ''} · ${design.layers.length} 个元素 · ${
               design.backgroundImage ? '有壁纸' : '纯色背景'
             } · ${design.aod.mode === 'custom' ? '自定义息屏' : '息屏跟随亮屏'}`}
-            simTouched={simTouched}
-            onTouch={() => setSimTouched(true)}
             onPublish={() => {
               if (!account.user) {
                 toast.show('发布需要登录账号，请先到「我的」登录', 'err');
@@ -692,7 +779,8 @@ export function WizardScreen() {
         {step === 'publish' ? (
           <Button
             label={busy ? '正在准备…' : '发送到手表'}
-            disabled={!simTouched}
+            size="small"
+            disabled={busy}
             onPress={() => {
               if (errors.length) {
                 toast.show(errors[0], 'err');
@@ -724,7 +812,7 @@ export function WizardScreen() {
             选择字体
           </Text>
           <Text variant="caption" color="muted" style={styles.sheetHint}>
-            官方字库和开源字体都在这里。
+            这里是开源字体（与完整编辑器同一份字体库）。官方字模在完整编辑器里选。
           </Text>
           <ScrollView style={styles.fontList} showsVerticalScrollIndicator={false}>
             {fonts.map(f => (
@@ -834,8 +922,6 @@ function PublishBody({
   installed,
   publishReady,
   summary,
-  simTouched,
-  onTouch,
   onPublish,
 }: {
   design: EditorDesign;
@@ -846,19 +932,40 @@ function PublishBody({
   installed: boolean;
   publishReady: boolean;
   summary: string;
-  simTouched: boolean;
-  onTouch: () => void;
   onPublish: () => void;
 }) {
   const [aod, setAod] = useState(false);
   const [minutes, setMinutes] = useState(10 * 60 + 24);
+  /* FX-2178：与网页同一份模拟场景（日常 / 运动中 / 低电量），不只拖时间。 */
+  const [sceneId, setSceneId] = useState('daily');
+  const scene = SIMULATION_SCENES.find((s: {id: string}) => s.id === sceneId);
+  const values = scene
+    ? {
+        battery: scene.battery,
+        steps: scene.steps,
+        heart: scene.values?.heartRate,
+        calories: 620,
+        progress: 60,
+      }
+    : undefined;
   return (
     <View style={styles.publish}>
       <Text variant="caption" color="muted" style={styles.summary}>
         {summary}
       </Text>
       <View collapsable={false} ref={canvasRef as React.RefObject<View>} style={styles.sim}>
-        <WatchCanvas design={design} size={canvasSize} aod={aod} time={fmtTime(minutes)} />
+        <WatchCanvas design={design} size={canvasSize} aod={aod} time={fmtTime(minutes)} values={values} flat />
+      </View>
+      <View style={styles.simToggle}>
+        {SIMULATION_SCENES.map((s: {id: string; label: string}) => (
+          <Chip
+            key={s.id}
+            label={s.label}
+            selected={sceneId === s.id}
+            onPress={() => setSceneId(s.id)}
+            style={styles.simChip}
+          />
+        ))}
       </View>
       <View style={styles.simToggle}>
         {(['light', 'aod'] as const).map(k => (
@@ -868,7 +975,6 @@ function PublishBody({
             selected={aod === (k === 'aod')}
             onPress={() => {
               setAod(k === 'aod');
-              onTouch();
             }}
             style={styles.simChip}
           />
@@ -886,22 +992,14 @@ function PublishBody({
             step={1}
             onLive={v => {
               setMinutes(v);
-              onTouch();
             }}
             onCommit={v => {
               setMinutes(v);
-              onTouch();
             }}
             accessibilityLabel="模拟时间"
           />
         </View>
       </View>
-
-      {!simTouched ? (
-        <Text variant="label" color="muted2" style={styles.simHint}>
-          先点一下亮屏 / 息屏，或拖一下时间，再发送。
-        </Text>
-      ) : null}
 
       <View style={styles.checklist}>
         <Text variant="caption" weight="600" style={styles.checkTitle}>

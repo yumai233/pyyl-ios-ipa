@@ -1,5 +1,5 @@
-import React, {useCallback, useMemo, useState} from 'react';
-import {Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
+import React, {useCallback, useMemo, useRef, useState} from 'react';
+import {FlatList, Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
 import Animated from 'react-native-reanimated';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -11,6 +11,7 @@ import {Pressable} from '../../ui/Pressable';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Sheet} from '../../ui/Sheet';
+import {Skeleton} from '../../ui/Skeleton';
 import {useToast} from '../../ui/Toast';
 import {WatchCanvas} from '../editor/canvas/WatchCanvas';
 import {deleteDraft, readDrafts, saveDraft} from '../../data/local/drafts';
@@ -34,8 +35,12 @@ type GalleryItem = {
   name: string;
   previewUrl: string;
   previewPath?: string;
+  previewFailed?: boolean;
   firmwareType?: string;
 };
+
+/* FX-2170：官方预览 PNG 留白多 —— 统一让服务端按内容外框裁掉。 */
+const withFit = (path: string) => `${path}${path.includes('?') ? '&' : '?'}fit=1&size=720`;
 
 
 /** 完整模式草稿缩略图：用 scene 真渲染（与编辑器同一套几何）。 */
@@ -87,15 +92,20 @@ export function CreateTabScreen({
   const [galleryModelId, setGalleryModelId] = useState('');
   const [importPickOpen, setImportPickOpen] = useState(false);
   const [importLinkOpen, setImportLinkOpen] = useState(false);
+  const [importZipOpen, setImportZipOpen] = useState(false);
   const [importText, setImportText] = useState('');
+  const [importZipUrl, setImportZipUrl] = useState('');
   const [importBusy, setImportBusy] = useState(false);
   const [catalog, setCatalog] = useState<'editable' | 'official'>('editable');
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
   const [galleryLoading, setGalleryLoading] = useState(false);
   const [galleryError, setGalleryError] = useState('');
   const [importingKey, setImportingKey] = useState('');
+  const galleryReq = useRef(0);
   const activeModelId = galleryModelId || bleSession.connected?.target?.id || 'pace-4';
   const targetLabel = targetById(activeModelId)?.label || 'PACE 4';
+  /* FX-2179：列表改成一行 3 个（网页端同款密度）；预览框按三列宽度算，不再整屏一张。 */
+  const galleryTile = Math.max(72, Math.round((width - space.xl * 2 - space.s * 2) / 3) - 12);
 
   useFocusEffect(
     useCallback(() => {
@@ -114,38 +124,70 @@ export function CreateTabScreen({
 
   const openGallery = useCallback(
     async (kind: 'editable' | 'official', modelId = activeModelId) => {
+      const req = galleryReq.current + 1;
+      galleryReq.current = req;
       setCatalog(kind);
       setGalleryOpen(true);
       setGalleryLoading(true);
       setGalleryError('');
       setGalleryItems([]);
-      const path = `/api/editor/official-faces?model=${encodeURIComponent(modelId)}&catalog=${encodeURIComponent(kind)}`;
-      const res = await accountCall('GET', path, undefined, 30000).catch(() => null);
-      setGalleryLoading(false);
-      if (!res || res.status !== 200 || res.body?.ok !== true) {
-        setGalleryError(String(res?.body?.message || (kind === 'official' ? '官方表盘没有读出来，可能需要在网页端登录 COROS。' : '官方模板没有读出来，请稍后再试。')));
-        return;
+      try {
+        const path = `/api/editor/official-faces?model=${encodeURIComponent(modelId)}&catalog=${encodeURIComponent(kind)}`;
+        const res = await accountCall('GET', path, undefined, 30000).catch(() => null);
+        if (req !== galleryReq.current) return;
+        if (!res || res.status !== 200 || res.body?.ok !== true) {
+          setGalleryError(String(res?.body?.message || (kind === 'official' ? '官方表盘没有读出来，请稍后再试。' : '官方模板没有读出来，请稍后再试。')));
+          return;
+        }
+        const raw = Array.isArray(res.body.items) ? (res.body.items as Record<string, unknown>[]) : [];
+        const mapped: GalleryItem[] = raw.map((it, i) => ({
+          key: String(it.key || it.id || i),
+          name: String(it.name || it.title || '未命名'),
+          previewUrl: '',
+          previewPath: String(it.previewUrl || it.preview || ''),
+          firmwareType: it.firmwareType ? String(it.firmwareType) : '',
+        }));
+        /* 名单一到就整份铺出来（不再 slice，也不等预览）：
+           之前先 setLoading(false) 再逐张取图，空列表会在中间闪一句「没有可用的…」。
+           预览改成「滚到哪张取哪张」（onViewableItemsChanged），60 张变几百张也不炸。 */
+        setGalleryItems(mapped);
+        setGalleryLoading(false);
+      } finally {
+        if (req === galleryReq.current) setGalleryLoading(false);
       }
-      const raw = Array.isArray(res.body.items) ? (res.body.items as Record<string, unknown>[]) : [];
-      const mapped: GalleryItem[] = raw.slice(0, 200).map((it, i) => ({
-        key: String(it.key || it.id || i),
-        name: String(it.name || it.title || '未命名'),
-        previewUrl: '',
-        previewPath: String(it.previewUrl || it.preview || ''),
-        firmwareType: it.firmwareType ? String(it.firmwareType) : '',
-      }));
-      /* 预览图需要 Bearer；<Image> 不会带 token，所以先取前 12 张转 data URL。 */
-      await Promise.all(
-        mapped.slice(0, 12).map(async item => {
-          const path = item.previewPath || '';
-          if (!path) return;
-          item.previewUrl = path.startsWith('/') ? await accountGetDataUrl(path) : path;
-        }),
-      );
-      setGalleryItems(mapped);
     },
-    [targetLabel],
+    [activeModelId],
   );
+
+  /* 预览要带 Bearer：<Image> 不会带 token，滚到可见时才取成 data URL。
+     `fit=1` 让服务端按内容外框裁掉留白，表盘在卡片里填满。 */
+  const previewBusy = useRef<Set<string>>(new Set());
+  const fetchPreview = useCallback(async (item: GalleryItem) => {
+    const p = item.previewPath;
+    if (!p || item.previewUrl || item.previewFailed || previewBusy.current.has(item.key)) return;
+    const req = galleryReq.current;
+    previewBusy.current.add(item.key);
+    try {
+      const url = p.startsWith('/') ? await accountGetDataUrl(withFit(p)) : p;
+      if (req !== galleryReq.current) return;
+      setGalleryItems(items => items.map(it => (it.key === item.key ? {...it, previewUrl: url} : it)));
+    } catch {
+      if (req !== galleryReq.current) return;
+      setGalleryItems(items => items.map(it => (it.key === item.key ? {...it, previewFailed: true} : it)));
+    } finally {
+      previewBusy.current.delete(item.key);
+    }
+  }, []);
+  const fetchPreviewRef = useRef(fetchPreview);
+  fetchPreviewRef.current = fetchPreview;
+  const viewabilityConfig = useRef({itemVisiblePercentThreshold: 10}).current;
+  const onViewableItemsChanged = useRef(
+    (info: {viewableItems: Array<{item: GalleryItem; isViewable?: boolean}>}) => {
+      for (const v of info.viewableItems) {
+        if (v.isViewable !== false) void fetchPreviewRef.current(v.item);
+      }
+    },
+  ).current;
 
   const importItem = useCallback(
     async (item: GalleryItem) => {
@@ -169,9 +211,42 @@ export function CreateTabScreen({
         const design = designRaw as Record<string, any>;
         const dir = String(design.importMeta?.sourceDir || meta.sourceDir || `watchface_${size}x${size}`);
         const background = res.body.background as {dataUrl?: string} | null | undefined;
-        const withBackground = background?.dataUrl
-          ? {...design, background: {...(design.background ?? {}), dataUri: background.dataUrl}}
+        /* FX-2182：官方成品包有时只恢复得出占位坐标（多个组件都是 0,0 / 800×800），
+           照原样打开会全部叠在一起、和封面完全不同。这种情况下按封面图作为底图打开，
+           用户可以继续往上加元素，但不再假装「还原出了原布局」。 */
+        const components = Array.isArray(design.components) ? design.components : [];
+        const timeComponents = components.filter((c: Record<string, any>) => c?.type === 'time');
+        const timeBoxKey = (c: Record<string, any>) => {
+          const b = c?.box || {};
+          return `${Number(b.x) || 0},${Number(b.y) || 0},${Number(b.w) || 0},${Number(b.h) || 0}`;
+        };
+        /* 真正能判定「布局没恢复」的：多个时间层共用同一个占位盒（0,0,800,250 这类）。
+           单独一个全屏 battery/背景图是正常设计，不能据此压平。 */
+        const timeBoxes = new Set(timeComponents.map(timeBoxKey));
+        const timeBroken = timeComponents.length >= 2
+          && timeBoxes.size === 1
+          && timeComponents.every((c: Record<string, any>) => {
+            const b = c?.box || {};
+            return Number(b.x) === 0 && Number(b.y) === 0 && (Number(b.w) >= 700 || Number(b.h) >= 700);
+          });
+        const placeholderCount = components.filter((c: Record<string, any>) => {
+          const b = c?.box || {};
+          return Number(b.x) === 0 && Number(b.y) === 0 && (Number(b.w) >= 700 || Number(b.h) >= 700);
+        }).length;
+        const layoutBroken = timeBroken || placeholderCount >= 4;
+        const flattened = layoutBroken && Boolean(item.previewUrl);
+        const baseDesign = flattened
+          ? {
+              ...design,
+              components: [],
+              background: {...(design.background ?? {}), color: '#000000', opacity: 1, dataUri: item.previewUrl},
+            }
           : design;
+        const withBackground = flattened
+          ? {...baseDesign, targetId}
+          : background?.dataUrl
+            ? {...baseDesign, targetId, background: {...(baseDesign.background ?? {}), dataUri: background.dataUrl}}
+            : {...baseDesign, targetId};
         const entries = entriesFromSourceFiles(res.body.sourceFiles as any[], dir);
         const id = `pro-${Date.now().toString(36)}`;
         const name = item.name || '官方表盘';
@@ -184,6 +259,9 @@ export function CreateTabScreen({
           design: withBackground as any,
           editorMode: 'advanced',
         });
+        if (flattened) {
+          toast.show('这款官方表盘的位置信息无法完整还原，已按封面作为底图打开；可以继续添加元素。', 'normal');
+        }
         setGalleryOpen(false);
         setModeOpen(false);
         afterClose(() => nav.navigate('EditorPro', {designId: id}));
@@ -208,6 +286,16 @@ export function CreateTabScreen({
     setImportText('');
     nav.navigate('Editor', {designId: key});
   }, [importText, nav]);
+
+  /* FX-2175：ZIP 的地址在创作中心里输入，解析/导入在编辑器里自动完成，
+     不再「先打开编辑器、再弹输入框」。 */
+  const commitImportZip = useCallback(() => {
+    const url = importZipUrl.trim();
+    if (!url) return;
+    setImportZipOpen(false);
+    setImportZipUrl('');
+    nav.navigate('Editor', {openPackageUrl: url});
+  }, [importZipUrl, nav]);
 
   const importBundleNow = useCallback(async () => {
     setImportPickOpen(false);
@@ -563,14 +651,37 @@ export function CreateTabScreen({
               label="外部 ZIP（测试版专用）"
               variant="secondary"
               full
-              onPress={() => { setImportPickOpen(false); nav.navigate('Editor', {openSheet: 'importZip'}); }}
+              onPress={() => { setImportPickOpen(false); setImportZipOpen(true); }}
             />
             <Button label="取消" variant="ghost" full onPress={() => setImportPickOpen(false)} />
           </View>
         </View>
       </Sheet>
 
-      {/* 外部链接：在创作中心里直接输入，不先进编辑器。 */}
+      {/* 外部 ZIP：地址也在创作中心里输入，不在编辑器里再弹一次。 */}
+      <Sheet visible={importZipOpen} onClose={() => setImportZipOpen(false)} heightRatio={0.45}>
+        <View style={styles.sheetBody}>
+          <Text variant="headline" weight="700">
+            从外部 ZIP
+          </Text>
+          <Text variant="caption" color="muted" style={styles.sheetHint}>
+            粘贴 ZIP 地址（例如旧稿下载链接），解析后直接打开。
+          </Text>
+          <TextInput
+            value={importZipUrl}
+            onChangeText={setImportZipUrl}
+            placeholder="https://.../design.zip"
+            placeholderTextColor={colors.muted2}
+            autoCapitalize="none"
+            autoCorrect={false}
+            style={styles.importLinkInput}
+          />
+          <View style={styles.importPickList}>
+            <Button label="解析并打开" full disabled={!importZipUrl.trim()} onPress={commitImportZip} />
+            <Button label="取消" variant="ghost" full onPress={() => setImportZipOpen(false)} />
+          </View>
+        </View>
+      </Sheet>
       <Sheet visible={importLinkOpen} onClose={() => setImportLinkOpen(false)} heightRatio={0.45}>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">
@@ -595,7 +706,7 @@ export function CreateTabScreen({
       </Sheet>
 
       <Sheet visible={galleryOpen} onClose={() => setGalleryOpen(false)} heightRatio={0.86}>
-        <View style={styles.sheetBody}>
+        <View style={[styles.sheetBody, styles.galleryBody]}>
           <View style={styles.galleryHead}>
             <View style={styles.galleryHeadText}>
               <Text variant="headline" weight="700">
@@ -625,9 +736,17 @@ export function CreateTabScreen({
             })}
           </ScrollView>
           {galleryLoading ? (
-            <Text variant="caption" color="muted2" style={styles.galleryStatus}>
-              正在读取…
-            </Text>
+            /* 扫光骨架：一行 3 个，和真实卡片同尺寸。 */
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.galleryScroll}>
+              <View style={styles.galleryGrid3}>
+                {Array.from({length: 6}).map((_, index) => (
+                  <View key={index} style={styles.galleryCardSkeleton}>
+                    <Skeleton width="100%" height={galleryTile} borderRadius={radius.md} />
+                    <Skeleton width="70%" height={10} style={{marginTop: 6}} />
+                  </View>
+                ))}
+              </View>
+            </ScrollView>
           ) : galleryError ? (
             <Text variant="caption" color="err" style={styles.galleryStatus}>
               {galleryError}
@@ -637,31 +756,48 @@ export function CreateTabScreen({
               没有可用的{catalog === 'editable' ? '模板' : '官方表盘'}。
             </Text>
           ) : (
-            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.galleryScroll}>
-              <View style={styles.galleryGrid}>
-                {galleryItems.map(item => (
-                  <Pressable
-                    key={item.key}
-                    onPress={() => void importItem(item)}
-                    scaleTo={0.98}
-                    style={styles.galleryCard}>
+            /* 一行 3 个 + 虚拟化：几百张卡片也只有屏幕内的预览留在显存里。 */
+            <FlatList
+              data={galleryItems}
+              keyExtractor={item => item.key}
+              numColumns={3}
+              columnWrapperStyle={styles.galleryRow}
+              style={styles.galleryList}
+              contentContainerStyle={styles.galleryScroll}
+              showsVerticalScrollIndicator={false}
+              initialNumToRender={6}
+              maxToRenderPerBatch={6}
+              windowSize={5}
+              removeClippedSubviews
+              viewabilityConfig={viewabilityConfig}
+              onViewableItemsChanged={onViewableItemsChanged}
+              renderItem={({item}) => (
+                <Pressable
+                  onPress={() => void importItem(item)}
+                  scaleTo={0.97}
+                  style={styles.galleryCard}>
+                  <View style={[styles.galleryImgBox, {height: galleryTile}]}>
                     {item.previewUrl ? (
-                      <Image source={{uri: item.previewUrl}} style={styles.galleryImg} resizeMode="cover" />
-                    ) : (
-                      <View style={[styles.galleryImg, styles.galleryImgEmpty]}>
-                        <Icon name="dial" size={28} color="muted2" />
+                      <Image source={{uri: item.previewUrl}} style={styles.galleryImg} resizeMode="contain" />
+                    ) : item.previewFailed ? (
+                      <View style={styles.galleryImgEmpty}>
+                        <Icon name="dial" size={24} color="muted2" />
                       </View>
+                    ) : (
+                      <Skeleton width="100%" height={galleryTile} borderRadius={radius.sm} />
                     )}
-                    <Text variant="caption" weight="600" numberOfLines={1} style={styles.galleryName}>
-                      {item.name}
-                    </Text>
-                    <Text variant="label" color="muted2">
-                      {importingKey === item.key ? '正在导入…' : '选择'}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            </ScrollView>
+                    {importingKey === item.key ? (
+                      <View style={styles.galleryImportMask}>
+                        <Text variant="label" color="accent">导入中</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text variant="label" weight="600" numberOfLines={1} style={styles.galleryName}>
+                    {item.name}
+                  </Text>
+                </Pressable>
+              )}
+            />
           )}
         </View>
       </Sheet>
@@ -791,6 +927,8 @@ const styles = StyleSheet.create({
   draftName: {marginBottom: 2},
   empty: {paddingVertical: space.xxl, alignItems: 'center', gap: space.m},
   sheetBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
+  /* 预览列表用 FlatList 虚拟化，必须让容器吃满面板剩余高度。 */
+  galleryBody: {flex: 1},
   sheetHint: {marginTop: 4, marginBottom: space.m},
   sheetGap: {marginTop: space.m},
   importPickList: {marginTop: space.s, gap: space.s},
@@ -826,17 +964,44 @@ const styles = StyleSheet.create({
   galleryHead: {flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: space.m},
   galleryHeadText: {flex: 1, minWidth: 0},
   galleryStatus: {paddingVertical: space.xl, textAlign: 'center'},
-  galleryScroll: {paddingTop: space.m, paddingBottom: space.xl},
-  galleryGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.m, justifyContent: 'space-between'},
+  galleryList: {flex: 1, marginTop: space.s},
+  galleryScroll: {paddingTop: space.s, paddingBottom: space.xl, gap: space.s},
+  galleryRow: {gap: space.s},
+  galleryGrid3: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
   galleryCard: {
-    width: '48%',
+    flex: 1,
+    maxWidth: '31.5%',
     backgroundColor: colors.panel,
-    borderRadius: radius.lg,
-    padding: space.s,
+    borderRadius: radius.md,
+    padding: 6,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  galleryImg: {width: '100%', aspectRatio: 1, borderRadius: radius.md, backgroundColor: colors.panel2},
+  galleryCardSkeleton: {
+    width: '31.5%',
+    backgroundColor: colors.panel,
+    borderRadius: radius.md,
+    padding: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  galleryImg: {width: '100%', height: '100%'},
+  galleryImgBox: {
+    width: '100%',
+    borderRadius: radius.sm,
+    overflow: 'hidden',
+    backgroundColor: colors.panel2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  galleryImportMask: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0,0,0,0.38)',
+    borderRadius: radius.sm,
+  },
+  galleryName: {marginTop: 4, textAlign: 'center'},
   modelRow: {paddingTop: space.s, gap: space.s, paddingRight: space.l},
   modelChip: {
     paddingHorizontal: space.m,
@@ -847,8 +1012,7 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   modelChipOn: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
-  galleryImgEmpty: {alignItems: 'center', justifyContent: 'center'},
-  galleryName: {marginTop: 6},
+  galleryImgEmpty: {width: '100%', height: '100%', alignItems: 'center', justifyContent: 'center'},
   steps: {marginTop: space.xl},
   sectionTitle: {marginBottom: space.m},
   stepRow: {flexDirection: 'row', alignItems: 'center', paddingVertical: space.s},

@@ -10,6 +10,7 @@
      但**服务端编译不许读它**（R12 读的是 metric 绑定）—— 这条写在 FORMAT §4.3 附录。
    ============================================================ */
 import { DESIGN_STATE_RANGES, DESIGN_CONTROL_METRICS } from "./DesignComponentDefaults.mjs";
+import { PREVIEW_SAMPLES } from "./PreviewSamples.mjs";
 import { controlDateLanguageOf, controlDatePartsAt, controlPreviewOf } from "./ControlDate.mjs";
 import { controlTimeText, isControlTimeMetric } from "./ControlValue.mjs";
 import { watchfaceDateLabels } from "./WatchfaceLanguages.mjs";
@@ -26,11 +27,12 @@ export function previewScenario(id) {
 export function sampleContextOf({ scenarioId, at, values } = {}) {
   const scene = previewScenario(scenarioId);
   const clock = scene?.clock ? new Date(`${scene.clock}Z`) : (at ? new Date(at) : new Date());
-  /* FX-1189：模拟面板可以直接改电量/步数（以前只能走场景预设）。 */
+  /* FX-1189：模拟面板可以直接改电量/步数（以前只能走场景预设）。
+     FX-2185：默认值统一取 `PREVIEW_SAMPLES`（与 Link 画布的 82% / 8420 同源）。 */
   const battery = Number.isFinite(Number(values?.battery)) ? Number(values.battery)
-    : (Number.isFinite(scene?.battery) ? scene.battery : 62);
+    : (Number.isFinite(scene?.battery) ? scene.battery : PREVIEW_SAMPLES.battery);
   const steps = Number.isFinite(Number(values?.steps)) ? Number(values.steps)
-    : (Number.isFinite(scene?.steps) ? scene.steps : 8200);
+    : (Number.isFinite(scene?.steps) ? scene.steps : PREVIEW_SAMPLES.steps);
   return {
     at: Number.isNaN(clock.getTime()) ? new Date() : clock,
     battery,
@@ -87,20 +89,10 @@ const METRIC_UNIT_TEXT = {
   weather_rainfall: "%", weather_humidity: "%",
 };
 
-/** FX-1232：nativeDataCatalog 的样例值（只用于预览；表上是手表实时数据）。 */
+/** FX-1232：nativeDataCatalog 的样例值（只用于预览；表上是手表实时数据）。
+ *  FX-2185：整张表与 Link 编辑器画布同一来源（`PreviewSamples.mjs`）。 */
 export const METRIC_SAMPLE_FALLBACK = {
-  steps: 8200, calories: 420, heartRate: 72, battery: 62, floors: 8,
-  elevation: 120, temperature: 21, exercise: 45, date_year: 2026,
-  stamina: 82, stress: 28, sleep_score: 86, week_tl: 420,
-  /* FX-1242：训练汇总（Link 样例带小数，但我们的字段表没有 *_point_icon，
-     不能可靠写小数点 ⇒ 先取整数样例，避免预览/表上小数不一致）。 */
-  barometer: 1013,
-  today_run: 12, today_bike: 34, today_swim: 2, today_elev: 240,
-  week_run: 84, week_bike: 120, week_swim: 6, week_elev: 1800,
-  weather_temp: 18, weather_temp_min: 12, weather_temp_max: 24, weather_wind: 14,
-  weather_rainfall: 35, weather_humidity: 62, weather_uv: 4, weather_aqi: 32,
-  /* FX-1246：日出 / 日落样例是「当天分钟数」（06:12 / 18:47），预览按 HH:MM 显示。 */
-  sunrise: 372, sunset: 1127,
+  ...PREVIEW_SAMPLES,
 };
 
 /**

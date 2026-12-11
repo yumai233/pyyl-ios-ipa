@@ -53,8 +53,8 @@ const GENERAL_ITEMS: MenuItem[] = [
 
 const CONTENT_ITEMS: MenuItem[] = [
   {key: 'Collections', label: '我的合集', hint: '你建的合集', icon: 'folder'},
-  {key: 'Favorites', label: '云收藏', hint: '账号里的收藏', icon: 'heart'},
-  {key: 'OfflineCenter', label: '离线内容', hint: '下载过的表盘', icon: 'cloud'},
+  {key: 'Favorites', label: '我的收藏', hint: '账号里的收藏', icon: 'heart'},
+  {key: 'OfflineCenter', label: '我的下载', hint: '下载过的表盘', icon: 'cloud'},
   {key: 'Sessions', label: '登录设备', hint: '管理正在登录的手机', icon: 'lock'},
 ];
 
@@ -83,7 +83,7 @@ export function ProfileScreen() {
   const menuCard = (title: string, icon: IconName, items: MenuItem[]) => (    <View style={styles.card}>
       <View style={styles.cardHead}>
         <Icon name={icon} size={17} color="accent" />
-        <Text variant="secondary" weight="700" style={styles.cardTitle}>
+        <Text variant="headline" weight="700" style={styles.cardTitle}>
           {title}
         </Text>
       </View>
@@ -97,11 +97,9 @@ export function ProfileScreen() {
             <Icon name={item.icon} size={19} color="accent" />
           </View>
           <View style={styles.menuMeta}>
-            <Text variant="caption" weight="600">
+            {/* FX-2177：去掉每行下面的注释，主标题直接放大。 */}
+            <Text variant="secondary" weight="700">
               {item.label}
-            </Text>
-            <Text variant="label" color="muted2" style={styles.menuHint}>
-              {item.hint}
             </Text>
           </View>
           <Icon name="chevronRight" size={16} color="muted2" />

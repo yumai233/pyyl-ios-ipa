@@ -42,7 +42,14 @@ export function EditorCanvas({design, size, selectedId, handles = true, transpar
         accessibilityLabel="取消选择"
         style={StyleSheet.absoluteFillObject}
       />
-      {design.layers.map(layer => (
+      {design.layers
+        .slice()
+        .sort((a, b) => {
+          const rank = (l: Layer) =>
+            l.imageLayer === 'background' || l.kind === 'bgImage' ? 0 : l.imageLayer === 'foreground' ? 2 : 1;
+          return rank(a) - rank(b);
+        })
+        .map(layer => (
         <DraggableLayer
           key={layer.id}
           layer={layer}

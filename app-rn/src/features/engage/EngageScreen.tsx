@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated from 'react-native-reanimated';
@@ -13,7 +13,6 @@ import {ErrorState} from '../../ui/ErrorState';
 import {Button} from '../../ui/Button';
 import {Sheet} from '../../ui/Sheet';
 import {DynamicBrand} from '../../ui/DynamicBrand';
-import {TabPanel} from '../../ui/Motion';
 import {usePopOnChange} from '../../ui/Motion';
 import {hapticTap} from '../../design/platform';
 import {useToast} from '../../ui/Toast';
@@ -204,7 +203,21 @@ export function EngageScreen() {
     return arr;
   }, [list, filter]);
 
-  const ranking = useMemo(() => wishes.slice().sort((a, b) => b.votes - a.votes).slice(0, 3), [wishes]);
+  /* FX-2172：社区一次最多 400 条（服务端上限），旧实现全量挂到 ScrollView 里，
+     切 tab 会重建几百张卡 → 卡顿甚至 ANR。现在分批上屏，切 tab 回到顶部。 */
+  const PAGE = 30;
+  const [shown, setShown] = useState(PAGE);
+  const scrollRef = useRef<ScrollView>(null);
+  useEffect(() => {
+    setShown(PAGE);
+    scrollRef.current?.scrollTo({y: 0, animated: false});
+  }, [tab, filter, query]);
+  const visible = sorted.slice(0, shown);
+  const more = Math.max(0, sorted.length - visible.length);
+  /* 一处文案来源（协议 9）：右下角胶囊、写稿标题、提交按钮都用它。 */
+  const actionText = tab === 'wishes' ? '提一条心愿' : tab === 'bugs' ? '提一条 Bug' : '提一条建议';
+  const submitText = tab === 'wishes' ? '提交心愿' : tab === 'bugs' ? '提交 Bug' : '提交建议';
+
   const terms = useMemo(() => {
     return wishes
       .slice()
@@ -269,11 +282,14 @@ export function EngageScreen() {
       ) : null}
 
       <ScrollView
+        ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={{paddingBottom: insets.bottom + 100, width: '100%'}}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
-        <TabPanel activeKey={tab} style={{width: '100%'}}>
+        {/* FX-2176：切 tab 立即换内容（不再让整块内容做 opacity/位移动画；
+            数据没到时由上面的 Skeleton 负责）。 */}
+        <View style={{width: '100%'}}>
         {loading ? (
           <View style={styles.pad}>
             <Skeleton height={92} borderRadius={radius.xl} />
@@ -316,44 +332,6 @@ export function EngageScreen() {
               </View>
             </View>
 
-            <View style={styles.card}>
-              <View style={styles.rankHead}>
-                <Text variant="caption" weight="600">
-                  心愿排行
-                </Text>
-                <Text variant="label" color="muted2">
-                  按「想要」票数 · 点一条跳过去
-                </Text>
-              </View>
-              {ranking.map((w, i) => (
-                <View key={w.id} style={[styles.rankRow, i === 0 && styles.rankFirst]}>
-                  <View style={[styles.rankNum, i === 0 && styles.rankNumFirst]}>
-                    <Text variant="label" weight="700" color={i === 0 ? 'onAccent' : 'muted'}>
-                      {i + 1}
-                    </Text>
-                  </View>
-                  <Text
-                    variant="label"
-                    weight={i === 0 ? '700' : '500'}
-                    color={i === 0 ? 'onAccent' : 'text'}
-                    numberOfLines={1}
-                    style={styles.rankTitle}>
-                    {w.title}
-                  </Text>
-                  {i === 0 ? (
-                    <View style={styles.firstBadge}>
-                      <Text variant="label" weight="700" color="onAccent">
-                        当前第一
-                      </Text>
-                    </View>
-                  ) : null}
-                  <Text variant="label" weight="600" color={i === 0 ? 'onAccent' : 'muted'}>
-                    {w.votes} 想要
-                  </Text>
-                </View>
-              ))}
-            </View>
-
             {query ? (
               <Pressable onPress={() => setQuery('')} style={styles.queryChip}>
                 <Text variant="label" weight="600" color="accent">
@@ -377,7 +355,7 @@ export function EngageScreen() {
             </View>
 
             {sorted.length ? (
-              sorted.map(w => (
+              visible.map(w => (
                 <Pressable key={w.id} onPress={() => setWriteVisible(false)} scaleTo={0.99} style={styles.wishCard}>
                   <View style={styles.wishHead}>
                     <View style={styles.wishAvatar}>
@@ -417,11 +395,20 @@ export function EngageScreen() {
             ) : (
               <EmptyState title="还没有心愿" body="点右下角提一条心愿。" />
             )}
+            {more > 0 ? (
+              <Button
+                label={`加载更多（还有 ${more} 条）`}
+                variant="ghost"
+                full
+                onPress={() => setShown(n => n + PAGE)}
+                style={styles.gap}
+              />
+            ) : null}
           </>
         ) : (
           <View style={styles.list}>
             {sorted.length ? (
-              sorted.map(e => (
+              visible.map(e => (
                 <View key={e.id} style={styles.entryCard}>
                   <View style={styles.entryHead}>
                     <Text variant="secondary" weight="600" style={styles.entryTitle}>
@@ -447,9 +434,18 @@ export function EngageScreen() {
             ) : (
               <EmptyState title="还没有内容" body="等站长开放后，这里会出现大家一起提的东西。" />
             )}
+            {more > 0 ? (
+              <Button
+                label={`加载更多（还有 ${more} 条）`}
+                variant="ghost"
+                full
+                onPress={() => setShown(n => n + PAGE)}
+                style={styles.gap}
+              />
+            ) : null}
           </View>
         )}
-        </TabPanel>
+        </View>
       </ScrollView>
 
       <Pressable
@@ -460,17 +456,17 @@ export function EngageScreen() {
         scaleTo={0.95}
         containerStyle={[styles.fab, {bottom: insets.bottom + 92}]}
         style={styles.fabInner}
-        accessibilityLabel={tab === 'wishes' ? '提一条心愿' : tab === 'bugs' ? '提一个 Bug' : '提一条建议'}>
+        accessibilityLabel={actionText}>
         <Icon name="plus" size={18} color="onAccent" strokeWidth={2.2} />
         <Text variant="caption" weight="700" color="onAccent" style={styles.fabText}>
-          {tab === 'wishes' ? '提一条心愿' : tab === 'bugs' ? '提一个 Bug' : '提一条建议'}
+          {actionText}
         </Text>
       </Pressable>
 
       <Sheet visible={writeVisible} onClose={() => setWriteVisible(false)} heightRatio={0.6}>
         <View style={styles.writeBody}>
           <Text variant="headline" weight="700">
-            {tab === 'wishes' ? '提一条心愿' : tab === 'bugs' ? '提一个 Bug' : '提一条建议'}
+            {actionText}
           </Text>
           <Text variant="caption" color="muted" style={styles.writeHint}>
             {tab === 'wishes'
@@ -518,7 +514,7 @@ export function EngageScreen() {
             style={[styles.input, styles.inputArea]}
           />
           <Button
-            label={sending ? '提交中…' : tab === 'wishes' ? '提交心愿' : tab === 'bugs' ? '提交 Bug' : '提交建议'}
+            label={sending ? '提交中…' : submitText}
             loading={sending}
             disabled={!writeTitle.trim() || sending}
             full
@@ -634,7 +630,7 @@ const styles = StyleSheet.create({
   tabCount: {marginLeft: 4},
   tabLine: {position: 'absolute', bottom: -1, height: 2.5, width: 28, borderRadius: 2, backgroundColor: colors.accent},
   card: {
-    width: '100%',
+    /* marginHorizontal 已经留出左右边距；不要再写 width:'100%'，否则会宽出屏幕。 */
     marginHorizontal: space.screenPadding,
     marginTop: space.m,
     backgroundColor: colors.panel,
@@ -655,19 +651,6 @@ const styles = StyleSheet.create({
   },
   termCount: {marginLeft: 5},
   termOn: {backgroundColor: colors.accentSoft, borderWidth: 1, borderColor: colors.accent},
-  rankHead: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: space.s},
-  rankRow: {flexDirection: 'row', alignItems: 'center', paddingVertical: 9, paddingHorizontal: space.s, borderRadius: radius.pill},
-  rankFirst: {backgroundColor: colors.accent},
-  rankNum: {width: 22, height: 22, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.panel2},
-  rankNumFirst: {backgroundColor: 'rgba(255,255,255,0.22)'},
-  rankTitle: {flex: 1, marginHorizontal: space.s},
-  firstBadge: {
-    paddingHorizontal: space.s,
-    paddingVertical: 3,
-    borderRadius: radius.pill,
-    backgroundColor: 'rgba(255,255,255,0.18)',
-    marginRight: space.s,
-  },
   filters: {flexDirection: 'row', gap: space.s, paddingHorizontal: space.screenPadding, marginTop: space.m},
   queryChip: {
     alignSelf: 'flex-start',

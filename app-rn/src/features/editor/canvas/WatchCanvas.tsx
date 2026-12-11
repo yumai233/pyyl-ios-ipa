@@ -19,6 +19,8 @@ type Props = {
   showSelection?: boolean;
   /** 动态时间（第 7 步模拟器拖动用）。 */
   time?: string;
+  /** 模拟数值（步数/心率/电量…），不传就用默认示例。 */
+  values?: Record<string, number>;
   /** 画布缩略：不画外圈阴影。 */
   flat?: boolean;
 };
@@ -70,6 +72,7 @@ export function WatchCanvas({
   onSelect,
   showSelection = false,
   time,
+  values,
   flat = false,
 }: Props) {
   const scale = size / CANVAS_SIZE;
@@ -162,7 +165,7 @@ export function WatchCanvas({
               fill={aod ? design.aod.backgroundColor : 'url(#dialBg)'}
             />
           )}
-          {!aod ? (
+          {!aod && !flat ? (
             <>
               <Circle
                 cx={CANVAS_SIZE / 2}
@@ -205,6 +208,7 @@ export function WatchCanvas({
           selected={showSelection && selectedId === layer.id}
           onSelect={onSelect}
           time={time}
+          values={values}
         />
       ))}
 
@@ -227,6 +231,7 @@ function LayerView({
   selected,
   onSelect,
   time,
+  values,
 }: {
   layer: Layer;
   size: number;
@@ -235,6 +240,7 @@ function LayerView({
   selected: boolean;
   onSelect?: (id: string | null) => void;
   time?: string;
+  values?: Record<string, number>;
 }) {
   if (!layer.visible) return null;
   const left = layer.x * size;
@@ -258,7 +264,7 @@ function LayerView({
         },
         selected && styles.selected,
       ]}>
-      <LayerVisual layer={layer} size={size} scale={scale} dim={dim} time={time} />
+      <LayerVisual layer={layer} size={size} scale={scale} dim={dim} time={time} values={values} />
     </View>
   );
 }
@@ -270,17 +276,39 @@ export function LayerVisual({
   scale,
   dim = 1,
   time,
+  values,
 }: {
   layer: Layer;
   size: number;
   scale: number;
   dim?: number;
   time?: string;
+  values?: Record<string, number>;
 }) {
   const fontSize = layer.fontSize * scale;
+  const sim = values?.[layer.kind === 'slot' ? '' : layer.kind];
   const content =
     layer.kind === 'slot'
-      ? SLOT_SAMPLE[layer.slotPreview || 'steps'] || SLOT_SAMPLE.steps
+      ? (() => {
+          const key = layer.slotPreview || 'steps';
+          const n = values?.[key === 'heartRate' ? 'heart' : key];
+          if (typeof n === 'number') {
+            if (key === 'battery') return `${Math.round(n)}%`;
+            if (key === 'steps') return Math.round(n).toLocaleString('en-US');
+            return String(Math.round(n));
+          }
+          return SLOT_SAMPLE[key] || SLOT_SAMPLE.steps;
+        })()
+      : layer.kind === 'steps' && typeof sim === 'number'
+      ? Math.round(sim).toLocaleString('en-US')
+      : layer.kind === 'heart' && typeof sim === 'number'
+      ? String(Math.round(sim))
+      : layer.kind === 'calories' && typeof sim === 'number'
+      ? String(Math.round(sim))
+      : layer.kind === 'battery' && typeof sim === 'number'
+      ? `${Math.round(sim)}%`
+      : layer.kind === 'progress' && typeof sim === 'number'
+      ? `${Math.round(sim)}%`
       : layer.kind === 'time'
       ? (() => {
           const base = time ?? DEFAULT_TEXT.time;

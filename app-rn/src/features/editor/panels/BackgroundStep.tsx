@@ -1,11 +1,9 @@
 /**
- * panels/BackgroundStep.tsx —— 向导「选壁纸」步骤（FX-2168）。
+ * panels/BackgroundStep.tsx —— 向导「选壁纸」步骤（FX-2168 / FX-2178）。
  *
- * 站长 2026-12-11：「时间跟内容前一步不应该是选壁纸吗？为什么没有选壁纸这一步了？」
- * 之前 App 的向导把「壁纸」并进了第二步，导致第二步看起来像突然开始、背景也没了。
- *
- * 这里只做背景三件事：渐变 / 纯色 / 照片；值全部写进普通 design（backgroundGradient / palette / backgroundImage），
- * 与网页、编译链同一套字段。
+ * 站长 2026-12-11：「为什么要有那么多渐变预设？背景默认就黑色，要不然就从相册选照片；
+ * 选完照片要能像网页一样拖动位置。」
+ * 这里只保留：纯色（默认黑）+ 相册照片；拖动/缩放由向导预览上的手势完成。
  */
 import React from 'react';
 import {Image, StyleSheet, View} from 'react-native';
@@ -16,9 +14,9 @@ import {Text} from '../../../ui/Text';
 import {Pressable} from '../../../ui/Pressable';
 import {Button} from '../../../ui/Button';
 import {Slider} from '../../../ui/Slider';
-import {WALLPAPER_COLORS, LAYER_COLORS} from '../wizard/createDesign';
+import {photoDataUrl} from './photoData';
 
-const SOLID = ['#1A1A1A', '#2F3A3F', '#FBF8F2', '#F3EEE3', '#FFFFFF', '#F7E8D6'];
+const SOLID = ['#000000', '#1A1A1A', '#2F3A3F', '#FBF8F2', '#FFFFFF', '#F7E8D6'];
 
 export function BackgroundStep({
   design,
@@ -28,17 +26,7 @@ export function BackgroundStep({
   patch: (patch: Partial<EditorDesign>) => void;
 }) {
   const hasPhoto = Boolean(design.backgroundImage);
-  const gradient = design.backgroundGradient?.enabled === true;
-  const from = design.backgroundGradient?.from || design.palette?.[0] || '#FBF8F2';
-  const to = design.backgroundGradient?.to || design.palette?.[1] || '#EFE6D6';
-
-  const useGradient = (c1: string, c2: string) => {
-    patch({
-      palette: [c1, c2],
-      backgroundImage: undefined,
-      backgroundGradient: {enabled: true, from: c1, to: c2, angle: 135, type: 'linear'},
-    });
-  };
+  const active = design.palette?.[0] || '#000000';
 
   const useSolid = (color: string) => {
     patch({
@@ -51,14 +39,14 @@ export function BackgroundStep({
   const pickPhoto = () => {
     void launchImageLibrary({mediaType: 'photo', includeBase64: true, maxWidth: 1600, maxHeight: 1600}, res => {
       const asset = res.assets?.[0];
-      const b64 = asset?.base64;
-      if (!b64) return;
-      const mime = asset?.type || 'image/jpeg';
-      patch({
-        backgroundImage: `data:${mime};base64,${b64}`,
-        backgroundZoom: 1,
-        backgroundX: 0,
-        backgroundY: 0,
+      void photoDataUrl(asset).then(data => {
+        if (!data) return;
+        patch({
+          backgroundImage: data,
+          backgroundZoom: 1,
+          backgroundX: 0,
+          backgroundY: 0,
+        });
       });
     });
   };
@@ -66,36 +54,15 @@ export function BackgroundStep({
   return (
     <View style={styles.root}>
       <Text variant="caption" color="muted" style={styles.hint}>
-        纯色、渐变或照片。选完以后所有步骤都会带着这张壁纸，随时可以回来换。
+        默认黑色。也可以选一个纯色，或从相册选照片（选完可以在表盘上拖动）。
       </Text>
 
       <Text variant="label" weight="700" style={styles.section}>
-        渐变
-      </Text>
-      <View style={styles.grid}>
-        {WALLPAPER_COLORS.map(([c1, c2]) => {
-          const on = !hasPhoto && gradient && from === c1 && to === c2;
-          return (
-            <Pressable
-              key={`${c1}-${c2}`}
-              onPress={() => useGradient(c1, c2)}
-              accessibilityLabel={`渐变 ${c1} 到 ${c2}`}
-              style={[styles.swatch, on && styles.swatchOn]}>
-              <View style={[styles.swatchFill, {borderRadius: radius.md, overflow: 'hidden'}]}>
-                <View style={{flex: 1, backgroundColor: c1}} />
-                <View style={{flex: 1, backgroundColor: c2}} />
-              </View>
-            </Pressable>
-          );
-        })}
-      </View>
-
-      <Text variant="label" weight="700" style={styles.section}>
-        纯色
+        颜色
       </Text>
       <View style={styles.solidRow}>
         {SOLID.map(color => {
-          const on = !hasPhoto && !gradient && (design.palette?.[0] || '') === color;
+          const on = !hasPhoto && active.toLowerCase() === color.toLowerCase();
           return (
             <Pressable
               key={color}
@@ -115,7 +82,7 @@ export function BackgroundStep({
           <Image source={{uri: design.backgroundImage}} style={styles.photo} resizeMode="cover" />
           <View style={styles.photoSide}>
             <Text variant="label" color="muted2">
-              缩放 {(design.backgroundZoom ?? 1).toFixed(2)}×
+              在表盘上拖动照片；缩放 {(design.backgroundZoom ?? 1).toFixed(2)}×
             </Text>
             <Slider
               value={design.backgroundZoom ?? 1}
@@ -133,35 +100,18 @@ export function BackgroundStep({
       ) : (
         <Button label="从相册选照片" variant="secondary" full onPress={pickPhoto} />
       )}
-
-      <Text variant="label" color="muted2" style={styles.tip}>
-        {LAYER_COLORS.length} 种元素颜色在下一步（放上时间和内容）里用。
-      </Text>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {paddingTop: space.s, gap: space.s},
+  root: {paddingHorizontal: 12, paddingTop: space.s, gap: space.s},
   hint: {lineHeight: 20},
   section: {marginTop: space.m},
-  grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
-  swatch: {
-    width: '31%',
-    aspectRatio: 1.4,
-    padding: 3,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    backgroundColor: colors.panel,
-  },
-  swatchOn: {borderColor: colors.accent, borderWidth: 2},
-  swatchFill: {flex: 1},
   solidRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
   solidDot: {width: 40, height: 40, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line},
   solidDotOn: {borderColor: colors.accent, borderWidth: 2},
   photoBox: {flexDirection: 'row', gap: space.m, alignItems: 'flex-start'},
   photo: {width: 120, height: 120, borderRadius: radius.md, backgroundColor: colors.panel2},
   photoSide: {flex: 1, gap: space.s},
-  tip: {marginTop: space.m},
 });

@@ -1,4 +1,4 @@
-import React, {useRef} from 'react';
+import React from 'react';
 import {Platform, StyleSheet, View} from 'react-native';
 import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import type {Design} from '../../domain/types';
@@ -6,7 +6,6 @@ import {colors, radius, shadow, space} from '../../design/tokens';
 import {shape} from '../../design/platform';
 import {Cover} from '../../ui/Cover';
 import {Pressable} from '../../ui/Pressable';
-import {setHeroFrame} from '../../ui/hero';
 import {Text} from '../../ui/Text';
 import {MorphIcon} from '../../ui/MorphIcon';
 import {motionMs, dur} from '../../design/motion';
@@ -41,7 +40,6 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
      名称再长也只截断，不会把卡片撑高 —— 两列才能对齐（站长 2026-12-09）。 */
   const coverH = coverW; // 正圆：封面必须正方，5:6 会切掉圆的左右两边
   const cardHeight = coverH + 88;
-  const thumbRef = useRef<View>(null);
   /* 收藏态：空心心 → 实心心，用同一个 MorphIcon 过渡（站长要的「图标到图标之间形变」）。 */
   const favP = useSharedValue(favorite ? 1 : 0);
   React.useEffect(() => {
@@ -49,27 +47,12 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
   }, [favorite, favP]);
   const likeStyle = useAnimatedStyle(() => ({transform: [{scale: 0.92 + 0.08 * favP.value}]}));
 
-  /* 先把封面在窗口里的位置记下来，再导航；详情挂载后由 HeroOverlay 从这块补间到头图圆。 */
-  const press = () => {
-    const node = thumbRef.current;
-    if (!node) {
-      onPress();
-      return;
-    }
-    node.measureInWindow((x, y, w, h) => {
-      if (w > 0 && h > 0) {
-        const frame = {x, y, w, h, coverUrl: design.coverUrl, palette: design.palette, seed: design.id, at: Date.now()};
-        setHeroFrame(frame);
-        onPress();
-        return;
-      }
-      onPress();
-    });
-  };
+  /* FX-2172：点卡片直接导航（系统原生转场）。旧实现先量一次封面位置再 navigate，
+     多一次 UI 线程往返，点下去会晚一拍才响应，看起来就是「闪一下」。 */
 
   return (
     <Pressable
-      onPress={press}
+      onPress={onPress}
       scaleTo={0.985}
       ripple
       containerStyle={styles.clip}
@@ -83,7 +66,7 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
         </View>
       ) : null}
 
-      <View ref={thumbRef} style={[styles.thumb, {width: coverW, height: coverH}]}>
+      <View style={[styles.thumb, {width: coverW, height: coverH}]}>
         <Cover coverUrl={design.coverUrl} palette={design.palette} seed={design.id} size={coverW} height={coverH} rounded={coverW / 2} fit="cover" />
       </View>
 

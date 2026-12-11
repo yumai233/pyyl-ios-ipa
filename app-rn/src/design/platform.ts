@@ -32,10 +32,19 @@ export const minTouch = isAndroid ? 48 : 44;
 
 /**
  * 轻触反馈。
- * Android：12ms 短振（系统级，不需要第三方库）。
+ * Android：12ms 短振（需要清单里的 VIBRATE 权限）。
  * iOS：公开 API 没有「轻触」档（Vibration 是 ~400ms 整段震动，太重），先不震；
  *      以后接原生 Taptic 模块再补。
+ *
+ * FX-2173：**必须 try/catch**。Vibration 是 void 原生调用，
+ * 没有 VIBRATE 权限时在原生层抛 SecurityException，ErrorBoundary 接不住，
+ * 表现就是点一下 tab 整个 App 闪退。
  */
 export function hapticTap() {
-  if (isAndroid) Vibration.vibrate(12);
+  if (!isAndroid) return;
+  try {
+    Vibration.vibrate(12);
+  } catch {
+    /* 没权限 / 机型不支持：静默跳过，绝不能因为一次震动把 App 带崩 */
+  }
 }

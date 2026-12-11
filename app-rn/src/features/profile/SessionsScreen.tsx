@@ -14,10 +14,11 @@ import {Skeleton} from '../../ui/Skeleton';
 import {useToast} from '../../ui/Toast';
 import {accountCall} from '../../web/account/client';
 import {useAccount} from '../../app/providers/AccountProvider';
+import {deviceLabelOf} from './deviceLabel';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
-type Session = {id: string; title: string; meta: string};
+type Session = {key: string; label: string; ids: string[]};
 
 function pickArray(body: Record<string, unknown>, keys: string[]): unknown[] {
   for (const key of keys) {
@@ -27,18 +28,24 @@ function pickArray(body: Record<string, unknown>, keys: string[]): unknown[] {
   return [];
 }
 
-function toSession(raw: unknown, i: number): Session {
-  const o = (raw ?? {}) as Record<string, unknown>;
-  const title = String(o.deviceName ?? o.device ?? o.userAgent ?? o.title ?? o.name ?? `设备 ${i + 1}`);
-  const parts = [
-    o.ip ? String(o.ip) : '',
-    o.lastSeenAt ? String(o.lastSeenAt).slice(0, 16).replace('T', ' ') : '',
-    o.createdAt ? String(o.createdAt).slice(0, 10) : '',
-  ].filter(Boolean);
-  return {id: String(o.id ?? o.sessionId ?? i), title, meta: parts.join(' · ')};
+/** 同一台设备只留一行（多个 session 合并），避免出现一堆分不清的登录记录。 */
+function groupSessions(raw: unknown[]): Session[] {
+  const map = new Map<string, Session>();
+  for (const item of raw) {
+    const o = (item ?? {}) as Record<string, unknown>;
+    const label = deviceLabelOf(o.userAgent);
+    const id = String(o.id ?? '');
+    const row = map.get(label);
+    if (row) {
+      if (id) row.ids.push(id);
+    } else {
+      map.set(label, {key: label, label, ids: id ? [id] : []});
+    }
+  }
+  return [...map.values()];
 }
 
-/** 「登录设备」：单独一页，只列正在登录的手机，可以逐台退出。 */
+/** 「登录设备」：只回答「现在有哪些设备在登录」，一台设备一行。 */
 export function SessionsScreen() {
   const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
@@ -57,7 +64,7 @@ export function SessionsScreen() {
     setError(null);
     try {
       const res = await accountCall('GET', '/api/account/sessions');
-      setSessions(pickArray(res.body, ['sessions', 'items']).map(toSession));
+      setSessions(groupSessions(pickArray(res.body, ['sessions', 'items'])));
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载失败');
     } finally {
@@ -71,13 +78,24 @@ export function SessionsScreen() {
     }, [load]),
   );
 
+  const revoke = async (row: Session) => {
+    if (!row.ids.length) return;
+    try {
+      await Promise.all(row.ids.map(id => accountCall('POST', '/api/account/sessions/revoke', {id})));
+      toast.show('已退出该设备', 'ok');
+      void load();
+    } catch {
+      toast.show('操作失败', 'err');
+    }
+  };
+
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
         <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
           <Icon name="back" size={20} color="text" />
         </Pressable>
-        <Text variant="headline" weight="700">
+        <Text variant="title" weight="700">
           登录设备
         </Text>
         <View style={styles.back} />
@@ -86,14 +104,14 @@ export function SessionsScreen() {
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         {!account.user ? (
           <View style={styles.card}>
-            <Text variant="caption" color="muted">
-              登录后才能查看正在登录的设备。
+            <Text variant="secondary" color="muted">
+              登录后才能查看登录设备。
             </Text>
           </View>
         ) : loading ? (
           <View style={styles.card}>
-            <Skeleton height={16} width={'40%'} />
-            <Skeleton height={40} style={styles.gapTop} />
+            <Skeleton height={18} width={'46%'} />
+            <Skeleton height={38} style={styles.gapTop} />
           </View>
         ) : error ? (
           <View style={styles.card}>
@@ -104,42 +122,25 @@ export function SessionsScreen() {
           </View>
         ) : (
           <View style={styles.card}>
-            <Text variant="caption" color="muted2">
-              {sessions.length} 台设备正在登录
-            </Text>
             {sessions.length ? (
-              sessions.map((s, i) => (
-                <View key={s.id}>
+              sessions.map((row, i) => (
+                <View key={row.key}>
                   {i > 0 ? <Divider /> : null}
                   <View style={styles.row}>
-                    <View style={styles.rowTitle}>
-                      <Text variant="caption" numberOfLines={1}>
-                        {s.title}
-                      </Text>
-                      {s.meta ? (
-                        <Text variant="label" color="muted2">
-                          {s.meta}
-                        </Text>
-                      ) : null}
-                    </View>
+                    <Text variant="secondary" weight="700" numberOfLines={1} style={styles.rowTitle}>
+                      {row.label}
+                    </Text>
                     <Button
                       label="退出"
                       variant="ghost"
                       size="small"
-                      onPress={() => {
-                        accountCall('POST', '/api/account/sessions/revoke', {id: s.id})
-                          .then(() => {
-                            toast.show('已退出该设备', 'ok');
-                            void load();
-                          })
-                          .catch(() => toast.show('操作失败', 'err'));
-                      }}
+                      onPress={() => void revoke(row)}
                     />
                   </View>
                 </View>
               ))
             ) : (
-              <Text variant="label" color="muted2" style={styles.gapTop}>
+              <Text variant="secondary" weight="600" color="muted">
                 没有其他登录设备
               </Text>
             )}
@@ -152,11 +153,11 @@ export function SessionsScreen() {
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  header: {height: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.l},
+  header: {height: 56, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.l},
   back: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
   body: {padding: space.screenPadding, gap: space.m, paddingBottom: 96},
   card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l},
-  row: {flexDirection: 'row', alignItems: 'center', paddingVertical: space.s},
+  row: {flexDirection: 'row', alignItems: 'center', paddingVertical: space.m},
   rowTitle: {flex: 1, marginRight: space.m},
   gapTop: {marginTop: space.s},
 });

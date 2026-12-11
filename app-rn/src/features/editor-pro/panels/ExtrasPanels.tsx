@@ -20,6 +20,9 @@ import {SIMULATION_SCENES} from '../../../../../src/watchfaces/editor/EditorSimu
 import {AOD_LIVE_VALUE_LIMIT, aodLiveValueCount} from '../../../../../src/watchfaces/editor/AodLimits.mjs';
 import {publishRightsOf} from '../../../../../src/watchfaces/editor/PublishRights.mjs';
 import {aodDiffers} from '../../../../../src/watchfaces/editor/DesignModes.mjs';
+import {withFontIds, renderDesignFontAssets} from '../../../../../src/watchfaces/editor/DesignFontExport.mjs';
+import {decodeBase64} from '../../../data/local/base64';
+import {normalizeOfficialFont} from '../../../engine/bridge';
 import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
 import {compilePackage} from '../../../engine/bridge';
 import {publishBin} from '../../../data/remote/binPublish';
@@ -29,6 +32,8 @@ import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
 import {targetOptions} from '../useProEditor';
 import {accountCall} from '../../../web/account/client';
 import {bleSession} from '../../../ble/session';
+import {useWatchConnection} from '../../../ble/useWatchConnection';
+import {WatchConnectSheet} from '../../../components/WatchConnectSheet';
 import {writeWatchface} from '../../../ble/transport';
 import RNFS from 'react-native-fs';
 import {encodeBase64} from '../../../data/local/base64';
@@ -156,10 +161,47 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
           fontWeight: Number(component.style?.fontWeight) || 400,
         })),
       });
+      /* FX-2169：官方字模也要进包 —— 组件 style.officialFont 与选中的帧对应，
+         这里用同一个 DesignFontExport 生成 assets/fonts/<fontId>/，否则编译会回退模板字体。 */
+      const officialFrames = (editor as unknown as {officialFontFrames?: {dataUrl: string; w: number; h: number}[]}).officialFontFrames;
+      const officialId = (editor as unknown as {officialFontId?: string}).officialFontId;
+      const targetScreen = Number(editor.target) || 390;
+      let fonts: {id: string; frames: {name: string; bytes: Uint8Array}[]}[] = [];
+      if (officialFrames?.length && officialId) {
+        const byComponent = new Map<string, {dataUrls: string[]; w: number; h: number; kind: string}>();
+        for (const component of (editor.project.design as Record<string, any>).components ?? []) {
+          if (String(component?.style?.officialFont?.id || '') !== officialId) continue;
+          const fontSize = Number(component?.style?.fontSize) || 40;
+          const height = Math.max(8, Math.round((fontSize * targetScreen) / 466));
+          /* 官方帧原尺寸各不相同：按组件字号归一化到目标高度，再交给 DesignFontExport。 */
+          const norm = await normalizeOfficialFont(officialFrames.map(frame => frame.dataUrl), height);
+          byComponent.set(String(component.id), {
+            dataUrls: norm.dataUrls,
+            w: norm.w,
+            h: norm.h,
+            kind: String(component?.style?.officialFont?.kind || 'digits'),
+          });
+        }
+        if (byComponent.size) {
+          const rendered = renderDesignFontAssets(withFontIds(editor.project.design as Record<string, any>), {
+            screen: targetScreen,
+            officialFonts: byComponent,
+          });
+          const toBytes = (url: string) => {
+            const comma = String(url).indexOf(',');
+            return decodeBase64(comma >= 0 ? String(url).slice(comma + 1) : String(url));
+          };
+          fonts = (rendered.fonts || []).map((font: any) => ({
+            id: String(font.id),
+            frames: (font.frames || []).map((frame: any) => ({name: String(frame.name), bytes: toBytes(String(frame.dataUrl))})),
+          }));
+        }
+      }
+
       const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string}[] = [];
       for (const targetId of targets) {
         /* 每个机型各打一份设计包（manifest.model 必须与机型一致）。 */
-        const packaged = await buildPublishZip(editor.project, {targetId, name, author: ''});
+        const packaged = await buildPublishZip(editor.project, {targetId, name, author: '', fonts});
         if (!packaged.ok || !packaged.zip) {
           throw new Error(packaged.message || '打包失败');
         }
@@ -304,7 +346,9 @@ export function InstallPanel({editor}: {editor: ProEditor}) {
   const [slots, setSlots] = useState<number[] | null>(null);
   const [progress, setProgress] = useState('');
   const [message, setMessage] = useState('');
-  const watch = bleSession.connected;
+  const [connectOpen, setConnectOpen] = useState(false);
+  const conn = useWatchConnection();
+  const watch = conn.connected;
 
   const readSlots = async () => {
     setMessage('');
@@ -322,6 +366,10 @@ export function InstallPanel({editor}: {editor: ProEditor}) {
       setMessage('先到「发布」里编译 BIN');
       return;
     }
+    if (!watch) {
+      setConnectOpen(true);
+      return;
+    }
     setMessage('');
     try {
       await writeWatchface(bleSession.transport, editor.bin.bytes, slot, p => setProgress(`${p.stage} ${Math.round(p.ratio * 100)}% ${p.message}`));
@@ -336,8 +384,19 @@ export function InstallPanel({editor}: {editor: ProEditor}) {
 
   return (
     <ScrollView contentContainerStyle={styles.content}>
-      <SectionTitle title="装机" subtitle="0x96 读列表 / 空槽 0xFFFFFFFF / 4KB 块 / 8×500ms 校验（与设备页同一份协议）" />
-      <Notice text={watch ? `已连接：${watch.name}${watch.battery != null ? ` · ${watch.battery}%` : ''}` : '未连接手表：先去设备页/引导页连上（编辑器内不重复扫描）'} />
+      <SectionTitle title="装机" subtitle="直接写到你当前连接的手表；没连接就在这里连，不用再跑去设备页。" />
+      <Notice
+        text={
+          watch
+            ? `已连接：${watch.name}${watch.battery != null ? ` · ${watch.battery}%` : ''}`
+            : '还没有连接手表。点「连接手表」扫描附近的手表，或直接连上次那只。'
+        }
+      />
+      {!watch ? (
+        <View style={styles.row}>
+          <Button label="连接手表" variant="secondary" onPress={() => setConnectOpen(true)} />
+        </View>
+      ) : null}
       <View style={styles.row}>
         <Button label="读槽位" variant="secondary" onPress={readSlots} disabled={!watch} />
       </View>
@@ -354,8 +413,13 @@ export function InstallPanel({editor}: {editor: ProEditor}) {
       ) : null}
       {progress ? <Notice text={progress} /> : null}
       {message ? <Notice text={message} /> : null}
-      <Notice tone="warn" text="真机写入未验证（无 adb/模拟器）：装机手感与结果列 PENDING_DEVICE。" />
+      <Notice text="写入时请把手表戴在手上、保持亮屏，过程大约 1–3 分钟，中途不要离开。" />
       <View style={{height: 60}} />
+      <WatchConnectSheet
+        visible={connectOpen}
+        onClose={() => setConnectOpen(false)}
+        onConnected={() => void readSlots()}
+      />
     </ScrollView>
   );
 }

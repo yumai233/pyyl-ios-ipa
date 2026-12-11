@@ -1443,8 +1443,19 @@ export const RENDER_PAINTERS = {
            不能按 800 再缩一次 —— 那会让导入的电池图标只有该有的大小的 58%。 */
         fontBasis: info.master?.width || 800,
       });
-      const ch = Math.max(1, Math.round(sizing.masterHeight * info.scale));
-      const cw = Math.max(1, Math.round(sizing.masterWidth * info.scale));
+      /* FX-2185（站长 2026-12-11：「点开是什么样，编辑就是什么样」）：
+         源包电量图标的**原始帧高**存在 `style.iconAt.size`（来自 `battery_icon_pos` 的帧高，
+         FX-1520t 已经换算到母版）。它就是固件贴图的实际大小，优先于
+         「按 fontSize 推」——否则 12 帧电量条会被缩成一个小方块（390 上 237px → 26px）。 */
+      const sourceH = Number(frame?.naturalHeight || frame?.height || 0);
+      const sourceW = Number(frame?.naturalWidth || frame?.width || 0);
+      const atSize = Number(iconAt?.size) > 0 ? Number(iconAt.size) : 0;
+      const ch = atSize
+        ? Math.max(1, Math.round(atSize * info.scale))
+        : Math.max(1, Math.round(sizing.masterHeight * info.scale));
+      const cw = atSize
+        ? Math.max(1, Math.round(ch * (sourceW > 0 && sourceH > 0 ? sourceW / sourceH : (sizing.masterWidth / Math.max(1, sizing.masterHeight)))))
+        : Math.max(1, Math.round(sizing.masterWidth * info.scale));
       const x = iconAt ? Math.round(Number(iconAt.x) * info.scale) : Math.round(info.boxPx.x + dx);
       const y = iconAt ? Math.round(Number(iconAt.y) * info.scale) : Math.round(info.boxPx.y + (info.boxPx.h - ch) / 2 + dy);
       ctx.drawImage(frame, x, y, cw, ch);

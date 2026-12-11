@@ -207,10 +207,10 @@ export function HomeScreen() {
   useFocusEffect(
     useCallback(() => {
       /* 从详情返回不该整页重载：60 秒内且有数据就跳过；
-         真正需要刷新（下拉、上架后回来）走 RefreshControl / 手动。 */
+         真正需要刷新（下拉、上架后回来）走 RefreshControl / 手动。
+         FX-2172：不再 clearCache —— 清掉目录会让「详情页找设计」重新拉 500 条。 */
       if (itemsRef.current.length && Date.now() - lastFocusLoad.current < 60_000) return;
       lastFocusLoad.current = Date.now();
-      (repo as unknown as {clearCache?: () => void}).clearCache?.();
       void load();
     }, [repo, load]),
   );

@@ -46,15 +46,45 @@ const TYPE_LABELS: Record<string, string> = {  time: '时间',
 type Props = {editor: ProEditor; layer: SceneLayer};
 
 export function InspectorPanel({editor, layer}: Props) {
-  const component = editor.findLayer(layer.id)?.component ?? {};
-  const rows = inspectorRows();
-  const extras = inspectorGroupsFor(component.type ?? layer.type);
+  /* FX-2187：属性面板以前整块崩溃（站长 2026-12-11「这个页面出错了」）。
+     根因日志拿不到，所以这里把每一处取值都做**保命处理**：
+     组件缺失 / 行表不是数组 / 数值是 NaN / 选项为空，都退化成可读文本，不再抛。 */
+  const component = (editor.findLayer(layer.id)?.component ?? {}) as Record<string, any>;
+  const rows = (() => {
+    try {
+      const list = inspectorRows();
+      return Array.isArray(list) ? list.filter((row) => row && row.id && row.path) : [];
+    } catch {
+      return [];
+    }
+  })();
+  const extras = (() => {
+    try {
+      const list = inspectorGroupsFor(component.type ?? layer.type);
+      return Array.isArray(list) ? list.map(String) : [];
+    } catch {
+      return [];
+    }
+  })();
+  const readField = (path: string) => {
+    try {
+      return readPath(component, path);
+    } catch {
+      return undefined;
+    }
+  };
+  const numberOr = (value: unknown, fallback = 0) => {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? numeric : fallback;
+  };
+  const box = component.box && typeof component.box === 'object' ? component.box : {};
+  const typeLabel = String(component.type ?? layer.type ?? '组件');
 
   return (
     <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
       <SectionTitle
-        title={TYPE_LABELS[String(component.type ?? layer.type)] ?? String(component.type ?? layer.type)}
-        subtitle={`${component.id ?? layer.id} · ${component.name ?? ''}`}
+        title={TYPE_LABELS[typeLabel] ?? typeLabel}
+        subtitle={`${String(component.id ?? layer.id ?? '')} · ${String(component.name ?? '')}`}
         count={undefined}
       />
       <View style={styles.actions}>
@@ -123,22 +153,23 @@ export function InspectorPanel({editor, layer}: Props) {
         </>
       ) : null}
 
-      <SectionTitle title="位置与尺寸" subtitle="单位 = 设计稿 800 坐标（与 Web/C-LINK 同一套）" />      <FieldRow label="X">
-        <NumberField value={Math.round(Number(component.box?.x ?? 0))} onCommit={value => editor.setSelectedBox({...component.box, x: value}, '改 X')} />
+      <SectionTitle title="位置与尺寸" subtitle="单位 = 设计稿 800 坐标（与 Web/C-LINK 同一套）" />
+      <FieldRow label="X">
+        <NumberField value={Math.round(numberOr(box.x))} onCommit={value => editor.setSelectedBox({...box, x: value}, '改 X')} />
       </FieldRow>
       <FieldRow label="Y">
-        <NumberField value={Math.round(Number(component.box?.y ?? 0))} onCommit={value => editor.setSelectedBox({...component.box, y: value}, '改 Y')} />
+        <NumberField value={Math.round(numberOr(box.y))} onCommit={value => editor.setSelectedBox({...box, y: value}, '改 Y')} />
       </FieldRow>
       <FieldRow label="宽">
-        <NumberField value={Math.round(Number(component.box?.w ?? 0))} onCommit={value => editor.setSelectedBox({...component.box, w: value}, '改宽')} />
+        <NumberField value={Math.round(numberOr(box.w))} onCommit={value => editor.setSelectedBox({...box, w: value}, '改宽')} />
       </FieldRow>
       <FieldRow label="高">
-        <NumberField value={Math.round(Number(component.box?.h ?? 0))} onCommit={value => editor.setSelectedBox({...component.box, h: value}, '改高')} />
+        <NumberField value={Math.round(numberOr(box.h))} onCommit={value => editor.setSelectedBox({...box, h: value}, '改高')} />
       </FieldRow>
 
       <SectionTitle title="外观" subtitle="字体 / 字号 / 字重 / 描边 / 阴影 / 不透明度" />
       {rows.map(row => {
-        const raw = readPath(component, row.path);
+        const raw = readField(row.path);
         const isOpacity = row.id === 'opacity';
         if (row.control === 'color') {
           return (
@@ -148,13 +179,20 @@ export function InspectorPanel({editor, layer}: Props) {
           );
         }
         if (row.control === 'select' || row.control === 'segmented') {
-          const options = row.options ?? [];
+          const options = Array.isArray(row.options) ? row.options.map(String) : [];
+          if (!options.length) {
+            return (
+              <FieldRow key={row.id} label={row.label} hint={row.path}>
+                <Text variant="caption" color="muted">{String(raw ?? '—')}</Text>
+              </FieldRow>
+            );
+          }
           return (
             <FieldRow key={row.id} label={row.label} hint={row.path}>
               <Segmented
                 value={String(raw ?? options[0] ?? '')}
                 options={options}
-                labels={row.labels}
+                labels={Array.isArray(row.labels) ? row.labels.map(String) : undefined}
                 onCommit={value => editor.setStyleValue(layer.id, row.path, value)}
               />
             </FieldRow>
@@ -167,7 +205,7 @@ export function InspectorPanel({editor, layer}: Props) {
             </FieldRow>
           );
         }
-        const numeric = Number(raw ?? 0);
+        const numeric = numberOr(raw);
         return (
           <FieldRow key={row.id} label={row.label} hint={row.path}>
             <NumberField

@@ -13,7 +13,7 @@ export type RootStackParamList = {
   Tabs: NavigatorScreenParams<TabParamList> | undefined;
   Detail: {designId: string; ids?: string[]};
   Market: {groupId?: string; q?: string} | undefined;
-  Editor: {designId?: string; startStep?: number; openSheet?: string} | undefined;
+  Editor: {designId?: string; startStep?: number; openSheet?: string; openPackageUrl?: string} | undefined;
   EditorPro: {designId?: string; targetId?: string} | undefined;
   Wizard: {designId?: string; startStep?: string} | undefined;
   Device: {designId?: string; useSavedBin?: boolean} | undefined;

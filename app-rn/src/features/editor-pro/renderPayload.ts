@@ -1,0 +1,167 @@
+/**
+ * FX-2184 / FX-2185：把 EditorProject 转成引擎 DesignRender 需要的 payload。
+ *
+ * 目标：App 编辑画布不再用 ProCanvas 重画，而是让引擎里的网页同源
+ * `renderDesignToCanvas` 出像素（与 Link / 网页编辑器一致）。
+ *
+ * 素材解析全部走 `src/watchfaces/editor/ImportSourceAssets.mjs`（与
+ * `tools/engine-render-parity.mjs` 同一份实现），App 这边只负责把
+ * `project.entries` 交给它 —— 不再另写一套 id/路径规则。
+ */
+import {encodeBase64} from '../../data/local/base64';
+import {
+  resolveImportSourceAssets,
+  dataUrlOfEntry,
+} from '../../../../src/watchfaces/editor/ImportSourceAssets.mjs';
+import {describeLinkTemplate} from '../../../../src/watchfaces/editor/LinkStudioDetails.mjs';
+import {previewValues} from '../../../../src/watchfaces/editor/PreviewSamples.mjs';
+import type {EditorProject} from '../../editor-core';
+import type {LinkRenderPayload, RenderDesignPayload} from '../../engine/bridge';
+
+const IMAGE_RE = /\.(png|jpe?g|webp)$/i;
+
+/** FX-2187：`entries` → dataURL 的缓存（WeakMap 跟数组身份走，工程换包才失效）。 */
+const dataUrlCache = new WeakMap<object, Array<{path: string; data: Uint8Array; dataUrl?: string}>>();
+
+function withDataUrls(project: EditorProject) {
+  /* FX-2187：拖一下就会重渲一次；252 张 PNG 的 base64 不该每次重算。
+     按 `entries` 数组身份缓存（工程编辑不会换数组，换包才会）。 */
+  const cached = dataUrlCache.get(project.entries);
+  if (cached) return cached;
+  const list = project.entries.map(entry => ({
+    path: entry.path,
+    data: entry.data,
+    dataUrl: IMAGE_RE.test(entry.path)
+      ? dataUrlOfEntry({path: entry.path, data: entry.data})
+      : undefined,
+  }));
+  dataUrlCache.set(project.entries, list);
+  return list;
+}
+
+function collectFonts(project: EditorProject, design: Record<string, any>) {
+  const fonts: NonNullable<RenderDesignPayload['fonts']> = {};
+  const fontEntries = project.entries.filter(entry => /\.(woff2?|ttf|otf)$/i.test(entry.path));
+  const norm = (p: string) => String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  for (const component of design.components || []) {
+    const style = component?.style || {};
+    const family = String(style.fontFamily || '').trim();
+    const file = String(style.fontFile || '').trim();
+    if (!family || !file || fonts[family]) continue;
+    const key = norm(file);
+    const entry = fontEntries.find(item => {
+      const path = norm(item.path);
+      return path === key || path.endsWith(`/${key}`) || path.split('/').pop() === key.split('/').pop();
+    });
+    if (entry) fonts[family] = {dataUrl: `data:font/woff2;base64,${encodeBase64(entry.data)}`};
+  }
+  return Object.keys(fonts).length ? fonts : undefined;
+}
+
+export function buildRenderPayload(project: EditorProject, screen: number): RenderDesignPayload {
+  const resolved = resolveImportSourceAssets({
+    design: project.design as Record<string, any>,
+    entries: withDataUrls(project),
+  });
+  const design = resolved.design as Record<string, any>;
+
+  const assets: Record<string, string[]> = {};
+  for (const [key, value] of resolved.assets) assets[key] = value.frames;
+  const batteryFrames: Record<string, string[]> = {};
+  for (const [key, value] of resolved.batteryFrames) batteryFrames[key] = value;
+
+  return {
+    design,
+    screen,
+    sourceScreen: Number(design?.importMeta?.sourceConfig?.screen) || screen,
+    master: {width: 800, height: 800},
+    assets,
+    fonts: collectFonts(project, design),
+    batteryFrames: Object.keys(batteryFrames).length ? batteryFrames : undefined,
+    officialFonts: Object.keys(resolved.officialFonts).length ? resolved.officialFonts : undefined,
+    iconFrames: Object.keys(resolved.iconFrames).length ? resolved.iconFrames : undefined,
+    passthrough: resolved.passthrough.length ? resolved.passthrough : undefined,
+    values: previewValues(),
+  };
+}
+
+/**
+ * FX-2186：模板（官方包）走 **CorosLink 自己的 Studio 渲染器**。
+ *
+ * 只要工程来自一个真实源包（`importMeta.sourceConfig` 存在），就按 Link 的
+ * `describeCorosWatchfaceTemplate()` 建模型 + 把源包 PNG 全部按路径交给它，
+ * 画布由 Link 的原函数出像素 —— 与「用 Link 打开同一个包」逐像素一致。
+ *
+ * FX-2187：`mode` 支持亮屏 / 息屏（AOD 用 Link 的 `detailsForPreviewMode(...,"aod")`）。
+ * 返回 null 表示这不是模板工程（自己新建的表盘），调用方继续用我们的 DesignRender。
+ */
+
+/** 同一份工程只建一次模型/素材（252 个 PNG 的 dataURL 不该每次重算）。 */
+let cachedEntries: unknown = null;
+let cachedSourceId: string | null = null;
+let cachedDetails: LinkRenderPayload['details'] | null = null;
+let cachedAssets: Record<string, string> | null = null;
+
+function cacheKeyOf(project: EditorProject): string {
+  const design = project.design as Record<string, any>;
+  const meta = design?.importMeta?.sourceConfig || {};
+  return [
+    project.entries.length,
+    project.entries[0]?.path || '',
+    String(meta.text || '').length,
+    String(meta.screen || ''),
+    String(design?.importMeta?.firmwareType || ''),
+  ].join('|');
+}
+
+export function buildLinkRenderPayload(
+  project: EditorProject,
+  screen: number,
+  mode: 'bright' | 'aod' = 'bright',
+): LinkRenderPayload | null {
+  const design = project.design as Record<string, any>;
+  const sourceConfig = design?.importMeta?.sourceConfig;
+  if (!sourceConfig || !sourceConfig.text) return null;
+
+  const key = cacheKeyOf(project);
+  if (cachedDetails && cachedAssets && cachedSourceId === key && cachedEntries === project.entries) {
+    return {
+      details: cachedDetails,
+      assets: cachedAssets,
+      screen,
+      mode,
+      model: String(design?.importMeta?.firmwareType || '') || undefined,
+    };
+  }
+
+  const entries = withDataUrls(project);
+  const details = describeLinkTemplate(entries) as LinkRenderPayload['details'];
+  if (!details.resolutions.length) return null;
+
+  const assets: Record<string, string> = {};
+  for (const entry of entries) {
+    if (!/\.png$/i.test(entry.path)) continue;
+    assets[entry.path] = entry.dataUrl || dataUrlOfEntry(entry);
+  }
+  /* 源包缺 `background.png` 时，App 导入的封面/背景 dataUri 补成 Link 认的那一条路径。 */
+  const fallbackBackground = String(design?.background?.dataUri || '');
+  if (fallbackBackground.startsWith('data:')) {
+    for (const resolution of details.resolutions) {
+      const key = `${resolution.directory}/background.png`;
+      if (!assets[key]) assets[key] = fallbackBackground;
+    }
+  }
+
+  cachedEntries = project.entries;
+  cachedSourceId = key;
+  cachedDetails = details;
+  cachedAssets = assets;
+
+  return {
+    details,
+    assets,
+    screen,
+    mode,
+    model: String(design?.importMeta?.firmwareType || '') || undefined,
+  };
+}

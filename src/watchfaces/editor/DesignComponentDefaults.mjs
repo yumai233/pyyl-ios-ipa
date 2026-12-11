@@ -16,6 +16,8 @@
  * ⇒ R02 工单表里写的 `"hourMinute"` 不是上游的部件名，它是固件整块形态的产物 —— 我们 IR 里保留它，
  *   但含义钉死为"交给固件整块绘制"，见 FORMAT.md §4.3.1。
  */
+import { PREVIEW_SAMPLES } from "./PreviewSamples.mjs";
+
 export const DESIGN_TIME_PARTS = ["hourMinute", "hours", "minutes", "seconds"];
 
 /**
@@ -100,19 +102,19 @@ export const DESIGN_STATUS_STATES = {
  * sunrise/sunset（时段图 + 图标）暂不列入，避免半个实现。
  */
 export const DESIGN_CONTROL_METRICS = [
-  { id: "heartRate", label: "心率", prefix: "hr", sample: 72 },
-  { id: "steps", label: "步数", prefix: "step", sample: 8200 },
-  { id: "calories", label: "卡路里", prefix: "kcal", sample: 420 },
-  { id: "floors", label: "爬楼", prefix: "floor", sample: 8 },
-  { id: "elevation", label: "海拔", prefix: "elevation", sample: 120 },
-  { id: "exercise", label: "运动时长", prefix: "exercise", sample: 45, split: true },
-  { id: "temperature", label: "温度（表体传感器）", prefix: "temperature", sample: 21 },
+  { id: "heartRate", label: "心率", prefix: "hr", sample: PREVIEW_SAMPLES.heartRate },
+  { id: "steps", label: "步数", prefix: "step", sample: PREVIEW_SAMPLES.steps },
+  { id: "calories", label: "卡路里", prefix: "kcal", sample: PREVIEW_SAMPLES.calories },
+  { id: "floors", label: "爬楼", prefix: "floor", sample: PREVIEW_SAMPLES.floors },
+  { id: "elevation", label: "海拔", prefix: "elevation", sample: PREVIEW_SAMPLES.elevation },
+  { id: "exercise", label: "运动时长", prefix: "exercise", sample: PREVIEW_SAMPLES.exercise, split: true },
+  { id: "temperature", label: "温度（表体传感器）", prefix: "temperature", sample: PREVIEW_SAMPLES.temperature },
   /* FX-1364：官方字段表里确实存在的三组控件槽键。
      电量 = control_battery_level_*；日出/日落 = control_sunrise_* / control_sunset_*（时分拆开）。
      图标只在源模板里有真实 PNG 时写；没有就只出数字/时间并告警，不造占位图。 */
-  { id: "battery", label: "电量", prefix: "battery_level", sample: 62, iconPrefix: "battery_level" },
-  { id: "sunrise", label: "日出时间", prefix: "sunrise", sample: 372, split: true, splitUnit: "hm", iconPrefix: "sunrise" },
-  { id: "sunset", label: "日落时间", prefix: "sunset", sample: 1127, split: true, splitUnit: "hm", iconPrefix: "sunset" },
+  { id: "battery", label: "电量", prefix: "battery_level", sample: PREVIEW_SAMPLES.battery, iconPrefix: "battery_level" },
+  { id: "sunrise", label: "日出时间", prefix: "sunrise", sample: PREVIEW_SAMPLES.sunrise, split: true, splitUnit: "hm", iconPrefix: "sunrise" },
+  { id: "sunset", label: "日落时间", prefix: "sunset", sample: PREVIEW_SAMPLES.sunset, split: true, splitUnit: "hm", iconPrefix: "sunset" },
   /* FX-1638（S24）：日期 = control_<lang>_date_{month,day,week}_{rect,font}，
      每种语言 6 键（没有 font_color）。语言/几何/样例都在 ControlDate.mjs，
      这里只登记菜单项；`date:true` 让编译/清理走专门的 6 键分支。 */

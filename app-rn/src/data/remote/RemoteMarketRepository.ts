@@ -266,6 +266,13 @@ export class RemoteMarketRepository implements MarketRepository {
   }
 
   async getDesign(id: string): Promise<Design | null> {
+    /* FX-2172：详情先用已有目录**立刻**显示（哪怕缓存已过期），
+       过期就后台刷新 —— 用户从瀑布流点进来不该等一次 500 条的整表重拉。 */
+    const cached = this.allCache?.items.find(d => d.id === id || d.key === id);
+    if (cached) {
+      if (Date.now() - (this.allCache?.at ?? 0) >= 60_000) void this.loadAll().catch(() => {});
+      return cached;
+    }
     const all = await this.loadAll();
     return all.find(d => d.id === id || d.key === id) ?? null;
   }

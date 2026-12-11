@@ -6,11 +6,23 @@
  * token 存在 AsyncStorage；每次请求带 Bearer，服务端 `siteTokenOf()` 落回同一个
  * `accountRepo.sessionUser()`，所以账号数据只有一份，不靠网页页面。
  */
+import {Platform} from 'react-native';
 import {kv} from '../../data/local/kv';
 import {encodeBase64} from '../../data/local/base64';
 
 export const ACCOUNT_TOKEN_KEY = 'account:token';
 const API_BASE = 'https://pyyl.club';
+
+/** FX-2177：给每个会话一个能认出来的设备名（以前全是 okhttp，根本分不清手机）。 */
+function appUserAgent(): string {
+  const c = (Platform.constants ?? {}) as unknown as Record<string, unknown>;
+  const brand = String(c.Manufacturer || c.Brand || '').trim();
+  const model = String(c.Model || '').trim();
+  const device = [brand, model].filter(Boolean).join(' ').trim() || (Platform.OS === 'ios' ? 'iPhone' : 'Android 手机');
+  const os = Platform.OS === 'ios' ? 'iOS' : 'Android';
+  return `PyylApp (${os} ${String(Platform.Version)}; ${device})`;
+}
+const APP_UA = appUserAgent();
 
 export async function getAccountToken(): Promise<string> {
   return (await kv.get<string>(ACCOUNT_TOKEN_KEY)) || '';
@@ -32,7 +44,11 @@ export async function accountCall(
   timeoutMs = 20000,
 ): Promise<{status: number; body: Record<string, unknown>; error?: string}> {
   const token = await getAccountToken();
-  const headers: Record<string, string> = {Accept: 'application/json', 'X-App-Client': 'pyyl-app'};
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'X-App-Client': 'pyyl-app',
+    'User-Agent': APP_UA,
+  };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (token) headers.Authorization = `Bearer ${token}`;
 
@@ -70,7 +86,11 @@ export async function __resetAccountForTests(): Promise<void> {
 /** 带 Bearer 取二进制（官方模板/表盘预览图需要账号，React Native <Image> 不会带 token）。 */
 export async function accountGetDataUrl(path: string): Promise<string> {
   const token = await getAccountToken();
-  const headers: Record<string, string> = {Accept: 'image/*', 'X-App-Client': 'pyyl-app'};
+  const headers: Record<string, string> = {
+    Accept: 'image/*',
+    'X-App-Client': 'pyyl-app',
+    'User-Agent': APP_UA,
+  };
   if (token) headers.Authorization = `Bearer ${token}`;
   try {
     const res = await fetch(`${API_BASE}${path}`, {headers});

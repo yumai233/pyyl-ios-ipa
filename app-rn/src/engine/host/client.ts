@@ -10,7 +10,10 @@ export type EngineKind =
   | 'registerFont'
   | 'login'
   | 'sign'
-  | 'bindProfile';
+  | 'bindProfile'
+  | 'normalizeFont'
+  | 'renderDesign'
+  | 'linkRender';
 
 type Pending = {
   resolve: (value: Record<string, unknown>) => void;
@@ -58,6 +61,9 @@ const FN: Record<EngineKind, string> = {
   login: '__pyylLogin',
   sign: '__pyylSign',
   bindProfile: '__pyylBindProfile',
+  normalizeFont: '__pyylNormalizeFont',
+  renderDesign: '__pyylRenderDesign',
+  linkRender: '__pyylLinkRender',
 };
 
 /** 发一个请求；timeoutMs 到了就 reject（编译 90KB 级 BIN 本机约 1~3 秒，留 60 秒）。 */

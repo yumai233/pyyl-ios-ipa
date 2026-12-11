@@ -7,6 +7,7 @@ import {Button} from '../ui/Button';
 import {kv} from '../data/local/kv';
 import {RootNavigator} from './navigation/RootNavigator';
 import {OnboardingScreen} from '../features/onboarding/OnboardingScreen';
+import {watchConnection} from '../ble/connection';
 
 const POLICY_KEY = 'app:version-policy';
 const ONBOARDING_KEY = 'onboarding:done';
@@ -51,6 +52,12 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
       .then(v => setOnboarded(v === true))
       .catch(() => setOnboarded(true));
   }, []);
+
+  /* FX-2171（站长 2026-12-11）：「打开软件默认自动连接上次连接过的手表」。
+     不弹权限、不挡首屏；连不上就安静地留在未连接状态。 */
+  useEffect(() => {
+    if (onboarded === true && state === 'ok') void watchConnection.bootstrap();
+  }, [onboarded, state]);
 
   useEffect(() => {
     let alive = true;

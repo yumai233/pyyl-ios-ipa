@@ -15,9 +15,9 @@ import {FadeUp} from '../../ui/Motion';
 import type {ScannedDevice} from '../../ble/transport';
 import {scannedLabelOf} from '../../ble/scanMatch';
 import {bleSession} from '../../ble/session';
+import {watchConnection} from '../../ble/connection';
 import {hasBlePermissions, requestBlePermissions} from '../../ble/permissions';
 import {auth} from '../../ble/auth';
-import {rememberDevice} from '../../ble/knownDevices';
 import {kv} from '../../data/local/kv';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
@@ -155,13 +155,13 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
     setPhase('connecting');
     setError(null);
     try {
-      const info = await bleSession.connect(device.id, device.name);
+      /* FX-2171：连接与「记住设备」走全 App 同一份实现（设备页/装机同一入口）。 */
+      const info = await watchConnection.connect(device);
+      if (!info) throw new Error(watchConnection.getSnapshot().error || '连接失败');
       await kv.set(LAST_KEY, {id: device.id, name: device.name});
-      void rememberDevice(device.id, info.name || device.name);
       setLastDevice({id: device.id, name: device.name});
       setConnecting(null);
       setPhase('connected');
-      void info;
     } catch (e) {
       setConnecting(null);
       setError(e instanceof Error ? e.message : '连接失败');

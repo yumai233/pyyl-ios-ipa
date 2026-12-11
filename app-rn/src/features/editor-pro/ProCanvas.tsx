@@ -7,7 +7,7 @@
  *   · 吸附用 `EditorSnap.snapMove()`（唯一实现），本文件不写第二套阈值。
  */
 import React, {useMemo, useRef, useState} from 'react';
-import {PanResponder, StyleSheet, View} from 'react-native';
+import {Image, PanResponder, StyleSheet, View} from 'react-native';
 import Svg, {Circle, Defs, Ellipse, G, ClipPath, Image as SvgImage, Line, LinearGradient, Path, RadialGradient, Rect, Stop, Text as SvgText} from 'react-native-svg';
 import {getIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {snapMove} from '../../../../src/watchfaces/editor/EditorSnap.mjs';
@@ -29,6 +29,8 @@ type Props = {
   onGroup?: (baseId: string, otherId: string) => void;
   /** 动画预览帧（data URI 或 file URI）；null = 不覆盖。 */
   previewFrameUri?: string | null;
+  /** FX-2184：引擎用网页同源 DesignRender 渲出的整张 PNG；有它就不再自绘图层。 */
+  renderUri?: string | null;
   /** 常亮预览亮度 0.25–1（只影响预览）。 */
   aodDim?: number;
 };
@@ -289,7 +291,7 @@ function layerNode(layer: SceneLayer, scale: number) {
   );
 }
 
-export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, previewFrameUri}: Props) {
+export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, previewFrameUri, renderUri}: Props) {
   const [drag, setDrag] = useState<{dx: number; dy: number; guides: {v: number[]; h: number[]}} | null>(null);
   const tapRef = useRef<{id: string; at: number} | null>(null);
   const longTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -374,7 +376,10 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
 
   return (
     <View style={[styles.wrap, {width: size, height: size}]} {...responder.panHandlers}>
-      <Svg width={size} height={size}>
+      {renderUri ? (
+        <Image source={{uri: renderUri}} style={StyleSheet.absoluteFillObject} resizeMode="contain" />
+      ) : null}
+      <Svg width={size} height={size} opacity={renderUri ? 0 : 1}>
         <Defs>
           <LinearGradient id="faceBg" x1="0" y1="0" x2="1" y2="1">
             <Stop offset="0" stopColor={faceFrom} />
@@ -439,7 +444,9 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
             .map(layer => (
               <G key={layer.id}>{layerIcon(layer, scene.target / 800)}{layerNode(layer, scene.target / 800)}</G>
             ))}
-          {scene.mode === 'aod' ? (
+          {/* FX-2187：有引擎渲染图时，息屏已经由引擎按 Link 的 AOD 投影出像素，
+              这里再压一层黑就会暗两次。只有自绘（无 renderUri）才做这层压暗。 */}
+          {scene.mode === 'aod' && !renderUri ? (
             <Circle cx={size / 2} cy={size / 2} r={size / 2 - size * 0.035} fill="#000000" opacity={Math.max(0, 1 - aodDim)} />
           ) : null}
           {selected ? (
@@ -462,6 +469,30 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
           ))}
         </G>
       </Svg>
+      {renderUri ? (
+        <Svg width={size} height={size} style={StyleSheet.absoluteFillObject} pointerEvents="none">
+          <G transform={`scale(${scale / 1})`}>
+            {selected ? (
+              <Rect
+                x={selected.box.x}
+                y={selected.box.y}
+                width={selected.box.w}
+                height={selected.box.h}
+                fill="none"
+                stroke={colors.accent}
+                strokeWidth={2}
+                strokeDasharray="6 4"
+              />
+            ) : null}
+            {drag?.guides.v.map((line, index) => (
+              <Line key={`rv${index}`} x1={line} y1={0} x2={line} y2={scene.target} stroke={colors.accent} strokeWidth={1} />
+            ))}
+            {drag?.guides.h.map((line, index) => (
+              <Line key={`rh${index}`} x1={0} y1={line} x2={scene.target} y2={line} stroke={colors.accent} strokeWidth={1} />
+            ))}
+          </G>
+        </Svg>
+      ) : null}
     </View>
   );
 }

@@ -1,0 +1,235 @@
+/**
+ * connection.ts —— 全 App 唯一的「找表 / 连表」入口（FX-2171）。
+ *
+ * 站长 2026-12-11：
+ *   · 「打开默认自动连接上次已经连接过的手表，这个非常重要」；
+ *   · 「设备页三个点 → 扫描附近手表，相当于断开蓝牙重新连接，这个软件就会卡住，
+ *      下面不会弹出具体有哪些手表」；
+ *   · 「所有连接的路径应该复用，逻辑应该复用，界面应该复用」。
+ *
+ * 于是把扫描/连接/记住设备从各页面里抽出来：
+ *   · 只有这一份扫描状态与 12 秒计时；
+ *   · 扫描前不再 **等待** 断连（旧实现里 `await bleSession.disconnect()` 一旦不回，
+ *     扫描永远不会开始，界面就「卡住」）——断连放后台，扫描立刻开始；
+ *   · 连接成功统一 `rememberDevice`，启动时 `bootstrap()` 直接连最近那只。
+ *
+ * UI 用 `WatchConnectSheet`（同一张面板：引导页 / 设备页 / 编辑器装机都能用）。
+ */
+import {bleSession, type ConnectedWatch} from './session';
+import type {ScannedDevice} from './transport';
+import {hasBlePermissions, requestBlePermissions} from './permissions';
+import {listKnownDevices, rememberDevice, type KnownDevice} from './knownDevices';
+
+export type ConnectionSnapshot = {
+  scanning: boolean;
+  /** 12 秒扫描窗口是否已经结束（决定空列表提示用哪一句）。 */
+  scanElapsed: boolean;
+  devices: ScannedDevice[];
+  known: KnownDevice[];
+  connectingId: string | null;
+  permissionDenied: boolean;
+  error: string;
+  /** 启动时正在自动连上次那只表。 */
+  autoConnecting: boolean;
+  connected: ConnectedWatch | null;
+};
+
+type Listener = () => void;
+
+const SCAN_WINDOW_MS = 12_000;
+const DISCONNECT_CAP_MS = 4_000;
+const AUTO_CONNECT_MS = 20_000;
+
+function timeout<T>(task: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      try {
+        onTimeout?.();
+      } catch {}
+      reject(new Error(`超时（${Math.round(ms / 1000)} 秒）`));
+    }, ms);
+    task.then(
+      value => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+class WatchConnection {
+  private snapshot: ConnectionSnapshot = {
+    scanning: false,
+    scanElapsed: false,
+    devices: [],
+    known: [],
+    connectingId: null,
+    permissionDenied: false,
+    error: '',
+    autoConnecting: false,
+    connected: null,
+  };
+  private listeners = new Set<Listener>();
+  private scanTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastScanTap = 0;
+  private autoTried = false;
+
+  constructor() {
+    bleSession.subscribe(() => this.patch({connected: bleSession.connected}));
+  }
+
+  getSnapshot = (): ConnectionSnapshot => this.snapshot;
+
+  subscribe = (fn: Listener): (() => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  };
+
+  private patch(next: Partial<ConnectionSnapshot>): void {
+    this.snapshot = {...this.snapshot, ...next};
+    this.listeners.forEach(fn => {
+      try {
+        fn();
+      } catch {}
+    });
+  }
+
+  /** 启动时调用一次：不弹权限，安静地连回最近连过的那只表。 */
+  async bootstrap(): Promise<void> {
+    if (this.autoTried || this.snapshot.connected) return;
+    this.autoTried = true;
+    try {
+      if (!(await hasBlePermissions())) return;
+      await this.refreshKnown();
+      const last = this.snapshot.known[0];
+      if (!last) return;
+      this.patch({autoConnecting: true, error: ''});
+      const info = await timeout(bleSession.connect(last.id, last.name), AUTO_CONNECT_MS);
+      await rememberDevice(last.id, info.name || last.name);
+      await this.refreshKnown();
+    } catch {
+      /* 上次那只不在附近 / 蓝牙没开：安静失败，等用户手动连 */
+    } finally {
+      this.patch({autoConnecting: false});
+    }
+  }
+
+  async refreshKnown(): Promise<KnownDevice[]> {
+    const known = await listKnownDevices().catch(() => [] as KnownDevice[]);
+    this.patch({known});
+    return known;
+  }
+
+  /** 开始扫描。返回 false = 没有蓝牙权限。 */
+  async startScan(): Promise<boolean> {
+    if (this.snapshot.scanning) return true;
+    const now = Date.now();
+    if (now - this.lastScanTap < 500) return true;
+    this.lastScanTap = now;
+
+    const ok = await requestBlePermissions();
+    this.patch({permissionDenied: !ok});
+    if (!ok) return false;
+
+    /* 已连接时手表不会广播：先把旧连接断掉，但**绝不 await** ——
+       Android 上 disconnect 的回调可能很慢，旧代码就卡在这里，扫描永远不开始。 */
+    if (bleSession.connected) {
+      void timeout(bleSession.disconnect(), DISCONNECT_CAP_MS).catch(() => {});
+      this.patch({connected: null});
+    } else {
+      /* 启动时的自动连接可能还挂着（connectToDevice 最长 15 秒）：扫描前先取消它，
+         否则原生层会把新的 scan 请求丢掉。 */
+      void bleSession.transport.disconnect().catch(() => {});
+    }
+
+    try {
+      bleSession.transport.stopScan();
+    } catch {}
+    this.patch({scanning: true, scanElapsed: false, devices: [], error: ''});
+    try {
+      bleSession.transport.scan(
+        d => {
+          const cur = this.snapshot;
+          if (cur.devices.some(x => x.id === d.id)) return;
+          this.patch({devices: [...cur.devices, d]});
+        },
+        msg => {
+          if (this.scanTimer) clearTimeout(this.scanTimer);
+          this.scanTimer = null;
+          this.patch({scanning: false, scanElapsed: true, error: msg});
+        },
+      );
+    } catch (e) {
+      this.patch({
+        scanning: false,
+        scanElapsed: true,
+        error: e instanceof Error ? e.message : '扫描失败（请确认蓝牙已打开）',
+      });
+      return true;
+    }
+
+    if (this.scanTimer) clearTimeout(this.scanTimer);
+    this.scanTimer = setTimeout(() => {
+      this.scanTimer = null;
+      this.stopScan({elapsed: true});
+    }, SCAN_WINDOW_MS);
+    void this.refreshKnown();
+    return true;
+  }
+
+  stopScan({elapsed = false}: {elapsed?: boolean} = {}): void {
+    if (this.scanTimer) clearTimeout(this.scanTimer);
+    this.scanTimer = null;
+    try {
+      bleSession.transport.stopScan();
+    } catch {}
+    this.patch({scanning: false, scanElapsed: elapsed || this.snapshot.scanElapsed});
+  }
+
+  /** 连接一只表。并发调用只会连一次（设备页 / 编辑器共用）。 */
+  async connect(device: ScannedDevice | {id: string; name: string}): Promise<ConnectedWatch | null> {
+    if (this.snapshot.connectingId) return null;
+    this.stopScan();
+    this.patch({connectingId: device.id, error: ''});
+    try {
+      const info = await bleSession.connect(device.id, device.name);
+      await rememberDevice(device.id, info.name || device.name);
+      this.patch({connectingId: null, connected: info});
+      await this.refreshKnown();
+      return info;
+    } catch (e) {
+      this.patch({
+        connectingId: null,
+        error: e instanceof Error ? e.message : '连接失败',
+      });
+      return null;
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    this.stopScan();
+    try {
+      await bleSession.disconnect();
+    } finally {
+      this.patch({connected: null});
+    }
+  }
+
+  /** 开发者重走引导：允许下一次 bootstrap 再自动连。 */
+  resetAutoConnect(): void {
+    this.autoTried = false;
+  }
+}
+
+export const watchConnection = new WatchConnection();

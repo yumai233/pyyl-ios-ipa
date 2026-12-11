@@ -13,6 +13,9 @@ import {sha256Hex} from './sha256';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {callEngine, isEngineReady} from './host/client';
 import {WATCH_TARGETS} from '../domain/fixtures';
+import {normalizeTargetId} from './targetId';
+
+export {normalizeTargetId};
 
 export type CompileResult = {
   bytes: Uint8Array;
@@ -51,6 +54,7 @@ const ENGINE_MODEL: Record<string, string> = {
 export function engineModelFor(targetId: string): string {
   return ENGINE_MODEL[targetId] ?? targetId;
 }
+
 
 const MIN_BIN_BYTES = 10 * 1024;
 
@@ -111,6 +115,7 @@ export async function compile(
   targetId: string,
   onProgress?: CompileProgress,
 ): Promise<CompileResult> {
+  targetId = normalizeTargetId(targetId);
   const errors = validate(design);
   if (errors.length) throw new Error(errors.join('\n'));
 
@@ -218,6 +223,7 @@ export async function compilePackage(
   onProgress?: CompileProgress,
 ): Promise<PackageCompileResult> {
   if (!packageBytes.length) throw new Error('设计包为空');
+  targetId = normalizeTargetId(targetId);
   const model = engineModelFor(targetId);
   if (!WATCH_TARGETS.some(t => t.id === targetId)) throw new Error(`未知机型：${targetId}`);
   onProgress?.(null, '发送设计包到本地引擎');
@@ -247,6 +253,7 @@ export async function compileCover(
   onProgress?: CompileProgress,
 ): Promise<PackageCompileResult> {
   if (!coverBytes.length) throw new Error('封面为空');
+  targetId = normalizeTargetId(targetId);
   const model = engineModelFor(targetId);
   if (!WATCH_TARGETS.some(t => t.id === targetId)) throw new Error(`未知机型：${targetId}`);
   onProgress?.(null, '发送封面到本地引擎');
@@ -277,6 +284,74 @@ export async function compileCover(
   const base64 = String(res.base64 ?? '');
   if (!base64) throw new Error('引擎没有返回认证 profile');
   return decodeBase64(base64);
+}
+
+/** FX-2169：官方字模归一化（引擎 canvas）：按整族最大宽度铺平，再缩放到目标高度。 */
+export async function normalizeOfficialFont(
+  frames: string[],
+  height: number,
+): Promise<{w: number; h: number; dataUrls: string[]}> {
+  const res = await callEngine('normalizeFont', {frames, height}, 45000);
+  if (res.ok === false) throw new Error(String(res.message || '字模归一化失败'));
+  const dataUrls = Array.isArray(res.dataUrls) ? res.dataUrls.map(String) : [];
+  if (!dataUrls.length) throw new Error('字模归一化没有输出');
+  return {w: Number(res.w) || 0, h: Number(res.h) || 0, dataUrls};
+}
+
+/** FX-2184：用引擎里的网页同源 DesignRender 渲染编辑画布（像素与 Link/网页一致）。 */
+export type RenderDesignPayload = {
+  design: Record<string, unknown>;
+  screen: number;
+  /** 源机型屏幕边长（字模帧 ↔ 母版 800 的换算基准）。 */
+  sourceScreen?: number;
+  master?: {width: number; height: number};
+  assets?: Record<string, string[]>;
+  fonts?: Record<string, {dataUrl: string}>;
+  batteryFrames?: Record<string, string[]>;
+  officialFonts?: Record<string, {kind: string; images: string[]; w?: number; h?: number; baseWidth?: number}>;
+  iconFrames?: Record<string, string | string[]>;
+  passthrough?: Array<{assetId: string; x: number; y: number; width: number; height: number; masterScale?: number; configKey?: string}>;
+  values?: Record<string, number>;
+  at?: string;
+};
+
+export async function renderDesignPreview(payload: RenderDesignPayload): Promise<{dataUrl: string; warnings: string[]}> {
+  const res = await callEngine('renderDesign', payload, 45000);
+  if (res.ok === false) throw new Error(String(res.message || '画布渲染失败'));
+  const dataUrl = String(res.dataUrl || '');
+  if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('画布没有生成 PNG');
+  return {dataUrl, warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : []};
+}
+
+/** FX-2186：CorosLink Studio 模型（`describeCorosWatchfaceTemplate` 同形）。 */
+export type LinkStudioDetails = {
+  resolutions: Array<{
+    directory: string;
+    width: number;
+    height: number;
+    config: Record<string, string>;
+    aodConfig: Record<string, string>;
+    spriteFolders: Array<{folder: string; kind: string; aod: boolean; files: Array<{path: string; width: number; height: number}>}>;
+    icons: Array<{path: string; width: number; height: number}>;
+  }>;
+};
+
+export type LinkRenderPayload = {
+  details: LinkStudioDetails;
+  assets: Record<string, string>;
+  screen: number;
+  mode?: 'bright' | 'aod';
+  at?: string;
+  model?: string;
+};
+
+/** FX-2186：直接跑 Link 的 Studio 渲染器（像素与 Link 打开同一个包一致）。 */
+export async function renderLinkStudio(payload: LinkRenderPayload): Promise<{dataUrl: string}> {
+  const res = await callEngine('linkRender', payload, 60000);
+  if (res.ok === false) throw new Error(String(res.message || 'Link 渲染失败'));
+  const dataUrl = String(res.dataUrl || '');
+  if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('Link 渲染没有生成 PNG');
+  return {dataUrl};
 }
 
 /** 把网页字体库的 WOFF2 注册进引擎舱（文字层烘焙时用它画字）。 */

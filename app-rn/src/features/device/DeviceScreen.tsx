@@ -1,24 +1,21 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {Image, Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
-import Animated, {FadeIn, useAnimatedStyle, useSharedValue, withDelay, withRepeat, withTiming} from 'react-native-reanimated';
+import Animated, {FadeInDown} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
-import {dur, motionMs} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
-import {listKnownDevices, rememberDevice, type KnownDevice} from '../../ble/knownDevices';
 import {Pressable} from '../../ui/Pressable';
-import {useToast} from '../../ui/Toast';
 import {WatchIcon} from '../../ui/WatchIcon';
 import {Confetti} from '../onboarding/Confetti';
 import Svg, {Circle} from 'react-native-svg';
-import {type ScannedDevice} from '../../ble/transport';
 import {bleSession} from '../../ble/session';
-import {requestBlePermissions} from '../../ble/permissions';
-import {scannedLabelOf} from '../../ble/scanMatch';
+import {useWatchConnection} from '../../ble/useWatchConnection';
+import {watchConnection} from '../../ble/connection';
+import {WatchConnectSheet} from '../../components/WatchConnectSheet';
 import {files} from '../../data/local/files';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -34,17 +31,12 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const route = useRoute<RouteProp<RootStackParamList, 'Device'>>();
   const designId = route.params?.designId;
-  const toast = useToast();
   const transport = bleSession.transport;
-  const scanTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastScanTap = useRef(0);
+  const conn = useWatchConnection();
+  const connected = conn.connected;
+  const connectedName = connected?.name ?? null;
+  const installStarted = useRef(false);
 
-  const [scanning, setScanning] = useState(false);
-  const [devices, setDevices] = useState<ScannedDevice[]>([]);
-  const [known, setKnown] = useState<KnownDevice[]>([]);
-  const [connectingId, setConnectingId] = useState<string | null>(null);
-  const [connectedName, setConnectedName] = useState<string | null>(bleSession.connected?.name ?? null);
-  const [permissionDenied, setPermissionDenied] = useState(false);
   const [slots, setSlots] = useState<number[] | null>(null);
   const [slotsLoading, setSlotsLoading] = useState(false);
   const [slotsError, setSlotsError] = useState('');
@@ -56,11 +48,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [confetti, setConfetti] = useState(false);
   const [scanVisible, setScanVisible] = useState(false);
-  /* 默认列出**全部**蓝牙设备：COROS 排最前。只显示 COROS 会导致
-     「广播里没有名字/服务 UUID 时一台都看不见」（站长 2026-12-09 真机反馈）。 */
-  const [showAll, setShowAll] = useState(false);
-  const [scanElapsed, setScanElapsed] = useState(false);
-  const [seenCount, setSeenCount] = useState(0);
   const [installing, setInstalling] = useState(false);
   const [installStage, setInstallStage] = useState('');
   const [installPct, setInstallPct] = useState(0);
@@ -70,64 +57,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const hasWatch = Boolean(connectedName);
 
   useEffect(() => {
-    return () => {
-      transport.stopScan();
-      if (scanTimer.current) clearTimeout(scanTimer.current);
-    };
-  }, [transport]);
-
-  const startScan = async () => {
-    // 连点「重新扫描」会把原生扫描反复重启；500ms 内只放行一次。
-    if (Date.now() - lastScanTap.current < 500) return;
-    lastScanTap.current = Date.now();
-    setScanning(true);
-    setDevices([]);
-    setSeenCount(0);
-    try {
-      const ok = await requestBlePermissions();
-      setPermissionDenied(!ok);
-      if (!ok) { setScanning(false); return; }
-      /* 手表连着的时候不会广播（原生 App 也是先断开再扫）。 */
-      if (bleSession.connected) {
-        await bleSession.disconnect().catch(() => {});
-        setConnectedName(null);
-      }
-      transport.stopScan();
-      setDevices([]);
-      setSeenCount(0);
-      setScanning(true);
-      transport.scan(
-        d => {
-          /* 全部都收：COROS 只是打标 + 置顶，绝不因为识别失败就把设备丢掉。 */
-          setSeenCount(n => n + 1);
-          setDevices(prev => {
-            if (prev.some(x => x.id === d.id)) return prev;
-            return [...prev, d];
-          });
-        },
-        msg => {
-          toast.show(`扫描失败：${msg}`, 'err');
-          setScanning(false);
-        },
-      );
-      if (scanTimer.current) clearTimeout(scanTimer.current);
-      scanTimer.current = setTimeout(() => {
-        transport.stopScan();
-        setScanning(false);
-        scanTimer.current = null;
-      }, 12000);
-    } catch (e) {
-      transport.stopScan();
-      setScanning(false);
-      toast.show(e instanceof Error ? `扫描失败：${e.message}` : '扫描失败（请确认蓝牙已打开）', 'err');
-    }
-  };
-
-  useEffect(() => {
-    void listKnownDevices().then(setKnown);
-    return bleSession.subscribe(() => {
-      setConnectedName(bleSession.connected?.name ?? null);
-    });
+    /* 页面卸载时别把扫描留在原生层；连接本身是全局的，不动它。 */
+    return () => watchConnection.stopScan();
   }, []);
 
   const loadSlotFaces = useCallback(async (ids: number[]) => {
@@ -225,38 +156,13 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   }, [designId, installing, transport, loadSlots]);
 
   /* 从详情页点「安装到手表」进来：连上了就直接开始，不再让用户点第二次。 */
-  const installStarted = useRef(false);
   useEffect(() => {
     if (!designId || !connectedName || installStarted.current) return;
     installStarted.current = true;
     void startInstall();
   }, [designId, connectedName, startInstall]);
 
-  const connect = async (device: ScannedDevice) => {
-    setConnectingId(device.id);
-    try {
-      const info = await bleSession.connect(device.id, device.name);
-      setConnectedName(info.name);
-      setConfetti(true);
-      setTimeout(() => setConfetti(false), 1600);
-      setScanVisible(false);
-      transport.stopScan();
-      setScanning(false);
-      /* 记住这只表：下次退出再进来可以直接连，不用先扫描（手表连着手机时扫描也扫不到）。 */
-      void rememberDevice(device.id, info.name || device.name).then(setKnown);
-      void loadSlots();
-    } catch (e) {
-      toast.show(e instanceof Error ? `连接失败：${e.message}` : '连接失败', 'err');
-    } finally {
-      setConnectingId(null);
-    }
-  };
-
   const occupied = (slots || []).filter(id => (id >>> 0) !== 0xffffffff).length;
-  const corosCount = devices.filter(d => d.coros).length;
-  const listed = (showAll ? devices : devices.filter(d => d.coros))
-    .slice()
-    .sort((a, b) => Number(Boolean(b.coros)) - Number(Boolean(a.coros)) || (b.rssi ?? -999) - (a.rssi ?? -999));
 
   return (
     <Animated.View style={[styles.root, {paddingTop: insets.top + 8}]}>
@@ -293,11 +199,11 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                   cy={52}
                   r={46}
                   stroke={
-                    bleSession.connected?.battery == null
+                    connected?.battery == null
                       ? colors.muted2
-                      : bleSession.connected.battery <= 15
+                      : connected.battery <= 15
                         ? colors.err
-                        : bleSession.connected.battery <= 35
+                        : connected.battery <= 35
                           ? colors.warn
                           : colors.ok
                   }
@@ -305,7 +211,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                   fill="none"
                   strokeLinecap="round"
                   strokeDasharray={`${2 * Math.PI * 46}`}
-                  strokeDashoffset={`${2 * Math.PI * 46 * (1 - Math.min(100, Math.max(0, bleSession.connected?.battery ?? 0)) / 100)}`}
+                  strokeDashoffset={`${2 * Math.PI * 46 * (1 - Math.min(100, Math.max(0, connected?.battery ?? 0)) / 100)}`}
                   transform="rotate(-90 52 52)"
                 />
               ) : null}
@@ -323,7 +229,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             </View>
           ) : null}
           <Text variant="headline" weight="700" style={styles.watchName}>
-            {hasWatch ? bleSession.connected?.target?.label || connectedName : '还没有连接手表'}
+            {hasWatch ? connected?.target?.label || connectedName : '还没有连接手表'}
           </Text>
           {hasWatch ? (
             <View style={styles.statusRow}>
@@ -339,18 +245,18 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 打开手表蓝牙，放在手机旁边。
               </Text>
               <Button
-                label={scanning ? '正在扫描…' : '扫描附近的高驰手表'}
+                label={conn.autoConnecting ? '正在连接上次的手表…' : '扫描附近的高驰手表'}
                 full
                 style={{marginTop: space.m}}
-                disabled={scanning}
-                onPress={() => { setScanVisible(true); void startScan(); }}
+                disabled={conn.autoConnecting}
+                onPress={() => setScanVisible(true)}
               />
             </>
           )}
 
           {hasWatch ? (
             <Text variant="label" color="muted2" style={styles.batteryLabel}>
-              电量 {bleSession.connected?.battery == null ? '未知' : `${bleSession.connected.battery}%`}
+              电量 {connected?.battery == null ? '未知' : `${connected.battery}%`}
             </Text>
           ) : null}
         </View>
@@ -453,39 +359,39 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             <View style={styles.kvRow}>
               <Text variant="label" color="muted2">固件</Text>
               <Text variant="caption" weight="600" numberOfLines={1} style={styles.kvValue}>
-                {bleSession.connected?.info?.firmwareRevision || '—'}
+                {connected?.info?.firmwareRevision || '—'}
               </Text>
             </View>
             <View style={styles.kvRow}>
               <Text variant="label" color="muted2">软件</Text>
               <Text variant="caption" weight="600" numberOfLines={1} style={styles.kvValue}>
-                {bleSession.connected?.info?.softwareRevision || '—'}
+                {connected?.info?.softwareRevision || '—'}
               </Text>
             </View>
             <View style={styles.kvRow}>
               <Text variant="label" color="muted2">电量</Text>
               <Text variant="caption" weight="600">
-                {bleSession.connected?.battery == null ? '读不到' : `${bleSession.connected.battery}%`}
+                {connected?.battery == null ? '读不到' : `${connected.battery}%`}
               </Text>
             </View>
             <View style={styles.kvRow}>
               <Text variant="label" color="muted2">设备地址</Text>
               <Text variant="caption" weight="600" numberOfLines={1} style={styles.kvValue}>
-                {bleSession.connected?.id || '—'}
+                {connected?.id || '—'}
               </Text>
             </View>
             <View style={styles.kvRow}>
               <Text variant="label" color="muted2">连接时间</Text>
               <Text variant="caption" weight="600">
-                {bleSession.connected?.connectedAt
-                  ? new Date(bleSession.connected.connectedAt).toLocaleTimeString()
+                {connected?.connectedAt
+                  ? new Date(connected.connectedAt).toLocaleTimeString()
                   : '—'}
               </Text>
             </View>
           </View>
         ) : null}
 
-        {permissionDenied ? (
+        {conn.permissionDenied ? (
           <View style={styles.permBox}>
             <Text variant="caption" color="err">
               没有蓝牙权限，无法扫描手表。请在系统设置里允许「附近设备」权限。
@@ -499,13 +405,13 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       <Modal transparent visible={menuOpen} animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <View style={styles.menuStage}>
           <Pressable containerStyle={StyleSheet.absoluteFill} onPress={() => setMenuOpen(false)} />
-          <Animated.View entering={FadeIn.duration(160)} style={styles.menuCard}>
+          <Animated.View entering={FadeInDown.duration(180)} style={styles.menuCard}>
             <View style={styles.menuActions}>
               <Pressable
                 onPress={() => {
                   setMenuOpen(false);
-                  setScanVisible(true);
-                  void startScan();
+                  /* 先收起小菜单，再让统一 Sheet 上滑（两个 Modal 不要同一帧切换，iOS 会吞掉第二个）。 */
+                  setTimeout(() => setScanVisible(true), 220);
                 }}
                 style={styles.menuAction}>
                 <View style={styles.menuActionIcon}><Icon name="refresh" size={18} color="text" /></View>
@@ -515,8 +421,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 <Pressable
                   onPress={async () => {
                     setMenuOpen(false);
-                    await bleSession.disconnect();
-                    setConnectedName(null);
+                    await watchConnection.disconnect();
                     setSlots(null);
                     setSlotsUnknown(false);
                     setSlotMeta({});
@@ -532,139 +437,20 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         </View>
       </Modal>
 
-      <Modal visible={scanVisible} transparent animationType="fade" onRequestClose={closeScan}>
-        <View style={styles.scanMask}>
-          <View style={[styles.scanSheet, {paddingBottom: insets.bottom + space.l}]}>
-            <View style={styles.scanTop}>
-              <Text variant="headline" weight="700">
-                附近的蓝牙设备
-              </Text>
-              <Button label="取消" variant="ghost" size="small" onPress={closeScan} />
-            </View>
-            <View style={styles.radar}>
-              <ScanPulse delay={0} />
-              <ScanPulse delay={700} />
-              <View style={styles.radarCore}>
-                <Icon name="bluetooth" size={30} color="accent" />
-              </View>
-            </View>
-            <Text variant="caption" color="muted" align="center" style={styles.scanHint}>
-              {scanning ? `正在扫描…（${corosCount} 台高驰）` : '请打开手表「系统 → 配对手表」'}
-            </Text>
-            {known.length ? (
-              <View style={styles.knownBox}>
-                <Text variant="label" color="muted2">
-                  连接过的手表（不用扫描，直接连）
-                </Text>
-                {known.slice(0, 3).map(k => {
-                  const busy = connectingId === k.id;
-                  return (
-                    <Pressable
-                      key={k.id}
-                      scaleTo={0.98}
-                      onPress={() => void connect({id: k.id, name: k.name, coros: true, rssi: null} as unknown as ScannedDevice)}
-                      style={styles.scanRow}>
-                      <View style={styles.scanDeviceIcon}>
-                        <WatchIcon size={22} />
-                      </View>
-                      <View style={{flex: 1}}>
-                        <Text variant="caption" weight="600" numberOfLines={1}>
-                          {k.name || k.id}
-                        </Text>
-                        <Text variant="label" color="muted2" numberOfLines={1}>
-                          {busy ? '正在连接…' : '上次连过 · 直接连接'}
-                        </Text>
-                      </View>
-                      <Icon name="chevronRight" size={16} color="muted2" />
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : null}
-            <View style={styles.scanFilterRow}>
-              <Pressable onPress={() => setShowAll(false)} style={[styles.scanChip, !showAll && styles.scanChipOn]}>
-                <Text variant="caption" weight={!showAll ? '700' : '600'} color={!showAll ? 'accent' : 'muted'}>
-                  只看高驰（{corosCount}）
-                </Text>
-              </Pressable>
-              {scanElapsed && devices.length > 0 ? (
-                <Pressable onPress={() => setShowAll(true)} style={[styles.scanChip, showAll && styles.scanChipOn]}>
-                  <Text variant="caption" weight={showAll ? '700' : '600'} color={showAll ? 'accent' : 'muted'}>
-                    显示全部（{devices.length}）
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-            <View style={styles.scanList}>
-              {listed.map(d => (
-                <Pressable key={d.id} scaleTo={0.98} onPress={() => void connect(d)} style={styles.scanRow}>
-                  <View style={styles.scanDeviceIcon}>
-                    <WatchIcon size={24} color={colors.cocoa} />
-                  </View>
-                  <View style={styles.linkMeta}>
-                    <Text variant="caption" weight="700" numberOfLines={1} style={styles.scanName}>
-                      {scannedLabelOf(d.id, d.name)}
-                    </Text>
-                    <Text variant="label" color="muted2">
-                      {d.rssi !== null ? d.rssi + ' dBm' : '信号未知'}
-                    </Text>
-                  </View>
-                  <Button
-                    label={connectingId === d.id ? '连接中…' : '连接'}
-                    variant="secondary"
-                    size="small"
-                    loading={connectingId === d.id}
-                    onPress={() => void connect(d)}
-                  />
-                </Pressable>
-              ))}
-              {!listed.length ? (
-                <Text variant="caption" color="muted2" align="center" style={styles.scanHint}>
-                  {scanning
-                    ? '正在扫描…'
-                    : seenCount === 0
-                      ? scanElapsed
-                        ? '10 秒内没有扫到任何设备：可能是「附近设备/定位」权限没开，或官方 COROS App 正占用蓝牙。请到系统设置检查权限后重试。'
-                        : '正在扫描…'
-                      : '没识别到高驰，可以等 10 秒后点「显示全部设备」手动找。'}
-                </Text>
-              ) : null}
-              {!scanning && scanElapsed && !showAll && seenCount > 0 ? (
-                <Button
-                  label={`显示全部设备（${devices.length}）`}
-                  variant="ghost"
-                  full
-                  onPress={() => setShowAll(true)}
-                />
-              ) : null}
-              {!scanning ? (
-                <Button label="重新扫描" variant="secondary" full onPress={() => void startScan()} style={styles.rescan} />
-              ) : null}
-            </View>
-          </View>
-        </View>
-      </Modal>
+      {/* FX-2171：扫描/连接只有这一张面板（与编辑器装机共用）。 */}
+      <WatchConnectSheet
+        visible={scanVisible}
+        onClose={() => setScanVisible(false)}
+        onConnected={() => {
+          setConfetti(true);
+          setTimeout(() => setConfetti(false), 1600);
+          void loadSlots();
+        }}
+      />
+
     </Animated.View>
   );
 
-  function closeScan() {
-    transport.stopScan();
-    setScanning(false);
-    setScanVisible(false);
-  }
-}
-
-function ScanPulse({delay}: {delay: number}) {
-  const p = useSharedValue(0);
-  useEffect(() => {
-    p.value = 0;
-    p.value = withDelay(delay, withRepeat(withTiming(1, {duration: motionMs(1800)}), -1, false));
-  }, [delay, p]);
-  const style = useAnimatedStyle(() => ({
-    opacity: 0.5 * (1 - p.value),
-    transform: [{scale: 0.45 + p.value * 1.1}],
-  }));
-  return <Animated.View pointerEvents="none" style={[styles.pulse, style]} />;
 }
 
 const styles = StyleSheet.create({

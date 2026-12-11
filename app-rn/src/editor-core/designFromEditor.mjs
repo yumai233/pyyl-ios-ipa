@@ -81,6 +81,17 @@ function componentOfLayer(layer, index) {
   if (Number(layer.skewY)) style.skewY = Number(layer.skewY);
   if (Number(layer.italicAngle)) style.italicAngle = Number(layer.italicAngle);
   if (layer.fontSource) style.fontSource = String(layer.fontSource);
+  if (layer.officialFont) {
+    style.officialFont = {
+      id: String(layer.officialFont.id || ''),
+      kind: String(layer.officialFont.kind || 'digits'),
+      name: String(layer.officialFont.name || ''),
+      w: Number(layer.officialFont.w) || 0,
+      h: Number(layer.officialFont.h) || 0,
+    };
+    style.fontSource = 'official';
+  }
+  if (layer.fontId) style.fontId = String(layer.fontId);
   if (layer.textGradient?.enabled) style.gradient = {from: layer.textGradient.from, to: layer.textGradient.to, angle: layer.textGradient.angle};
 
   if (type === 'text') binding.content = String(layer.text || '');

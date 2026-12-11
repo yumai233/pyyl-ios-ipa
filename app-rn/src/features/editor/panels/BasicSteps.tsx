@@ -13,6 +13,7 @@ import {Button} from '../../../ui/Button';
 import {Sheet} from '../../../ui/Sheet';
 import {Slider} from '../../../ui/Slider';
 import {launchImageLibrary} from 'react-native-image-picker';
+import {photoDataUrl} from './photoData';
 import type {Layer} from '../../../domain/types';
 import {accountCall} from '../../../web/account/client';
 import {WALLPAPER_COLORS, LAYER_COLORS, SINGLETON_KINDS, targetById} from '../wizard/createDesign';
@@ -274,9 +275,9 @@ export function WallpaperStep({
             launchImageLibrary(
               {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
               res => {
-                const asset = res.assets?.[0];
-                if (!asset?.base64) return;
-                onChange({backgroundImage: `data:${asset.type || 'image/jpeg'};base64,${asset.base64}`});
+                void photoDataUrl(res.assets?.[0]).then(data => {
+                  if (data) onChange({backgroundImage: data});
+                });
               },
             );
           }}
@@ -403,15 +404,16 @@ export function ElementsStep({
       launchImageLibrary(
         {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
         res => {
-          const asset = res.assets?.[0];
-          if (!asset?.base64) {
-            onDelete?.(layer.id);
-            return;
-          }
-          onPatch(layer.id, {
-            imageData: `data:${asset.type || 'image/jpeg'};base64,${asset.base64}`,
-            imageId: `img-${Date.now()}`,
-            imageLayer: kind === 'bgImage' ? 'background' : 'foreground',
+          void photoDataUrl(res.assets?.[0]).then(data => {
+            if (!data) {
+              onDelete?.(layer.id);
+              return;
+            }
+            onPatch(layer.id, {
+              imageData: data,
+              imageId: `img-${Date.now()}`,
+              imageLayer: kind === 'bgImage' ? 'background' : 'foreground',
+            });
           });
         },
       );
@@ -506,11 +508,12 @@ export function ElementsStep({
             launchImageLibrary(
               {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
               res => {
-                const asset = res.assets?.[0];
-                if (!asset?.base64) return;
-                onPatch(current.id, {
-                  imageData: `data:${asset.type || 'image/jpeg'};base64,${asset.base64}`,
-                  imageId: `img-${Date.now()}`,
+                void photoDataUrl(res.assets?.[0]).then(data => {
+                  if (!data) return;
+                  onPatch(current.id, {
+                    imageData: data,
+                    imageId: `img-${Date.now()}`,
+                  });
                 });
               },
             );

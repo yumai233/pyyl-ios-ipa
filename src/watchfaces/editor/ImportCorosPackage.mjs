@@ -13,6 +13,7 @@
 
 import { DESIGN_FORMAT_VERSION } from "./DesignSchema.mjs";
 import { DESIGN_TYPE_DEFAULTS } from "./DesignComponentDefaults.mjs";
+import { PREVIEW_SAMPLES } from "./PreviewSamples.mjs";
 /* FX-1502：从机型目录（如 390）读出来的几何量要缩放到 800 设计母版 —— 与 466↔800 同一条口径。 */
 import { scaleDesignCoords } from "./EditorMaster.mjs";
 /* FX-1520n：天气图标集的帧数与 id 规则（与编辑器本机存储同一份契约）。 */
@@ -218,6 +219,11 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
     const k = 800 / devScreen;
     const devCfg = readCfg(devDir);
     const eightCfg = readCfg(eightDir);
+    /* FX-2182：有些成品包的真机目录是恢复出来的占位坐标（time_*_pos 全是 {0,0}），
+       而 800 母版仍是完整布局。此时「按放大比例核对」必然失败，但它才是唯一正确的几何。 */
+    const posKeys = ["time_center_pos", "time_hour_high_pos", "time_hour_low_pos", "time_minute_high_pos", "time_minute_low_pos", "time_second_high_pos", "time_second_low_pos"];
+    const devPositions = posKeys.map((key) => parsePair(devCfg[key])).filter(Boolean);
+    if (!devPositions.length || devPositions.every((p) => p.x === 0 && p.y === 0)) return true;
     let compared = 0;
     for (const key of ["time_center_pos", "time_hour_high_pos", "time_hour_low_pos", "time_minute_high_pos", "time_minute_low_pos", "time_second_high_pos", "time_second_low_pos"]) {
       const a = parsePair(devCfg[key]);
@@ -492,13 +498,11 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
     ["sleep_score", "sleep_score", "sleep_score", "睡眠评分"],
     ["week_tl", "week_tl", "week_tl", "训练负荷"],
   ];
-  /* FX-1969：示例值必须像真表盘（Link 的「体能」显示 82%、「天气温度」显示 36°）。
-     以前全部落默认 8200，截图里体能成了「8200」、温度成了「200」。 */
+  /* FX-1969：示例值必须像真表盘（Link 的「体能」显示 82%、「天气温度」显示 18°/36°）。
+     FX-2185（站长 2026-12-11）：「点开是什么样，编辑就是什么样」⇒ 整张表改成
+     与 CorosLink 画布同源（`PreviewSamples.mjs`），不再各存一份。 */
   const METRIC_SAMPLE = {
-    steps: 8420, calories: 420, heartRate: 96, floors: 12, elevation: 128, temperature: 22,
-    date_year: 2026, weather_temp: 36, weather_temp_min: 28, weather_temp_max: 41,
-    weather_wind: 3, weather_rainfall: 20, weather_humidity: 60, weather_uv: 5, weather_aqi: 42,
-    stamina: 82, stress: 35, sleep_score: 88, week_tl: 320,
+    ...PREVIEW_SAMPLES,
   };
   const METRIC_UNIT = { weather_temp: "°", weather_temp_min: "°", weather_temp_max: "°" };
   const firstKey = (candidates) => candidates.find((k) => cfg[k] !== undefined) || null;
@@ -1751,7 +1755,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   {
     const seen = new Set();
     let bytes = 0;
-    const MAX_FILES = 300, MAX_BYTES = 8 * 1024 * 1024;
+    const MAX_FILES = 700, MAX_BYTES = 16 * 1024 * 1024;
     const addFile = (rel) => {
       const p = toPath(rel).replace(/^\/+/, "");
       if (!p || seen.has(p) || p.includes("..")) return;
@@ -1789,6 +1793,30 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
         addFile(n.slice(masterDir.length + 1));
       }
     }
+    /* FX-2186：App 画布直接跑 CorosLink 的 Studio 渲染器，它按**源包路径**取图
+       （背景 `background.png`、`_font` 字模目录、`_icon` / `_icon_dir`、电池帧…）。
+       这里把 config / AODconfig 里出现的每一张 PNG 和每一个目录都带上，
+       否则 App 打开同一个包会缺图，而 Link 不会 —— 那就是"跟 Link 对不上"。 */
+    const referencedPaths = new Set();
+    for (const source of [cfg, aodCfg]) {
+      for (const rawValue of Object.values(source || {})) {
+        const rel = toPath(rawValue).replace(/^\/+/, "");
+        if (!rel || rel.startsWith("#") || rel.includes("..")) continue;
+        if (/\.png$/i.test(rel)) {
+          referencedPaths.add(rel);
+          continue;
+        }
+        const prefix = `${masterDir}/${rel}/`;
+        if (list.some((e) => String(e.name).startsWith(prefix) && /\.png$/i.test(String(e.name)))) {
+          for (const e of list) {
+            const n = String(e.name);
+            if (!n.startsWith(prefix) || !/\.png$/i.test(n)) continue;
+            addFile(n.slice(masterDir.length + 1));
+          }
+        }
+      }
+    }
+    for (const rel of referencedPaths) addFile(rel);
   }
 
   return {

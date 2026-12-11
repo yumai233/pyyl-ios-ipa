@@ -31,6 +31,11 @@ export const files = {
     return decodeBase64(b64);
   },
 
+  /** 只判断有没有下载过（不读整份 BIN；详情页首帧用它）。 */
+  async hasPackage(id: string): Promise<boolean> {
+    return RNFS.exists(this.pathFor(id));
+  },
+
   async listPackages(): Promise<{id: string; path: string; bytes: number}[]> {
     if (!(await RNFS.exists(DIR))) return [];
     const names = await RNFS.readDir(DIR);

@@ -11,14 +11,11 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import Animated, {FadeIn, interpolate, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
-import {Gesture, GestureDetector} from 'react-native-gesture-handler';
+import Animated, {FadeIn} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, useFocusEffect, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
-import {isIOS} from '../../design/platform';
-import {dur, easing, motionMs} from '../../design/motion';
 import type {Design} from '../../domain/types';
 import {Cover} from '../../ui/Cover';
 import {Text} from '../../ui/Text';
@@ -29,7 +26,6 @@ import {Avatar} from '../../ui/Avatar';
 import {Chip} from '../../ui/Chip';
 import {Divider} from '../../ui/Divider';
 import {Skeleton} from '../../ui/Skeleton';
-import {getHeroFrame} from '../../ui/hero';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
@@ -37,7 +33,7 @@ import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {accountCall} from '../../web/account/client';
-import {API_BASE} from '../../data/remote/RemoteMarketRepository';import {FavoriteButton} from '../market/FavoriteButton';
+import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {files} from '../../data/local/files';
 import {kv} from '../../data/local/kv';
 import {bleSession} from '../../ble/session';
@@ -52,7 +48,9 @@ export function DetailScreen() {
   const nav = useNavigation<Nav>();
   const route = useRoute<RouteProp<RootStackParamList, 'Detail'>>();
   const insets = useSafeAreaInsets();
-  const {width, height} = useWindowDimensions();
+  const {width} = useWindowDimensions();
+  /* 封面尺寸只由宽度决定（详情页头图与骨架共用）。 */
+  const coverSize = Math.min(240, Math.round(width * 0.6));
 
   const {repo, offline, isExample} = useDataSource();
   const {isFavorite, toggle} = useFavorites();
@@ -64,58 +62,6 @@ export function DetailScreen() {
 
   const [design, setDesign] = useState<Design | null>(null);
 
-  /* 共享封面：起点是卡片（hero.ts），终点是详情页这颗封面圆。 */
-  const coverSize = Math.min(240, Math.round(width * 0.6));
-  const [heroFrame] = useState(() => (isIOS ? null : getHeroFrame()));
-  const reveal = useSharedValue(heroFrame ? 0 : 1);
-  const progress = useSharedValue(heroFrame ? 0 : 1);
-  const backdropStyle = useAnimatedStyle(() => ({opacity: reveal.value}));
-  const contentRootStyle = useAnimatedStyle(() => ({
-    opacity: reveal.value,
-    transform: [{translateY: (1 - reveal.value) * 10}],
-  }));
-  const heroTarget = design
-    ? {
-        x: (width - coverSize) / 2,
-        y: insets.top + 66,
-        w: coverSize,
-        h: coverSize,
-        coverUrl: design.coverUrl,
-        palette: design.palette,
-        seed: design.id,
-        at: Date.now(),
-      }
-    : null;
-  useEffect(() => {
-    if (!heroTarget) return;
-    reveal.value = withTiming(1, {duration: motionMs(dur.transition), easing: easing.decel});
-    if (heroFrame) {
-      progress.value = withTiming(1, {duration: motionMs(dur.transition), easing: easing.decel});
-    }
-  }, [design?.id]);
-
-  const coverStyle = useAnimatedStyle(() => {
-    if (!heroFrame || !heroTarget) return {opacity: 0};
-    const p = progress.value;
-    const w = heroFrame.w + (heroTarget.w - heroFrame.w) * p;
-    const h = heroFrame.h + (heroTarget.h - heroFrame.h) * p;
-    const fromCx = heroFrame.x + heroFrame.w / 2;
-    const fromCy = heroFrame.y + heroFrame.h / 2;
-    const toCx = heroTarget.x + heroTarget.w / 2;
-    const toCy = heroTarget.y + heroTarget.h / 2;
-    const cx = fromCx + (toCx - fromCx) * p;
-    const cy = fromCy + (toCy - fromCy) * p;
-    return {
-      opacity: 1,
-      borderRadius: width / 2,
-      transform: [
-        {translateX: cx - width / 2},
-        {translateY: cy - height / 2},
-        {scaleX: w / width},
-        {scaleY: h / height},
-      ],
-    };
-  }, [heroFrame, heroTarget, width, height]);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -206,15 +152,8 @@ export function DetailScreen() {
    * 详情页只负责「已经到全屏」之后的内容，所以不会闪。
    */
   const closeDetail = useCallback(() => {
-    if (isIOS || !heroFrame) {
-      nav.goBack();
-      return;
-    }
-    reveal.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel});
-    progress.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel}, finished => {
-      if (finished) runOnJS(nav.goBack)();
-    });
-  }, [nav, reveal, progress, heroFrame, isIOS]);
+    nav.goBack();
+  }, [nav]);
 
   /* 只在详情处于前台时接管返回：跳到编辑器等子页后必须把返回还给系统。 */
   useFocusEffect(
@@ -227,28 +166,6 @@ export function DetailScreen() {
     }, [closeDetail]),
   );
 
-  /* 左右滑：在同一个详情里换下一款/上一款（不新开页面，所以没有"卡一下"的转场）。 */
-  const siblings = useMemo(
-    () => (Array.isArray(route.params.ids) ? route.params.ids.filter(Boolean) : []),
-    [route.params.ids],
-  );
-  const goSibling = useCallback(
-    (dir: -1 | 1) => {
-      const i = siblings.indexOf(route.params.designId);
-      const next = i >= 0 ? siblings[i + dir] : undefined;
-      if (next) nav.setParams({designId: next});
-    },
-    [siblings, route.params.designId, nav],
-  );
-  const swipe = Gesture.Pan()
-    .enabled(false)
-    .activeOffsetX([-24, 24])
-    .failOffsetY([-18, 18])
-    .onEnd(e => {
-      if (e.translationX <= -56) runOnJS(goSibling)(1);
-      else if (e.translationX >= 56) runOnJS(goSibling)(-1);
-    });
-
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -258,7 +175,7 @@ export function DetailScreen() {
         setError('没有找到这款表盘');
       } else {
         setDesign(found);
-        setDownloaded(Boolean(await files.readPackage(found.id)));
+        setDownloaded(await files.hasPackage(found.id));
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : '请求失败');
@@ -401,18 +318,8 @@ export function DetailScreen() {
   const favorited = isFavorite(design.id);
 
   return (
-    <GestureDetector gesture={swipe}>
-      <Animated.View style={[styles.root, isIOS && styles.rootOpaque]}>
-        <Animated.View pointerEvents="none" style={[styles.backdrop, backdropStyle]} />
-        <Animated.View style={[styles.contentRoot, contentRootStyle]}>
+      <Animated.View style={styles.root}>
         <OfflineBanner visible={offline} />
-        {/* 顶栏：左返回，右分享 / 更多（36 圆，和全站关闭按钮同形）。 */}
-        <View style={[styles.topBar, {paddingTop: insets.top + 8}]}>
-          <Pressable onPress={closeDetail} scaleTo={0.92} style={styles.topBtn} accessibilityLabel="返回">
-            <Icon name="back" size={20} color="ink" />
-          </Pressable>
-        </View>
-
         <ScrollView
           contentContainerStyle={{paddingBottom: 132 + insets.bottom}}
           showsVerticalScrollIndicator={false}>
@@ -591,36 +498,6 @@ export function DetailScreen() {
         style={[styles.floatingBack, {top: insets.top + space.s}]}>
         <Icon name="back" size={20} color="text" />
       </Pressable>
-      <View style={[styles.floatingFav, {top: insets.top + space.s}]}>
-        <FavoriteButton
-          active={isFavorite(design.id)}
-          onPress={() => {
-            const adding = !isFavorite(design.id);
-            void toggle(design.id);
-            if (account.user) {
-              void accountCall('POST', '/api/account/favorites', {
-                targetType: 'design',
-                targetId: design.key || design.id,
-                action: adding ? 'add' : 'remove',
-              }).catch(() => {});
-            }
-          }}
-          size={36}
-          tone="onImage"
-        />
-        <Pressable
-          onPress={() =>
-            void Share.share({
-              message: `${design.name} · 引力表盘\nhttps://pyyl.club/#d=${encodeURIComponent(design.key || design.id)}`,
-            })
-          }
-          accessibilityLabel="分享这款表盘"
-          scaleTo={0.92}
-          style={styles.shareBtn}>
-          <Icon name="forward" size={18} color="text" />
-        </Pressable>
-      </View>
-
       <View style={[styles.bottomBar, {paddingBottom: insets.bottom + space.m}]}>
         <Button
           label={primaryLabel}
@@ -659,54 +536,12 @@ export function DetailScreen() {
         />
       </View>
 
-        </Animated.View>
-
-        {!isIOS && heroFrame && heroTarget ? (
-          <Animated.View
-            pointerEvents="none"
-            renderToHardwareTextureAndroid
-            shouldRasterizeIOS
-            style={[styles.coverOverlay, {width, height}, coverStyle]}>
-            {heroFrame.coverUrl ? (
-              <Image source={{uri: heroFrame.coverUrl}} style={StyleSheet.absoluteFill} resizeMode="cover" fadeDuration={0} />
-            ) : (
-              <View style={[StyleSheet.absoluteFill, {backgroundColor: heroFrame.palette?.[0] ?? colors.sand}]} />
-            )}
-          </Animated.View>
-        ) : null}
       </Animated.View>
-    </GestureDetector>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {flex: 1, backgroundColor: 'transparent', overflow: 'hidden'},
-  rootOpaque: {backgroundColor: colors.bg},
-  backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: colors.bg},
-  contentRoot: {flex: 1},
-  coverOverlay: {position: 'absolute', left: 0, top: 0, zIndex: 40, overflow: 'hidden', backgroundColor: colors.bg},
-  topBar: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    zIndex: 20,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingBottom: 8,
-  },
-  topRight: {flexDirection: 'row', gap: 10},
-  topBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.surface,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-  },
+  root: {flex: 1, backgroundColor: colors.bg, overflow: 'hidden'},
   centered: {justifyContent: 'center'},
   actions: {
     flexDirection: 'row',
@@ -719,19 +554,6 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   actionItem: {alignItems: 'center', gap: 6, minWidth: 64, minHeight: 44, justifyContent: 'center'},
-  closeBtn: {
-    position: 'absolute',
-    right: 16,
-    zIndex: 20,
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.surface,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-  },
   hero: {alignItems: 'center', backgroundColor: colors.bg, paddingBottom: space.l},
   coverRing: {
     padding: 10,
@@ -805,16 +627,6 @@ const styles = StyleSheet.create({
   floatingBack: {
     position: 'absolute',
     left: space.l,
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: colors.panel,
-    alignItems: 'center',
-    justifyContent: 'center',
-    ...shadow.sm,
-  },
-  floatingFav: {position: 'absolute', right: space.l, flexDirection: 'row', gap: space.s},
-  shareBtn: {
     width: 36,
     height: 36,
     borderRadius: 18,

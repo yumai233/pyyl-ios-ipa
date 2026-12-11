@@ -9,13 +9,15 @@
  *   → 底部固定条（在手表上试戴 / 保存到我的表盘）
  * 发布/导入/装机/自动化/图层/属性 收进「更多」，避免首屏堆满入口。
  */
-import React, {useEffect, useMemo, useState} from 'react';
-import {Alert, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {Alert, PanResponder, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useNavigation, useRoute} from '@react-navigation/native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
+import {renderDesignPreview, renderLinkStudio} from '../../engine/bridge';
+import {buildLinkRenderPayload, buildRenderPayload} from './renderPayload';
 import {Text} from '../../ui/Text';
 import {Sheet} from '../../ui/Sheet';
 import {Button} from '../../ui/Button';
@@ -24,6 +26,7 @@ import {useProEditor, targetOptions} from './useProEditor';
 import {EditorTabs, EDITOR_TABS, type EditorTabId} from './panels/EditorTabs';
 import {ConfigPanel} from './panels/ConfigPanel';
 import {InspectorPanel} from './panels/InspectorPanel';
+import {ErrorBoundary} from '../../ui/ErrorBoundary';
 import {LayersPanel} from './panels/LayersPanel';
 import {AutomationPanel, ImportPanel, InstallPanel, PublishPanel} from './panels/ExtrasPanels';
 import {PANEL_ORDER, ZONE_TITLES} from '../../editor-core';
@@ -62,7 +65,65 @@ export function EditorProScreen() {
   }, [animFrames.length]);
   const previewFrameUri = animFrames.length ? animFrames[animTick % animFrames.length] : null;
 
-  const previewSize = Math.min(Math.round(width * 0.66), Math.round(height * 0.34));
+  /* FX-2183：预览尺寸可调（拖预览与页签之间的把手）——和网页一样按实时状态收缩，
+     把下方工具区让出来；默认仍是 66% 宽 / 34% 高。 */
+  const maxPreview = Math.max(120, Math.min(Math.round(width * 0.74), Math.round(height * 0.52)));
+  const [previewSize, setPreviewSize] = useState(Math.min(Math.round(width * 0.66), Math.round(height * 0.34)));
+  const previewBase = useRef(previewSize);
+  const previewSizeRef = useRef(previewSize);
+  previewSizeRef.current = previewSize;
+  const previewDrag = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderGrant: () => {
+          previewBase.current = previewSizeRef.current;
+        },
+        onPanResponderMove: (_event, gesture) => {
+          setPreviewSize(Math.max(96, Math.min(maxPreview, Math.round(previewBase.current + gesture.dy))));
+        },
+      }),
+    [maxPreview],
+  );
+
+  const [renderUri, setRenderUri] = useState<string | null>(null);
+  const renderSeq = useRef(0);
+  useEffect(() => {
+    let alive = true;
+    const seq = ++renderSeq.current;
+    const timer = setTimeout(() => {
+      try {
+        /* FX-2186/2187：模板工程（还没被改过）直接跑 CorosLink 的 Studio 渲染器，
+           像素与 Link 打开同一个包完全一致（亮屏/息屏都走 Link 的投影）；
+           一旦用户开始编辑（撤销栈非空），设计已经偏离源包，就回到同源 DesignRender。 */
+        const untouched = !editor.host.canUndo();
+        const mode = editor.aodMode ? 'aod' : 'bright';
+        const linkPayload = untouched
+          ? buildLinkRenderPayload(editor.project, editor.target, mode)
+          : null;
+        const job = linkPayload
+          ? renderLinkStudio(linkPayload).then(result => ({dataUrl: result.dataUrl}))
+          : renderDesignPreview(buildRenderPayload(editor.project, editor.target))
+            .then(result => ({dataUrl: result.dataUrl}));
+        void job
+          .then(result => {
+            if (alive && seq === renderSeq.current) setRenderUri(result.dataUrl);
+          })
+          .catch(() => {
+            /* 引擎渲染失败时退回 ProCanvas 自绘（不把画布变空白）。 */
+            if (alive && seq === renderSeq.current) setRenderUri(null);
+          });
+      } catch {
+        if (alive && seq === renderSeq.current) setRenderUri(null);
+      }
+    }, 90);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [editor.version, editor.target, editor.project, editor.aodMode]);
+
   const sheetTitle = useMemo(() => {
     if (!sheet) return '';
     if (sheet.startsWith('config:')) return ZONE_TITLES[sheet.slice('config:'.length)] ?? '配置';
@@ -115,6 +176,7 @@ export function EditorProScreen() {
             onLongPress={id => editor.toggleLock(id)}
             onGroup={(a, b) => editor.groupWith(a, b)}
             previewFrameUri={previewFrameUri}
+            renderUri={renderUri}
           />
           <View style={styles.previewRow}>
             <Pressable onPress={() => setTab('arrange')} style={[styles.arrangeChip, tab === 'arrange' && styles.arrangeChipOn]}>
@@ -131,6 +193,11 @@ export function EditorProScreen() {
               <Icon name={editor.aodMode ? 'eyeOff' : 'eye'} size={17} color={editor.aodMode ? 'accent' : 'text'} />
             </Pressable>
           </View>
+        </View>
+
+        {/* FX-2183：预览与工具区之间的可拖把手；往上拖预览变小、工具区变大。 */}
+        <View {...previewDrag.panHandlers} style={styles.splitter} accessibilityLabel="拖动调整预览大小">
+          <View style={styles.splitterBar} />
         </View>
 
         {/* 页签 + 内容 */}
@@ -210,7 +277,10 @@ export function EditorProScreen() {
         ) : null}
         {sheet === 'layers' ? <LayersPanel editor={editor} /> : null}
         {sheet === 'inspector' ? (
-          editor.selectedLayer ? <InspectorPanel editor={editor} layer={editor.selectedLayer} /> : <Text color="muted" style={styles.empty}>先在画布上选一个部件。</Text>
+          /* FX-2182：属性面板按导入稿的字段渲染，偶发单个字段异常不应该把整页顶掉。 */
+          <ErrorBoundary>
+            {editor.selectedLayer ? <InspectorPanel editor={editor} layer={editor.selectedLayer} /> : <Text color="muted" style={styles.empty}>先在画布上选一个部件。</Text>}
+          </ErrorBoundary>
         ) : null}
         {sheet === 'publish' ? <PublishPanel editor={editor} /> : null}
         {sheet === 'import' ? <ImportPanel editor={editor} /> : null}
@@ -257,6 +327,8 @@ const styles = StyleSheet.create({
   title: {flex: 1, alignItems: 'center'},
   disabled: {opacity: 0.3},
   previewBlock: {alignItems: 'center', paddingTop: 4},
+  splitter: {height: 28, alignItems: 'center', justifyContent: 'center', marginTop: 4},
+  splitterBar: {width: 44, height: 4, borderRadius: 2, backgroundColor: colors.line2},
   previewRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 8},
   arrangeChip: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line},
   arrangeChipOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},

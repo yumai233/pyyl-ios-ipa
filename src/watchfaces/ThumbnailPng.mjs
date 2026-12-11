@@ -287,6 +287,117 @@ export function scalePngSquare(raw, size) {
 }
 
 /**
+ * FX-2170：官方表盘预览图「裁掉留白，表盘填满卡片」。
+ *
+ * 官方预览 PNG 常见两种形态：四周透明留白，或四周纯黑（表盘浮在中间）。
+ * 直接 `contain` 到卡片里，表盘只占卡片中间一小块 —— 列表看起来「非常小」。
+ * 这里先找**内容外框**（透明边 / 与四角同色的纯色边），按外框裁掉留白，
+ * 四周补 3% 透明边（避免圆盘贴边被卡片圆角切到），不放大（不造假清晰度），
+ * 超过 `maxSize` 才等比缩小。
+ * 解码失败 / 找不到内容 / 内容就是整张图时返回 null，调用方回退原图。
+ */
+export function cropPngContent(raw, maxSize = 720) {
+  const decoded = decodePng(raw);
+  if (!decoded) return null;
+  const { width, height, rgba } = decoded;
+  const box = contentBoxOf(rgba, width, height);
+  if (!box || box.w < 2 || box.h < 2) return null;
+  /* 已经是整张图（没有可裁的边）：不必重编码。 */
+  if (box.x === 0 && box.y === 0 && box.w === width && box.h === height) return null;
+
+  const scale = Math.min(1, maxSize / Math.max(box.w, box.h));
+  const drawW = Math.max(1, Math.round(box.w * scale));
+  const drawH = Math.max(1, Math.round(box.h * scale));
+  const pad = Math.max(2, Math.round(Math.max(drawW, drawH) * 0.03));
+  const outW = drawW + pad * 2;
+  const outH = drawH + pad * 2;
+  const out = Buffer.alloc(outW * outH * 4); // 全透明底
+
+  for (let y = 0; y < drawH; y += 1) {
+    const srcY = Math.min(height - 1, box.y + Math.floor(y / scale));
+    for (let x = 0; x < drawW; x += 1) {
+      const srcX = Math.min(width - 1, box.x + Math.floor(x / scale));
+      const si = (srcY * width + srcX) * 4;
+      const di = ((y + pad) * outW + (x + pad)) * 4;
+      out[di] = rgba[si];
+      out[di + 1] = rgba[si + 1];
+      out[di + 2] = rgba[si + 2];
+      out[di + 3] = rgba[si + 3];
+    }
+  }
+  return encodePngRgba(out, outW, outH);
+}
+
+const BORDER_TOL = 10;
+
+function rowEmpty(rgba, w, y) {
+  for (let x = 0; x < w; x += 1) {
+    if (rgba[(y * w + x) * 4 + 3] > 8) return false;
+  }
+  return true;
+}
+
+function colEmpty(rgba, h, x, w) {
+  for (let y = 0; y < h; y += 1) {
+    if (rgba[(y * w + x) * 4 + 3] > 8) return false;
+  }
+  return true;
+}
+
+function rowSame(rgba, w, y, r, g, b, a) {
+  for (let x = 0; x < w; x += 1) {
+    const i = (y * w + x) * 4;
+    if (Math.abs(rgba[i] - r) > BORDER_TOL || Math.abs(rgba[i + 1] - g) > BORDER_TOL
+      || Math.abs(rgba[i + 2] - b) > BORDER_TOL || Math.abs(rgba[i + 3] - a) > BORDER_TOL) return false;
+  }
+  return true;
+}
+
+function colSame(rgba, h, x, w, r, g, b, a) {
+  for (let y = 0; y < h; y += 1) {
+    const i = (y * w + x) * 4;
+    if (Math.abs(rgba[i] - r) > BORDER_TOL || Math.abs(rgba[i + 1] - g) > BORDER_TOL
+      || Math.abs(rgba[i + 2] - b) > BORDER_TOL || Math.abs(rgba[i + 3] - a) > BORDER_TOL) return false;
+  }
+  return true;
+}
+
+/**
+ * 内容外框：四角有透明 ⇒ 按 alpha 裁；否则按四角颜色（纯色边）裁。
+ * 找不到内容时返回 null。
+ */
+export function contentBoxOf(rgba, w, h) {
+  if (!(w > 0 && h > 0)) return null;
+  const corners = [[0, 0], [w - 1, 0], [0, h - 1], [w - 1, h - 1]];
+  const transparent = corners.some(([x, y]) => rgba[(y * w + x) * 4 + 3] < 16);
+
+  let top = 0;
+  let bottom = h - 1;
+  let left = 0;
+  let right = w - 1;
+
+  if (transparent) {
+    while (top <= bottom && rowEmpty(rgba, w, top)) top += 1;
+    while (bottom >= top && rowEmpty(rgba, w, bottom)) bottom -= 1;
+    while (left <= right && colEmpty(rgba, h, left, w)) left += 1;
+    while (right >= left && colEmpty(rgba, h, right, w)) right -= 1;
+  } else {
+    const c = 0;
+    const r = rgba[c];
+    const g = rgba[c + 1];
+    const b = rgba[c + 2];
+    const a = rgba[c + 3];
+    while (top <= bottom && rowSame(rgba, w, top, r, g, b, a)) top += 1;
+    while (bottom >= top && rowSame(rgba, w, bottom, r, g, b, a)) bottom -= 1;
+    while (left <= right && colSame(rgba, h, left, w, r, g, b, a)) left += 1;
+    while (right >= left && colSame(rgba, h, right, w, r, g, b, a)) right -= 1;
+  }
+
+  if (top > bottom || left > right) return null;
+  return { x: left, y: top, w: right - left + 1, h: bottom - top + 1 };
+}
+
+/**
  * FX-107b：等比 **cover + 居中裁切** 到方形（用户选择「居中裁切填满」时用）。
  * 与 scalePngSquare（contain，会留黑边）的区别：这里不留边、直接裁掉超出的部分。
  * 解码失败返回 null。

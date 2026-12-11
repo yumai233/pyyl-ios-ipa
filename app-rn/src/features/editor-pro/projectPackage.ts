@@ -43,7 +43,12 @@ export type PackageResult = {
 
 export async function buildPublishZip(
   project: {design: Record<string, any>; entries?: {path: string; data: Uint8Array}[]; name?: string},
-  options: {targetId: string; name?: string; author?: string},
+  options: {
+    targetId: string;
+    name?: string;
+    author?: string;
+    fonts?: {id: string; frames: {name: string; bytes: Uint8Array}[]}[];
+  },
 ): Promise<PackageResult> {
   const extras: {id: string; ext: string; bytes: Uint8Array}[] = [];
 
@@ -69,5 +74,6 @@ export async function buildPublishZip(
     name: options.name ?? project.name,
     author: options.author ?? '',
     extraAssets: extras,
+    fonts: options.fonts ?? [],
   });
 }

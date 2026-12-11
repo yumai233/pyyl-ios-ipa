@@ -57,6 +57,14 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
     }
   }, [visible, sheetHeight, translateY, opacity, backdrop]);
 
+  useEffect(() => {
+    if (visible) return;
+    /* FX-2179：退场动画的回调在 Android 上偶尔不回来，Modal 留在屏上会把整页触摸全吃掉。
+       这里加一道兜底：最多 520ms 后强制卸载。 */
+    const timer = setTimeout(() => setMounted(false), 520);
+    return () => clearTimeout(timer);
+  }, [visible]);
+
   const pan = Gesture.Pan()
     .onUpdate(e => {
       translateY.value = Math.max(0, e.translationY);
