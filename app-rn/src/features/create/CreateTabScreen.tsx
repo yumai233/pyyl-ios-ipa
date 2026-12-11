@@ -84,7 +84,7 @@ export function CreateTabScreen({
     setTimeout(fn, 240);
   }, []);
   const [galleryOpen, setGalleryOpen] = useState(false);
-  const [galleryModel, setGalleryModel] = useState('');
+  const [galleryModelId, setGalleryModelId] = useState('');
   const [importPickOpen, setImportPickOpen] = useState(false);
   const [importLinkOpen, setImportLinkOpen] = useState(false);
   const [importText, setImportText] = useState('');
@@ -94,7 +94,8 @@ export function CreateTabScreen({
   const [galleryLoading, setGalleryLoading] = useState(false);
   const [galleryError, setGalleryError] = useState('');
   const [importingKey, setImportingKey] = useState('');
-  const targetLabel = galleryModel || bleSession.connected?.target?.label || 'PACE 4';
+  const activeModelId = galleryModelId || bleSession.connected?.target?.id || 'pace-4';
+  const targetLabel = targetById(activeModelId)?.label || 'PACE 4';
 
   useFocusEffect(
     useCallback(() => {
@@ -112,13 +113,13 @@ export function CreateTabScreen({
   }, [drafts, query, sort]);
 
   const openGallery = useCallback(
-    async (kind: 'editable' | 'official', modelLabel = targetLabel) => {
+    async (kind: 'editable' | 'official', modelId = activeModelId) => {
       setCatalog(kind);
       setGalleryOpen(true);
       setGalleryLoading(true);
       setGalleryError('');
       setGalleryItems([]);
-      const path = `/api/editor/official-faces?model=${encodeURIComponent(modelLabel)}&catalog=${encodeURIComponent(kind)}`;
+      const path = `/api/editor/official-faces?model=${encodeURIComponent(modelId)}&catalog=${encodeURIComponent(kind)}`;
       const res = await accountCall('GET', path, undefined, 30000).catch(() => null);
       setGalleryLoading(false);
       if (!res || res.status !== 200 || res.body?.ok !== true) {
@@ -126,7 +127,7 @@ export function CreateTabScreen({
         return;
       }
       const raw = Array.isArray(res.body.items) ? (res.body.items as Record<string, unknown>[]) : [];
-      const mapped: GalleryItem[] = raw.slice(0, 60).map((it, i) => ({
+      const mapped: GalleryItem[] = raw.slice(0, 200).map((it, i) => ({
         key: String(it.key || it.id || i),
         name: String(it.name || it.title || '未命名'),
         previewUrl: '',
@@ -150,7 +151,7 @@ export function CreateTabScreen({
     async (item: GalleryItem) => {
       setImportingKey(item.key);
       try {
-        const model = bleSession.connected?.target?.label || targetLabel;
+        const model = targetLabel;
         const res = await accountCall(
           'POST',
           '/api/editor/official-face-import',
@@ -162,7 +163,7 @@ export function CreateTabScreen({
         }
         const designRaw = res.body.design as Record<string, unknown> | undefined;
         if (!designRaw) throw new Error('返回里没有设计数据。');
-        const targetId = bleSession.connected?.target?.id || 'pace-4';
+        const targetId = activeModelId;
         const size = targetById(targetId)?.width || 390;
         const meta = (res.body.meta ?? {}) as Record<string, any>;
         const design = designRaw as Record<string, any>;
@@ -611,13 +612,12 @@ export function CreateTabScreen({
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.modelRow}>
             {WATCH_TARGETS.map(t => {
-              const on = targetLabel === t.label;
               return (
                 <Pressable
                   key={t.id}
-                  onPress={() => { setGalleryModel(t.label); void openGallery(catalog, t.label); }}
-                  style={[styles.modelChip, on && styles.modelChipOn]}>
-                  <Text variant="label" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
+                  onPress={() => { setGalleryModelId(t.id); void openGallery(catalog, t.id); }}
+                  style={[styles.modelChip, activeModelId === t.id && styles.modelChipOn]}>
+                  <Text variant="label" weight={activeModelId === t.id ? '700' : '600'} color={activeModelId === t.id ? 'accent' : 'muted'}>
                     {t.label}
                   </Text>
                 </Pressable>

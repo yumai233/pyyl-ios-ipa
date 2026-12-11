@@ -2,7 +2,7 @@
  * steps.ts —— 七步向导，唯一真源是 src/web/components/face-wizard.js 第 18–24 行。
  * 顺序、id、标题、hint 一字不改；这里只是 TS 化。
  */
-export type StepId = 'model' | 'elements' | 'style' | 'aod' | 'aodStyle' | 'publish';
+export type StepId = 'model' | 'background' | 'elements' | 'style' | 'aod' | 'aodStyle' | 'publish';
 
 export type WizardStep = {
   id: StepId;
@@ -19,6 +19,13 @@ export const WIZARD_STEPS: readonly WizardStep[] = Object.freeze([
     title: '选一块表',
     hint: '先告诉我们要做给哪块表 —— 屏幕尺寸、有没有息屏，都由它决定。',
     required: true,
+    mipSkip: false,
+  },
+  {
+    id: 'background',
+    title: '选壁纸',
+    hint: '先定背景：纯色、渐变或照片。后面每一步都会带着它。',
+    required: false,
     mipSkip: false,
   },
   {

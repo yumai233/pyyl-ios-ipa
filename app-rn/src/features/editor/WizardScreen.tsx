@@ -36,6 +36,7 @@ import {buildPackageFromEditor} from '../../data/remote/publishFromEditor';
 import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {bleSession} from '../../ble/session';
 import {ModelStep, ElementsStep} from './panels/BasicSteps';
+import {BackgroundStep} from './panels/BackgroundStep';
 import {StyleStep} from './panels/StyleStep';
 import {AodStep} from './panels/AodStep';
 import {EditorCanvas} from './canvas/EditorCanvas';
@@ -473,16 +474,23 @@ export function WizardScreen() {
               微信公众号 引力表盘
             </Text>
           </View>
-          <View style={styles.canvasWrap}>
+          <View style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
             {step === 'style' || step === 'elements' ? (
-              <EditorCanvas
-                design={design}
-                size={canvasSize}
-                selectedId={selectedLight}
-                handles={handles}
-                onSelect={setSelectedLight}
-                onChange={(id, patch) => patchLayer(id, patch, 'light', true)}
-              />
+              <>
+                {/* 壁纸由 WatchCanvas 画在最底层，EditorCanvas 只画可拖动元素（否则第二步背景/边框会消失）。 */}
+                <View style={StyleSheet.absoluteFillObject}>
+                  <WatchCanvas design={{...design, layers: []}} size={canvasSize} />
+                </View>
+                <EditorCanvas
+                  design={design}
+                  size={canvasSize}
+                  transparentBase
+                  selectedId={selectedLight}
+                  handles={handles}
+                  onSelect={setSelectedLight}
+                  onChange={(id, patch) => patchLayer(id, patch, 'light', true)}
+                />
+              </>
             ) : (
               <WatchCanvas
                 design={design}
@@ -567,6 +575,7 @@ export function WizardScreen() {
 
         <Animated.View key={step} entering={motionEnabled() ? FadeIn.duration(120) : undefined}>
         {step === 'model' ? <ModelStep design={design} onChange={changeModel} /> : null}
+        {step === 'background' ? <BackgroundStep design={design} patch={patchDesign} /> : null}
         {step === 'elements' ? (
           <ElementsStep
             design={design}

@@ -19,15 +19,24 @@ type Props = {
   selectedId: string | null;
   /** false = 隐藏选中虚线（网页「显示把手」关闭态）。 */
   handles?: boolean;
+  /** true = 不画自己的底色（由外层 WatchCanvas 提供壁纸）。 */
+  transparentBase?: boolean;
   onSelect: (id: string | null) => void;
   onChange: (id: string, patch: Patch) => void;
 };
 
 /** 编辑器画布：拖动直接映射（无 withTiming 迟滞），松手弹簧，双指缩放 0.5~3，旋转吸附 15°。 */
-export function EditorCanvas({design, size, selectedId, handles = true, onSelect, onChange}: Props) {
+export function EditorCanvas({design, size, selectedId, handles = true, transparentBase = false, onSelect, onChange}: Props) {
   return (
     <View style={{width: size, height: size}}>
-      <View style={[StyleSheet.absoluteFillObject, styles.base, {borderRadius: size / 2}]} />
+      <View
+        style={[
+          StyleSheet.absoluteFillObject,
+          styles.base,
+          {borderRadius: size / 2},
+          transparentBase && styles.baseTransparent,
+        ]}
+      />
       <Pressable
         onPress={() => onSelect(null)}
         accessibilityLabel="取消选择"
@@ -220,6 +229,7 @@ function DraggableLayer({
 
 const styles = StyleSheet.create({
   base: {backgroundColor: colors.panel2, overflow: 'hidden'},
+  baseTransparent: {backgroundColor: 'transparent'},
   layer: {alignItems: 'center', justifyContent: 'center', padding: 2},
   dragging: {
     shadowColor: '#000000',

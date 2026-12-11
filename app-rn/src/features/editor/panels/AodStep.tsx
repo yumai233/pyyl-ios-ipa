@@ -93,9 +93,14 @@ export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, 
         onPress={() => onChange({mode: 'follow'})}
         scaleTo={0.98}
         style={[styles.follow, design.aod.mode === 'follow' && styles.followOn]}>
-        <Text variant="caption" weight="600" color={design.aod.mode === 'follow' ? 'accent' : 'muted'}>
-          整个息屏跟随亮屏
-        </Text>
+        <View style={styles.chipMain}>
+          <View style={[styles.chipIcon, design.aod.mode === 'follow' && styles.chipIconOn]}>
+            <Icon name="check" size={14} color={design.aod.mode === 'follow' ? 'onAccent' : 'accent'} />
+          </View>
+          <Text variant="caption" weight="600" color={design.aod.mode === 'follow' ? 'accent' : 'muted'}>
+            整个息屏跟随亮屏
+          </Text>
+        </View>
       </Pressable>
     </View>
   );
@@ -121,6 +126,8 @@ const styles = StyleSheet.create({
   grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
   chip: {
     width: '48%',
+    minHeight: 68,
+    justifyContent: 'center',
     paddingHorizontal: space.m,
     paddingVertical: space.m,
     borderRadius: radius.sm,
@@ -144,11 +151,14 @@ const styles = StyleSheet.create({
   chipHint: {marginTop: 4},
   follow: {
     marginTop: space.l,
+    minHeight: 68,
+    justifyContent: 'center',
+    paddingHorizontal: space.m,
     paddingVertical: space.m,
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: radius.sm,
+    borderWidth: 1,
     borderColor: colors.line2,
-    alignItems: 'center',
+    backgroundColor: colors.panel2,
   },
   followOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
 });
