@@ -2,6 +2,7 @@ import React from 'react';
 import {StyleSheet, View} from 'react-native';
 import {colors, radius, shadow, space} from '../design/tokens';
 import type {ViewStyle} from 'react-native';
+import {textChildren} from './Text';
 
 type Props = {
   children?: React.ReactNode;
@@ -14,7 +15,7 @@ type Props = {
 export function Card({children, style, padded = true, raised = false}: Props) {
   return (
     <View style={[styles.card, padded && styles.padded, raised && shadow.float, style]}>
-      {children}
+      {textChildren(children)}
     </View>
   );
 }

@@ -9,7 +9,7 @@ import {StyleSheet, Switch, TextInput, View} from 'react-native';
 import {colors, radius, space} from '../../../design/tokens';
 import {shape} from '../../../design/platform';
 import {Pressable} from '../../../ui/Pressable';
-import {Text} from '../../../ui/Text';
+import {Text, textChildren} from '../../../ui/Text';
 
 export function parsePoint(value: string | undefined): {x: number; y: number} {
   const match = /^\{\s*(-?\d+)\s*,\s*(-?\d+)\s*\}$/.exec(String(value ?? '').trim());
@@ -44,7 +44,7 @@ export function FieldRow({label, hint, children}: RowProps) {
           </Text>
         ) : null}
       </View>
-      <View style={styles.rowBody}>{children}</View>
+      <View style={styles.rowBody}>{textChildren(children)}</View>
     </View>
   );
 }

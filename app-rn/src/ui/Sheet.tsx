@@ -5,6 +5,7 @@ import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {colors, radius, space} from '../design/tokens';
 import {shape} from '../design/platform';
 import {distance, dur, easing, motionEnabled, motionMs} from '../design/motion';
+import {textChildren} from './Text';
 
 type Props = {
   visible: boolean;
@@ -94,7 +95,7 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
         <GestureDetector gesture={pan}>
           <Animated.View style={[styles.sheet, {height: sheetHeight}, animStyle]}>
             {grabber ? <View style={styles.grabber} /> : null}
-            {children}
+            {textChildren(children)}
           </Animated.View>
         </GestureDetector>
       </View>

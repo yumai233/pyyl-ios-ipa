@@ -13,31 +13,36 @@ import {Text} from './Text';
 import {Button} from './Button';
 
 type Props = {children: React.ReactNode};
-type State = {error: Error | null};
+type State = {error: Error | null; componentStack: string};
 
 export class ErrorBoundary extends React.Component<Props, State> {
-  state: State = {error: null};
+  state: State = {error: null, componentStack: ''};
 
-  static getDerivedStateFromError(error: Error): State {
+  static getDerivedStateFromError(error: Error): Partial<State> {
     return {error};
   }
 
-  componentDidCatch(error: Error): void {
-    /* 打一条日志，方便用 `adb logcat` / Xcode 控制台回捞。 */
-    console.error('[ErrorBoundary]', error?.message, error?.stack);
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    /* FX-2189：把**出错组件栈**也留下 —— 站长截图就能直接指到文件/行。
+       （以前只有 message，定位「Text strings must be rendered…」只能靠猜。） */
+    const stack = String(info?.componentStack || '');
+    this.setState({componentStack: stack});
+    console.error('[ErrorBoundary]', error?.message, error?.stack, stack);
   }
 
   render(): React.ReactNode {
-    if (!this.state.error) return this.props.children;
+    const {error, componentStack} = this.state;
+    if (!error) return this.props.children;
+    const detail = [String(error.message || error), componentStack.trim()].filter(Boolean).join('\n\n');
     return (
       <View style={styles.root}>
         <Text variant="headline" weight="700">
           这个页面出错了
         </Text>
-        <Text variant="caption" color="muted" style={styles.message} numberOfLines={6}>
-          {String(this.state.error.message || this.state.error)}
+        <Text variant="caption" color="muted" style={styles.message} numberOfLines={10}>
+          {detail.slice(0, 900)}
         </Text>
-        <Button label="重试" onPress={() => this.setState({error: null})} />
+        <Button label="重试" onPress={() => this.setState({error: null, componentStack: ''})} />
       </View>
     );
   }

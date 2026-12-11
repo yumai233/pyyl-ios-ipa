@@ -3,6 +3,7 @@ import {Platform, StyleSheet} from 'react-native';
 import {Pressable as RNPressable, type PressableProps, type StyleProp, type ViewStyle} from 'react-native';
 import Animated, {useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import {motion} from '../design/motion';
+import {textChildren} from './Text';
 
 type Props = PressableProps & {
   style?: StyleProp<ViewStyle>;
@@ -45,7 +46,7 @@ export function Pressable({style, containerStyle, ripple, scaleTo, children, ...
         if (!useRipple) scale.value = motion.press.out();
         rest.onPressOut?.(e);
       }}>
-      <Animated.View style={[styles.base, style, useRipple ? null : animatedStyle]}>{children}</Animated.View>
+      <Animated.View style={[styles.base, style, useRipple ? null : animatedStyle]}>{textChildren(children)}</Animated.View>
     </RNPressable>
   );
 }

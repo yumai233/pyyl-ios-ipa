@@ -8,6 +8,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import {distance, dur, easing, motionDelay, motionEnabled, motionMs} from '../design/motion';
+import {textChildren} from './Text';
 
 type FadeUpProps = {
   children: React.ReactNode;
@@ -52,7 +53,7 @@ export function FadeUp({
     ],
   }));
 
-  return <Animated.View style={[style, anim]}>{children}</Animated.View>;
+  return <Animated.View style={[style, anim]}>{textChildren(children)}</Animated.View>;
 }
 
 /**
@@ -92,7 +93,7 @@ export function TabPanel({
     ],
   }));
 
-  return <Animated.View style={[style, anim]}>{children}</Animated.View>;
+  return <Animated.View style={[style, anim]}>{textChildren(children)}</Animated.View>;
 }
 
 /** 选中态反馈（网页 chipPop）：触发值变化时弹一下。 */

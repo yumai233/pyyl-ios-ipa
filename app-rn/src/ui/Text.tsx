@@ -37,3 +37,18 @@ export function Text({
 export const textStyles = StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center'},
 });
+
+/**
+ * FX-2189：把字符串/数字子节点包进 `<Text>`。
+ *
+ * RN 的硬约束：非文本宿主（View / Modal 内容 / Pressable…）里出现字符串子节点会
+ * 直接抛「Text strings must be rendered within a <Text> component」，整页崩掉。
+ * 我们的共享壳层（Card / FieldRow / Sheet / Motion / Pressable）都代管 children，
+ * 统一在这里过一遍 —— 误传一个字面量不会再炸整页。
+ */
+export function textChildren(children: React.ReactNode): React.ReactNode {
+  if (children == null || typeof children === 'boolean') return children;
+  return React.Children.map(children, child =>
+    typeof child === 'string' || typeof child === 'number' ? <Text>{child}</Text> : child,
+  );
+}
