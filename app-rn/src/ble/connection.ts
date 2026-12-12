@@ -187,11 +187,17 @@ class WatchConnection {
       const cur = this.snapshot;
       const next = [...cur.devices];
       for (const d of rows) {
-        if (!isCorosLike(d.name)) continue;
+        if (!d.connected && !isCorosLike(d.name)) continue;
         if (next.some(x => x.id === d.id)) continue;
         next.push({id: d.id, name: d.name || '已配对的手表', rssi: null, coros: true, bonded: true} as ScannedDevice);
       }
-      if (next.length !== cur.devices.length) this.patch({devices: next});
+      /* FX-2232：附近设备可能上百个 —— 只看高驰优先，最多保留 40 条，避免列表卡死/闪退。 */
+      const ordered = next.slice().sort((x, y) => {
+        const bx = x.bonded || x.coros ? 1 : 0; const by = y.bonded || y.coros ? 1 : 0;
+        if (bx !== by) return by - bx;
+        return (y.rssi ?? -999) - (x.rssi ?? -999);
+      }).slice(0, 40);
+      if (ordered.length !== cur.devices.length || next.length !== cur.devices.length) this.patch({devices: ordered});
     }).catch(() => {});
 
     if (this.scanTimer) clearTimeout(this.scanTimer);

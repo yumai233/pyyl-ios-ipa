@@ -48,7 +48,7 @@ RCT_EXPORT_METHOD(list:(RCTPromiseResolveBlock)resolve
   if (@available(iOS 7.0, *)) {
     NSArray<CBPeripheral *> *rows = [_central retrieveConnectedPeripheralsWithServices:[self services]];
     for (CBPeripheral *p in rows) {
-      [out addObject:@{@"id": p.identifier.UUIDString, @"name": p.name ?: @""}];
+      [out addObject:@{@"id": p.identifier.UUIDString, @"name": (p.name.length ? p.name : @"COROS 手表"), @"connected": @YES}];
     }
   }
   RCTPromiseResolveBlock done = _resolve;
