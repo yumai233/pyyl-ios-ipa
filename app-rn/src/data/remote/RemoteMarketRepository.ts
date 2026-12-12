@@ -1,5 +1,6 @@
 import type {Design, DesignModel, DesignStats, MarketGroup} from '../../domain/types';
 import type {ListParams, MarketRepository} from '../../domain/repository';
+import {downloadBytesWithProgress} from '../local/downloadBytes';
 
 export const API_BASE = 'https://pyyl.club';
 
@@ -285,16 +286,11 @@ export class RemoteMarketRepository implements MarketRepository {
 
   /** 服务器设计包：/api/public/design-package?key=…（ZIP，本机按机型重编）。 */
   async getPackage(designId: string): Promise<ArrayBuffer | null> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 30000);
-    try {
-      const res = await fetch(`${API_BASE}/api/public/design-package?key=${encodeURIComponent(designId)}`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) return null;
-      return await res.arrayBuffer();
-    } finally {
-      clearTimeout(timer);
-    }
+    const out = await downloadBytesWithProgress(
+      `${API_BASE}/api/public/design-package?key=${encodeURIComponent(designId)}`,
+      {label: '正在下载表盘…'},
+    );
+    if (!out.ok || !out.bytes) return null;
+    return out.bytes.buffer.slice(out.bytes.byteOffset, out.bytes.byteOffset + out.bytes.byteLength) as ArrayBuffer;
   }
 }

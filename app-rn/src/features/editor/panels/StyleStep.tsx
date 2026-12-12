@@ -64,6 +64,12 @@ export function StyleStep({
         </Text>
       )}
 
+      {selected && scope === 'light' && selected.autoContrast ? (
+        <Text variant="label" color="muted2" style={styles.autoHint}>
+          颜色和阴影正在跟随壁纸明暗（手动改色后会退出自动）
+        </Text>
+      ) : null}
+
       <StyleControls
         layer={selected}
         aod={scope === 'aod'}
@@ -84,6 +90,7 @@ const styles = StyleSheet.create({
   currentRow: {flexDirection: 'row', alignItems: 'center', marginBottom: space.m},
   currentName: {flex: 1, minWidth: 0},
   currentDel: {paddingHorizontal: space.s, paddingVertical: 4},
+  autoHint: {marginBottom: space.s},
   empty: {marginBottom: space.m},
   chip: {marginRight: space.s},
   listTitle: {marginBottom: space.s},

@@ -81,6 +81,15 @@ function componentOfLayer(layer, index) {
   if (Number(layer.skewY)) style.skewY = Number(layer.skewY);
   if (Number(layer.italicAngle)) style.italicAngle = Number(layer.italicAngle);
   if (layer.fontSource) style.fontSource = String(layer.fontSource);
+  /* FX-2237：字体链路 —— 以前只写 fontId（位图字库），把 fontFamily / fontFile 丢了，
+     结果 App 发布出去的稿子在服务端按默认字体重新编译（用户选了字体、装到表上却是别的字形）。
+     网页 design.json 本来就认这两个字段（EditorFontStyles / DesignRenderText 都读它们）。 */
+  if (layer.fontFamily) style.fontFamily = String(layer.fontFamily);
+  /* 只写「字体库相对路径」；上传字体的 fontFile 是设备上的 file:/// 绝对路径，
+     写进发布包服务端也读不到，反而会误导。上传字体发布这一条仍需服务端字体库能力。 */
+  if (layer.fontFile && !/^(file:|\/|[A-Za-z]:[\\/])/.test(String(layer.fontFile))) {
+    style.fontFile = String(layer.fontFile);
+  }
   if (layer.officialFont) {
     style.officialFont = {
       id: String(layer.officialFont.id || ''),

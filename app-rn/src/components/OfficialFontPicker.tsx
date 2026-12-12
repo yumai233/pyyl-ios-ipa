@@ -154,7 +154,7 @@ export function OfficialFontPicker({
                   }
                 }}
                 style={[styles.card, picking === font.id && styles.cardOn]}>
-                {font.previews[0] ? (
+                {font.previews && font.previews[0] ? (
                   <Image source={{uri: font.previews[0]}} style={styles.preview} resizeMode="contain" />
                 ) : (
                   <View style={[styles.preview, styles.previewEmpty]} />
@@ -163,7 +163,14 @@ export function OfficialFontPicker({
                 <Text variant="label" color="muted2" numberOfLines={1}>
                   {font.kindLabel || font.kind}{font.roleLabel ? ` · ${font.roleLabel}` : ''}
                 </Text>
-                {picking === font.id ? <Text variant="label" color="accent">应用中…</Text> : null}
+                {picking === font.id ? (
+                  <View style={styles.pickingBox}>
+                    <Text variant="label" color="accent">正在下载字模…</Text>
+                    <View style={styles.pickingTrack}>
+                      <View style={styles.pickingFill} />
+                    </View>
+                  </View>
+                ) : null}
                 <Pressable
                   onPress={() => void toggleFav(font.id)}
                   hitSlop={8}
@@ -201,4 +208,7 @@ const styles = StyleSheet.create({
   cardOn: {borderColor: colors.accent},
   preview: {width: '100%', height: 44, marginBottom: 6},
   previewEmpty: {backgroundColor: colors.sand, borderRadius: radius.sm},
+  pickingBox: {marginTop: 4, gap: 4},
+  pickingTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, overflow: 'hidden'},
+  pickingFill: {height: 4, width: '45%', borderRadius: 2, backgroundColor: colors.accent, opacity: 0.7},
 });

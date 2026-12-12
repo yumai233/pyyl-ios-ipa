@@ -29,13 +29,13 @@ import RNFS from 'react-native-fs';
 import {getDraft, saveDraft} from '../../data/local/drafts';
 import {decodeBase64} from '../../data/local/base64';
 import {registerFont} from '../../engine/bridge';
+import {loadFontBytesWithProgress, loadNativeFont} from '../../data/local/fonts';
 import {hasIconPaint, registerIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {fetchOfficialIconBytes} from '../../data/remote/iconLibrary';
 import {loadStoredProject, saveProProject} from '../../data/local/proProject';
 import {buildClockStyleCommands, buildSplitTimeCommands} from '../../../../src/watchfaces/editor/EditorClock.mjs';
 import {TEMPLATE_CHOICES, buildTemplate} from '../../../../src/watchfaces/editor/EditorTemplates.mjs';
 import {arrangeDataValues} from '../../../../src/watchfaces/editor/EditorLayout.mjs';
-import {FONT_PRESETS, applyFontPreset} from '../../../../src/watchfaces/editor/FontPresets.mjs';
 import {framesFromDataUrls, readOfficialFontFrames, type GlyphFrame} from '../../data/remote/officialFonts';
 import type {Draft} from '../../domain/types';
 
@@ -117,6 +117,8 @@ export function useProEditor(options: Options = {}) {
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(Boolean(options.designId));
   const [bin, setBin] = useState<{bytes: Uint8Array; sha256: string; magic: string; model: string} | null>(null);
+  /* FX-2237：已经注册进引擎舱的字体家族（避免每次选字体都重下字节）。 */
+  const engineFonts = useRef(new Set<string>()).current;
 
   const hostRef = useRef<CommandHost | null>(null);
   if (!hostRef.current) hostRef.current = createCommandHost(project);
@@ -365,22 +367,6 @@ export function useProEditor(options: Options = {}) {
   const timeComponent = useCallback(
     () => (project.design.components ?? []).find((component: any) => component.type === 'time' || component.type === 'analog') ?? null,
     [project],
-  );
-
-  /** 字体预设：typography 落在 style 上（颜色/字号不动，和 Web 同一套）。 */
-  const applyFont = useCallback(
-    (presetId: string) => {
-      const target = timeComponent();
-      if (!target) {
-        say('先加一个时间元素');
-        return {ok: false as const};
-      }
-      const preset = FONT_PRESETS.find((item: any) => item.id === presetId);
-      if (!preset) return {ok: false as const};
-      const nextStyle = applyFontPreset(target.style ?? {}, preset);
-      return patchComponent(target.id, {style: nextStyle}, `字体：${preset.name ?? preset.id}`);
-    },
-    [timeComponent, patchComponent, say],
   );
 
   /** 一键排行：三下/其余上 />6 下方加行（唯一实现 EditorLayout.arrangeDataValues）。 */
@@ -699,9 +685,11 @@ export function useProEditor(options: Options = {}) {
     [project, target, iconTarget, setStylePatch, setBindingValue, say],
   );
 
-  /** 网页字体库：写 fontFamily + fontFile（编译时下载并注册真字体）。 */
+  /** 网页字体库：写 fontFamily + fontFile（编译时下载并注册真字体）。
+      FX-2237：**选字体时就把字节注册进引擎舱**——完整模式的画布是引擎渲染的，
+      引擎里没有这个 FontFace 时预览会回退系统字体（用户看到「选完没变化」）。 */
   const applyLibraryFont = useCallback(
-    (entry: {family: string; file: string; nameZh?: string}) => {
+    async (entry: {family: string; file: string; nameZh?: string; bytes?: number}) => {
       const selected = selection ? findLayer(project, selection) : null;
       const target =
         selected && ['text', 'time', 'date', 'number', 'heartRate', 'battery'].includes(selected.component.type)
@@ -710,6 +698,24 @@ export function useProEditor(options: Options = {}) {
       if (!target) {
         say('先加一个文字或时间元素');
         return {ok: false as const};
+      }
+      if (!engineFonts.has(entry.family)) {
+        try {
+          say(`正在加载字体 ${entry.nameZh || entry.family}…`);
+          const bytes = await loadFontBytesWithProgress({
+            id: entry.family,
+            family: entry.family,
+            nameZh: entry.nameZh || entry.family,
+            file: entry.file,
+            bytes: entry.bytes ?? 0,
+            cjk: false,
+            categories: [],
+          });
+          await registerFont(entry.family, 600, bytes);
+          engineFonts.add(entry.family);
+        } catch (error) {
+          say(`字体没加载成功：${String((error as Error).message ?? error)}（仍会写进设计，装表用真字体）`);
+        }
       }
       return setStylePatch(
         target.id,
@@ -748,6 +754,9 @@ export function useProEditor(options: Options = {}) {
       const family = String(fileName || 'CustomFont').replace(/\.[^.]+$/, '').slice(0, 40) || 'CustomFont';
       try {
         await registerFont(family, 400, bytes);
+        /* FX-2237：预览也要用真实字形（原生 FontLoader 只认 TTF/OTF）。 */
+        await loadNativeFont(family, path);
+        engineFonts.add(family);
       } catch (error) {
         say(`字体注册失败：${String((error as Error).message ?? error)}`);
         return {ok: false as const};
@@ -906,7 +915,6 @@ export function useProEditor(options: Options = {}) {
     patchComponent,
     setStylePatch,
     timeComponent,
-    applyFont,
     applyOfficialFont,
     clearOfficialFont,
     officialFontFrames,

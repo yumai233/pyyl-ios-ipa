@@ -6,8 +6,16 @@
  * 只在用户选了字体并编译时按需下载，缓存在 App 私有目录。
  */
 import RNFS from 'react-native-fs';
+import {NativeModules, Platform} from 'react-native';
 import {decodeBase64, encodeBase64} from './base64';
 import {registerFont} from '../../engine/bridge';
+import {PREVIEW_FONT_FAMILIES} from './previewFonts.generated';
+import {
+  beginDownloadProgress,
+  endDownloadProgress,
+  hideDownloadProgress,
+  updateDownloadProgress,
+} from './downloadProgress';
 
 export type FontEntry = {
   id: string;
@@ -76,19 +84,83 @@ function cachePath(file: string): string {
   return `${DIR}/${file.replace(/[^a-zA-Z0-9._-]/g, '__')}`;
 }
 
-/** 读缓存 → 没有就下载 → 写缓存。返回真实字节。 */
-export async function loadFontBytes(entry: FontEntry): Promise<Uint8Array> {
+/** 读缓存 → 没有就下载 → 写缓存。返回真实字节。
+    FX-2237：下载走 XHR，带真实字节进度（RN 的 fetch 拿不到 progress）。 */
+export async function loadFontBytes(
+  entry: FontEntry,
+  onProgress?: (ratio: number | null) => void,
+): Promise<Uint8Array> {
   const path = cachePath(entry.file);
   if (await RNFS.exists(path)) {
+    onProgress?.(1);
     return decodeBase64(await RNFS.readFile(path, 'base64'));
   }
-  const res = await fetch(fontUrl(entry.file));
-  if (!res.ok) throw new Error(`字体下载失败 HTTP ${res.status}`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
+  const url = fontUrl(entry.file);
+  const bytes = await downloadFontBytes(url, onProgress);
   if (!bytes.length) throw new Error('字体字节为空');
   if (!(await RNFS.exists(DIR))) await RNFS.mkdir(DIR);
   await RNFS.writeFile(path, encodeBase64(bytes), 'base64');
   return bytes;
+}
+
+function downloadFontBytes(
+  url: string,
+  onProgress?: (ratio: number | null) => void,
+): Promise<Uint8Array> {
+  if (typeof XMLHttpRequest === 'undefined') {
+    /* 非 RN 环境（Node 测试）退回 fetch：没有 progress，但行为一致。 */
+    return fetch(url)
+      .then(res => {
+        if (!res.ok) throw new Error(`字体下载失败 HTTP ${res.status}`);
+        onProgress?.(1);
+        return res.arrayBuffer().then(buf => new Uint8Array(buf));
+      });
+  }
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url);
+    xhr.responseType = 'arraybuffer';
+    xhr.timeout = 120000;
+    xhr.onprogress = event => {
+      if (event.lengthComputable && event.total > 0) onProgress?.(event.loaded / event.total);
+      else onProgress?.(null);
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300 && xhr.response) {
+        onProgress?.(1);
+        resolve(new Uint8Array(xhr.response as ArrayBuffer));
+      } else {
+        reject(new Error(`字体下载失败 HTTP ${xhr.status}`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('字体下载失败（网络错误）'));
+    xhr.ontimeout = () => reject(new Error('字体下载超时'));
+    xhr.send();
+  });
+}
+
+/** 单独选一个网页字体时用：自动开/关全局进度浮层。 */
+export async function loadFontBytesWithProgress(entry: FontEntry): Promise<Uint8Array> {
+  const label = `正在下载字体 ${entry.nameZh || entry.family}`;
+  beginDownloadProgress(label, 0);
+  try {
+    const bytes = await loadFontBytes(entry, ratio => updateDownloadProgress(ratio, label));
+    endDownloadProgress();
+    return bytes;
+  } catch (error) {
+    hideDownloadProgress();
+    throw error;
+  }
+}
+
+/** 选中字体时顺手把字节下到本机（下次编译不用再等）；失败只影响速度，不挡选字体。 */
+export async function prefetchFont(entry: FontEntry): Promise<boolean> {
+  try {
+    await loadFontBytesWithProgress(entry);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function fontCacheBytes(): Promise<{files: number; bytes: number}> {
@@ -99,19 +171,68 @@ export async function fontCacheBytes(): Promise<{files: number; bytes: number}> 
 }
 
 /**
- * RN 不能直接加载 WOFF2/TTF：预览只能退回**系统族**（编译后的 BIN 用真字体）。
- * FX-2209：以前几乎所有字体都落到 'sans-serif'，用户选了什么看起来都一样；
- * 现在按族名映射到几档不同的系统族，至少能明显区分衬线 / 等宽 / 窄体 / 手写 / 圆体。
+ * FX-2209 / FX-2237：RN 不能直接加载 WOFF2，但可以加载 **随包 TTF**（assets/fonts）。
+ * build-preview-fonts.mjs 已把网页字体库里的 44 个拉丁家族转成同名 TTF 打进 APK，
+ * 所以：
+ *   · 字体库里的拉丁字体 ⇒ 直接用真实家族（所见即所得）；
+ *   · 上传的 TTF/OTF ⇒ 由原生 FontLoader 在运行时注册（也会进 loadedFamilies）；
+ *   · 中文家族 / 确实没有随包字体 ⇒ 按类别退回系统族，至少能看出衬线/等宽/窄体/手写。
  */
+const BUNDLED = new Set<string>(PREVIEW_FONT_FAMILIES as unknown as string[]);
+const loadedFamilies = new Set<string>();
+
+/** 类别代表：保证每个类别都能加载到一张真实 TTF（没有随包原字体时才用）。 */
+const CATEGORY_FALLBACK = {
+  serif: 'Lora',
+  mono: 'Fira Code',
+  condensed: 'Barlow Condensed',
+  script: 'Caveat',
+  tech: 'Orbitron',
+  display: 'Bebas Neue',
+  sans: 'Archivo',
+} as const;
+
+let fontLoaderWarned = false;
+
+/** 运行时注册上传字体（TTF/OTF）；失败返回 false，由调用方回退并如实提示。 */
+export async function loadNativeFont(family: string, filePath: string): Promise<boolean> {
+  if (loadedFamilies.has(family)) return true;
+  if (Platform.OS !== 'android') return false;
+  const loader = NativeModules.PyylFontLoader as {loadFont?: (f: string, p: string) => Promise<unknown>} | undefined;
+  if (!loader?.loadFont) {
+    fontLoaderWarned = true; /* 可选能力不许拖垮主流程：没有原生模块就退回系统族，不抛错。 */
+    return false;
+  }
+  try {
+    await loader.loadFont(family, filePath);
+    loadedFamilies.add(family);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 当前字体能不能在预览里用真实字形（随包 TTF 或已注册的上传字体）。 */
+export function hasPreviewFont(family?: string): boolean {
+  const name = String(family || '').trim();
+  if (!name) return false;
+  return BUNDLED.has(name) || loadedFamilies.has(name);
+}
+
 export function previewFontFamily(family?: string): string | undefined {
-  if (!family) return undefined;
-  const f = family.toLowerCase();
-  if (/serif|song|宋|明朝|noto serif|lora|cinzel|merriweather|baskerville|playfair/.test(f)) return 'serif';
-  if (/mono|code|等宽|console|vt323|share tech|press start/.test(f)) return 'monospace';
-  if (/condensed|narrow|bebas|anton|barlow|oswald|impact/.test(f)) return 'sans-serif-condensed';
-  if (/hand|script|casual|cursive|round|圆|comic|pacifico|lobster/.test(f)) return 'cursive';
-  if (/bold|black|heavy|标题/.test(f)) return 'sans-serif-medium';
-  return 'sans-serif';
+  const name = String(family || '').trim();
+  if (!name) return undefined;
+  if (BUNDLED.has(name) || loadedFamilies.has(name)) return name;
+  const f = name.toLowerCase();
+  /* 中文家族不可能靠拉丁 TTF 显示；用系统衬线/黑体，至少语义正确。 */
+  if (/noto sans sc|思源黑体|lxgw|zcool|mashan|long cang|zhi mang|liu jian/.test(f)) return 'sans-serif';
+  if (/noto serif sc|思源宋体|serif|song|宋|明朝|lora|cinzel|merriweather|baskerville|playfair|source serif/.test(f)) return CATEGORY_FALLBACK.serif;
+  if (/mono|code|等宽|console|vt323|share tech|press start|jetbrains/.test(f)) return CATEGORY_FALLBACK.mono;
+  if (/condensed|narrow|bebas|anton|oswald|impact|barlow|teko|rajdhani|saira/.test(f)) return CATEGORY_FALLBACK.condensed;
+  if (/hand|script|casual|cursive|round|圆|comic|pacifico|lobster|caveat|dancing/.test(f)) return CATEGORY_FALLBACK.script;
+  if (/tech|orbitron|exo|chakra|audiowide|syncopate|michroma|space grotesk/.test(f)) return CATEGORY_FALLBACK.tech;
+  if (/bold|black|heavy|标题|righteous|major mono/.test(f)) return CATEGORY_FALLBACK.display;
+  return CATEGORY_FALLBACK.sans;
 }
 
 type FontUser = {fontFamily?: string; fontFile?: string; fontWeight?: number; fontSource?: string};
@@ -124,42 +245,63 @@ export async function prepareDesignFonts(
   design: {layers: FontUser[]},
   onProgress?: (label: string) => void,
 ): Promise<string[]> {
-  const used = design.layers.filter(l => l.fontFamily && (l.fontFile || l.fontSource === 'upload'));
-  if (!used.length) return [];
-  const catalog = await listFonts();
-  const failed: string[] = [];
   const seen = new Set<string>();
-  for (const layer of used) {
-    const family = String(layer.fontFamily);
+  const jobs: FontUser[] = [];
+  for (const layer of design.layers) {
+    const family = String(layer.fontFamily || '').trim();
+    if (!family || !(layer.fontFile || layer.fontSource === 'upload')) continue;
     if (seen.has(family)) continue;
     seen.add(family);
-    /* FX-2209：「上传字体」不在字体库目录里，直接把本地文件注册进引擎。 */
-    const local = String(layer.fontFile || '');
-    if (layer.fontSource === 'upload' || /^(file:|\/)/.test(local)) {
-      try {
-        onProgress?.(`注册上传字体 ${family}`);
-        const path = local.replace(/^file:\/\//, '');
-        const b64 = await RNFS.readFile(path, 'base64');
-        await registerFont(family, layer.fontWeight || 400, decodeBase64(b64));
-        continue;
-      } catch (e) {
-        failed.push(`${family}（上传文件读不到：${e instanceof Error ? e.message : '未知错误'}）`);
+    jobs.push(layer);
+  }
+  if (!jobs.length) return [];
+  const catalog = await listFonts();
+  const failed: string[] = [];
+  const total = jobs.length;
+  let done = 0;
+  beginDownloadProgress('正在准备字体…', 0);
+  try {
+    for (const layer of jobs) {
+      const family = String(layer.fontFamily);
+      const label = `字体 ${family}`;
+      updateDownloadProgress(done / total, label);
+      onProgress?.(label);
+      /* FX-2209：「上传字体」不在字体库目录里，直接把本地文件注册进引擎。 */
+      const local = String(layer.fontFile || '');
+      if (layer.fontSource === 'upload' || /^(file:|\/)/.test(local)) {
+        try {
+          const path = local.replace(/^file:\/\//, '');
+          const b64 = await RNFS.readFile(path, 'base64');
+          await registerFont(family, layer.fontWeight || 400, decodeBase64(b64));
+        } catch (e) {
+          failed.push(`${family}（上传文件读不到：${e instanceof Error ? e.message : '未知错误'}）`);
+        }
+        done += 1;
+        updateDownloadProgress(done / total, label);
         continue;
       }
+      const entry = catalog.find(f => f.file === layer.fontFile || f.family === family);
+      if (!entry) {
+        failed.push(`${family}（字体库里没有）`);
+        done += 1;
+        updateDownloadProgress(done / total, label);
+        continue;
+      }
+      try {
+        const bytes = await loadFontBytes(entry, ratio =>
+          updateDownloadProgress((done + (ratio ?? 0)) / total, `正在下载 ${entry.nameZh || entry.family}`),
+        );
+        await registerFont(entry.family, layer.fontWeight || 600, bytes);
+      } catch (e) {
+        failed.push(`${family}（${e instanceof Error ? e.message : '注册失败'}）`);
+      }
+      done += 1;
+      updateDownloadProgress(done / total, label);
     }
-    const entry = catalog.find(f => f.file === layer.fontFile || f.family === family);
-    if (!entry) {
-      failed.push(`${family}（字体库里没有）`);
-      continue;
-    }
-    try {
-      onProgress?.(`下载字体 ${entry.nameZh || entry.family}`);
-      const bytes = await loadFontBytes(entry);
-      onProgress?.(`注册字体 ${entry.family}`);
-      await registerFont(entry.family, layer.fontWeight || 600, bytes);
-    } catch (e) {
-      failed.push(`${family}（${e instanceof Error ? e.message : '注册失败'}）`);
-    }
+    endDownloadProgress();
+    return failed;
+  } catch (error) {
+    hideDownloadProgress();
+    throw error;
   }
-  return failed;
 }

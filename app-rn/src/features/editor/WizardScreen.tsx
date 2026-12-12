@@ -32,7 +32,7 @@ import {Slider} from '../../ui/Slider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {getDraft, saveDraft} from '../../data/local/drafts';
 import {files} from '../../data/local/files';
-import {listFonts, prepareDesignFonts, type FontEntry} from '../../data/local/fonts';
+import {listFonts, loadNativeFont, prefetchFont, prepareDesignFonts, previewFontFamily, type FontEntry} from '../../data/local/fonts';
 import {decodeBase64} from '../../data/local/base64';
 import {readOfficialFontFrames} from '../../data/remote/officialFonts';
 import {OfficialFontPicker} from '../../components/OfficialFontPicker';
@@ -66,6 +66,15 @@ import {
   WIZARD_STEPS,
 } from './wizard/steps';
 import {fixLayout, layoutIssues} from './wizard/layoutIssues';
+import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../data/local/downloadProgress';
+import {
+  clearsAutoContrast,
+  contrastDefaults,
+  readWallpaperTone,
+  recolorAutoLayers,
+  withAutoContrast,
+  type WallpaperTone,
+} from './wizard/wallpaperTone';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -125,7 +134,11 @@ export function WizardScreen() {
   const [nowText, setNowText] = useState(() => fmtTime(new Date().getHours() * 60 + new Date().getMinutes()));
   const [fontOpen, setFontOpen] = useState(false);
   const [fonts, setFonts] = useState<FontEntry[]>([]);
+  const [fontsLoading, setFontsLoading] = useState(false);
   const [officialFontOpen, setOfficialFontOpen] = useState(false);
+  const [fontScope, setFontScope] = useState<'light' | 'aod'>('light');
+  /* FX-2237：壁纸明暗（自动配色）与「上一次的壁纸签名」，换壁纸时重算。 */
+  const [wallpaperTone, setWallpaperTone] = useState<WallpaperTone>('dark');
 
   const canvasRef = useRef<View | null>(null);
   const staticArt = useStaticArtwork(design);
@@ -181,6 +194,48 @@ export function WizardScreen() {
     return () => clearInterval(timer);
   }, []);
 
+  /* FX-2237：壁纸明暗 —— 纯色/渐变按同一公式算；照片走原生平均亮度（Android）。
+     只要壁纸变化就重算，并且**只重刷仍带 autoContrast 的层**（手改过颜色的不覆盖）。 */
+  const wallpaperKey = design
+    ? [
+        design.palette?.[0] || '',
+        design.palette?.[1] || '',
+        design.backgroundImage ? `${design.backgroundImage.length}:${design.backgroundImage.slice(0, 64)}` : '',
+        design.backgroundGradient?.enabled
+          ? `${design.backgroundGradient.from}/${design.backgroundGradient.to}`
+          : '',
+      ].join('|')
+    : '';
+
+  useEffect(() => {
+    if (!design) return;
+    let alive = true;
+    void readWallpaperTone(design).then(tone => {
+      if (alive) setWallpaperTone(tone);
+    });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wallpaperKey]);
+
+  useEffect(() => {
+    setDesign(current => (current ? recolorAutoLayers(current, wallpaperTone) : current));
+  }, [wallpaperTone]);
+
+  /* 重新打开带「上传字体」的草稿：先把本地字体注册成原生字体，预览才不会退回系统族。 */
+  useEffect(() => {
+    if (!design) return;
+    const uploaded = [...design.layers, ...design.aod.layers].filter(
+      layer => layer.fontSource === 'upload' && layer.fontFamily && layer.fontFile,
+    );
+    for (const layer of uploaded) {
+      void loadNativeFont(String(layer.fontFamily), String(layer.fontFile));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [design?.id]);
+
+
   /* ---------------- 自动存草稿（含离开页面时补存） ---------------- */
   useEffect(() => {
     if (!design) return;
@@ -232,11 +287,15 @@ export function WizardScreen() {
   const patchLayer = useCallback(
     (id: string, patch: Partial<Layer>, scope: 'light' | 'aod', record: boolean) => {
       if (!design) return;
+      /* FX-2237：手动改颜色/阴影 ⇒ 这一层退出「自动对比色」，换壁纸不再覆盖它（网页同一规则）。 */
+      const nextPatch = !('autoContrast' in patch) && clearsAutoContrast(patch)
+        ? {...patch, autoContrast: false}
+        : patch;
       if (record) {
         setHistory(h => [...h, design].slice(-HISTORY));
         setFuture([]);
       }
-      const apply = (layers: Layer[]) => layers.map(l => (l.id === id ? {...l, ...patch} : l));
+      const apply = (layers: Layer[]) => layers.map(l => (l.id === id ? {...l, ...nextPatch} : l));
       setDesign(
         scope === 'aod'
           ? {...design, aod: {...design.aod, layers: apply(design.aod.layers)}, updatedAt: new Date().toISOString()}
@@ -264,8 +323,11 @@ export function WizardScreen() {
 
   const addLayer = (kind: LayerKind, extra?: Partial<Layer>): Layer => {
     const base: Layer = {...makeLayer(kind, design ? design.layers.length + 1 : 1), ...extra};
-    /* FX-2178：自动避开已有元素，不再全叠在中间。 */
-    const layer: Layer = design ? placeLayer(design.layers, base) : base;
+    /* FX-2237：新组件按壁纸明暗自动给黑/白 + 阴影（网页 FX-1975 同一规则）；
+       用户显式传了颜色时尊重用户。 */
+    const toned = !extra?.color && !extra?.textGradient?.enabled ? withAutoContrast(base, wallpaperTone) : base;
+    /* FX-2178 / FX-2237：自动避开已有元素 + 保证落在圆内。 */
+    const layer: Layer = design ? placeLayer(design.layers, toned) : toned;
     if (!design) return layer;
     if (SINGLETON_KINDS.includes(kind) && design.layers.some(l => l.kind === kind)) {
       toast.show('这个元素只能有一个', 'normal');
@@ -324,7 +386,11 @@ export function WizardScreen() {
       toast.show('这个元素只能有一个', 'normal');
       return;
     }
-    const layer = makeLayer(kind, design.aod.layers.length + 1);
+    const layer = {
+      ...makeLayer(kind, design.aod.layers.length + 1),
+      ...contrastDefaults('dark'),
+      autoContrast: false,
+    };
     commit({...design, aod: {...design.aod, mode: 'custom', layers: [...design.aod.layers, layer]}});
     setSelectedAod(layer.id);
   };
@@ -464,10 +530,19 @@ export function WizardScreen() {
   const compileCurrent = async (): Promise<{bytes: Uint8Array; sha256: string; magic: string}> => {
     if (!design) throw new Error('没有设计稿');
     await prepareDesignFonts(design, () => {});
-    const result = await compile({...design, targetId: design.targetId}, design.targetId);
-    await files.savePackage(design.id, result.bytes);
-    await kv.set(`package:target:${design.id}`, design.targetId);
-    return result;
+    beginDownloadProgress('正在打包表盘…', null);
+    try {
+      const result = await compile({...design, targetId: design.targetId}, design.targetId, (ratio, stage) =>
+        updateDownloadProgress(ratio, stage || '正在打包表盘…'),
+      );
+      await files.savePackage(design.id, result.bytes);
+      await kv.set(`package:target:${design.id}`, design.targetId);
+      endDownloadProgress();
+      return result;
+    } catch (error) {
+      hideDownloadProgress();
+      throw error;
+    }
   };
 
   /**
@@ -498,15 +573,18 @@ export function WizardScreen() {
         .slice(0, 40) || 'Uploaded';
       const b64 = await RNFS.readFile(copy.localUri.replace(/^file:\/\//, ''), 'base64');
       await registerFont(family, 400, decodeBase64(b64));
-      if (selectedLight) {
+      /* FX-2237：预览用原生 FontLoader 注册同一份字节；失败就如实说（装表仍用真字体）。 */
+      const previewOk = await loadNativeFont(family, copy.localUri);
+      const uploadTarget = fontScope === 'aod' ? selectedAod : selectedLight;
+      if (uploadTarget) {
         patchLayer(
-          selectedLight,
-          {fontFamily: family, fontFile: copy.localUri, fontSource: 'upload'},
-          'light',
+          uploadTarget,
+          {fontFamily: family, fontFile: copy.localUri, fontSource: 'upload', autoContrast: false},
+          fontScope,
           true,
         );
       }
-      toast.show(`已应用字体：${family}`, 'ok');
+      toast.show(previewOk ? `已应用字体：${family}` : `已应用字体：${family}（预览暂用近似字形）`, 'ok');
     } catch (e) {
       if (isErrorWithCode(e) && e.code === errorCodes.OPERATION_CANCELED) return;
       toast.show(e instanceof Error ? `上传字体失败：${e.message}` : '上传字体失败', 'err');
@@ -514,7 +592,8 @@ export function WizardScreen() {
   };
 
   const applyOfficialFontToLayer = async (item: {id: string; name?: string; kind?: string}) => {
-    const target = selectedLight || selectedAod;
+    const scope = fontScope;
+    const target = scope === 'aod' ? selectedAod : selectedLight;
     if (!target) {
       toast.show('先在画布上选一个文字部件', 'err');
       return;
@@ -525,7 +604,6 @@ export function WizardScreen() {
       return;
     }
     const first = frames.frames[0];
-    const scope = selectedLight ? 'light' : 'aod';
     patchLayer(
       target,
       {
@@ -545,6 +623,15 @@ export function WizardScreen() {
       true,
     );
     toast.show(`已应用官方字模：${item.name || frames.name || ''}`, 'ok');
+  };
+
+  const openOpenFontSheet = () => {
+    setFontOpen(true);
+    setFontsLoading(true);
+    void listFonts()
+      .then(setFonts)
+      .catch(() => setFonts([]))
+      .finally(() => setFontsLoading(false));
   };
 
   const install = async () => {
@@ -804,6 +891,7 @@ export function WizardScreen() {
             onLive={(id, patch) => patchLayer(id, patch, 'light', false)}
             onCommit={(id, patch) => patchLayer(id, patch, 'light', true)}
             onOpenFonts={kind => {
+              setFontScope('light');
               if (kind === 'official') {
                 setOfficialFontOpen(true);
                 return;
@@ -812,8 +900,7 @@ export function WizardScreen() {
                 void pickUploadFont();
                 return;
               }
-              setFontOpen(true);
-              void listFonts().then(setFonts).catch(() => setFonts([]));
+              openOpenFontSheet();
             }}
             onDelete={id => removeLayer('light', id)}
             onToggleVisible={id => toggleVisible('light', id)}
@@ -860,8 +947,8 @@ export function WizardScreen() {
               onLive={(id, patch) => patchLayer(id, patch, 'aod', false)}
               onCommit={(id, patch) => patchLayer(id, patch, 'aod', true)}
               onOpenFonts={() => {
-                setFontOpen(true);
-                void listFonts().then(setFonts).catch(() => setFonts([]));
+                setFontScope('aod');
+                openOpenFontSheet();
               }}
               onDelete={id => removeLayer('aod', id)}
               onToggleVisible={id => toggleVisible('aod', id)}
@@ -952,21 +1039,39 @@ export function WizardScreen() {
               <Pressable
                 key={f.id}
                 onPress={() => {
-                  if (selectedLight) {
-                    patchLayer(selectedLight, {fontFamily: f.family, fontFile: f.file}, 'light', true);
+                  const targetId = fontScope === 'aod' ? selectedAod : selectedLight;
+                  if (targetId) {
+                    patchLayer(
+                      targetId,
+                      {fontFamily: f.family, fontFile: f.file, officialFont: undefined, fontId: undefined},
+                      fontScope,
+                      true,
+                    );
                   }
+                  void prefetchFont(f);
                   setFontOpen(false);
                 }}
                 style={styles.fontItem}>
-                <Text variant="secondary" weight="600">
+                <Text variant="secondary" weight="600" style={{fontFamily: previewFontFamily(f.family)}}>
                   {f.nameZh}
                 </Text>
                 <Text variant="label" color="muted2">
                   {(f.categories || []).join(' · ')}
                 </Text>
+                <Text variant="body" style={{fontFamily: previewFontFamily(f.family), fontSize: 22}}>
+                  10:08
+                </Text>
               </Pressable>
             ))}
-            {!fonts.length ? (
+            {fontsLoading ? (
+              <View style={styles.fontLoadBox}>
+                <Text variant="caption" color="muted2">正在读取字体库…</Text>
+                <View style={styles.fontLoadTrack}>
+                  <View style={styles.fontLoadFill} />
+                </View>
+              </View>
+            ) : null}
+            {!fontsLoading && !fonts.length ? (
               <Text variant="caption" color="muted2">
                 还没有可用字体；联网后会从字体库加载。
               </Text>
@@ -977,8 +1082,9 @@ export function WizardScreen() {
             variant="secondary"
             full
             onPress={() => {
-              if (selectedLight) {
-                patchLayer(selectedLight, {fontFamily: undefined, fontFile: undefined}, 'light', true);
+              const targetId = fontScope === 'aod' ? selectedAod : selectedLight;
+              if (targetId) {
+                patchLayer(targetId, {fontFamily: undefined, fontFile: undefined}, fontScope, true);
               }
               setFontOpen(false);
             }}
@@ -1352,6 +1458,9 @@ const styles = StyleSheet.create({
   sheetTitle: {marginBottom: space.xs},
   sheetHint: {marginBottom: space.m},
   fontList: {maxHeight: 420, marginBottom: space.m},
+  fontLoadBox: {gap: 6, paddingVertical: space.m},
+  fontLoadTrack: {height: 5, borderRadius: 3, backgroundColor: colors.panel2, overflow: 'hidden'},
+  fontLoadFill: {height: 5, width: '42%', borderRadius: 3, backgroundColor: colors.accent, opacity: 0.65},
   fontItem: {
     paddingVertical: space.m,
     borderBottomWidth: StyleSheet.hairlineWidth,

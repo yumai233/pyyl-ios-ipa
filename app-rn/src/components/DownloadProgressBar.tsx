@@ -1,0 +1,86 @@
+/**
+ * DownloadProgressBar.tsx —— 下载 / 打包进度浮层（唯一一份 UI）
+ *
+ * 出现在：下载表盘 ZIP/BIN、打包编译表盘、选网页字体、发布/装表前准备字库、官方字模取帧。
+ * 不挡操作（pointerEvents none），结束 320ms 后自动收起。
+ * 只显示百分比（或不确定态）。
+ */
+import React, {useEffect, useRef} from 'react';
+import {Animated, StyleSheet, View} from 'react-native';
+import {Text} from '../ui/Text';
+import {colors, radius, space} from '../design/tokens';
+import {useDownloadProgress} from '../data/local/downloadProgress';
+
+export function DownloadProgressBar() {
+  const {active, label, ratio} = useDownloadProgress();
+  const pulse = useRef(new Animated.Value(0.45)).current;
+
+  useEffect(() => {
+    if (!active || ratio != null) {
+      pulse.setValue(0.45);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pulse, {toValue: 1, duration: 620, useNativeDriver: true}),
+        Animated.timing(pulse, {toValue: 0.35, duration: 620, useNativeDriver: true}),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [active, ratio, pulse]);
+
+  if (!active) return null;
+  const percent = ratio == null ? null : Math.round(ratio * 100);
+  return (
+    <View pointerEvents="none" style={styles.wrap} accessibilityLiveRegion="polite">
+      <View style={styles.card}>
+        <View style={styles.head}>
+          <Text variant="caption" weight="700" numberOfLines={1} style={styles.label}>
+            {label || '正在下载'}
+          </Text>
+          <Text variant="label" color="muted2" style={styles.percent}>
+            {percent == null ? '处理中…' : `${percent}%`}
+          </Text>
+        </View>
+        <View style={styles.track}>
+          <Animated.View
+            style={[
+              styles.fill,
+              {width: percent == null ? '36%' : `${Math.max(3, percent)}%`},
+              percent == null && {opacity: pulse},
+            ]}
+          />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  wrap: {
+    position: 'absolute',
+    left: space.l,
+    right: space.l,
+    bottom: 96,
+    zIndex: 999,
+    elevation: 12,
+  },
+  card: {
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    paddingHorizontal: space.m,
+    paddingVertical: space.s,
+    shadowColor: '#000000',
+    shadowOpacity: 0.18,
+    shadowRadius: 12,
+    shadowOffset: {width: 0, height: 4},
+  },
+  head: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginBottom: 6},
+  label: {flex: 1, minWidth: 0},
+  percent: {minWidth: 56, textAlign: 'right'},
+  track: {height: 6, borderRadius: 3, backgroundColor: colors.panel2, overflow: 'hidden'},
+  fill: {height: 6, borderRadius: 3, backgroundColor: colors.accent},
+});

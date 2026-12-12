@@ -36,6 +36,8 @@ import {accountCall} from '../../web/account/client';
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {files} from '../../data/local/files';
 import {kv} from '../../data/local/kv';
+import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
+import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../data/local/downloadProgress';
 import {bleSession} from '../../ble/session';
 import {assertWatchfaceBin, compilePackage} from '../../engine/bridge';
 import {auth} from '../../ble/auth';
@@ -254,31 +256,37 @@ export function DetailScreen() {
          ⇒ 有 ZIP：下载 ZIP → 本机编译；**编译失败就如实报错，不再偷偷换成服务器 BIN**。
          ⇒ 没 ZIP（老作品）：才走服务器按机型现渲染的过渡路径。 */
       let bin: Uint8Array | null = null;
-      const pkgRes = await fetch(
+      const pkg = await downloadBytesWithProgress(
         `${API_BASE}/api/public/design-package?key=${encodeURIComponent(key)}`,
+        {label: '正在下载表盘…'},
       );
-      if (pkgRes.ok) {
-        const zip = new Uint8Array(await pkgRes.arrayBuffer());
+      if (pkg.ok && pkg.bytes) {
+        const zip = pkg.bytes;
+        beginDownloadProgress('正在打包表盘…', null);
         try {
-          const out = await compilePackage(zip, targetId);
+          const out = await compilePackage(zip, targetId, (ratio, stage) =>
+            updateDownloadProgress(ratio, stage || '正在打包表盘…'),
+          );
           bin = out.bytes;
+          endDownloadProgress();
         } catch (e) {
+          hideDownloadProgress();
           const why = e instanceof Error ? e.message : String(e);
           throw new Error(`服务器有 ZIP，但在这台手机上没编译成功（${why}）；请重试，持续失败请反馈`);
         }
-      } else if (pkgRes.status !== 404) {
-        throw new Error(`取 ZIP 失败（${pkgRes.status}）`);
+      } else if (pkg.status !== 404) {
+        throw new Error(`取 ZIP 失败（${pkg.status || pkg.error || '网络错误'}）`);
       }
       if (!bin) {
         /* 老作品没有 ZIP 才走这条：服务器按机型现渲染成品（过渡口径，不是默认）。 */
-        const res = await fetch(
+        const art = await downloadBytesWithProgress(
           `${API_BASE}/api/public/catalog/artifact?key=${encodeURIComponent(key)}&target=${encodeURIComponent(targetId)}`,
+          {label: '正在下载表盘…'},
         );
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(String(body.message || '这款表盘还没有可安装的 ZIP'));
+        if (!art.ok || !art.bytes) {
+          throw new Error(art.error ? `这款表盘没有下载成功：${art.error}` : '这款表盘还没有可安装的 ZIP');
         }
-        bin = new Uint8Array(await res.arrayBuffer());
+        bin = art.bytes;
       }
       assertWatchfaceBin(bin);
       await files.savePackage(design.id, bin);

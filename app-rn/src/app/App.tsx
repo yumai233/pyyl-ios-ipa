@@ -13,9 +13,10 @@ import {ToastProvider} from '../ui/Toast';
 import {AppGate} from './AppGate';
 import {ErrorBoundary} from './ErrorBoundary';
 import {EngineHost} from '../engine/host/EngineHost';
+import {DownloadProgressBar} from '../components/DownloadProgressBar';
 
-export const APP_VERSION = '3.42.68';
-export const APP_VERSION_CODE = 164;
+export const APP_VERSION = '3.42.88';
+export const APP_VERSION_CODE = 183;
 
 /**
  * App 根：GestureHandlerRootView → SafeAreaProvider → 数据/收藏/Toast → AppGate。
@@ -41,6 +42,7 @@ export default function App() {
                     <AppGate appVersion={APP_VERSION} appVersionCode={APP_VERSION_CODE} />
                   </ErrorBoundary>
                   <EngineHost />
+                  <DownloadProgressBar />
                 </ToastProvider>
               </AccountProvider>
             </FavoritesProvider>

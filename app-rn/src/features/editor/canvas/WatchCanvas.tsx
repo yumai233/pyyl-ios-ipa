@@ -384,14 +384,24 @@ export function LayerVisual({
     );
   }
 
-  /* FX-2192：官方字模（PNG 帧）——与完整编辑器同一套：按帧宽逐格贴，冒号用文字。 */
+  /* FX-2192 / FX-2237：官方字模（PNG 帧）——与完整编辑器同一套：按帧宽逐格贴，标点用文字。
+     FX-2237 修：以前用 `layer.text`（时间层没有这个字段，是空串）⇒ 选了官方字模也永远不进这里。
+     现在用画布同一份 `content`（时间/步数/电量都算好了）；数字走帧，冒号/逗号/百分号/斜杠用文字。 */
   const glyphFrames = layer.officialFont && Array.isArray(layer.officialFont.frames) ? layer.officialFont.frames : null;
-  const glyphText = String(layer.text ?? '');
-  if (glyphFrames && glyphFrames.length && /^[0-9:]+$/.test(glyphText)) {
+  const glyphText = String(content ?? '');
+  const punctWidth = (char: string, height: number) => {
+    if (char === ':') return height * 0.34;
+    if (char === '.' || char === ',') return height * 0.22;
+    if (char === '/') return height * 0.30;
+    if (char === '%') return height * 0.55;
+    if (char === '-' || char === '+') return height * 0.26;
+    if (/\s/.test(char)) return height * 0.22;
+    return height * 0.30;
+  };
+  if (glyphFrames && glyphFrames.length && /[0-9]/.test(glyphText) && /^[0-9:.,/%+\-\s]+$/.test(glyphText)) {
     const height = Math.max(6, Number(layer.fontSize || 40) * scale);
     const boxes = glyphLayout(glyphText, glyphFrames, height);
-    const colonWidth = height * 0.34;
-    const total = boxes.reduce((sum, box) => sum + (box ? box.w : colonWidth), 0);
+    const total = boxes.reduce((sum, box, index) => sum + (box ? box.w : punctWidth(glyphText[index], height)), 0);
     let cursor = layer.x + (layer.align === 'left' ? 0 : layer.align === 'right' ? -total : -total / 2);
     if (layer.align === 'left') cursor = layer.x;
     if (layer.align === 'right') cursor = layer.x - total;
@@ -399,15 +409,22 @@ export function LayerVisual({
     return (
       <G opacity={layer.opacity}>
         {boxes.map((box, index) => {
+          const char = glyphText[index];
           const at = cursor;
-          cursor += box ? box.w : colonWidth;
+          cursor += box ? box.w : punctWidth(char, height);
           if (!box) {
-            const char = glyphText[index];
-            return char === ':' ? (
-              <SvgText key={`g${index}`} x={at + colonWidth / 2} y={top + height * 0.68} fill={layer.color} fontSize={height * 0.9} textAnchor="middle">
-                :
+            if (/\s/.test(char)) return null;
+            return (
+              <SvgText
+                key={`g${index}`}
+                x={at + punctWidth(char, height) / 2}
+                y={top + height * 0.68}
+                fill={layer.color}
+                fontSize={height * (char === '%' ? 0.62 : 0.82)}
+                textAnchor="middle">
+                {char}
               </SvgText>
-            ) : null;
+            );
           }
           return (
             <SvgImage

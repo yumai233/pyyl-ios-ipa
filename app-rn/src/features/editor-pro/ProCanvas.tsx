@@ -379,9 +379,9 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
       {renderUri ? (
         <Image
         fadeDuration={0}
-        source={{uri: renderUri}} style={StyleSheet.absoluteFillObject} resizeMode="contain" />
+        source={{uri: renderUri}} style={[StyleSheet.absoluteFillObject, drag ? {opacity: 0} : null]} resizeMode="contain" />
       ) : null}
-      <Svg width={size} height={size} opacity={renderUri ? 0 : 1}>
+      <Svg width={size} height={size} opacity={renderUri && !drag ? 0 : 1}>
         <Defs>
           <LinearGradient id="faceBg" x1="0" y1="0" x2="1" y2="1">
             <Stop offset="0" stopColor={faceFrom} />

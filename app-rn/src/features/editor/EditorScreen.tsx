@@ -33,13 +33,16 @@ import {publishDesign} from '../../data/remote/designPublish';
 import {buildPackageFromEditor} from '../../data/remote/publishFromEditor';
 import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {kv} from '../../data/local/kv';
-import {listFonts, prepareDesignFonts, previewFontFamily, type FontEntry} from '../../data/local/fonts';
+import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
+import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../data/local/downloadProgress';
+import {listFonts, prefetchFont, prepareDesignFonts, previewFontFamily, type FontEntry} from '../../data/local/fonts';
 import {encodeBase64} from '../../data/local/base64';
 import {compile, designIdForListing, validationErrors, parseDesignPackage, editorDesignFromPackage, normalizeOfficialFont} from '../../engine/bridge';
 import {EditorCanvas} from './canvas/EditorCanvas';
 import {WatchCanvas} from './canvas/WatchCanvas';
 import {StyleControls} from './panels/StyleControls';
-import {createBlankDesign, makeLayer, targetById, WALLPAPER_COLORS} from './wizard/createDesign';
+import {createBlankDesign, makeLayer, placeLayer, targetById, WALLPAPER_COLORS} from './wizard/createDesign';
+import {clearsAutoContrast, readWallpaperTone, recolorAutoLayers, withAutoContrast, type WallpaperTone} from './wizard/wallpaperTone';
 import {bleSession} from '../../ble/session';
 import type {RootStackParamList} from '../../app/navigation/types';
 
@@ -113,6 +116,7 @@ export function EditorScreen() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [aod, setAod] = useState(false);
   const [sheet, setSheet] = useState<SheetKind>('none');
+  const [wallpaperTone, setWallpaperTone] = useState<WallpaperTone>('dark');
 
   /* 从创作中心「从外部导入」进来时直接打开导入面板；「外部草稿」直接拉起文件选择。 */
   const importBundleRef = useRef<() => void>(() => {});
@@ -256,6 +260,31 @@ export function EditorScreen() {
     [design],
   );
 
+  /* FX-2237：壁纸明暗（自动配色）——纯色/渐变同步算，照片走原生平均亮度。 */
+  const wallpaperKey = design
+    ? [
+        design.palette?.[0] || '',
+        design.backgroundImage ? `${design.backgroundImage.length}:${design.backgroundImage.slice(0, 48)}` : '',
+        design.backgroundGradient?.enabled
+          ? `${design.backgroundGradient.from}/${design.backgroundGradient.to}`
+          : '',
+      ].join('|')
+    : '';
+  useEffect(() => {
+    if (!design) return;
+    let alive = true;
+    void readWallpaperTone(design).then(tone => {
+      if (alive) setWallpaperTone(tone);
+    });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wallpaperKey]);
+  useEffect(() => {
+    setDesign(current => (current ? recolorAutoLayers(current, wallpaperTone) : current));
+  }, [wallpaperTone]);
+
   const patchDesign = (patch: Partial<EditorDesign>) => {
     if (!design) return;
     commit({...design, ...patch});
@@ -263,7 +292,10 @@ export function EditorScreen() {
 
   const updateLayer = (id: string, patch: Partial<Layer>, record = true) => {
     if (!design) return;
-    const next = {...design, layers: design.layers.map(l => (l.id === id ? {...l, ...patch} : l))};
+    const nextPatch = !('autoContrast' in patch) && clearsAutoContrast(patch)
+      ? {...patch, autoContrast: false}
+      : patch;
+    const next = {...design, layers: design.layers.map(l => (l.id === id ? {...l, ...nextPatch} : l))};
     if (record) commit(next);
     else setDesign(next);
   };
@@ -274,7 +306,7 @@ export function EditorScreen() {
       toast.show('这个元素只能有一个', 'normal');
       return;
     }
-    const layer = makeLayer(kind, design.layers.length + 1);
+    const layer = placeLayer(design.layers, withAutoContrast(makeLayer(kind, design.layers.length + 1), wallpaperTone));
     commit({...design, layers: [...design.layers, layer]});
     setSelectedId(layer.id);
     setSelectedIds([layer.id]);
@@ -362,14 +394,23 @@ export function EditorScreen() {
       if (fontIssues.length) {
         toast.show(`自定义字体未生效：${fontIssues.join('、')}`, 'normal');
       }
-      const result = await compile(design, design.targetId);
-      await files.savePackage(design.id, result.bytes);
-      await kv.set(`package:target:${design.id}`, design.targetId);
-      const name = `pyyl-watchface-${Date.now()}.bin`;
-      const path = await files.writeDownloads(name, result.bytes);
-      setExported({path, bytes: result.bytes.length, sha256: result.sha256, magic: result.magic});
-      await persistDraft(false);
-      toast.show(`已导出：${name}`, 'ok');
+      beginDownloadProgress('正在打包表盘…', null);
+      try {
+        const result = await compile(design, design.targetId, (ratio, stage) =>
+          updateDownloadProgress(ratio, stage || '正在打包表盘…'),
+        );
+        await files.savePackage(design.id, result.bytes);
+        await kv.set(`package:target:${design.id}`, design.targetId);
+        const name = `pyyl-watchface-${Date.now()}.bin`;
+        const path = await files.writeDownloads(name, result.bytes);
+        setExported({path, bytes: result.bytes.length, sha256: result.sha256, magic: result.magic});
+        await persistDraft(false);
+        endDownloadProgress();
+        toast.show(`已导出：${name}`, 'ok');
+      } catch (error) {
+        hideDownloadProgress();
+        throw error;
+      }
     } catch (e) {
       toast.show(e instanceof Error ? `导出失败：${e.message}` : '导出失败', 'err');
     } finally {
@@ -451,6 +492,7 @@ export function EditorScreen() {
       ),
     });
     toast.show(`已应用 ${entry.nameZh || entry.family}`, 'ok');
+    void prefetchFont(entry);
   };
 
   const reorderLayer = (id: string, steps: number) => {
@@ -614,9 +656,9 @@ export function EditorScreen() {
     const url = String(raw || '').trim();
     if (!url) return;
     try {
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const bytes = new Uint8Array(await res.arrayBuffer());
+      const out = await downloadBytesWithProgress(url, {label: '正在下载表盘…'});
+      if (!out.ok || !out.bytes) throw new Error(out.error || `HTTP ${out.status}`);
+      const bytes = out.bytes;
       const parsed = await parseDesignPackage(bytes);
       if (Array.isArray((parsed.design as any).components) && !Array.isArray((parsed.design as any).layers)) {
         await openFullDesign(parsed.design as Record<string, any>, String(parsed.manifest?.name || '导入的完整设计'));

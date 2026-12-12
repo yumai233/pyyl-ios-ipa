@@ -26,6 +26,7 @@ import {renderDesignPreview, compilePackage as compilePackageWithBake} from '../
 import {buildRenderPayload} from '../renderPayload';
 import {decodeBase64} from '../../../data/local/base64';
 import {files} from '../../../data/local/files';
+import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../../data/local/downloadProgress';
 import {kv} from '../../../data/local/kv';
 import {normalizeOfficialFont} from '../../../engine/bridge';
 import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
@@ -214,7 +215,9 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
       }
 
       const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string}[] = [];
+      beginDownloadProgress('正在打包表盘…', null);
       for (const targetId of targets) {
+        const done = compiled.length;
         /* 每个机型各打一份设计包（manifest.model 必须与机型一致）。 */
         /* FX-2222：与网页同一条 —— 发布前先 withFontIds，把 fontId 写进组件；
            否则包里带了字模，编译也找不到它（会退回模板字体）。 */
@@ -239,7 +242,13 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
           backgroundPngBase64: String(bgTarget.dataUrl.split(',')[1] || ''),
           background800PngBase64: String(bg800.dataUrl.split(',')[1] || ''),
         };
-        const result = await compilePackageWithBake(packaged.zip, targetId, undefined, bake);
+        const result = await compilePackageWithBake(
+          packaged.zip,
+          targetId,
+          (ratio, stage) =>
+            updateDownloadProgress((done + (ratio ?? 0)) / targets.length, stage || '正在打包表盘…'),
+          bake,
+        );
         compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
       }
       /* FX-2222：动态数值由手表固件画，**只能用字模帧**；没有字模就会用固件字体，
@@ -252,10 +261,12 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
         setMessage(`提示：${missingGlyph.length} 个动态数值没有官方字模，表上会用固件字体（字形与预览可能不同）。`);
       }
       if (fontFailures.length) setMessage(`字体提示：${fontFailures.join('；')}（会回退内置字体）`);
+      endDownloadProgress();
       setBins(compiled);
       editor.setBin({bytes: compiled[0].bytes, sha256: compiled[0].sha256, magic: compiled[0].magic, model: compiled[0].targetId});
       setMessage(`编译完成：${compiled.map(item => `${item.targetId} ${item.magic} ${item.bytes.length}B`).join(' · ')}`);
     } catch (error) {
+      hideDownloadProgress();
       setMessage(`编译失败：${String((error as Error).message ?? error)}`);
     } finally {
       setBusy('');

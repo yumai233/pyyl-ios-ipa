@@ -17,6 +17,7 @@ import {colors} from '../../design/tokens';
 import {ErrorBoundary} from '../../ui/ErrorBoundary';
 import {Icon, type IconName} from '../../ui/Icon';
 import {MorphIcon} from '../../ui/MorphIcon';
+import {BlurView} from '@react-native-community/blur';
 import {Pressable} from '../../ui/Pressable';
 import {Text, textChildren} from '../../ui/Text';
 import type {RootStackParamList, TabParamList} from './types';
@@ -251,7 +252,24 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
 
   return (
     <View pointerEvents="box-none" style={[styles.barWrap, {paddingBottom: insets.bottom + 8}]}>
-      <View style={[styles.barPill, {width: barWidth}]}>
+      <View
+        style={[
+          styles.barPill,
+          {width: barWidth},
+          Platform.OS === 'ios' && styles.barPillIos,
+        ]}>
+        {Platform.OS === 'ios' ? (
+          /* FX-2237d（站长 2026-12-12）：「iOS 底部悬浮 tab 栏后面的模糊似乎已经没有了」。
+             FX-2191 为了安卓不花屏去掉了 BlurView；这里只给 iOS 加回来，安卓仍用原来的胶底，
+             避免重新引入安卓白块/花屏。模糊层不接触摸，内容仍在它上面。 */
+          <BlurView
+            pointerEvents="none"
+            style={StyleSheet.absoluteFill}
+            blurType="thinMaterialLight"
+            blurAmount={22}
+            reducedTransparencyFallbackColor="rgba(255,255,255,0.9)"
+          />
+        ) : null}
         {tabs.slice(0, 2).map(renderTab)}
         <View style={styles.barGap} />
         {tabs.slice(2).map(renderTab)}
@@ -429,6 +447,8 @@ const styles = StyleSheet.create({
     shadowOpacity: 0,
     elevation: 0,
   },
+  /* iOS：半透明白 + 系统材质模糊（BlurView 在最底层，不接触摸）。 */
+  barPillIos: {backgroundColor: 'rgba(255,255,255,0.42)'},
   barItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
   barItemInner: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 4},
   barIconRing: {

@@ -63,8 +63,11 @@ export function targetById(id: string): WatchTarget {
   );
 }
 
-/* FX-2178：新增元素时找一个不与现有元素重叠的位置（网页 placeNewComponentBox 同一口径：
-   5×5 候选点、按离圆心距离排序、取重叠面积最小的位置）。 */
+/* FX-2178 / FX-2237：新增元素时自动找一个不与现有元素重叠、且完整落在表盘圆内的位置。
+   网页规则（face-editor.js `nudgeAwayFromOverlaps`）：
+     8px 网格扫描整块母版 → 只要「四角都在圆内 + 与任何元素都不相交」→ 取离原落点最近的；
+     没有完全不重叠的位置时取重叠面积最小的（平手再比距离）。
+   App 这里用同一条规则（归一化 0.01 ≈ 800 母版的 8px），不再只试中心 5×5 个点。 */
 export function placeLayer(layers: Layer[], layer: Layer): Layer {
   const boxOf = (l: Layer) => {
     const text = String(l.text || l.name || '');
@@ -83,30 +86,39 @@ export function placeLayer(layers: Layer[], layer: Layer): Layer {
     const y = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
     return x * y;
   };
-
-  /* 网页是 ±120 / ±60 / 0 母版像素（466 母版）；这里换成归一化。 */
-  const step = 60 / 466;
-  const offsets = [-2, -1, 0, 1, 2].map(n => n * step);
-  const spots: {x: number; y: number}[] = [];
-  for (const dy of offsets) for (const dx of offsets) spots.push({x: 0.5 + dx, y: 0.5 + dy});
-  spots.sort((a, b) => Math.hypot(a.x - 0.5, a.y - 0.5) - Math.hypot(b.x - 0.5, b.y - 0.5));
-  /* 大组件（时间）优先留在中轴上，避免把表盘切得乱七八糟。 */
-  const large = layer.kind === 'time' || layer.kind === 'hours' || layer.kind === 'minutes';
-  const ordered = large
-    ? [{x: 0.5, y: 0.44}, {x: 0.5, y: 0.3}, {x: 0.5, y: 0.6}, ...spots]
-    : spots;
+  /* 四角都在圆内（留 0.5% 边），与网页 `boxInsideDial` 同一判据。 */
+  const insideDial = (box: ReturnType<typeof boxOf>) => {
+    const r = 0.5 - 0.005;
+    return [
+      [box.x, box.y],
+      [box.x + box.w, box.y],
+      [box.x, box.y + box.h],
+      [box.x + box.w, box.y + box.h],
+    ].every(([px, py]) => Math.hypot(px - 0.5, py - 0.5) <= r);
+  };
 
   const others = layers.map(boxOf);
-  let best = layer;
+  const large = layer.kind === 'time' || layer.kind === 'hours' || layer.kind === 'minutes';
+  const preferred = large ? {x: 0.5, y: 0.44} : {x: layer.x ?? 0.5, y: layer.y ?? 0.5};
+  const probeBox = boxOf(layer);
+  const step = 8 / 800;
+  let best: Layer = layer;
   let bestCost = Number.POSITIVE_INFINITY;
-  for (const spot of ordered) {
-    const probe = {...layer, x: Math.min(0.92, Math.max(0.08, spot.x)), y: Math.min(0.92, Math.max(0.08, spot.y))};
-    const box = boxOf(probe);
-    const cost = others.reduce((sum, other) => sum + overlapArea(box, other), 0);
-    if (cost < bestCost) {
-      bestCost = cost;
-      best = probe;
-      if (cost === 0) break;
+  let bestDistance = Number.POSITIVE_INFINITY;
+
+  for (let y = 0; y <= 1 - probeBox.h + 1e-9; y += step) {
+    for (let x = 0; x <= 1 - probeBox.w + 1e-9; x += step) {
+      const probe = {...layer, x: x + probeBox.w / 2, y: y + probeBox.h / 2};
+      const box = boxOf(probe);
+      if (!insideDial(box)) continue;
+      const cost = others.reduce((sum, other) => sum + overlapArea(box, other), 0);
+      const distance = Math.hypot(probe.x - preferred.x, probe.y - preferred.y);
+      if (cost < bestCost - 1e-9 || (Math.abs(cost - bestCost) <= 1e-9 && distance < bestDistance)) {
+        best = probe;
+        bestCost = cost;
+        bestDistance = distance;
+        if (cost === 0 && distance === 0) return best;
+      }
     }
   }
   return best;

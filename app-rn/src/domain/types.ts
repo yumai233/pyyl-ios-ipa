@@ -170,6 +170,8 @@ export type Layer = {
   showWeekday?: boolean;
   /** 字体来源（网页 style.fontSource）。 */
   fontSource?: 'official' | 'open' | 'upload' | 'template';
+  /** FX-2237：颜色/阴影仍是「按壁纸自动对比」生成的（手动改色后置 false，换壁纸不再覆盖）。 */
+  autoContrast?: boolean;
   /** 相对画布的比例尺寸（0~1），渲染时乘以画布边长。 */
   w?: number;
   h?: number;

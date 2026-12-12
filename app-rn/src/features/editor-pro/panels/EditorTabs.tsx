@@ -13,7 +13,6 @@ import {colors, radius, space} from '../../../design/tokens';
 import {useNavigation} from '@react-navigation/native';
 import {Pressable} from '../../../ui/Pressable';
 import {Text} from '../../../ui/Text';
-import {FONT_PRESETS} from '../../../../../src/watchfaces/editor/FontPresets.mjs';
 import {CLOCK_STYLES} from '../../../../../src/watchfaces/editor/EditorClock.mjs';
 import {THEME_ROLES} from '../../../../../src/watchfaces/editor/DesignTheme.mjs';
 import {DESIGN_CHART_PAGES, DESIGN_CHART_SOURCES} from '../../../../../src/watchfaces/editor/DesignComponentDefaults.mjs';
@@ -200,6 +199,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   const [officialIcons, setOfficialIcons] = useState<OfficialIcon[]>([]);
   const [iconBusy, setIconBusy] = useState('');
   const [fontLibrary, setFontLibrary] = useState<FontEntry[]>([]);
+  const [fontLibraryLoading, setFontLibraryLoading] = useState(false);
   const [fontQuery, setFontQuery] = useState('');
   const [fontCategory, setFontCategory] = useState('全部');
   const [animIndex, setAnimIndex] = useState(0);
@@ -220,9 +220,14 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   useEffect(() => {
     if (tab !== 'clock' || fontLibrary.length) return;
     let alive = true;
-    void listFonts().then(list => {
-      if (alive) setFontLibrary(list);
-    });
+    setFontLibraryLoading(true);
+    void listFonts()
+      .then(list => {
+        if (alive) setFontLibrary(list);
+      })
+      .finally(() => {
+        if (alive) setFontLibraryLoading(false);
+      });
     return () => {
       alive = false;
     };
@@ -556,17 +561,9 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
               />
             ))}
           </View>
-          <Text variant="caption" weight="700" color="muted" style={styles.sub}>字体</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
-            {FONT_PRESETS.map((preset: any) => (
-              <Pressable key={preset.id} onPress={() => editor.applyFont(preset.id)} style={styles.fontCard}>
-                <Text weight={String(preset.name ?? preset.id).includes('Bold') ? '800' : '500'} numberOfLines={1}>
-                  10:08
-                </Text>
-                <Text variant="label" color="muted2" numberOfLines={1}>{preset.zh ?? preset.name ?? preset.id}</Text>
-              </Pressable>
-            ))}
-          </ScrollView>
+          <Text variant="caption" color="muted2" style={styles.fontHint}>
+            字体只保留三类：官方字模 / 网页字体库（开源）/ 上传本机 TTF。旧的内置预设已去掉（那几套在手机上不可用）。
+          </Text>
           <Text variant="caption" weight="700" color="muted" style={styles.sub}>官方字模</Text>
           <View style={styles.chipRow}>
             <Chip
@@ -640,7 +637,17 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
               </Text>
             </Pressable>
           ))}
-          {!filteredFonts.length ? <Text variant="label" color="muted2">字体库加载中或没有匹配项（需要联网）。</Text> : null}
+          {fontLibraryLoading ? (
+            <View style={styles.loadBarBox}>
+              <Text variant="label" color="muted2">正在读取字体库…</Text>
+              <View style={styles.loadBarTrack}>
+                <View style={styles.loadBarFill} />
+              </View>
+            </View>
+          ) : null}
+          {!fontLibraryLoading && !filteredFonts.length ? (
+            <Text variant="label" color="muted2">没有匹配项（需要联网，或换个关键词）。</Text>
+          ) : null}
 
           <Text variant="caption" weight="700" color="muted" style={styles.sub}>字重</Text>
           <WeightSlider
@@ -1075,10 +1082,14 @@ const styles = StyleSheet.create({
   template: {width: 92, gap: 4},
   templateThumb: {width: 92, height: 92, borderRadius: 46, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.sand, borderWidth: 1, borderColor: colors.line},
   fontCard: {width: 84, paddingVertical: 8, alignItems: 'center', gap: 2, borderRadius: radius.md, backgroundColor: colors.sand},
+  fontHint: {marginTop: 6, marginBottom: 2, lineHeight: 17},
   fontPreview: {width: 64, height: 36},
   fontCardOn: {backgroundColor: colors.accentPill},
   fontCurrent: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
   sub: {marginTop: 4},
+  loadBarBox: {gap: 6, paddingVertical: 8},
+  loadBarTrack: {height: 5, borderRadius: 3, backgroundColor: colors.panel2, overflow: 'hidden'},
+  loadBarFill: {height: 5, width: '42%', borderRadius: 3, backgroundColor: colors.accent, opacity: 0.65},
   chartRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line},
   search: {marginTop: 8, borderWidth: 1, borderColor: colors.line, borderRadius: radius.md, paddingHorizontal: 10, paddingVertical: 8, color: colors.text, backgroundColor: colors.panel},
   iconGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 8},
