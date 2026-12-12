@@ -203,6 +203,8 @@ export type EditorDesign = {
     layers: Layer[];
   };
   updatedAt: string;
+  /** FX-2237g：这张稿的真实封面（官方导入时保存官方预览；file:// 或 data:）。草稿瀑布流优先用它。 */
+  coverUri?: string;
   /** 壁纸照片（data URL）。没有就用 palette 渐变。 */
   backgroundImage?: string;
   /** 照片缩放 1–2.25 与归一化偏移（-0.3..0.3），与网页背景调整同一套。 */

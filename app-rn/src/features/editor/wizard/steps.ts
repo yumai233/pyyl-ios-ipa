@@ -1,8 +1,9 @@
 /**
- * steps.ts —— 七步向导，唯一真源是 src/web/components/face-wizard.js 第 18–24 行。
- * 顺序、id、标题、hint 一字不改；这里只是 TS 化。
+ * steps.ts —— App 简易编辑器（向导）的步骤唯一真源：8 步。
+ * 息屏拆成「壁纸 / 元素 / 样式」三步（FX-2237s），第 8 步测试里带随机填充。
+ * 网页 `face-wizard.js` 有自己的步骤表；两边不再逐字对齐。
  */
-export type StepId = 'model' | 'background' | 'elements' | 'style' | 'aod' | 'aodStyle' | 'publish';
+export type StepId = 'model' | 'background' | 'elements' | 'style' | 'aodBackground' | 'aodElements' | 'aodStyle' | 'publish';
 
 export type WizardStep = {
   id: StepId;
@@ -43,9 +44,16 @@ export const WIZARD_STEPS: readonly WizardStep[] = Object.freeze([
     mipSkip: false,
   },
   {
-    id: 'aod',
-    title: '加息屏',
-    hint: '只做一件事：加息屏元素，或者让整个息屏跟随亮屏。',
+    id: 'aodBackground',
+    title: '息屏壁纸',
+    hint: '建议用纯黑/深色；亮色或照片在息屏下容易频闪。',
+    required: false,
+    mipSkip: true,
+  },
+  {
+    id: 'aodElements',
+    title: '加息屏元素',
+    hint: '添加息屏要显示的数据，或一键让整个息屏跟随亮屏。',
     required: false,
     mipSkip: true,
   },
@@ -58,8 +66,8 @@ export const WIZARD_STEPS: readonly WizardStep[] = Object.freeze([
   },
   {
     id: 'publish',
-    title: '模拟与发布',
-    hint: '最后一步在模拟器里看效果，然后发布或直接装到表上。',
+    title: '测试与发布',
+    hint: '随机填充看效果，然后发布或直接装到表上。',
     required: true,
     mipSkip: false,
   },

@@ -23,6 +23,7 @@ import {Pressable} from '../../ui/Pressable';
 import {Sheet} from '../../ui/Sheet';
 import {Skeleton} from '../../ui/Skeleton';
 import {CardSkeleton} from '../../ui/CardSkeleton';
+import {CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
 import {EmptyState} from '../../ui/EmptyState';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
@@ -47,9 +48,8 @@ const FILTERS = [
 
 export function MarketScreen() {
   const {width} = useWindowDimensions();
-  /* 两列卡片：左右各 12、列间 8 ⇒ 比之前的 20 边距更大张，封面是 5:6 竖版。 */
-  const cardWidth = Math.floor((width - 12 * 2 - 8) / 2);
-  const cardSkeletonH = Math.round(cardWidth - 16) + 88;
+  /* 两列卡片：左右各 12、列间 8 ⇒ 与首页同一个算法（CARD_GEOMETRY）。 */
+  const cardWidth = gridCardWidth(width);
   const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const route = useRoute<RouteProp<RootStackParamList, 'Market'>>();
@@ -338,14 +338,18 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   grid: {
-    paddingHorizontal: 12,
+    paddingHorizontal: CARD_GEOMETRY.rowPadH,
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-    rowGap: 8,
+    rowGap: CARD_GEOMETRY.rowGap,
   },
   listWrap: {flex: 1},
-  column: {paddingHorizontal: 12, justifyContent: 'space-between', marginBottom: 8},
+  column: {
+    paddingHorizontal: CARD_GEOMETRY.rowPadH,
+    justifyContent: 'space-between',
+    marginBottom: CARD_GEOMETRY.rowGap,
+  },
   footer: {alignItems: 'center', paddingVertical: space.xl},
   example: {marginTop: space.xs},
   sheetBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xxl},

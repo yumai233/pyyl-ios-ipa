@@ -135,6 +135,28 @@ class WatchConnection {
     return known;
   }
 
+  /**
+   * FX-2237i：用户点开表盘时在后台静默连回上次那只表（不弹扫描、不阻塞 UI）。
+   * 没有已知设备 / 没权限 / 不在附近都安静失败，用户仍可手动连。
+   */
+  async connectSilently(): Promise<void> {
+    if (this.snapshot.connected || this.snapshot.connectingId || this.snapshot.autoConnecting || this.snapshot.scanning) return;
+    if (!(await hasBlePermissions())) return;
+    const known = await this.refreshKnown().catch(() => [] as KnownDevice[]);
+    const last = known[0];
+    if (!last) return;
+    this.patch({autoConnecting: true, error: ''});
+    try {
+      const info = await timeout(bleSession.connect(last.id, last.name), AUTO_CONNECT_MS);
+      await rememberDevice(last.id, info.name || last.name);
+      await this.refreshKnown();
+    } catch {
+      /* 静默连接失败：不打扰用户，装机时仍会给出明确提示。 */
+    } finally {
+      this.patch({autoConnecting: false});
+    }
+  }
+
   /** 开始扫描。返回 false = 没有蓝牙权限。 */
   async startScan(): Promise<boolean> {
     if (this.snapshot.scanning) return true;

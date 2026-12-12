@@ -10,6 +10,7 @@ import {Avatar} from '../../ui/Avatar';
 import {Button} from '../../ui/Button';
 import {Skeleton} from '../../ui/Skeleton';
 import {EmptyState} from '../../ui/EmptyState';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import {accountCall} from '../../web/account/client';
 import {useAccount} from '../../app/providers/AccountProvider';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -102,9 +103,9 @@ export function AuthorHomeScreen() {
       {!account.user ? (
         <EmptyState
           title="还没有登录"
-          body="作者主页需要引力号。回到「我的」页点登录。"
-          actionLabel="返回"
-          onAction={() => nav.goBack()}
+          body="作者主页需要登录引力号。"
+          actionLabel="登录引力号"
+          onAction={() => openLoginPrompt('作者主页需要登录引力号')}
         />
       ) : loading ? (
         <View style={styles.body}>

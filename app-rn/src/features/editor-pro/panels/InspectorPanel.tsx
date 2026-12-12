@@ -43,9 +43,9 @@ const TYPE_LABELS: Record<string, string> = {  time: '时间',
   stateIcon: '状态图标',
 };
 
-type Props = {editor: ProEditor; layer: SceneLayer};
+type Props = {editor: ProEditor; layer: SceneLayer; embedded?: boolean};
 
-export function InspectorPanel({editor, layer}: Props) {
+export function InspectorPanel({editor, layer, embedded = false}: Props) {
   /* FX-2187：属性面板以前整块崩溃（站长 2026-12-11「这个页面出错了」）。
      根因日志拿不到，所以这里把每一处取值都做**保命处理**：
      组件缺失 / 行表不是数组 / 数值是 NaN / 选项为空，都退化成可读文本，不再抛。 */
@@ -80,8 +80,8 @@ export function InspectorPanel({editor, layer}: Props) {
   const box = component.box && typeof component.box === 'object' ? component.box : {};
   const typeLabel = String(component.type ?? layer.type ?? '组件');
 
-  return (
-    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+  const inner = (
+    <>
       <SectionTitle
         title={TYPE_LABELS[typeLabel] ?? typeLabel}
         subtitle={`${String(component.id ?? layer.id ?? '')} · ${String(component.name ?? '')}`}
@@ -237,6 +237,12 @@ export function InspectorPanel({editor, layer}: Props) {
         <ToggleField value={Boolean(component.locked)} label="锁定" onCommit={() => editor.toggleLock(layer.id)} />
       </FieldRow>
       <View style={{height: 80}} />
+      </>
+  );
+  if (embedded) return <View style={styles.content}>{inner}</View>;
+  return (
+    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      {inner}
     </ScrollView>
   );
 }

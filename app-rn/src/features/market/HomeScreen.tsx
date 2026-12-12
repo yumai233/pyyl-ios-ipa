@@ -32,6 +32,7 @@ import {Avatar} from '../../ui/Avatar';
 import {Chip} from '../../ui/Chip';
 import {Skeleton} from '../../ui/Skeleton';
 import {CardSkeleton} from '../../ui/CardSkeleton';
+import {CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
 import {EmptyState} from '../../ui/EmptyState';
 import {SegmentedControl} from '../../ui/SegmentedControl';
 import {ErrorState} from '../../ui/ErrorState';
@@ -281,8 +282,7 @@ export function HomeScreen() {
     }
   }, [tab, rankBy, items, favMap, installMap]);
 
-  const cardWidth = Math.floor((width - 12 * 2 - 8) / 2);
-  const cardSkeletonH = Math.round(cardWidth - 16) + 88;
+  const cardWidth = gridCardWidth(width);
 
   const sorted = useMemo(() => {
     const arr = items.filter(d => !author || (d.author || '未署名') === author);
@@ -974,8 +974,13 @@ const styles = StyleSheet.create({
   header: {paddingHorizontal: space.screenPadding, paddingTop: space.s, paddingBottom: space.l},
   title: {fontWeight: '700', color: colors.text, letterSpacing: 0},
   subtitle: {marginTop: space.xs, fontSize: 13, lineHeight: 19, color: colors.muted},
-  loading: {paddingHorizontal: space.screenPadding},
-  skeletonRow: {flexDirection: 'row', justifyContent: 'space-between', marginTop: space.l},
+  /* 加载骨架用与真实网格（gridRow）完全相同的左右留白与行距，卡片不会左右/上下错位。 */
+  loading: {paddingHorizontal: CARD_GEOMETRY.rowPadH, paddingTop: space.l},
+  skeletonRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: CARD_GEOMETRY.rowGap,
+  },
   featured: {marginHorizontal: space.screenPadding, borderRadius: radius.xl, overflow: 'hidden'},
   scrim: {position: 'absolute', left: 0, right: 0, bottom: 0, height: 120},
   featuredMeta: {position: 'absolute', left: space.l, bottom: space.l},
@@ -1011,9 +1016,9 @@ const styles = StyleSheet.create({
   /* 虚拟化列表（FlatList）版本：一行两列，列距 = space.m，与卡片宽度算法一致。 */
   fill: {flex: 1},
   gridRow: {
-    paddingHorizontal: 12,
+    paddingHorizontal: CARD_GEOMETRY.rowPadH,
     justifyContent: 'space-between',
-    marginBottom: 8,
+    marginBottom: CARD_GEOMETRY.rowGap,
   },
   gridPad: {height: 12},
   explore: {marginTop: space.xl},

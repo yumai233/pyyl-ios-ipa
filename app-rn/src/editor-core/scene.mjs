@@ -121,7 +121,15 @@ export function buildScene(project, options = {}) {
   }
   const layers = scene.layers.map((layer) => {
     const component = components.get(layer.id) ?? null;
-    const asset = layer.asset || assetIdOf(component);
+    let asset = layer.asset || assetIdOf(component);
+    /* FX-2237l：状态图标（蓝牙 / 勿扰）的图在 `binding.frames.on/off` 里，
+       没有 binding.imageId / style.iconAssetId；自绘画布按当前状态取那一帧。 */
+    if (!asset && layer.type === "stateIcon") {
+      const binding = component?.binding || {};
+      const frames = binding.frames && typeof binding.frames === "object" ? binding.frames : {};
+      const slot = Number(binding.state) === 1 && frames.off ? "off" : frames.on ? "on" : "off";
+      asset = String(frames[slot]?.assetId || "");
+    }
     let imageUri = null;
     let iconUri = null;
     if (withImages && asset && (layer.type === "image" || layer.type === "progress" || layer.type === "stateIcon")) {

@@ -14,9 +14,8 @@ export type RootStackParamList = {
   Detail: {designId: string; ids?: string[]};
   Author: {slug: string};
   Market: {groupId?: string; q?: string} | undefined;
-  Editor: {designId?: string; startStep?: number; openSheet?: string; openPackageUrl?: string} | undefined;
-  EditorPro: {designId?: string; targetId?: string} | undefined;
-  Wizard: {designId?: string; startStep?: string} | undefined;
+  Wizard: {designId?: string; startStep?: string; fromCreate?: boolean} | undefined;
+  EditorPro: {designId?: string; targetId?: string; fromCreate?: boolean} | undefined;
   Device: {designId?: string; useSavedBin?: boolean} | undefined;
   Install: {designId: string; name?: string; coverUrl?: string};
   Battery: undefined;

@@ -28,30 +28,33 @@ type Options = {
   headers?: Record<string, string>;
   /** 额外观察者（例如界面自己也要显示百分比）；不传也照样驱动全局浮层。 */
   onProgress?: (ratio: number | null) => void;
+  /** true = 不弹全局浮层，由调用方在按钮里自己画进度（表盘下载/打包用）。 */
+  silent?: boolean;
 };
 
 export function downloadBytesWithProgress(url: string, options: Options = {}): Promise<DownloadResult> {
   const label = String(options.label || '正在下载…');
+  const silent = options.silent === true;
   const report = (ratio: number | null) => {
-    updateDownloadProgress(ratio, label);
+    if (!silent) updateDownloadProgress(ratio, label);
     options.onProgress?.(ratio);
   };
-  beginDownloadProgress(label, 0);
+  if (!silent) beginDownloadProgress(label, 0);
 
   if (typeof XMLHttpRequest === 'undefined') {
     return fetch(url, {headers: options.headers})
       .then(async res => {
         if (!res.ok) {
-          hideDownloadProgress();
+          if (!silent) hideDownloadProgress();
           return {ok: false, status: res.status, bytes: null};
         }
         const bytes = new Uint8Array(await res.arrayBuffer());
         report(1);
-        endDownloadProgress();
+        if (!silent) endDownloadProgress();
         return {ok: true, status: res.status, bytes};
       })
       .catch((error: unknown) => {
-        hideDownloadProgress();
+        if (!silent) hideDownloadProgress();
         return {ok: false, status: 0, bytes: null, error: String((error as Error)?.message ?? error)};
       });
   }
@@ -77,19 +80,19 @@ export function downloadBytesWithProgress(url: string, options: Options = {}): P
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300 && xhr.response) {
         report(1);
-        endDownloadProgress();
+        if (!silent) endDownloadProgress();
         resolve({ok: true, status: xhr.status, bytes: new Uint8Array(xhr.response as ArrayBuffer)});
         return;
       }
-      hideDownloadProgress();
+      if (!silent) hideDownloadProgress();
       resolve({ok: false, status: xhr.status, bytes: null});
     };
     xhr.onerror = () => {
-      hideDownloadProgress();
+      if (!silent) hideDownloadProgress();
       resolve({ok: false, status: 0, bytes: null, error: '网络错误'});
     };
     xhr.ontimeout = () => {
-      hideDownloadProgress();
+      if (!silent) hideDownloadProgress();
       resolve({ok: false, status: 0, bytes: null, error: '下载超时'});
     };
     xhr.send();

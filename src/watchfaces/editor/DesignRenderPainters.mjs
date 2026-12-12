@@ -833,6 +833,21 @@ function paintIcon(ctx, info) {
     });
     return;
   }
+  /* FX-2237n：控件槽每个指标的源包图标是**绝对位置**（`control_<metric>_icon_pos`），
+     不是文字盒左侧的图标槽。按 `iconAt` 原样贴，避免图标和数字/别的指标叠在一起。 */
+  if (metric === "complication") {
+    const at = slotStyle?.iconAt && typeof slotStyle.iconAt === "object" ? slotStyle.iconAt : null;
+    if (at) {
+      const image = info.iconAssets instanceof Map ? info.iconAssets.get(String(slotStyle?.iconAssetId || "")) : null;
+      if (!image) return;
+      const size = Math.max(1, Number(at.size) || 0) * info.scale;
+      const iw = Math.max(1, Number(image.width || image.naturalWidth) || 1);
+      const ih = Math.max(1, Number(image.height || image.naturalHeight) || 1);
+      const k = size > 0 ? Math.min(size / iw, size / ih) : 1;
+      ctx.drawImage(image, (Number(at.x) || 0) * info.scale, (Number(at.y) || 0) * info.scale, iw * k, ih * k);
+      return;
+    }
+  }
   /* CLINK-G20：天气选了风格就按 `styles[style]` 的日/夜引用取缓存；没有则回退基础 day/night。 */
   const weatherStyle = iconSet?.kind === "weather" ? weatherStyleOf(info.component) : "";
   const weatherPair = weatherStyle ? weatherStylePair(iconSet, weatherStyle) : null;

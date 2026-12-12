@@ -401,13 +401,18 @@ export function LayerVisual({
   if (glyphFrames && glyphFrames.length && /[0-9]/.test(glyphText) && /^[0-9:.,/%+\-\s]+$/.test(glyphText)) {
     const height = Math.max(6, Number(layer.fontSize || 40) * scale);
     const boxes = glyphLayout(glyphText, glyphFrames, height);
-    const total = boxes.reduce((sum, box, index) => sum + (box ? box.w : punctWidth(glyphText[index], height)), 0);
-    let cursor = layer.x + (layer.align === 'left' ? 0 : layer.align === 'right' ? -total : -total / 2);
-    if (layer.align === 'left') cursor = layer.x;
-    if (layer.align === 'right') cursor = layer.x - total;
-    const top = layer.y - height / 2;
+    const total = Math.max(1, boxes.reduce((sum, box, index) => sum + (box ? box.w : punctWidth(glyphText[index], height)), 0));
+    /* FX-2237aa：以前这里直接返回一个 `<G>`，没有 `<Svg>` 视口、还拿归一化坐标当 px 用
+       ⇒ 官方字模被画成 1px 左右（“奇小无比”），位置也跑到左上角。
+       现在按整段字形的宽高开一个真实的 Svg（单位=屏幕 px），并用负边距把它锚回元素中心。 */
+    const startX = layer.align === 'left' ? 0 : layer.align === 'right' ? -total : -total / 2;
+    let cursor = 0;
     return (
-      <G opacity={layer.opacity}>
+      <Svg
+        width={total}
+        height={height}
+        style={{marginLeft: startX, marginTop: -height / 2}}
+        opacity={layer.opacity}>
         {boxes.map((box, index) => {
           const char = glyphText[index];
           const at = cursor;
@@ -418,7 +423,7 @@ export function LayerVisual({
               <SvgText
                 key={`g${index}`}
                 x={at + punctWidth(char, height) / 2}
-                y={top + height * 0.68}
+                y={height * 0.68}
                 fill={layer.color}
                 fontSize={height * (char === '%' ? 0.62 : 0.82)}
                 textAnchor="middle">
@@ -430,7 +435,7 @@ export function LayerVisual({
             <SvgImage
               key={`g${index}`}
               x={at}
-              y={top}
+              y={0}
               width={box.w}
               height={height}
               href={{uri: glyphFrames[box.index].dataUrl}}
@@ -438,7 +443,7 @@ export function LayerVisual({
             />
           );
         })}
-      </G>
+      </Svg>
     );
   }
 

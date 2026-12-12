@@ -85,15 +85,14 @@ class BleSession {
     const watchInfo = await withTimeout(this.transport.connect(id), CONNECT_TIMEOUT_MS, () => {
       void this.transport.disconnect().catch(() => {});
     });
-    /* COROS SystemBind：读槽位/检查表盘需要先认证。未登录高驰时跳过，
-       槽位会按默认 10 位兜底显示。 */
-    if (auth.isLoggedIn()) {
-      try {
-        await authenticateWatch(this.transport, watchInfo.deviceName, () => {});
-      } catch {
-        /* 认证失败不阻断连接；后续读槽位会回退到默认 10 位。 */
-      }
-    }
+    /* FX-2237w：连接只做连接。SystemBind（0xA5）会把时间/时区/单位/12-24 小时制一起带给手表，
+       以前每次连上都做 ⇒ 只是连一下，表盘设置就可能被改。现在交给真正需要授权时
+       （读槽位 / 装表盘）再懒执行，见 `transport.ensureAuthenticated()`。 */
+    this.transport.setAuthHandler(
+      auth.isLoggedIn()
+        ? () => authenticateWatch(this.transport, watchInfo.deviceName, () => {})
+        : null,
+    );
     /* 电量只是锦上添花：读不到不影响连接（以前这里会一起卡住）。 */
     const battery = await this.transport.readBattery().catch(() => null);
     const resolved = resolveWatchModel(watchInfo.deviceName, watchInfo.modelNumber);

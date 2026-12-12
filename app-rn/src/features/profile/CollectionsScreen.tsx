@@ -11,6 +11,7 @@ import {Skeleton} from '../../ui/Skeleton';
 import {EmptyState} from '../../ui/EmptyState';
 import {accountCall} from '../../web/account/client';
 import {useAccount} from '../../app/providers/AccountProvider';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -77,7 +78,7 @@ export function CollectionsScreen() {
       </View>
 
       {!account.user ? (
-        <EmptyState title="还没有登录" body="登录引力号后才能查看自己建的合集。" actionLabel="返回" onAction={() => nav.goBack()} />
+        <EmptyState title="还没有登录" body="登录引力号后才能查看自己建的合集。" actionLabel="登录引力号" onAction={() => openLoginPrompt('合集需要登录引力号')} />
       ) : loading ? (
         <View style={styles.list}>
           {[0, 1, 2].map(i => (

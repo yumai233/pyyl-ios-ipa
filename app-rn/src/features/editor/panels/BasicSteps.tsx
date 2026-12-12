@@ -3,7 +3,7 @@ import {StyleSheet, View, useWindowDimensions} from 'react-native';
 import Animated, {FadeIn, FadeInUp} from 'react-native-reanimated';
 import {colors, radius, space} from '../../../design/tokens';
 import type {EditorDesign, LayerKind, WatchTarget} from '../../../domain/types';
-import {WATCH_TARGETS} from '../../../domain/fixtures';
+import {PUBLISH_MODELS} from '../../../domain/publishModels';
 import {normalizeTargetId} from '../../../engine/targetId';
 import {CoverArt} from '../../../ui/CoverArt';
 import {Text} from '../../../ui/Text';
@@ -75,7 +75,7 @@ export function ModelStep({
 
   const list: ModelRow[] = models.length
     ? models
-    : WATCH_TARGETS.map(t => ({id: t.id, label: t.label, family: familyOf(t.label)}));
+    : PUBLISH_MODELS.map(m => ({id: m.label, label: m.label, family: familyOf(m.label)}));
   const groups = MODEL_FAMILIES.map(f => ({family: f, items: list.filter(m => m.family === f)})).filter(
     g => g.items.length,
   );
@@ -89,7 +89,7 @@ export function ModelStep({
           </Text>
           <View style={styles.modelGrid}>
             {group.items.map(t => {
-              const active = design.targetId === t.id;
+              const active = design.targetId === normalizeTargetId(t.id);
               return (
                 <Pressable
                   key={t.id}

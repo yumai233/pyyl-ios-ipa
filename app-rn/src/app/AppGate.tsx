@@ -1,5 +1,5 @@
 import React, {useEffect, useState} from 'react';
-import {Linking, StyleSheet, View} from 'react-native';
+import {Linking, StyleSheet, View, AppState} from 'react-native';
 import {NavigationContainer, DefaultTheme} from '@react-navigation/native';
 import {colors, radius, space} from '../design/tokens';
 import {Text} from '../ui/Text';
@@ -65,6 +65,17 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
     return () => {
       alive = false;
     };
+  }, [onboarded, state]);
+
+  /* FX-2237j：闪退/切后台再回来时，如果会话还没恢复（引擎冷启动/网络慢），回前台自动再试一次。 */
+  useEffect(() => {
+    if (onboarded !== true || state !== 'ok') return;
+    const sub = AppState.addEventListener('change', next => {
+      if (next === 'active' && !auth.isLoggedIn()) {
+        void auth.restore().catch(() => false);
+      }
+    });
+    return () => sub.remove();
   }, [onboarded, state]);
 
   useEffect(() => {

@@ -10,7 +10,7 @@
  * 导入返回的是**内核 design** + 原始素材（sourceFiles 的 dataUrl），
  * 所以 App 侧可以直接落成工程条目，不需要 zlib 解析 ZIP。
  */
-import {accountCall, accountGetDataUrl} from '../../web/account/client';
+import {accountCall, accountGetImageUri} from '../../web/account/client';
 import {entriesFromSourceFiles} from './officialEntries';
 import {kv} from '../local/kv';
 
@@ -74,7 +74,8 @@ export async function listOfficialTemplates(
 
 export async function previewOf(item: OfficialTemplate): Promise<string> {
   if (!item.previewPath) return '';
-  return accountGetDataUrl(item.previewPath);
+  /* FX-2237f：预览落成 file://（不再把 base64 放 state；横向列表几十张也不会爆内存）。 */
+  return accountGetImageUri(item.previewPath);
 }
 
 export type OfficialImportResult =

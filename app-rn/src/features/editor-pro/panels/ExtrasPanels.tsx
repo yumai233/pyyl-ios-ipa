@@ -35,16 +35,15 @@ import {publishBin} from '../../../data/remote/binPublish';
 import {buildPublishZip} from '../projectPackage';
 import {prepareDesignFonts} from '../../../data/local/fonts';
 import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
-import {targetOptions} from '../useProEditor';
 import {accountCall} from '../../../web/account/client';
-import {bleSession} from '../../../ble/session';
-import {useWatchConnection} from '../../../ble/useWatchConnection';
-import {WatchConnectSheet} from '../../../components/WatchConnectSheet';
-import {writeWatchface} from '../../../ble/transport';
 import RNFS from 'react-native-fs';
 import {encodeBase64} from '../../../data/local/base64';
+import {bleSession} from '../../../ble/session';
+import {openLoginPrompt} from '../../../app/loginPrompt';
 import type {ProEditor} from '../useProEditor';
 import {ConfigPanel} from './ConfigPanel';
+import {PUBLISH_MODELS, DEFAULT_PUBLISH_MODEL, type PublishModel} from '../../../domain/publishModels';
+import {PublishActions} from '../../publish/PublishActions';
 
 /** 导出文件到 App 沙盒（工程 ZIP / BIN）：路径回传给界面显示，失败如实抛出。 */
 async function saveBlob(name: string, bytes: Uint8Array): Promise<string> {
@@ -129,7 +128,7 @@ export function SimulatePanel({editor}: {editor: ProEditor}) {
           );
         })}
       </View>
-      <Notice text="图表页/控件槽逐项模拟需要按页切场景 —— 本轮只在 sample.values 里给数值；翻页预览 PENDING_DEVICE。" />
+      <Notice text="图表页/控件槽可点画布右下角「下一页」切页；模拟只改 sample.values，不改设计稿。" />
       <View style={{height: 60}} />
     </ScrollView>
   );
@@ -137,13 +136,16 @@ export function SimulatePanel({editor}: {editor: ProEditor}) {
 
 /* ---------------- 发布 ---------------- */
 
-export function PublishPanel({editor}: {editor: ProEditor}) {
-  const [name, setName] = useState(editor.project.name);
-  const [description, setDescription] = useState('');
-  const [busy, setBusy] = useState('');
+export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClose?: () => void}) {
+  const nav = useNavigation<any>();
+  const [busy, setBusy] = useState<'' | 'compile' | 'install' | 'publish'>('');
   const [message, setMessage] = useState('');
-  /** 多机型：默认当前机型，可多选（服务端 MultiSizePublish 同一口径）。 */
-  const [targets, setTargets] = useState<string[]>([editor.targetId]);
+  /** FX-2237v：编辑阶段不选机型；点发布/安装时才选，编译按所选机型的分辨率组。 */
+  const initialModel = useMemo(() => {
+    const connected = bleSession.connected?.target?.id;
+    return PUBLISH_MODELS.find(item => item.targetId === connected) ?? DEFAULT_PUBLISH_MODEL;
+  }, []);
+  const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
   const [bins, setBins] = useState<{targetId: string; bytes: Uint8Array; magic: string; sha256: string}[]>([]);
   const [shareUrl, setShareUrl] = useState('');
   const rights = useMemo(() => {
@@ -154,19 +156,12 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
     }
   }, [editor.project, editor.version]);
 
-  const toggleTarget = (id: string) => {
-    setTargets(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
-    setBins([]);
-  };
-
-  const compile = async () => {
+  const compile = async (model: PublishModel) => {
     setBusy('compile');
     setMessage('');
     try {
-      if (!targets.length) {
-        setMessage('至少选一个机型。');
-        return;
-      }
+      const targetId = model.targetId;
+      const targetScreen = model.resolution;
       /* 字体库：编译前把用到的字体下载并注册进引擎（与网页 prepareDesignFonts 同一条）。 */
       const fontFailures = await prepareDesignFonts({
         layers: (editor.project.design.components ?? []).map((component: any) => ({
@@ -179,7 +174,6 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
          这里用同一个 DesignFontExport 生成 assets/fonts/<fontId>/，否则编译会回退模板字体。 */
       const officialFrames = (editor as unknown as {officialFontFrames?: {dataUrl: string; w: number; h: number}[]}).officialFontFrames;
       const officialId = (editor as unknown as {officialFontId?: string}).officialFontId;
-      const targetScreen = Number(editor.target) || 390;
       let fonts: {id: string; frames: {name: string; bytes: Uint8Array}[]}[] = [];
       if (officialFrames?.length && officialId) {
         const byComponent = new Map<string, {dataUrls: string[]; w: number; h: number; kind: string}>();
@@ -216,41 +210,37 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
 
       const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string}[] = [];
       beginDownloadProgress('正在打包表盘…', null);
-      for (const targetId of targets) {
-        const done = compiled.length;
-        /* 每个机型各打一份设计包（manifest.model 必须与机型一致）。 */
-        /* FX-2222：与网页同一条 —— 发布前先 withFontIds，把 fontId 写进组件；
-           否则包里带了字模，编译也找不到它（会退回模板字体）。 */
-        const publishProject = {
-          ...editor.project,
-          design: withFontIds(editor.project.design as Record<string, any>, {fallbackToCustom: true}),
-        };
-        const packaged = await buildPublishZip(publishProject, {targetId, name, author: '', fonts});
-        if (!packaged.ok || !packaged.zip) {
-          throw new Error(packaged.message || '打包失败');
-        }
-        /* FX-2223（站长 2026-12-12「必须和 Link 一致」）：静态层不再让编译链凭空重画，
-           而是用**同一个引擎渲染器**烘出目标分辨率 + 800 两张背景，交给编译链 ——
-           混排设计（静态文字/图片 + 动态数值）因此不会错位，字体也与预览同源。 */
-        const staticDesign = staticOnlyDesign(editor.project.design);
-        const bakeProject = {...editor.project, design: staticDesign};
-        const [bgTarget, bg800] = await Promise.all([
-          renderDesignPreview(buildRenderPayload(bakeProject, targetScreen)),
-          renderDesignPreview(buildRenderPayload({...bakeProject}, 800)),
-        ]);
-        const bake = {
-          backgroundPngBase64: String(bgTarget.dataUrl.split(',')[1] || ''),
-          background800PngBase64: String(bg800.dataUrl.split(',')[1] || ''),
-        };
-        const result = await compilePackageWithBake(
-          packaged.zip,
-          targetId,
-          (ratio, stage) =>
-            updateDownloadProgress((done + (ratio ?? 0)) / targets.length, stage || '正在打包表盘…'),
-          bake,
-        );
-        compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
+      /* 每个机型各打一份设计包（manifest.model 必须与机型一致）。 */
+      /* FX-2222：与网页同一条 —— 发布前先 withFontIds，把 fontId 写进组件；
+         否则包里带了字模，编译也找不到它（会退回模板字体）。 */
+      const publishProject = {
+        ...editor.project,
+        design: withFontIds(editor.project.design as Record<string, any>, {fallbackToCustom: true}),
+      };
+      const packaged = await buildPublishZip(publishProject, {targetId, name: editor.project.name, author: '', fonts});
+      if (!packaged.ok || !packaged.zip) {
+        throw new Error(packaged.message || '打包失败');
       }
+      /* FX-2223（站长 2026-12-12「必须和 Link 一致」）：静态层不再让编译链凭空重画，
+         而是用**同一个引擎渲染器**烘出目标分辨率 + 800 两张背景，交给编译链 ——
+         混排设计（静态文字/图片 + 动态数值）因此不会错位，字体也与预览同源。 */
+      const staticDesign = staticOnlyDesign(editor.project.design);
+      const bakeProject = {...editor.project, design: staticDesign};
+      const [bgTarget, bg800] = await Promise.all([
+        renderDesignPreview(buildRenderPayload(bakeProject, targetScreen)),
+        renderDesignPreview(buildRenderPayload({...bakeProject}, 800)),
+      ]);
+      const bake = {
+        backgroundPngBase64: String(bgTarget.dataUrl.split(',')[1] || ''),
+        background800PngBase64: String(bg800.dataUrl.split(',')[1] || ''),
+      };
+      const result = await compilePackageWithBake(
+        packaged.zip,
+        targetId,
+        (ratio, stage) => updateDownloadProgress(ratio ?? 0, stage || '正在打包表盘…'),
+        bake,
+      );
+      compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
       /* FX-2222：动态数值由手表固件画，**只能用字模帧**；没有字模就会用固件字体，
          与预览（真实字体）不完全一致。这里如实提醒，不假装一致。 */
       const dynamicTypes = new Set(['time', 'number', 'date', 'battery', 'heartRate']);
@@ -263,8 +253,11 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
       if (fontFailures.length) setMessage(`字体提示：${fontFailures.join('；')}（会回退内置字体）`);
       endDownloadProgress();
       setBins(compiled);
+      setCompiledModel(model);
       editor.setBin({bytes: compiled[0].bytes, sha256: compiled[0].sha256, magic: compiled[0].magic, model: compiled[0].targetId});
-      setMessage(`编译完成：${compiled.map(item => `${item.targetId} ${item.magic} ${item.bytes.length}B`).join(' · ')}`);
+      /* FX-2237r：编译成功就落一份「我的表盘」（本机草稿 + 工程），但**不上云**。 */
+      await editor.save().catch(() => {});
+      setMessage(`编译完成：${model.label}（${targetId}）${compiled[0].magic} ${compiled[0].bytes.length}B`);
     } catch (error) {
       hideDownloadProgress();
       setMessage(`编译失败：${String((error as Error).message ?? error)}`);
@@ -273,17 +266,16 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
     }
   };
 
-  const publish = async () => {
+  const publish = async (model: PublishModel, meta: {name: string; description: string; author: string}) => {
     setBusy('publish');
     setMessage('');
     try {
       if (!bins.length) throw new Error('先编译 BIN');
-      if (!editor.installedOnce) throw new Error('先到「装机」成功写入一次手表，再发布（与网页一致）');
       const result = await publishBin({
-        name: name.trim() || editor.project.name,
-        authorName: '',
-        description: description.trim(),
-        targetId: targets[0] || editor.targetId,
+        name: meta.name || editor.project.name,
+        authorName: meta.author,
+        description: meta.description,
+        targetId: model.targetId,
         bins: bins.map(item => ({targetId: item.targetId, bytes: item.bytes})),
       });
       const url = `${API_BASE}/user#d=${encodeURIComponent(result.key || result.id)}`;
@@ -296,58 +288,57 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
     }
   };
 
+  const installNow = async () => {
+    if (!bins.length) {
+      setMessage('先编译 BIN');
+      return;
+    }
+    setBusy('install');
+    setMessage('');
+    try {
+      const designId = String((editor.project as any)?.design?.id || (editor.project as any)?.id || `pro-${Date.now()}`);
+      const bin = bins[0];
+      await files.savePackage(designId, bin.bytes);
+      try { await kv.set(`package:target:${designId}`, bin.targetId); } catch { /* 目标机型缓存失败不拦安装 */ }
+      nav.navigate('Install', {designId, name: editor.project.name});
+    } catch (error) {
+      setMessage(`准备安装包失败：${String((error as Error).message ?? error)}`);
+    } finally {
+      setBusy('');
+    }
+  };
+
   return (
     <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-      <SectionTitle title="发布" subtitle="机型多选 / 名称 / 描述 / 权属 / 分享链接" />
-      <TextField value={name} placeholder="表盘名称" onCommit={setName} />
-      <View style={{height: 8}} />
-      <TextField value={description} placeholder="描述（可选）" onCommit={setDescription} />
-      <Text variant="caption" weight="700" color="muted" style={styles.sectionLabel}>
-        目标机型（可多选）
-      </Text>
-      <View style={styles.wrap}>
-        {targetOptions().map(target => {
-          const on = targets.includes(target.id);
-          return (
-            <Pressable
-              key={target.id}
-              onPress={() => toggleTarget(target.id)}
-              style={[styles.chip, on && styles.chipActive]}>
-              <Text variant="caption" weight={on ? '800' : '600'} color={on ? 'accent' : 'text'}>
-                {target.label} · {target.resolution}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
-      <Notice text={`当前设计 ${editor.scene.layers.length} 层；${editor.project.entries.length} 个包内素材。`} />
-      <Notice
-        tone={rights.ok === false ? 'warn' : 'info'}
-        text={rights.ok === false ? `发布权属：${rights.reason ?? '不可发布'}` : '发布权属：通过（origin=made）'}
+      <PublishActions
+        initialModel={initialModel}
+        compiled={bins.length && compiledModel
+          ? {
+              label: `已为 ${compiledModel.label}（${compiledModel.resolution}px）编译`,
+              detail: bins.map(item => `${item.magic} ${item.bytes.length}B`).join(' · '),
+            }
+          : null}
+        busy={busy}
+        message={message}
+        canPublish={rights.ok !== false}
+        onLogin={() => openLoginPrompt('上传到社区需要登录引力号')}
+        onCompile={model => void compile(model)}
+        onInstall={() => void installNow()}
+        onPublish={(model, meta) => void publish(model, meta)}
+        onShare={url => void Share.share({message: url, url})}
+        defaultName={editor.project.name}
       />
-      <Notice
-        tone={editor.installedOnce ? 'info' : 'warn'}
-        text={editor.installedOnce ? '已在本会话装机成功，可以发布。' : '还没装机：按网页规则，先在「装机」里成功写入一次手表，再发布。'}
-      />
-      <View style={styles.row}>
-        <Button label="编译 BIN" onPress={compile} loading={busy === 'compile'} />
-        <Button
-          label="发布到市场"
-          variant="secondary"
-          onPress={publish}
-          loading={busy === 'publish'}
-          disabled={!bins.length || !editor.installedOnce}
-        />
-      </View>
-      {bins.length ? <Notice text={bins.map(item => `${item.targetId} ${item.magic} ${item.bytes.length}B`).join(' · ')} /> : null}
-      {message ? <Notice text={message} /> : null}
-      {shareUrl ? (
+      {rights.ok === false ? (
         <View style={styles.row}>
-          <Button label="分享作品链接" variant="ghost" onPress={() => void Share.share({message: shareUrl, url: shareUrl})} />
-          <Button label="再复制一次" variant="ghost" onPress={() => void Share.share({message: shareUrl})} />
+          <Notice tone="warn" text={`发布权属：${rights.reason ?? '不可发布'}`} />
         </View>
       ) : null}
-      <View style={{height: 60}} />
+      {onClose ? (
+        <View style={styles.row}>
+          <Button label="取消" variant="ghost" onPress={onClose} />
+        </View>
+      ) : null}
+      <View style={{height: 40}} />
     </ScrollView>
   );
 }
@@ -394,43 +385,7 @@ export function ImportPanel({editor}: {editor: ProEditor}) {
   );
 }
 
-/* ---------------- 装机 ---------------- */
-
-export function InstallPanel({editor}: {editor: ProEditor}) {
-  const nav = useNavigation<any>();
-  const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  /* FX-2235（站长 2026-12-12）：装机**只有一套面板**（features/install/InstallScreen）。
-     旧的面板自己读槽位、自己写表：连接状态不由它维护，才会出现「显示已连接、读槽位却手表已断开」。
-     这里只做一件事：把编译好的 BIN 存成本机包 → 打开共用安装面板。 */
-  const openInstall = async () => {
-    if (!editor.bin) { setMessage('先到「发布」里编译 BIN'); return; }
-    setBusy(true);
-    setMessage('');
-    try {
-      const designId = String((editor.project as any)?.design?.id || (editor.project as any)?.id || `pro-${Date.now()}`);
-      await files.savePackage(designId, editor.bin.bytes);
-      try { await kv.set(`package:target:${designId}`, editor.targetId); } catch { /* 目标机型缓存失败不拦安装 */ }
-      nav.navigate('Install', {designId, name: (editor.project as any)?.name || '我的表盘'});
-    } catch (error) {
-      setMessage(`准备安装包失败：${String((error as Error).message ?? error)}`);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <ScrollView contentContainerStyle={styles.content}>
-      <SectionTitle title="装机" subtitle="和 App 其它地方同一套安装面板：连接、槽位、进度都在那里。" />
-      <Notice text={editor.bin ? `已编译：${editor.bin.model || editor.targetId} · ${Math.round((editor.bin.bytes?.length || 0) / 1024)} KB` : '还没有编译 BIN。先到「发布」编译，再来装机。'} />
-      {message ? <Notice tone="warn" text={message} /> : null}
-      <View style={styles.row}>
-        <Button label={busy ? '准备中…' : '打开安装面板'} onPress={() => void openInstall()} disabled={busy || !editor.bin} />
-      </View>
-    </ScrollView>
-  );
-}
+/* ---------------- 自动化 ---------------- */
 
 export function AutomationPanel({editor}: {editor: ProEditor}) {
   const [output, setOutput] = useState('');
@@ -485,6 +440,30 @@ const styles = StyleSheet.create({
     maxWidth: '100%',
   },
   chipActive: {backgroundColor: colors.accentPill},
+  modelCurrent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.m,
+    paddingVertical: 10,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    marginVertical: 6,
+  },
+  modelList: {paddingVertical: 4},
+  modelGroup: {paddingTop: 6},
+  modelFamily: {paddingBottom: 4},
+  modelWrap: {flexDirection: 'row', flexWrap: 'wrap', gap: 6},
+  modelChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    backgroundColor: colors.sand,
+  },
+  modelChipOn: {backgroundColor: colors.accentPill},
   notice: {padding: space.s, borderRadius: radius.md, backgroundColor: colors.panel2, marginVertical: 4},
   noticeWarn: {backgroundColor: colors.accentSoft},
   domainRow: {paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line},

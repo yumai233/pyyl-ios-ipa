@@ -85,8 +85,29 @@ const BLE_STATE_MESSAGE: Record<string, string> = {
    8KB 从未真正发出过（就是这次被拦下的），等真机验证通过再打开。 */
 const BLOCK = 4096;
 const BLOCK_FALLBACK = 4096;
-const VERIFY_ATTEMPTS = 8;
+const VERIFY_ATTEMPTS = 12;
 const VERIFY_INTERVAL = 500;
+/* FX-2237x：装表盘偶发「停在一个百分比」的应急机制。
+   C-LINK 的做法是单块失败就整单失败；站长要求必须装进去，所以这里：
+     · 单块 ACK 超时/被拒 ⇒ 同块最多重发 3 次（先短等，别一卡就 20 秒）；
+     · 还是不行 ⇒ 断开重连、重新授权，从第 0 块整单重来（最多 3 趟）；
+     · 重连后先看槽位：如果表盘其实已经写进去了，直接算成功。 */
+const BLOCK_ATTEMPTS = 3;
+const TRANSFER_PASSES = 3;
+const READY_TIMEOUT = 10000;
+const BLOCK_DONE_TIMEOUT = 15000;
+const RETRY_DELAY = 400;
+/** 这些错误重连后整单重来有意义；槽位满/包本身不合法/认证被拒就不重试。 */
+const RETRYABLE_TRANSFER_CODES = new Set([
+  'BLE_ACK_TIMEOUT',
+  'BLE_ACK_BAD',
+  'BLE_BLOCK_REJECTED',
+  'BLE_BLOCK_RETRY_EXHAUSTED',
+  'BLE_WRITE_FAILED',
+  'BLE_NOT_CONNECTED',
+  'BLE_SLOTS_FAILED',
+  'BLE_NOT_CONFIRMED',
+]);
 
 export class BleTransportError extends Error {
   code: string;
@@ -114,11 +135,29 @@ export class BleTransport {
   private goneSub: Subscription | null = null;
   private queue: Uint8Array[] = [];
   private waiters: {accept?: (v: Uint8Array) => boolean; resolve: (v: Uint8Array | null) => void; timer: ReturnType<typeof setTimeout>}[] = [];
+  /** FX-2237w：SystemBind 只在真正需要时做一次；连接本身不写任何设置。 */
+  private authHandler: (() => Promise<void>) | null = null;
+  private authenticated = false;
+  /** FX-2237x：装表盘卡死时用来断开重连（不把上次的设备 id 丢掉）。 */
+  private lastConnectId: string | null = null;
   info: WatchInfo | null = null;
   scanning = false;
 
   constructor(manager?: BleManager) {
     this.manager = manager ?? null;
+  }
+
+  /** 由会话层注入「用当前账号做 SystemBind」；连接时不执行。 */
+  setAuthHandler(handler: (() => Promise<void>) | null): void {
+    this.authHandler = handler;
+    this.authenticated = false;
+  }
+
+  /** 真正要用到授权能力（读槽位 / 装表盘）前才做，且每个连接最多一次。 */
+  async ensureAuthenticated(): Promise<void> {
+    if (this.authenticated || !this.authHandler) return;
+    await this.authHandler();
+    this.authenticated = true;
   }
 
   /** 第一次用时才创建原生 BleManager（避免 App 启动/无权限时碰原生层）。 */
@@ -271,12 +310,14 @@ export class BleTransport {
 
   async connect(id: string): Promise<WatchInfo> {
     this.stopScan();
+    this.lastConnectId = id;
     const device = await this.mgr().connectToDevice(id, {timeout: 15000});
     /* 顺序与原生 App 一致：先发现服务，再要 MTU（反过来的话部分机型会把 MTU 协商吞掉）。 */
     await device.discoverAllServicesAndCharacteristics();
     /* FX-2210：尽量要更大的 MTU（失败就维持默认，不影响连接）。 */
     await device.requestMTU(517).catch(() => {});
     this.device = device;
+    this.authenticated = false;
     /* FX-2210：装表盘时提高 Android 连接优先级（更短的连接间隔 ⇒ 传得更快）；失败忽略。 */
     if (Platform.OS === 'android') {
       await device.requestConnectionPriority(ConnectionPriority.High).catch(() => null);
@@ -487,11 +528,12 @@ export class BleTransport {
     return this.take(timeoutMs, v => (v[0] & 0xff) === 0x78);
   }
 
-  private async sendBlock(header: Uint8Array, block: Uint8Array, fileIndex = FILE_INDEX): Promise<void> {
+  /** 单块一次发送（失败由 `sendBlock` 决定是否重发）。 */
+  private async sendBlockOnce(header: Uint8Array, block: Uint8Array, fileIndex = FILE_INDEX, frameDelayMs = 0): Promise<void> {
     this.queue = [];
     await this.write(CHAR_CONTROL_WRITE, SERVICE_CONTROL, header);
-    const ready = await this.waitAck(15000);
-    if (!ready) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表 15 秒内没有应答（等待 ready）。');
+    const ready = await this.waitAck(READY_TIMEOUT);
+    if (!ready) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表没有应答（等待 ready）。');
     if (ackProblem(ready)) throw new BleTransportError('BLE_ACK_BAD', `ready ACK 不合法：${ackProblem(ready)}`);
     if (blocksDone(ready, fileIndex)) return;
     if (ready.length !== 9) throw new BleTransportError('BLE_ACK_BAD', 'ready 阶段要求 9 字节 ACK。');
@@ -517,6 +559,10 @@ export class BleTransport {
           frame[2] = fileIndex;
           frame.set(block.subarray(from, to), 3);
           await this.write(CHAR_BULK_WRITE, SERVICE_BULK, frame);
+          /* FX-2237x：官方 watchface 工具每帧 sleep(3ms)；我们之前为提速去掉了，
+             部分固件因此偶发丢帧 ⇒ 整块 ACK 永远不来（就是“卡在一个百分比”）。
+             首轮仍然 0ms，重发时才补 3ms，兼顾速度与稳定。 */
+          if (frameDelayMs > 0) await sleep(frameDelayMs);
         }
         break;
       } catch (e) {
@@ -528,11 +574,58 @@ export class BleTransport {
       }
     }
 
-    const done = await this.waitAck(20000);
-    if (!done) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表 20 秒内没有确认这一块。');
+    const done = await this.waitAck(BLOCK_DONE_TIMEOUT);
+    if (!done) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表没有确认这一块。');
     const problem = ackProblem(done);
     if (problem) throw new BleTransportError('BLE_ACK_BAD', `complete ACK 不合法：${problem}`);
     if (!blocksDone(done, fileIndex)) throw new BleTransportError('BLE_BLOCK_REJECTED', '手表拒绝了这一块数据。');
+  }
+
+  /**
+   * 单块带重发的发送入口。站长 2026-12-13：「卡在一个百分比就失败、必须点重新安装」——
+   * 现在遇到 ACK 超时/被拒，**同块**先自动重发，最多 `BLOCK_ATTEMPTS` 次。
+   */
+  private async sendBlock(
+    header: Uint8Array,
+    block: Uint8Array,
+    fileIndex = FILE_INDEX,
+    onRetry?: (attempt: number, reason: string) => void,
+    baseDelayMs = 0,
+  ): Promise<void> {
+    let last: unknown = null;
+    for (let attempt = 1; attempt <= BLOCK_ATTEMPTS; attempt++) {
+      try {
+        /* 首轮默认全速；重发 / 整单重来时每帧补 3ms（与官方工具一致），减少丢帧。 */
+        const delay = attempt === 1 ? baseDelayMs : 3;
+        await this.sendBlockOnce(header, block, fileIndex, delay);
+        return;
+      } catch (e) {
+        last = e;
+        const code = e instanceof BleTransportError ? e.code : '';
+        /* 帧数超过 256 是包本身的问题，重发也没用。 */
+        if (code === 'BLE_TOO_MANY_FRAMES') throw e;
+        if (attempt < BLOCK_ATTEMPTS) {
+          onRetry?.(attempt, e instanceof Error ? e.message : String(e));
+          await sleep(RETRY_DELAY);
+        }
+      }
+    }
+    throw last instanceof Error
+      ? last
+      : new BleTransportError('BLE_BLOCK_RETRY_EXHAUSTED', '这一块反复重试仍然没有成功。');
+  }
+
+  /** 装表盘卡死时的应急：断开、等一拍、连回同一台手表（授权由下一次 ensureAuthenticated 重做）。 */
+  private async recoverConnection(): Promise<void> {
+    const id = this.lastConnectId;
+    if (!id) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开，且没有可重连的设备。');
+    try {
+      await this.disconnect();
+    } catch {
+      /* 已经断了 */
+    }
+    await sleep(600);
+    await this.connect(id);
   }
 
   /** 完整安装：encode → 槽位 → 4096 分块 → 8 次核对。 */
@@ -543,6 +636,14 @@ export class BleTransport {
     const onPhase = cbs.onPhase ?? (() => {});
     const onProgress = cbs.onProgress ?? (() => {});
     if (!this.device) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。');
+
+    /* FX-2237w：只有真要装表盘时才做 SystemBind（它会把手表时间/时区/单位一起带过去）。
+       连接后什么都不写，避免「只是连一下，表盘设置就被改了」。 */
+    onPhase('正在确认手表授权…');
+    if (!this.authHandler) {
+      throw new BleTransportError('BLE_AUTH_REQUIRED', '装表盘需要先登录高驰账号（手表绑定认证）。');
+    }
+    await this.ensureAuthenticated();
 
     onPhase('正在校验表盘文件…');
     const encoded = encodeWatchfaceFile(binData);
@@ -555,14 +656,63 @@ export class BleTransport {
     else slot = findEmptySlot(slots);
     if (slot < 0 || slot >= slots.length) throw new BleTransportError('BLE_NO_SLOT', '手表上已经没有空槽位了。');
 
+    /* FX-2237x：整单最多重来 3 趟（等价于用户点「重新安装」），每趟之间断开重连一次。
+       上一趟可能其实已经写进去了：重连后先查槽位，命中就直接算成功。 */
+    let lastError: unknown = null;
+    for (let pass = 1; pass <= TRANSFER_PASSES; pass++) {
+      try {
+        await this.transferPass(file, slot, encoded, onPhase, onProgress, pass > 1);
+        return {slot, faceId: encoded.faceId, magic: encoded.magic};
+      } catch (error) {
+        lastError = error;
+        const code = error instanceof BleTransportError ? error.code : '';
+        if (!RETRYABLE_TRANSFER_CODES.has(code) || pass >= TRANSFER_PASSES) break;
+        onPhase(`传输卡住了，正在重连并整单重试（${pass}/${TRANSFER_PASSES - 1}）…`);
+        try {
+          await this.recoverConnection();
+          await this.ensureAuthenticated();
+          const now = await this.readSlots().catch(() => [] as number[]);
+          if (Number.isInteger(slot) && (now[slot] >>> 0) === (encoded.faceId >>> 0)) {
+            onProgress(file.length, file.length);
+            return {slot, faceId: encoded.faceId, magic: encoded.magic};
+          }
+        } catch {
+          /* 重连失败：让下一趟再试一次；下一趟开始前还会 ensureAuthenticated */
+        }
+      }
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new BleTransportError('BLE_NOT_CONFIRMED', '表盘没有装成功。');
+  }
+
+  /** 一趟完整传输：逐块发送 + 装完核对。失败由 `syncWatchface` 决定是否重连整单重来。 */
+  private async transferPass(
+    file: Uint8Array,
+    slot: number,
+    encoded: {faceId: number; magic: string},
+    onPhase: (s: string) => void,
+    onProgress: (sent: number, total: number) => void,
+    safeMode = false,
+  ): Promise<void> {
+    const totalBlocks = Math.ceil(file.length / BLOCK);
     onPhase('正在传输表盘数据…');
     let offset = 0;
     let blockSize = BLOCK;
     while (offset < file.length) {
       const to = Math.min(offset + blockSize, file.length);
       const block = file.subarray(offset, to);
+      const blockNo = Math.floor(offset / BLOCK) + 1;
       try {
-        await this.sendBlock(encodeBlockHeader(block, offset, file.length, slot), block);
+        await this.sendBlock(
+          encodeBlockHeader(block, offset, file.length, slot),
+          block,
+          FILE_INDEX,
+          (attempt, reason) => {
+            onPhase(`第 ${blockNo}/${totalBlocks} 块没收到确认，正在重发（${attempt}/${BLOCK_ATTEMPTS}）：${reason}`);
+          },
+          safeMode ? 3 : 0,
+        );
       } catch (e) {
         const code = e instanceof BleTransportError ? e.code : '';
         /* 手表不认 8KB 块（少数固件）⇒ 退回 4KB 重发这一块，其余都按 4KB。 */
@@ -581,7 +731,7 @@ export class BleTransport {
       await sleep(i === 0 ? 250 : VERIFY_INTERVAL);
       const now = await this.readSlots();
       if ((now[slot] >>> 0) === (encoded.faceId >>> 0)) {
-        return {slot, faceId: encoded.faceId, magic: encoded.magic};
+        return;
       }
     }
     throw new BleTransportError('BLE_NOT_CONFIRMED', `手表没有确认这个表盘装好了（${VERIFY_ATTEMPTS} 次核对都没对上）。`);
@@ -601,10 +751,21 @@ function ackProblem(ack: Uint8Array): string {
   return '';
 }
 
-/** bindProfile 之后补当前 UTC 秒（CorosAccountAuth.kt:208）。 */
+/** COROS 协议里所有“秒”都以 2014-01-01 为基准（C-LINK 的解析端会 +1388534400）。 */
+export const COROS_EPOCH_BASE = 1388534400;
+
+/**
+ * bindProfile 之后补「当前时间 - 2014 基准」的秒数。
+ *
+ * FX-2237w：以前写的是**完整 Unix 秒**。官方 watchface 工具里也是完整 Unix，但 C-LINK
+ * （站长实测从不改手表设置的那一套）发的是 `unix - 1388534400`，而且 C-LINK 的解析端
+ * 明确 `+1388534400`。手表把这 4 字节当成「时间同步」：发完整 Unix ⇒ 时间/日期被写成
+ * 很久以后，同时触发固件「同步后把 24 小时制改回 12 小时」的老问题。
+ * 现在与 C-LINK 逐字节同口径（时间仍然是它解析端认可的那个基准）。
+ */
 export function initialPayload(profile: Uint8Array): Uint8Array {
   const p = new Uint8Array(profile);
-  const t = Math.floor(Date.now() / 1000);
+  const t = (Math.floor(Date.now() / 1000) - COROS_EPOCH_BASE) >>> 0;
   p[5] = t & 0xff;
   p[6] = (t >>> 8) & 0xff;
   p[7] = (t >>> 16) & 0xff;

@@ -25,6 +25,7 @@ import {bleSession} from '../../ble/session';
 import {auth} from '../../ble/auth';
 import {files} from '../../data/local/files';
 import {getDraft} from '../../data/local/drafts';
+import {kv} from '../../data/local/kv';
 import {listSlotFaces, rememberSlotFace, type SlotFace} from '../../data/local/slotFaces';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
 import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
@@ -128,6 +129,9 @@ export function InstallScreen() {
         });
         const deviceId = bleSession.connected?.id || '';
         await rememberSlotFace(deviceId, slot, {designId, name, coverUrl, faceId: result.faceId}).catch(() => null);
+        /* FX-2237al：「已装到手表」标记只在这里写（简易编辑器回来时据此显示），
+           以前写完被别的重构删掉了，徽章就再也没出现过。 */
+        await kv.set(`installed:design:${designId}`, new Date().toISOString()).catch(() => {});
         setStage('done');
         await loadSlots();
       } catch (e) {

@@ -16,6 +16,7 @@ import {DynamicBrand} from '../../ui/DynamicBrand';
 import {usePopOnChange} from '../../ui/Motion';
 import {hapticTap} from '../../design/platform';
 import {useToast} from '../../ui/Toast';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import {accountCall} from '../../web/account/client';
 import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
@@ -153,7 +154,7 @@ export function EngageScreen() {
 
   const vote = async (kind: 'wish' | 'bug', id: string, dir: 'up' | 'down') => {
     if (!account.user) {
-      toast.show('登录后才能点赞 / 投票', 'normal');
+      openLoginPrompt('登录后才能点赞 / 投票');
       return;
     }
     const prev = myVotes[id];

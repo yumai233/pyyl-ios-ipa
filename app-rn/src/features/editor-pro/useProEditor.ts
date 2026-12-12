@@ -33,6 +33,7 @@ import {loadFontBytesWithProgress, loadNativeFont} from '../../data/local/fonts'
 import {hasIconPaint, registerIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {fetchOfficialIconBytes} from '../../data/remote/iconLibrary';
 import {loadStoredProject, saveProProject} from '../../data/local/proProject';
+import {takePendingProProject} from '../../data/local/pendingProProject';
 import {buildClockStyleCommands, buildSplitTimeCommands} from '../../../../src/watchfaces/editor/EditorClock.mjs';
 import {TEMPLATE_CHOICES, buildTemplate} from '../../../../src/watchfaces/editor/EditorTemplates.mjs';
 import {arrangeDataValues} from '../../../../src/watchfaces/editor/EditorLayout.mjs';
@@ -92,10 +93,14 @@ export function findLayer(project: EditorProject, id: string): {list: string; co
 
 type Options = {designId?: string; targetId?: string; initialPanel?: ProPanelId | null};
 
+/** 编辑画布固定用最高分辨率（466）；发布时再选机型、由编译链转成对应分辨率。 */
+export const EDITOR_CANVAS_SIZE = 466;
+
 export function useProEditor(options: Options = {}) {
   const [draftId, setDraftId] = useState(options.designId ?? newDraftId());
-  const [targetId, setTargetId] = useState(options.targetId ?? 'pace-4');
-  const [target, setTarget] = useState(() => resolutionFor(options.targetId ?? 'pace-4'));
+  /* FX-2237v：编辑阶段不再选机型。草稿里只记一个「画布组」用于回读，不参与编译。 */
+  const [targetId] = useState('pace-4-pro');
+  const [target] = useState(EDITOR_CANVAS_SIZE);
   const [project, setProject] = useState<EditorProject>(() => {
     const starter = starterDesign({name: '我的表盘'});
     const created = createBlankProject({design: starter.design, name: starter.manifest?.name ?? '我的表盘', manifest: starter.manifest});
@@ -144,6 +149,12 @@ export function useProEditor(options: Options = {}) {
     let alive = true;
     (async () => {
       try {
+        const pendingProject = takePendingProProject(options.designId as string);
+        if (pendingProject) {
+          if (!alive) return;
+          replaceProject(pendingProject);
+          return;
+        }
         const stored = await loadStoredProject(options.designId as string);
         const draft = await getDraft(options.designId as string);
         if (!alive) return;
@@ -564,6 +575,33 @@ export function useProEditor(options: Options = {}) {
     [project, command, say],
   );
 
+  /** 改**已选中**的实时数据指标（不再只能新增）。 */
+  const setLiveMetric = useCallback(
+    (id: string, metric: string) => {
+      const found = findLayer(project, id);
+      if (!found) return {ok: false as const};
+      const type = metric === 'heartRate' ? 'heartRate' : 'number';
+      const binding = {...(found.component.binding ?? {}), metric};
+      return command(`改为 ${{heartRate: '心率', steps: '步数', kcal: '卡路里', exercise: '锻炼时长', stress: '压力', stamina: '体能', sleepScore: '睡眠评分', todayRun: '今日跑步', todayBike: '今日骑行', todaySwim: '今日游泳', todayElev: '今日爬升', weekRun: '本周跑步', weekBike: '本周骑行'}[metric] ?? metric}`, [
+        {op: 'update_component', id, patch: {type, binding}},
+      ]);
+    },
+    [project, command],
+  );
+
+  /** 改已选中的状态 spot（蓝牙/勿扰/久坐）。 */
+  const setStatusKind = useCallback(
+    (id: string, kind: string) => {
+      const found = findLayer(project, id);
+      if (!found) return {ok: false as const};
+      const binding = {...(found.component.binding ?? {}), kind};
+      return command(`改为 ${{bluetooth: '蓝牙', noDisturb: '勿扰', sedentary: '久坐'}[kind] ?? kind}`, [
+        {op: 'update_component', id, patch: {binding}},
+      ]);
+    },
+    [project, command],
+  );
+
   /** 状态 spot（蓝牙/飞行、勿扰/睡眠、久坐）。 */
   const addStatusSpot = useCallback(
     (kind: string) => {
@@ -844,14 +882,29 @@ export function useProEditor(options: Options = {}) {
 
   const importPackage = useCallback(
     async (payload: {name: string; design: Record<string, any>; entries?: ProjectEntry[]; manifest?: Record<string, any> | null}) => {
+      const nextId = payload.name ? `pro-${Date.now().toString(36)}` : draftId;
+      /* FX-2237g：官方预览在缓存目录，复制到 Documents/draft-covers 后草稿卡长期可用。 */
+      let design = payload.design;
+      const cover = String(design?.coverUri || '');
+      if (cover.startsWith('file://')) {
+        try {
+          const dir = `${RNFS.DocumentDirectoryPath}/draft-covers`;
+          if (!(await RNFS.exists(dir))) await RNFS.mkdir(dir);
+          const dest = `${dir}/${nextId.replace(/[^A-Za-z0-9._-]/g, '-')}.png`;
+          await RNFS.copyFile(cover.slice('file://'.length), dest);
+          design = {...design, coverUri: `file://${dest}`};
+        } catch {
+          /* 复制失败就继续用缓存路径；不影响打开。 */
+        }
+      }
       const next = createProject({
         entries: payload.entries ?? [],
-        design: payload.design,
+        design,
         manifest: payload.manifest ?? null,
         name: payload.name,
       });
       replaceProject(next);
-      setDraftId(payload.name ? `pro-${Date.now().toString(36)}` : draftId);
+      setDraftId(nextId);
       say(`已导入：${payload.name}（${next.entries.length} 个文件）`);
     },
     [replaceProject, say, draftId],
@@ -868,10 +921,6 @@ export function useProEditor(options: Options = {}) {
     version,
     target,
     targetId,
-    setTargetId: (id: string) => {
-      setTargetId(id);
-      setTarget(resolutionFor(id));
-    },
     selection,
     setSelection,
     selectedLayer,
@@ -923,6 +972,8 @@ export function useProEditor(options: Options = {}) {
     officialFontKind,
     setBatteryStyle,
     addLiveMetric,
+    setLiveMetric,
+    setStatusKind,
     addStatusSpot,
     setRoleColor,
     arrangeLiveData,

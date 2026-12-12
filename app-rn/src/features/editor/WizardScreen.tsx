@@ -1,11 +1,10 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import Animated, {FadeIn, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import Animated, {FadeIn, runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {
   Alert,
   ScrollView,
   Share,
   StyleSheet,
-  TextInput,
   View,
   useWindowDimensions,
 } from 'react-native';
@@ -30,25 +29,26 @@ import {SIMULATION_SCENES} from '../../../../src/watchfaces/editor/EditorSimulat
 import {useToast} from '../../ui/Toast';
 import {Slider} from '../../ui/Slider';
 import {useAccount} from '../../app/providers/AccountProvider';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import {getDraft, saveDraft} from '../../data/local/drafts';
+import {takePendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {files} from '../../data/local/files';
-import {listFonts, loadNativeFont, prefetchFont, prepareDesignFonts, previewFontFamily, type FontEntry} from '../../data/local/fonts';
+import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFontFamily, hasPreviewFont, type FontEntry} from '../../data/local/fonts';
 import {decodeBase64} from '../../data/local/base64';
 import {readOfficialFontFrames} from '../../data/remote/officialFonts';
 import {OfficialFontPicker} from '../../components/OfficialFontPicker';
 import {kv} from '../../data/local/kv';
 import {compile, registerFont, validationErrors, normalizeTargetId} from '../../engine/bridge';
-import {designJsonFromEditor} from '../../editor-core/designFromEditor.mjs';
-import {createProject} from '../../editor-core';
-import {saveProProject} from '../../data/local/proProject';
-import {publishDesign} from '../../data/remote/designPublish';
-import {buildPackageFromEditor} from '../../data/remote/publishFromEditor';
+import {publishBin} from '../../data/remote/binPublish';
 import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {bleSession} from '../../ble/session';
+import {PublishActions} from '../publish/PublishActions';
+import {DEFAULT_PUBLISH_MODEL, PUBLISH_MODELS, type PublishModel} from '../../domain/publishModels';
 import {ModelStep, ElementsStep} from './panels/BasicSteps';
 import {BackgroundStep} from './panels/BackgroundStep';
 import {StyleStep} from './panels/StyleStep';
 import {AodStep} from './panels/AodStep';
+import {AodBackgroundStep} from './panels/AodBackgroundStep';
 import {EditorCanvas} from './canvas/EditorCanvas';
 import {WatchCanvas} from './canvas/WatchCanvas';
 import {
@@ -123,18 +123,21 @@ export function WizardScreen() {
   const [busy, setBusy] = useState(false);
   const [busyStage, setBusyStage] = useState('');
   const [installed, setInstalled] = useState(false);
-
-  const [publishOpen, setPublishOpen] = useState(false);
-  const [publishName, setPublishName] = useState('');
-  const [publishAuthor, setPublishAuthor] = useState('');
-  const [publishDesc, setPublishDesc] = useState('');
+  const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
+  const [compiledBin, setCompiledBin] = useState<{bytes: Uint8Array; targetId: string; magic: string; sha256: string} | null>(null);
   const [publishing, setPublishing] = useState(false);
-  const [publishReady, setPublishReady] = useState(false);
+  /* FX-2237ac：测试页的模拟状态放到页面级 —— 圆形预览固定在顶部，下面的控件单独滚动。 */
+  const [simAod, setSimAod] = useState(false);
+  const [simMinutes, setSimMinutes] = useState(10 * 60 + 24);
+  const [simSceneId, setSimSceneId] = useState('daily');
+  const [simRandomValues, setSimRandomValues] = useState<Record<string, number> | null>(null);
   const [handles, setHandles] = useState(true);
   const [nowText, setNowText] = useState(() => fmtTime(new Date().getHours() * 60 + new Date().getMinutes()));
   const [fontOpen, setFontOpen] = useState(false);
   const [fonts, setFonts] = useState<FontEntry[]>([]);
   const [fontsLoading, setFontsLoading] = useState(false);
+  const [fontProgress, setFontProgress] = useState<Record<string, number | null>>({});
+  const [fontApplying, setFontApplying] = useState('');
   const [officialFontOpen, setOfficialFontOpen] = useState(false);
   const [fontScope, setFontScope] = useState<'light' | 'aod'>('light');
   /* FX-2237：壁纸明暗（自动配色）与「上一次的壁纸签名」，换壁纸时重算。 */
@@ -149,14 +152,15 @@ export function WizardScreen() {
     let alive = true;
     (async () => {
       const id = route.params?.designId;
-      const draft = id ? await getDraft(id).catch(() => null) : null;
-      const baseRaw = draft?.design ?? createBlankDesign(bleSession.connected?.target?.id);
+      /* FX-2237u：官方导入的简易工程先吃内存，超大字体帧/背景不必等 AsyncStorage。 */
+      const pending = id ? takePendingSimpleDesign(id) : null;
+      const draft = pending ? null : (id ? await getDraft(id).catch(() => null) : null);
+      const baseRaw = pending ?? draft?.design ?? createBlankDesign(bleSession.connected?.target?.id);
       /* 官方导入的草稿 targetId 可能是 W336 这类硬件码，先收敛成 App 的机型 id。 */
       const base = {...baseRaw, targetId: normalizeTargetId(baseRaw.targetId)};
       if (!alive) return;
       setDesign(base);
-      setPublishName(base.name);
-      const wanted = (route.params?.startStep || draft?.wizardStep || 'model') as StepId;
+      const wanted = (route.params?.startStep || (pending ? 'style' : draft?.wizardStep) || 'model') as StepId;
       setStep(WIZARD_STEPS.some(s => s.id === wanted) ? wanted : 'model');
     })();
     return () => {
@@ -168,8 +172,7 @@ export function WizardScreen() {
     latest.current = {design, step};
   }, [design, step]);
 
-  /* 装没装到手表：由设备页（真正写完 BLE 之后）落的标记决定。
-     发布到市场只在装完之后出现。 */
+  /* 装没装到手表：由设备页（真正写完 BLE 之后）落的标记决定；只用于「已装到手表」提示。 */
   useFocusEffect(
     useCallback(() => {
       let alive = true;
@@ -527,17 +530,20 @@ export function WizardScreen() {
   });
 
   /* ---------------- 编译 / 导出 / 安装 / 发布 ---------------- */
-  const compileCurrent = async (): Promise<{bytes: Uint8Array; sha256: string; magic: string}> => {
+  const compileCurrent = async (model?: PublishModel | null): Promise<{bytes: Uint8Array; sha256: string; magic: string}> => {
     if (!design) throw new Error('没有设计稿');
+    const targetId = model?.targetId || design.targetId;
     await prepareDesignFonts(design, () => {});
     beginDownloadProgress('正在打包表盘…', null);
     try {
-      const result = await compile({...design, targetId: design.targetId}, design.targetId, (ratio, stage) =>
+      const result = await compile({...design, targetId}, targetId, (ratio, stage) =>
         updateDownloadProgress(ratio, stage || '正在打包表盘…'),
       );
       await files.savePackage(design.id, result.bytes);
-      await kv.set(`package:target:${design.id}`, design.targetId);
+      await kv.set(`package:target:${design.id}`, targetId);
       endDownloadProgress();
+      setCompiledBin({bytes: result.bytes, targetId, magic: result.magic, sha256: result.sha256});
+      if (model) setCompiledModel(model);
       return result;
     } catch (error) {
       hideDownloadProgress();
@@ -554,37 +560,56 @@ export function WizardScreen() {
    * 真正选本机 TTF/OTF，复制到 App 目录、注册进引擎，然后落到当前选中元素。
    * 编译时 prepareDesignFonts 会从这个本地文件再注册一次（BIN 里就是真字体）。
    */
-  const pickUploadFont = async () => {
+  const pickUploadFont = async (scopeOverride?: 'light' | 'aod') => {
+    const scope = scopeOverride || fontScope;
+    const uploadTarget = scope === 'aod' ? selectedAod : selectedLight;
+    /* FX-2237ab：没选中文字元素时以前会「看起来应用成功」但什么都没改；现在先说清楚。 */
+    if (!uploadTarget) {
+      toast.show('先在画布上点一个文字元素，再上传字体', 'err');
+      return;
+    }
     try {
       const [picked] = await pick({
-        type: ['public.truetype-font', 'public.opentype-font', 'font/ttf', 'font/otf', 'application/x-font-ttf'],
+        /* Android 的文档选择器对 UTI 不敏感；加 *.* 保证一定能打开，再按扩展名校验。
+           iOS 仍认 public.truetype-font / public.opentype-font。 */
+        type: ['public.truetype-font', 'public.opentype-font', 'font/ttf', 'font/otf', 'application/x-font-ttf', '*/*'],
         mode: 'import',
-      });
+      } as any);
       if (!picked) return;
-      const copies = await keepLocalCopy({
-        files: [{uri: picked.uri, fileName: picked.name || 'uploaded.ttf'}],
-        destination: 'documentDirectory',
-      });
-      const copy = copies[0];
-      if (!copy || copy.status !== 'success') throw new Error('复制字体文件失败');
+      const lower = String(picked.name || '').toLowerCase();
+      if (!/\.(ttf|otf)$/.test(lower)) {
+        toast.show('只支持 TTF / OTF 字体文件', 'err');
+        return;
+      }
+      let localUri = String(picked.uri || '');
+      try {
+        const copies = await keepLocalCopy({
+          files: [{uri: picked.uri, fileName: picked.name || 'uploaded.ttf'}],
+          destination: 'documentDirectory',
+        });
+        const copy = copies[0];
+        if (copy && copy.status === 'success' && copy.localUri) localUri = copy.localUri;
+      } catch {
+        /* 有些机型 keepLocalCopy 失败：直接用选择器给的 uri 读（content:// 用 RNFS 读不了时下面会报真实错误）。 */
+      }
+      const path = localUri.replace(/^file:\/\//, '');
+      if (!(await RNFS.exists(path))) throw new Error('字体文件读不到（请换一个文件管理器再选一次）');
       const family = String(picked.name || 'Uploaded')
-        .replace(/\.(ttf|otf|woff2?)$/i, '')
+        .replace(/\.(ttf|otf)$/i, '')
         .trim()
         .slice(0, 40) || 'Uploaded';
-      const b64 = await RNFS.readFile(copy.localUri.replace(/^file:\/\//, ''), 'base64');
+      const b64 = await RNFS.readFile(path, 'base64');
+      if (!b64) throw new Error('字体文件是空的');
       await registerFont(family, 400, decodeBase64(b64));
-      /* FX-2237：预览用原生 FontLoader 注册同一份字节；失败就如实说（装表仍用真字体）。 */
-      const previewOk = await loadNativeFont(family, copy.localUri);
-      const uploadTarget = fontScope === 'aod' ? selectedAod : selectedLight;
-      if (uploadTarget) {
-        patchLayer(
-          uploadTarget,
-          {fontFamily: family, fontFile: copy.localUri, fontSource: 'upload', autoContrast: false},
-          fontScope,
-          true,
-        );
-      }
-      toast.show(previewOk ? `已应用字体：${family}` : `已应用字体：${family}（预览暂用近似字形）`, 'ok');
+      /* 预览用原生 FontLoader 注册同一份字节；失败就如实说（装表仍用真字体）。 */
+      const previewOk = await loadNativeFont(family, localUri);
+      patchLayer(
+        uploadTarget,
+        {fontFamily: family, fontFile: localUri, fontSource: 'upload', autoContrast: false},
+        scope,
+        true,
+      );
+      toast.show(previewOk ? `已应用字体：${family}` : `已应用字体：${family}（预览暂用近似字形，表盘会用真字体）`, 'ok');
     } catch (e) {
       if (isErrorWithCode(e) && e.code === errorCodes.OPERATION_CANCELED) return;
       toast.show(e instanceof Error ? `上传字体失败：${e.message}` : '上传字体失败', 'err');
@@ -634,12 +659,80 @@ export function WizardScreen() {
       .finally(() => setFontsLoading(false));
   };
 
+  const chooseFontKind = (kind: 'official' | 'open' | 'upload', scope: 'light' | 'aod') => {
+    setFontScope(scope);
+    const target = scope === 'aod' ? selectedAod : selectedLight;
+    if (!target) {
+      toast.show('先在画布上点一个文字元素，再改字体', 'err');
+      return;
+    }
+    if (kind === 'official') {
+      setOfficialFontOpen(true);
+      return;
+    }
+    if (kind === 'upload') {
+      void pickUploadFont(scope);
+      return;
+    }
+    openOpenFontSheet();
+  };
+
+  /**
+   * FX-2237ab：开源字体以前点一下只写 fontFamily/fontFile，既没有下载也没有注册，
+   * 很多字体在预览里看起来“完全没变”。现在按顺序做：
+   *   ① 卡片下面显示真实下载进度（XHR）；② 下载成功才落到层上；
+   *   ③ 同时注册进引擎，编译时不再重复下载；④ 失败如实提示，不假装应用成功。
+   */
+  const applyOpenFont = async (entry: FontEntry, scopeOverride?: 'light' | 'aod') => {
+    const scope = scopeOverride || fontScope;
+    const target = scope === 'aod' ? selectedAod : selectedLight;
+    if (!target) {
+      toast.show('先在画布上点一个文字元素，再选字体', 'err');
+      return;
+    }
+    if (fontApplying) return;
+    setFontApplying(entry.id);
+    setFontProgress(current => ({...current, [entry.id]: 0}));
+    try {
+      const bytes = await loadFontBytes(entry, ratio => {
+        setFontProgress(current => ({...current, [entry.id]: ratio}));
+      });
+      try {
+        await registerFont(entry.family, 600, bytes);
+      } catch {
+        /* 引擎注册失败不挡选择：编译前 prepareDesignFonts 还会再试一次。 */
+      }
+      patchLayer(
+        target,
+        {fontFamily: entry.family, fontFile: entry.file, officialFont: undefined, fontId: undefined},
+        scope,
+        true,
+      );
+      toast.show(
+        hasPreviewFont(entry.family)
+          ? `已应用字体：${entry.nameZh || entry.family}`
+          : `已应用字体：${entry.nameZh || entry.family}（预览用近似字形，表盘会用真字体）`,
+        'ok',
+      );
+      setFontOpen(false);
+    } catch (e) {
+      toast.show(e instanceof Error ? `字体下载失败：${e.message}` : '字体下载失败', 'err');
+    } finally {
+      setFontApplying('');
+      setFontProgress(current => {
+        const next = {...current};
+        delete next[entry.id];
+        return next;
+      });
+    }
+  };
+
   const install = async () => {
     if (!design) return;
     setBusy(true);
     setBusyStage('正在编译…');
     try {
-      await compileCurrent();
+      await compileCurrent(compiledModel);
       setBusyStage('正在准备发送…');
       await persistDraft(false);
       /* FX-2197：安装屏要拿这张封面当「表盘背景」；画布还在，顺手截一张。 */
@@ -666,39 +759,35 @@ export function WizardScreen() {
     }
   };
 
-  const publishAll = async () => {
+  const publishAll = async (meta: {name: string; author: string; description: string}) => {
     if (!design) return;
     if (!account.user) {
-      toast.show('发布需要登录账号，请先到「我的」登录', 'err');
+      openLoginPrompt('上传到社区需要登录引力号');
       return;
     }
-    const name = (publishName || design.name).trim();
+    const name = (meta.name || design.name).trim();
     if (!name) {
       toast.show('请填写表盘名称', 'normal');
       return;
     }
     setPublishing(true);
     try {
-      /* 服务端 starter 链：设计包 + 静态层背景，BIN 由服务端按模板编译。 */
-      const artwork = await staticArt.capture();
+      /* FX-2237ah：与完整编辑器同一套上传/发布系统 —— 本地编译好的 BIN 直接走 publish-bin，
+         不再走另一条 publish-design/服务端重编链。 */
+      if (!compiledBin) throw new Error('先点「确认，为…编译」');
       const coverDataUrl = await captureCover();
-      const pkg = await buildPackageFromEditor(design, {name, author: publishAuthor, targetId: design.targetId});
-      if (!pkg.ok || !pkg.zip) throw new Error(pkg.message || '打包失败');
-      const out = await publishDesign({
-        designZip: pkg.zip,
+      const out = await publishBin({
         name,
-        authorName: publishAuthor,
-        description: publishDesc,
-        artworkBase64: artwork,
-        coverDataUrl,
-        model: design.targetId,
+        authorName: meta.author,
+        description: meta.description,
+        targetId: compiledBin.targetId,
+        bytes: compiledBin.bytes,
+        coverDataUrl: coverDataUrl ? `data:image/png;base64,${coverDataUrl}` : undefined,
       });
-      setPublishOpen(false);
-      setPublishReady(true);
       toast.show(out.message, 'ok');
       await persistDraft(false);
     } catch (e) {
-      toast.show(e instanceof Error ? `发布失败：${e.message}` : '发布失败', 'err');
+      toast.show(e instanceof Error ? `上传失败：${e.message}` : '上传失败', 'err');
     } finally {
       setPublishing(false);
     }
@@ -716,15 +805,51 @@ export function WizardScreen() {
   }
 
   const errors = validationErrors(design);
-  const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, ['elements', 'style', 'aod', 'aodStyle'].includes(step) ? 236 : 280);
+  const simScene = SIMULATION_SCENES.find((s: {id: string}) => s.id === simSceneId);
+  const simValues = simRandomValues ?? (simScene
+    ? {
+        battery: simScene.battery,
+        steps: simScene.steps,
+        heart: simScene.values?.heartRate,
+        calories: 620,
+        progress: 60,
+      }
+    : undefined);
+  const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, ['elements', 'style', 'aodElements', 'aodStyle'].includes(step) ? 236 : 280);
   canvasSizeRef.current = canvasSize;
-  const showCanvas = step !== 'publish';
+  const showCanvas = true;
+
+  /* FX-2237ad：与网页端同一手感 —— 下方面板往下滚，圆形预览平滑缩小（最小 110），滚回顶部恢复。 */
+  const MIN_PREVIEW = 110;
+  const scrollY = useSharedValue(0);
+  const onScroll = useAnimatedScrollHandler(event => {
+    scrollY.value = event.contentOffset.y;
+  });
+  const circleStyle = useAnimatedStyle(() => {
+    const t = Math.min(1, Math.max(0, scrollY.value / 160));
+    const target = Math.min(canvasSize, MIN_PREVIEW);
+    const size = canvasSize + (target - canvasSize) * t;
+    return {width: size, height: size};
+  });
+  const scaleStyle = useAnimatedStyle(() => {
+    const t = Math.min(1, Math.max(0, scrollY.value / 160));
+    const target = Math.min(canvasSize, MIN_PREVIEW);
+    const k = target / canvasSize;
+    return {transform: [{scale: k + (1 - k) * (1 - t)}]};
+  });
 
   return (
     <View style={styles.root}>
       {staticArt.node}
       <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
-        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.headCircle}>
+        <Pressable
+          onPress={() => {
+            if (route.params?.fromCreate) nav.navigate('Tabs', {screen: 'Create'});
+            else nav.goBack();
+          }}
+          accessibilityLabel="返回"
+          scaleTo={0.9}
+          style={styles.headCircle}>
           <Icon name="back" size={20} color="text" />
         </Pressable>
         <View style={styles.headTitle}>
@@ -753,8 +878,13 @@ export function WizardScreen() {
               微信公众号 引力表盘
             </Text>
           </View>
-          <GestureDetector gesture={photoGesture}>
-            <View style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
+          <Animated.View style={[styles.canvasSlot, circleStyle]}>
+            <Animated.View style={[{width: canvasSize, height: canvasSize}, scaleStyle]}>
+              <GestureDetector gesture={photoGesture}>
+                <View
+                  collapsable={step === 'publish'}
+                  ref={step === 'publish' ? (canvasRef as React.RefObject<View>) : undefined}
+                  style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
               {step === 'style' || step === 'elements' ? (
                 <>
                   {/* 壁纸由 WatchCanvas 画在最底层，EditorCanvas 只画可拖动元素（否则第二步背景/边框会消失）。 */}
@@ -767,7 +897,11 @@ export function WizardScreen() {
                     transparentBase
                     selectedId={selectedLight}
                     handles={handles}
-                    onSelect={setSelectedLight}
+                    onSelect={id => {
+                      setSelectedLight(id);
+                      /* FX-2237ae：点画布上的元素 → 直接进“调样式”，改的就是刚点的这个。 */
+                      if (id && step === 'elements') setStep('style');
+                    }}
                     onChange={(id, patch) => patchLayer(id, patch, 'light', true)}
                   />
                 </>
@@ -787,13 +921,17 @@ export function WizardScreen() {
                 <WatchCanvas
                   design={design}
                   size={canvasSize}
-                  aod={step === 'aod' || step === 'aodStyle'}
+                  aod={step === 'publish' ? simAod : step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle'}
+                  time={step === 'publish' ? fmtTime(simMinutes) : undefined}
+                  values={step === 'publish' ? simValues : undefined}
                   selectedId={step === 'aodStyle' ? selectedAod : undefined}
                   flat
                 />
               )}
-            </View>
-          </GestureDetector>
+                </View>
+              </GestureDetector>
+            </Animated.View>
+          </Animated.View>
           <View style={styles.captionRow}>
             <Text variant="caption" weight="600">
               {design.name}
@@ -806,10 +944,12 @@ export function WizardScreen() {
         </View>
       ) : null}
 
-      <ScrollView
+      <Animated.ScrollView
         style={styles.scroll}
         contentContainerStyle={styles.body}
         showsVerticalScrollIndicator={false}
+        onScroll={onScroll}
+        scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled">
         <View style={styles.rail}>
           {steps.map((s, i) => {
@@ -843,7 +983,7 @@ export function WizardScreen() {
             </Text>
           </View>
           <View style={styles.stepHeadActions}>
-            {['elements', 'style', 'aod', 'aodStyle'].includes(step) ? (
+            {['elements', 'style', 'aodElements', 'aodStyle'].includes(step) ? (
             <Pressable onPress={() => setHandles(v => !v)} scaleTo={0.94} style={styles.handlesBtn}>
               <Text variant="label" weight="600" color="muted">
                 {handles ? '隐藏把手' : '显示把手'}
@@ -890,18 +1030,7 @@ export function WizardScreen() {
             onSelect={setSelectedLight}
             onLive={(id, patch) => patchLayer(id, patch, 'light', false)}
             onCommit={(id, patch) => patchLayer(id, patch, 'light', true)}
-            onOpenFonts={kind => {
-              setFontScope('light');
-              if (kind === 'official') {
-                setOfficialFontOpen(true);
-                return;
-              }
-              if (kind === 'upload') {
-                void pickUploadFont();
-                return;
-              }
-              openOpenFontSheet();
-            }}
+            onOpenFonts={kind => chooseFontKind(kind, 'light')}
             onDelete={id => removeLayer('light', id)}
             onToggleVisible={id => toggleVisible('light', id)}
             onMove={(id, dir) => moveLayer('light', id, dir)}
@@ -909,7 +1038,14 @@ export function WizardScreen() {
             onFixLayout={() => commit(fixLayout(design, 'light'))}
           />
         ) : null}
-        {step === 'aod' ? (
+        {step === 'aodBackground' ? (
+          <AodBackgroundStep
+            design={design}
+            mip={mip}
+            onChange={patch => patchDesign({aod: {...design.aod, ...patch}})}
+          />
+        ) : null}
+        {step === 'aodElements' ? (
           <AodStep
             design={design}
             selectedId={selectedAod}
@@ -946,10 +1082,7 @@ export function WizardScreen() {
               onSelect={setSelectedAod}
               onLive={(id, patch) => patchLayer(id, patch, 'aod', false)}
               onCommit={(id, patch) => patchLayer(id, patch, 'aod', true)}
-              onOpenFonts={() => {
-                setFontScope('aod');
-                openOpenFontSheet();
-              }}
+              onOpenFonts={kind => chooseFontKind(kind, 'aod')}
               onDelete={id => removeLayer('aod', id)}
               onToggleVisible={id => toggleVisible('aod', id)}
               onMove={(id, dir) => moveLayer('aod', id, dir)}
@@ -959,28 +1092,60 @@ export function WizardScreen() {
           )
         ) : null}
         {step === 'publish' ? (
-          <PublishBody
-            design={design}
-            canvasRef={canvasRef}
-            canvasSize={canvasSize}
-            errors={errors}
-            busy={busy}
-            installed={installed}
-            publishReady={publishReady}
-            summary={`机型：${target?.label || ''} · ${design.layers.length} 个元素 · ${
-              design.backgroundImage ? '有壁纸' : '纯色背景'
-            } · ${design.aod.mode === 'custom' ? '自定义息屏' : '息屏跟随亮屏'}`}
-            onPublish={() => {
-              if (!account.user) {
-                toast.show('发布需要登录账号，请先到「我的」登录', 'err');
-                return;
-              }
-              setPublishOpen(true);
-            }}
-          />
+          <>
+            <PublishBody
+              errors={errors}
+              aod={simAod}
+              setAod={setSimAod}
+              minutes={simMinutes}
+              setMinutes={setSimMinutes}
+              sceneId={simSceneId}
+              setSceneId={setSimSceneId}
+              setRandomValues={setSimRandomValues}
+            />
+            <PublishActions
+              initialModel={PUBLISH_MODELS.find(item => item.targetId === bleSession.connected?.target?.id) ?? DEFAULT_PUBLISH_MODEL}
+              compiled={compiledModel ? {label: `已为 ${compiledModel.label}（${compiledModel.resolution}px）编译`} : null}
+              installed={installed}
+              busy={busy ? 'compile' : publishing ? 'publish' : ''}
+              message={busyStage}
+              canPublish={Boolean(account.user)}
+              defaultName={design.name}
+              onLogin={() => openLoginPrompt('上传到社区需要登录引力号')}
+              onCompile={model => {
+                if (errors.length) {
+                  toast.show(errors[0], 'err');
+                  return;
+                }
+                changeModel({targetId: model.targetId});
+                setCompiledModel(null);
+                setBusy(true);
+                setBusyStage(`正在为 ${model.label} 编译…`);
+                void compileCurrent(model)
+                  .then(() => toast.show(`已为 ${model.label} 编译`, 'ok'))
+                  .catch(e => toast.show(e instanceof Error ? `编译失败：${e.message}` : '编译失败', 'err'))
+                  .finally(() => {
+                    setBusy(false);
+                    setBusyStage('');
+                  });
+              }}
+              onInstall={() => {
+                if (errors.length) {
+                  toast.show(errors[0], 'err');
+                  return;
+                }
+                void install();
+              }}
+              onPublish={(model, meta) => {
+                changeModel({targetId: model.targetId});
+                void publishAll(meta);
+              }}
+              onShare={url => void Share.share({message: url, url})}
+            />
+          </>
         ) : null}
         </Animated.View>
-      </ScrollView>
+      </Animated.ScrollView>
 
       <View style={[styles.footer, {paddingBottom: Math.max(insets.bottom, space.m)}]}>
         {prev ? (
@@ -990,20 +1155,7 @@ export function WizardScreen() {
         )}
         <View style={styles.footGrow} />
         {step === 'publish' ? (
-          <Button
-            label={busy ? busyStage || '正在准备…' : '发送到手表'}
-            size="small"
-            loading={busy}
-            disabled={busy}
-            onPress={() => {
-              if (errors.length) {
-                toast.show(errors[0], 'err');
-                return;
-              }
-              if (busy) return;
-              void install();
-            }}
-          />
+          <Text variant="caption" color="muted2" style={styles.footBtn}>在上面选机型后编译</Text>
         ) : next ? (
           <Button
             label="下一步"
@@ -1024,6 +1176,7 @@ export function WizardScreen() {
         visible={officialFontOpen}
         onClose={() => setOfficialFontOpen(false)}
         onPick={applyOfficialFontToLayer}
+        onLogin={() => openLoginPrompt('官方字模需要登录引力号')}
       />
 
       <Sheet visible={fontOpen} onClose={() => setFontOpen(false)} heightRatio={0.72}>
@@ -1032,26 +1185,15 @@ export function WizardScreen() {
             选择字体
           </Text>
           <Text variant="caption" color="muted" style={styles.sheetHint}>
-            这里是开源字体（与完整编辑器同一份字体库）。官方字模在完整编辑器里选。
+            与完整编辑器同一份字体库；官方字模点下面的「官方字库」。
           </Text>
           <ScrollView style={styles.fontList} showsVerticalScrollIndicator={false}>
             {fonts.map(f => (
               <Pressable
                 key={f.id}
-                onPress={() => {
-                  const targetId = fontScope === 'aod' ? selectedAod : selectedLight;
-                  if (targetId) {
-                    patchLayer(
-                      targetId,
-                      {fontFamily: f.family, fontFile: f.file, officialFont: undefined, fontId: undefined},
-                      fontScope,
-                      true,
-                    );
-                  }
-                  void prefetchFont(f);
-                  setFontOpen(false);
-                }}
-                style={styles.fontItem}>
+                disabled={Boolean(fontApplying)}
+                onPress={() => void applyOpenFont(f, fontScope)}
+                style={[styles.fontItem, fontApplying === f.id && styles.fontItemOn]}>
                 <Text variant="secondary" weight="600" style={{fontFamily: previewFontFamily(f.family)}}>
                   {f.nameZh}
                 </Text>
@@ -1061,6 +1203,24 @@ export function WizardScreen() {
                 <Text variant="body" style={{fontFamily: previewFontFamily(f.family), fontSize: 22}}>
                   10:08
                 </Text>
+                {/* FX-2237ab：下载进度就画在这套字体下面；下载完才真正应用。 */}
+                {fontProgress[f.id] !== undefined ? (
+                  <View style={styles.fontProgressBox}>
+                    <View style={styles.fontProgressTrack}>
+                      <View
+                        style={[
+                          styles.fontProgressFill,
+                          {width: `${Math.round((fontProgress[f.id] ?? 0) * 100)}%`},
+                        ]}
+                      />
+                    </View>
+                    <Text variant="label" color="muted2">
+                      {fontApplying === f.id
+                        ? `下载中 ${Math.round((fontProgress[f.id] ?? 0) * 100)}%`
+                        : '准备中…'}
+                    </Text>
+                  </View>
+                ) : null}
               </Pressable>
             ))}
             {fontsLoading ? (
@@ -1092,116 +1252,39 @@ export function WizardScreen() {
         </View>
       </Sheet>
 
-      <Sheet visible={publishOpen} onClose={() => setPublishOpen(false)} heightRatio={0.68}>
-        <View style={styles.sheetBody}>
-          <Text variant="headline" weight="700" style={styles.sheetTitle}>
-            发布到市场
-          </Text>
-          <Text variant="caption" color="muted" style={styles.sheetHint}>
-            通过后会出现在市场里。之后随时可以在「我的表盘」里下架。
-          </Text>
-          <TextInput
-            value={publishName}
-            onChangeText={setPublishName}
-            placeholder="表盘名称（必填）"
-            placeholderTextColor={colors.muted2}
-            style={styles.input}
-          />
-          <TextInput
-            value={publishAuthor}
-            onChangeText={setPublishAuthor}
-            placeholder="作者名（可选）"
-            placeholderTextColor={colors.muted2}
-            style={[styles.input, styles.gapSmall]}
-          />
-          <TextInput
-            value={publishDesc}
-            onChangeText={setPublishDesc}
-            placeholder="简介（可选，审核通过后展示）"
-            placeholderTextColor={colors.muted2}
-            multiline
-            style={[styles.input, styles.inputArea, styles.gapSmall]}
-          />
-          {errors.length ? (
-            <Text variant="caption" color="err" style={styles.gapSmall}>
-              {errors.join('；')}
-            </Text>
-          ) : null}
-          <Button
-            label={publishing ? '正在发布…' : '发布到市场'}
-            loading={publishing}
-            disabled={publishing || errors.length > 0 || !account.user}
-            onPress={() => void publishAll()}
-            full
-            style={styles.gap}
-          />
-          {!account.user ? (
-            <Button
-              label="去登录"
-              variant="secondary"
-              full
-              onPress={() => {
-                setPublishOpen(false);
-                nav.navigate('Tabs', {screen: 'Profile'});
-              }}
-            />
-          ) : null}
-        </View>
-      </Sheet>
+
     </View>
   );
 }
 
 function PublishBody({
-  design,
-  canvasRef,
-  canvasSize,
   errors,
-  busy,
-  installed,
-  publishReady,
-  summary,
-  onPublish,
+  aod,
+  setAod,
+  minutes,
+  setMinutes,
+  sceneId,
+  setSceneId,
+  setRandomValues,
 }: {
-  design: EditorDesign;
-  canvasRef: React.RefObject<View | null>;
-  canvasSize: number;
   errors: string[];
-  busy: boolean;
-  installed: boolean;
-  publishReady: boolean;
-  summary: string;
-  onPublish: () => void;
+  aod: boolean;
+  setAod: (value: boolean) => void;
+  minutes: number;
+  setMinutes: (value: number) => void;
+  sceneId: string;
+  setSceneId: (value: string) => void;
+  setRandomValues: (value: Record<string, number> | null) => void;
 }) {
-  const [aod, setAod] = useState(false);
-  const [minutes, setMinutes] = useState(10 * 60 + 24);
-  /* FX-2178：与网页同一份模拟场景（日常 / 运动中 / 低电量），不只拖时间。 */
-  const [sceneId, setSceneId] = useState('daily');
-  const scene = SIMULATION_SCENES.find((s: {id: string}) => s.id === sceneId);
-  const values = scene
-    ? {
-        battery: scene.battery,
-        steps: scene.steps,
-        heart: scene.values?.heartRate,
-        calories: 620,
-        progress: 60,
-      }
-    : undefined;
   return (
     <View style={styles.publish}>
-      <Text variant="caption" color="muted" style={styles.summary}>
-        {summary}
-      </Text>
-      <View collapsable={false} ref={canvasRef as React.RefObject<View>} style={styles.sim}>
-        <WatchCanvas design={design} size={canvasSize} aod={aod} time={fmtTime(minutes)} values={values} flat />
-      </View>
       <View style={styles.simToggle}>
         {SIMULATION_SCENES.map((s: {id: string; label: string}) => (
           <Chip
             key={s.id}
             label={s.label}
             selected={sceneId === s.id}
-            onPress={() => setSceneId(s.id)}
+            onPress={() => { setSceneId(s.id); setRandomValues(null); }}
             style={styles.simChip}
           />
         ))}
@@ -1218,6 +1301,21 @@ function PublishBody({
             style={styles.simChip}
           />
         ))}
+        <Chip
+          label="随机填充"
+          onPress={() => {
+            setSceneId('');
+            setMinutes(Math.floor(Math.random() * 1440));
+            setRandomValues({
+              battery: 5 + Math.floor(Math.random() * 96),
+              steps: Math.floor(Math.random() * 30000),
+              heart: 55 + Math.floor(Math.random() * 90),
+              calories: Math.floor(Math.random() * 2000),
+              progress: Math.floor(Math.random() * 101),
+            });
+          }}
+          style={styles.simChip}
+        />
       </View>
       <View style={styles.timeRow}>
         <Text variant="caption" color="muted" style={styles.timeLabel}>
@@ -1262,43 +1360,6 @@ function PublishBody({
           </View>
         )}
       </View>
-
-      <Text variant="label" color="muted2" style={styles.installGuide}>
-        先发送到手表看看效果。装好之后，这里才会出现「发布到市场」。
-      </Text>
-
-      {installed ? (
-        <View style={styles.installedCard}>
-          <View style={styles.installedHead}>
-            <Icon name="check" size={16} color="ok" />
-            <Text variant="secondary" weight="700">
-              已经装到手表了
-            </Text>
-          </View>
-          <Text variant="caption" color="muted" style={styles.installedHint}>
-            现在发布也可以；不发布也没关系——以后到「我的 → 我的表盘」里还能找到它，再决定发不发。
-          </Text>
-          <Button
-            label={publishReady ? '再发布一次' : '发布到市场'}
-            variant="secondary"
-            onPress={onPublish}
-            disabled={errors.length > 0 || busy}
-            full
-            style={styles.gap}
-          />
-          <Button
-            label="分享表盘"
-            variant="ghost"
-            full
-            onPress={() => {
-              void Share.share({
-                message: `${design.name}\nhttps://pyyl.club/#d=${encodeURIComponent(design.id)}`,
-              });
-            }}
-            style={styles.gap}
-          />
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -1400,6 +1461,7 @@ const styles = StyleSheet.create({
   },
   hint: {paddingHorizontal: space.screenPadding, marginTop: space.xs},
   stage: {alignItems: 'center', paddingTop: space.s, backgroundColor: colors.panel2},
+  canvasSlot: {alignItems: 'center', justifyContent: 'center'},
   brandRow: {flexDirection: 'row', alignItems: 'baseline', gap: space.s, marginBottom: space.s, flexWrap: 'wrap', justifyContent: 'center'},
   captionRow: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.s, marginBottom: space.m},
   captionDot: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.ok},
@@ -1466,6 +1528,10 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.line,
   },
+  fontItemOn: {backgroundColor: colors.accentSoft},
+  fontProgressBox: {marginTop: 6, gap: 4},
+  fontProgressTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, overflow: 'hidden'},
+  fontProgressFill: {height: 4, borderRadius: 2, backgroundColor: colors.accent},
   input: {
     backgroundColor: colors.panel2,
     borderRadius: radius.md,

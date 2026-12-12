@@ -1,14 +1,17 @@
 import React from 'react';
-import {Platform, StyleSheet, View} from 'react-native';
+import {StyleSheet, View} from 'react-native';
 import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import type {Design} from '../../domain/types';
-import {colors, radius, shadow, space} from '../../design/tokens';
+import {colors, radius} from '../../design/tokens';
 import {shape} from '../../design/platform';
 import {Cover} from '../../ui/Cover';
 import {Pressable} from '../../ui/Pressable';
 import {Text} from '../../ui/Text';
 import {MorphIcon} from '../../ui/MorphIcon';
 import {motionMs, dur} from '../../design/motion';
+import {CARD_CHROME, CARD_GEOMETRY, cardBoxHeight, coverSize} from '../../ui/cardGeometry';
+import {Confetti} from '../onboarding/Confetti';
+import {hapticLight, hapticSuccess} from '../../ui/haptics';
 
 type Props = {
   design: Design;
@@ -34,18 +37,29 @@ type Props = {
 function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPress, onToggleFavorite}: Props) {
   void index;
   const likes = design.stats?.likes ?? 0;
-  const coverW = Math.max(90, width - 16);
-  /* 封面按主流信息流的 5:6 竖版（小红书 / BeReal 一类），比正方形更有内容感；
-     卡片高度写死：封面 + 固定两行文字（作者 / 名称各一行）。
-     名称再长也只截断，不会把卡片撑高 —— 两列才能对齐（站长 2026-12-09）。 */
-  const coverH = coverW; // 正圆：封面必须正方，5:6 会切掉圆的左右两边
-  const cardHeight = coverH + 88;
+  /* 封面 / 卡片高度都从 `cardGeometry` 取 —— 加载骨架 CardSkeleton 用的是同一份数字，
+     数据回来时卡片不会比骨架矮一截、也不会把两行名称的最后一行切掉（FX-2237ak）。 */
+  const coverW = coverSize(width);
+  const coverH = coverW;
+  const cardHeight = cardBoxHeight(width);
   /* 收藏态：空心心 → 实心心，用同一个 MorphIcon 过渡（站长要的「图标到图标之间形变」）。 */
   const favP = useSharedValue(favorite ? 1 : 0);
   React.useEffect(() => {
     favP.value = withTiming(favorite ? 1 : 0, {duration: motionMs(dur.detail)});
   }, [favorite, favP]);
   const likeStyle = useAnimatedStyle(() => ({transform: [{scale: 0.92 + 0.08 * favP.value}]}));
+  const [burst, setBurst] = React.useState(false);
+  const pressFavorite = React.useCallback(() => {
+    if (favorite) {
+      hapticLight();
+    } else {
+      /* FX-2237ai：加收藏 = 成功触感 + 卡片上一小簇礼花；取消只轻震。 */
+      hapticSuccess();
+      setBurst(true);
+      setTimeout(() => setBurst(false), 900);
+    }
+    onToggleFavorite();
+  }, [favorite, onToggleFavorite]);
 
   /* FX-2172：点卡片直接导航（系统原生转场）。旧实现先量一次封面位置再 navigate，
      多一次 UI 线程往返，点下去会晚一拍才响应，看起来就是「闪一下」。 */
@@ -66,6 +80,12 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
         </View>
       ) : null}
 
+      {burst ? (
+        <View pointerEvents="none" style={styles.confetti}>
+          <Confetti size={120} />
+        </View>
+      ) : null}
+
       <View style={[styles.thumb, {width: coverW, height: coverH}]}>
         <Cover coverUrl={design.coverUrl} palette={design.palette} seed={design.id} size={coverW} height={coverH} rounded={coverW / 2} fit="cover" />
       </View>
@@ -80,7 +100,7 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
           </Text>
         </View>
         <Pressable
-          onPress={onToggleFavorite}
+          onPress={pressFavorite}
           scaleTo={0.9}
           hitSlop={10}
           style={styles.like}
@@ -107,20 +127,18 @@ export const DesignCard = React.memo(
     a.index === b.index,
 );
 
-const cardChrome =
-  Platform.OS === 'ios'
-    ? shadow.card
-    : ({borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line} as const);
+const g = CARD_GEOMETRY;
 
 const styles = StyleSheet.create({
+  confetti: {...StyleSheet.absoluteFillObject, zIndex: 4},
   clip: {borderRadius: shape.card, overflow: 'hidden'},
   wrap: {
     backgroundColor: colors.surface,
     borderRadius: shape.card,
-    paddingTop: 8,
-    paddingHorizontal: 8,
+    paddingTop: g.pad,
+    paddingHorizontal: g.pad,
     overflow: 'hidden',
-    ...cardChrome,
+    ...CARD_CHROME,
   },
   thumb: {alignSelf: 'center', alignItems: 'center', justifyContent: 'center'},
   rank: {
@@ -136,16 +154,21 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  /* 收藏数放回卡片底部右侧（不悬浮在封面上）。 */
+  /* 收藏数放回卡片底部右侧（不悬浮在封面上）。
+     文字区与骨架同一份几何：flex 撑满剩余高度，文字从 paddingTop 起排 ——
+     骨架条块与真卡文字行完全同一条基线，名字一行/两行都不会错位；
+     收藏块仍按行高居中（alignSelf: stretch 只作用于文字列）。 */
   footer: {
+    flex: 1,
+    width: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    paddingHorizontal: 10,
-    paddingTop: 10,
-    paddingBottom: 12,
+    paddingHorizontal: g.footerPadH,
+    paddingTop: g.footerPadTop,
+    paddingBottom: g.footerPadBottom,
   },
-  footerText: {flex: 1, minWidth: 0},
+  footerText: {flex: 1, minWidth: 0, alignSelf: 'stretch', justifyContent: 'flex-start'},
   like: {flexDirection: 'row', alignItems: 'center', gap: 3},
   likeText: {},
   name: {marginTop: 1},

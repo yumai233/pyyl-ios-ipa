@@ -9,6 +9,7 @@ import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
 import {Button} from '../../ui/Button';
 import {useToast} from '../../ui/Toast';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {accountCall} from '../../web/account/client';
 import {useAccount} from '../../app/providers/AccountProvider';
@@ -64,9 +65,9 @@ export function MeCenterScreen() {
               还没有登录
             </Text>
             <Text variant="caption" color="muted" style={styles.gapTop}>
-              账号资料需要引力号。回到「我的」页点登录。
+              账号资料需要登录引力号。
             </Text>
-            <Button label="去登录" onPress={() => nav.goBack()} full />
+            <Button label="登录引力号" onPress={() => openLoginPrompt('账号资料需要登录引力号')} full />
           </View>
         ) : (
           <>

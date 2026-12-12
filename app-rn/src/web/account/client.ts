@@ -7,6 +7,7 @@
  * `accountRepo.sessionUser()`，所以账号数据只有一份，不靠网页页面。
  */
 import {Platform} from 'react-native';
+import RNFS from 'react-native-fs';
 import {kv} from '../../data/local/kv';
 import {encodeBase64} from '../../data/local/base64';
 
@@ -69,7 +70,7 @@ export async function accountCall(
       json = {};
     }
     /* token 失效：清掉，下一轮按访客处理（不清会让所有页面持续 401） */
-    if (res.status === 401 && token) await clearAccountToken();
+    /* FX-2237j：401 不再自动清 token —— 一次抖动就把用户踢下线正是站长不要的。 */
     return {status: res.status, body: json};
   } catch (e) {
     return {status: 0, body: {}, error: e instanceof Error ? e.message : String(e)};
@@ -81,6 +82,51 @@ export async function accountCall(
 /** 兼容旧测试入口；原生通道没有注入器，清掉 token 即可。 */
 export async function __resetAccountForTests(): Promise<void> {
   await clearAccountToken();
+}
+
+/** 稳定短哈希：同一条预览路径永远落到同一个缓存文件。 */
+function previewKey(path: string): string {
+  let h = 5381;
+  for (let i = 0; i < path.length; i++) h = ((h << 5) + h + path.charCodeAt(i)) >>> 0;
+  return h.toString(36) + path.length.toString(36);
+}
+
+/**
+ * FX-2237f：带 Bearer 的预览图**落成文件**再交给 <Image>。
+ *
+ * 以前 `accountGetDataUrl` 把每张预览都变成 base64 data URL 放在 React state 里：
+ * 720px PNG 一张几百 KB，滚几十张就是几十 MB，安卓会直接闪退。
+ * 现在只把 `file://` 路径放进 state，图片字节由 Image/系统缓存管。
+ */
+export async function accountGetImageUri(path: string): Promise<string> {
+  const dir = `${RNFS.CachesDirectoryPath}/preview-images`;
+  const file = `${dir}/${previewKey(path)}`;
+  try {
+    const info = await RNFS.stat(file);
+    if (Number(info.size) > 0) return `file://${file}`;
+  } catch {
+    /* 没缓存，下面下载 */
+  }
+  const token = await getAccountToken();
+  const headers: Record<string, string> = {
+    Accept: 'image/*',
+    'X-App-Client': 'pyyl-app',
+    'User-Agent': APP_UA,
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${API_BASE}${path}`, {headers});
+  if (!res.ok) throw new Error(`预览图读取失败 HTTP ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (!bytes.length) throw new Error('预览图为空');
+  try {
+    if (!(await RNFS.exists(dir))) await RNFS.mkdir(dir);
+    await RNFS.writeFile(file, encodeBase64(bytes), 'base64');
+    return `file://${file}`;
+  } catch {
+    /* 写盘失败（极少数沙盒）退回 data URL；至少不阻断预览。 */
+    const mime = res.headers.get('content-type') || 'image/png';
+    return `data:${mime};base64,${encodeBase64(bytes)}`;
+  }
 }
 
 /** 带 Bearer 取二进制（官方模板/表盘预览图需要账号，React Native <Image> 不会带 token）。 */

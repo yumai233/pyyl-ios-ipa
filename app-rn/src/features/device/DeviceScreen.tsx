@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Image, Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
 import Animated, {FadeInDown} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -155,6 +155,48 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
     }, [loadSlots]),
   );
 
+  /**
+   * FX-2237y：设备页最上面那块手表图，能读到表盘就显示**真实表盘**，别再画通用图标。
+   *
+   * 能读到的东西：
+   *   · 槽位里的 faceId（0x96）；
+   *   · 我们装表盘时自己记下的「槽位 → 封面 + 名字」（slotFaces）；
+   *   · 服务端按 faceId 查到的名称 / 预览图。
+   * 手表协议没有「当前选中哪个槽位」这个字段（不猜），所以优先显示**我们最近装的那张**，
+   * 并用槽位里的 faceId 校验它还在（用户在表上换了盘就自动回退到别的已装盘）。
+   */
+  const heroFace = useMemo(() => {
+    if (!hasWatch) return null;
+    const ids = slots ?? [];
+    const slotId = (slot: number) => (ids[slot] === undefined ? null : ids[slot] >>> 0);
+    const stillThere = (slot: number, faceId: number) => {
+      const id = slotId(slot);
+      if (id == null) return true;
+      if (id === 0xffffffff || id === 0) return false;
+      return !faceId || id === (faceId >>> 0);
+    };
+    /* ① 最近装的那张（本地有封面、槽位里的 id 还对得上） */
+    const savedList = Object.values(savedFaces)
+      .filter(item => item && item.coverPath)
+      .sort((a, b) => Date.parse(b.installedAt || '') - Date.parse(a.installedAt || ''));
+    for (const item of savedList) {
+      if (stillThere(Number(item.slot), Number(item.faceId))) {
+        return {uri: `file://${item.coverPath}`, name: item.name || '', source: 'installed' as const};
+      }
+    }
+    /* ② 槽位里第一张有服务端预览图的盘（slot 0 优先） */
+    for (let i = 0; i < ids.length; i++) {
+      const id = slotId(i);
+      if (id == null || id === 0xffffffff || id === 0) continue;
+      const uri = slotPreview[id];
+      if (uri) return {uri, name: slotMeta[id]?.name || '', source: 'slot' as const};
+    }
+    /* ③ 任意一张已拿到的预览图 */
+    const first = Object.entries(slotPreview).find(([, uri]) => Boolean(uri));
+    if (first) return {uri: first[1], name: slotMeta[Number(first[0])]?.name || '', source: 'slot' as const};
+    return null;
+  }, [hasWatch, savedFaces, slotMeta, slotPreview, slots]);
+
   const occupied = (slots || []).filter(id => (id >>> 0) !== 0xffffffff).length;
 
   return (
@@ -209,12 +251,18 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 />
               ) : null}
             </Svg>
-            <View style={[styles.watchIcon, hasWatch ? styles.watchIconOn : null]}>
-              {/* 表冠在右，图形重心比外框右偏约 2px；补偿后电量环看起来才是同心的。 */}
-              <View style={{transform: [{translateX: -2}]}}>
-                <WatchIcon size={44} color={hasWatch ? colors.accent : colors.muted2} />
+            {heroFace ? (
+              <View style={styles.heroFaceClip}>
+                <Image source={{uri: heroFace.uri}} style={styles.heroFaceImg} resizeMode="cover" />
               </View>
-            </View>
+            ) : (
+              <View style={[styles.watchIcon, hasWatch ? styles.watchIconOn : null]}>
+                {/* 表冠在右，图形重心比外框右偏约 2px；补偿后电量环看起来才是同心的。 */}
+                <View style={{transform: [{translateX: -2}]}}>
+                  <WatchIcon size={44} color={hasWatch ? colors.accent : colors.muted2} />
+                </View>
+              </View>
+            )}
           </View>
           {confetti ? (
             <View pointerEvents="none" style={styles.confettiWrap}>
@@ -224,6 +272,11 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           <Text variant="headline" weight="700" style={styles.watchName}>
             {hasWatch ? connected?.target?.label || connectedName : '未连接手表'}
           </Text>
+          {hasWatch && heroFace?.name ? (
+            <Text variant="caption" color="muted2" style={styles.heroFaceName} numberOfLines={1}>
+              表盘 · {heroFace.name}
+            </Text>
+          ) : null}
           {hasWatch ? (
             <View style={styles.statusRow}>
               <Icon name="check" size={15} color="ok" strokeWidth={2.4} />
@@ -451,6 +504,17 @@ const styles = StyleSheet.create({
     backgroundColor: colors.panel2,
   },
   watchIconOn: {backgroundColor: colors.accentSoft},
+  heroFaceClip: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    overflow: 'hidden',
+    backgroundColor: colors.panel2,
+    borderWidth: 2,
+    borderColor: colors.surface,
+  },
+  heroFaceImg: {width: '100%', height: '100%'},
+  heroFaceName: {marginTop: 2, textAlign: 'center', maxWidth: '80%'},
   watchName: {marginTop: space.m, textAlign: 'center'},
   statusRow: {flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: space.xs},
   pairHint: {marginTop: space.s, paddingHorizontal: space.l},

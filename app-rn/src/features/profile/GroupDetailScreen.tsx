@@ -7,7 +7,8 @@ import type {Design, MarketGroup} from '../../domain/types';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
-import {Skeleton} from '../../ui/Skeleton';
+import {CardSkeleton} from '../../ui/CardSkeleton';
+import {gridCardWidth} from '../../ui/cardGeometry';
 import {EmptyState} from '../../ui/EmptyState';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
@@ -50,7 +51,7 @@ export function GroupDetailScreen() {
     }, [load]),
   );
 
-  const cardWidth = Math.floor((width - space.screenPadding * 2 - space.m) / 2);
+  const cardWidth = gridCardWidth(width, space.screenPadding, space.l);
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
@@ -75,7 +76,7 @@ export function GroupDetailScreen() {
         {loading ? (
           <View style={styles.grid}>
             {[0, 1, 2, 3].map(i => (
-              <Skeleton key={i} width={cardWidth} height={cardWidth + 74} />
+              <CardSkeleton key={i} width={cardWidth} />
             ))}
           </View>
         ) : !items.length ? (

@@ -14,6 +14,7 @@ import {
   dataUrlOfEntry,
 } from '../../../../src/watchfaces/editor/ImportSourceAssets.mjs';
 import {describeLinkTemplate} from '../../../../src/watchfaces/editor/LinkStudioDetails.mjs';
+import {aodPreviewDesign} from '../../../../src/watchfaces/editor/AodPreview.mjs';
 import {previewValues} from '../../../../src/watchfaces/editor/PreviewSamples.mjs';
 import type {EditorProject} from '../../editor-core';
 import type {LinkRenderPayload, RenderDesignPayload} from '../../engine/bridge';
@@ -58,12 +59,18 @@ function collectFonts(project: EditorProject, design: Record<string, any>) {
   return Object.keys(fonts).length ? fonts : undefined;
 }
 
-export function buildRenderPayload(project: EditorProject, screen: number): RenderDesignPayload {
+export function buildRenderPayload(
+  project: EditorProject,
+  screen: number,
+  mode: 'bright' | 'aod' = 'bright',
+): RenderDesignPayload {
   const resolved = resolveImportSourceAssets({
     design: project.design as Record<string, any>,
     entries: withDataUrls(project),
   });
-  const design = resolved.design as Record<string, any>;
+  /* FX-2237l：息屏走编译链同一份 AOD 视图（专属背景 / 丢烘焙层），
+     不再让「亮屏渲染图 + 自绘压暗」装成息屏。 */
+  const design = (mode === 'aod' ? aodPreviewDesign(resolved.design) : resolved.design) as Record<string, any>;
 
   const assets: Record<string, string[]> = {};
   for (const [key, value] of resolved.assets) assets[key] = value.frames;
@@ -73,6 +80,7 @@ export function buildRenderPayload(project: EditorProject, screen: number): Rend
   return {
     design,
     screen,
+    mode,
     sourceScreen: Number(design?.importMeta?.sourceConfig?.screen) || screen,
     master: {width: 800, height: 800},
     assets,
@@ -139,9 +147,35 @@ export function buildLinkRenderPayload(
   if (!details.resolutions.length) return null;
 
   const assets: Record<string, string> = {};
+  /* FX-2237h：只把 Link 渲染真正会用的 PNG 发给引擎（面包屑：details 里出现的路径 +
+     background/AODbg/preview/thumbnail）。以前把源包 200+ 张 PNG 全塞进 payload，
+     WebView 消息过大/超时 ⇒ 初始预览直接失败，看起来就是「没有数字」。 */
+  const needed = new Set<string>();
+  const collectPaths = (value: unknown) => {
+    if (typeof value === 'string') {
+      if (/\.png$/i.test(value)) needed.add(value.replace(/\\/g, '/'));
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) collectPaths(item);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      for (const item of Object.values(value as Record<string, unknown>)) collectPaths(item);
+    }
+  };
+  collectPaths(details.resolutions);
+  const neededBase = new Set([...needed].map(p => p.split('/').pop() || ''));
+  const BACKGROUND_RE = /^(background|watchface_customize|aodbg|preview|thumbnail|thumb|cover)\.png$/i;
   for (const entry of entries) {
     if (!/\.png$/i.test(entry.path)) continue;
-    assets[entry.path] = entry.dataUrl || dataUrlOfEntry(entry);
+    const normalized = entry.path.replace(/\\/g, '/');
+    const base = normalized.split('/').pop() || '';
+    if (!needed.has(normalized) && !neededBase.has(base) && !BACKGROUND_RE.test(base)) continue;
+    const url = entry.dataUrl || dataUrlOfEntry(entry);
+    assets[entry.path] = url;
+    assets[normalized] = url;
+    assets[normalized.replace(/\//g, '\\')] = url;
   }
   /* 源包缺 `background.png` 时，App 导入的封面/背景 dataUri 补成 Link 认的那一条路径。 */
   const fallbackBackground = String(design?.background?.dataUri || '');

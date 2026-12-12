@@ -45,7 +45,8 @@ const source = {uri: 'https://pyyl.club/download/engine.html'};
         onMessage={onMessage}
         onLoadEnd={() => {
           registerEngineInject(js => ref.current?.injectJavaScript(js));
-          markEngineReady(true);
+          /* 不在这里 markReady：页面脚本可能还没跑完；等引擎页自己 post({type:'ready'})。
+             FX-2237h：callEngine 会 waitForEngineReady，早到的渲染请求会排队而不是失败。 */
         }}
         onError={() => {
           markEngineReady(false);

@@ -314,6 +314,8 @@ export async function normalizeOfficialFont(
 export type RenderDesignPayload = {
   design: Record<string, unknown>;
   screen: number;
+  /** 亮屏 / 息屏（AOD 用同一套 DesignRender，只换背景与控件矩形）。 */
+  mode?: 'bright' | 'aod';
   /** 源机型屏幕边长（字模帧 ↔ 母版 800 的换算基准）。 */
   sourceScreen?: number;
   master?: {width: number; height: number};
@@ -397,8 +399,43 @@ export function editorDesignFromPackage(
   manifest: Record<string, unknown>,
   design: Record<string, unknown>,
   targetId: string,
+  entries?: {name?: string; path?: string; dataUrl?: string; data?: Uint8Array; width?: number; height?: number}[],
 ): EditorDesign {
   const components = Array.isArray(design.components) ? (design.components as Record<string, unknown>[]) : [];
+  /* FX-2237u：简单编辑器导入官方包时，尽量把官方字模和背景图带过去。
+     源包 entries 是 `<sourceDir>/<officialFont.sourceDir>/00.png`。
+     以前只转 components ⇒ 简易模式里官方字体全变默认、背景也丢。 */
+  const sourceDir = String((design.importMeta as Record<string, any> | undefined)?.sourceDir || '').replace(/\/+$/, '');
+  const normPath = (value: unknown) => String(value || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const allEntries = Array.isArray(entries) ? entries : [];
+  const fontFramesFor = (dirValue: unknown) => {
+    const rel = normPath(dirValue).replace(/\/+$/, '');
+    if (!rel) return [];
+    const png = (entry: {name?: string; path?: string}) => {
+      const path = normPath(entry.name || entry.path);
+      return /\.png$/i.test(path) ? path : '';
+    };
+    const pick = (prefix: string) => allEntries.filter(entry => {
+      const path = png(entry);
+      return Boolean(path) && path.startsWith(prefix);
+    });
+    /* 源包目录（importMeta.sourceDir）优先；缺了它时退回「路径里含 <官方字模目录>/」，
+       老草稿 / 其它导入入口也能找到帧。 */
+    const primary = sourceDir ? pick(`${sourceDir}/${rel}/`) : [];
+    const matched = primary.length
+      ? primary
+      : allEntries.filter(entry => {
+          const path = png(entry);
+          return Boolean(path) && path.includes(`/${rel}/`);
+        });
+    return matched
+      .sort((a, b) => normPath(a.name || a.path).localeCompare(normPath(b.name || b.path), undefined, {numeric: true}))
+      .map(entry => ({
+        dataUrl: String(entry.dataUrl || `data:image/png;base64,${encodeBase64(entry.data || new Uint8Array())}`),
+        w: Number(entry.width) || 0,
+        h: Number(entry.height) || 0,
+      }));
+  };
   /* R01 设计包母版是 800；简单编辑器画布是 466。x/y/w/h 归一化，几何 px 统一乘 466/800。 */
   const master = 800;
   const geomScale = 466 / 800;
@@ -411,6 +448,10 @@ export function editorDesignFromPackage(
     const box = (c.box as Record<string, unknown>) ?? {};
     const style = (c.style as Record<string, unknown>) ?? {};
     const binding = (c.binding as Record<string, unknown>) ?? {};
+    const officialStyle = style.officialFont && typeof style.officialFont === 'object'
+      ? style.officialFont as Record<string, any>
+      : null;
+    const officialFrames = officialStyle?.sourceDir ? fontFramesFor(officialStyle.sourceDir) : [];
     let kind: Layer['kind'] | null = null;
     if (type === 'time') {
       const part = String(binding.part ?? 'hourMinute');
@@ -461,6 +502,18 @@ export function editorDesignFromPackage(
       fontSource: (style.fontSource === 'official' || style.fontSource === 'upload' || style.fontSource === 'template'
         ? style.fontSource
         : 'open') as Layer['fontSource'],
+      ...(officialStyle && officialFrames.length
+        ? {
+            officialFont: {
+              id: String(officialStyle.id || `zipfont-${i}`),
+              kind: String(officialStyle.kind || 'digits'),
+              name: String(officialStyle.name || officialStyle.id || '官方字模'),
+              w: officialFrames[0]?.w || 0,
+              h: officialFrames[0]?.h || 0,
+              frames: officialFrames,
+            },
+          }
+        : null),
       text: typeof binding.content === 'string' ? binding.content : undefined,
       w,
       h,
@@ -490,6 +543,9 @@ export function editorDesignFromPackage(
     targetId,
     palette: [bgColor, bgColor],
     layers: layers.length ? layers : [],
+    ...(typeof background.dataUri === 'string' && /^(data:|file:)/.test(background.dataUri)
+      ? {backgroundImage: background.dataUri}
+      : null),
     aod: {mode: 'follow', backgroundColor: '#000000', layers: []},
     updatedAt: new Date().toISOString(),
   };

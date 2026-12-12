@@ -27,6 +27,14 @@ type Props = {
   onLongPress?: (id: string) => void;
   /** 点 A 再双击 B（C-LINK：依次双击编组）。 */
   onGroup?: (baseId: string, otherId: string) => void;
+  /** FX-2237o：拖动开始（上层把「选中层」从静态渲染里拿掉，改由画布跟手画）。 */
+  onDragStart?: (id: string) => void;
+  /** FX-2237o：拖动中（当前位移，scene 坐标）。 */
+  onDragMove?: (dx: number, dy: number) => void;
+  /** FX-2237o：没有真正移动就松手（点选 / 长按），上层清掉拖动底图。 */
+  onDragCancel?: () => void;
+  /** FX-2237o：松手后到整张新图回来之前，选中层继续保持这个位移。 */
+  settleDrag?: {dx: number; dy: number} | null;
   /** 动画预览帧（data URI 或 file URI）；null = 不覆盖。 */
   previewFrameUri?: string | null;
   /** FX-2184：引擎用网页同源 DesignRender 渲出的整张 PNG；有它就不再自绘图层。 */
@@ -291,12 +299,13 @@ function layerNode(layer: SceneLayer, scale: number) {
   );
 }
 
-export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, previewFrameUri, renderUri}: Props) {
+export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, settleDrag, previewFrameUri, renderUri}: Props) {
   const [drag, setDrag] = useState<{dx: number; dy: number; guides: {v: number[]; h: number[]}} | null>(null);
   const tapRef = useRef<{id: string; at: number} | null>(null);
   const longTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragRef = useRef({started: false, dx: 0, dy: 0, pinch: 0, zoom});
   const selected = scene.layers.find(layer => layer.id === selectedId) ?? null;
+  const dragOffset = drag ?? settleDrag;
   const bg = scene.background ?? {color: "#000000", opacity: 1, gradient: null, imageUri: null};
   const gradient = bg.gradient && bg.gradient.enabled !== false ? bg.gradient : null;
   const faceFrom = gradient ? String(gradient.from || bg.color) : String(bg.color);
@@ -315,6 +324,7 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
           onSelect(hit?.id ?? null);
           dragRef.current = {started: Boolean(hit), dx: 0, dy: 0, pinch: 0, zoom};
           if (hit?.id) {
+            onDragStart?.(hit.id);
             const now = Date.now();
             const last = tapRef.current;
             if (last && last.id !== hit.id && now - last.at < 320 && onGroup) {
@@ -350,15 +360,17 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
           dragRef.current.dx = snapped.dx;
           dragRef.current.dy = snapped.dy;
           setDrag({dx: snapped.dx, dy: snapped.dy, guides: snapped.guides});
+          onDragMove?.(snapped.dx, snapped.dy);
         },
         onPanResponderRelease: () => {
           if (longTimer.current) {
             clearTimeout(longTimer.current);
             longTimer.current = null;
           }
-          if (dragRef.current.started && (Math.abs(dragRef.current.dx) > 0.4 || Math.abs(dragRef.current.dy) > 0.4)) {
-            onDragEnd(dragRef.current.dx, dragRef.current.dy);
-          }
+          const moved = dragRef.current.started
+            && (Math.abs(dragRef.current.dx) > 0.4 || Math.abs(dragRef.current.dy) > 0.4);
+          if (moved) onDragEnd(dragRef.current.dx, dragRef.current.dy);
+          else onDragCancel?.();
           dragRef.current = {started: false, dx: 0, dy: 0, pinch: 0, zoom};
           setDrag(null);
         },
@@ -367,11 +379,12 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
             clearTimeout(longTimer.current);
             longTimer.current = null;
           }
+          onDragCancel?.();
           dragRef.current = {started: false, dx: 0, dy: 0, pinch: 0, zoom};
           setDrag(null);
         },
       }),
-    [scene, scale, zoom, selected, onSelect, onDragEnd, onZoom],
+    [scene, scale, zoom, selected, onSelect, onDragEnd, onZoom, onDragStart, onDragMove, onDragCancel],
   );
 
   return (
@@ -379,9 +392,9 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
       {renderUri ? (
         <Image
         fadeDuration={0}
-        source={{uri: renderUri}} style={[StyleSheet.absoluteFillObject, drag ? {opacity: 0} : null]} resizeMode="contain" />
+        source={{uri: renderUri}} style={StyleSheet.absoluteFillObject} resizeMode="contain" />
       ) : null}
-      <Svg width={size} height={size} opacity={renderUri && !drag ? 0 : 1}>
+      <Svg width={size} height={size} opacity={renderUri ? 0 : 1}>
         <Defs>
           <LinearGradient id="faceBg" x1="0" y1="0" x2="1" y2="1">
             <Stop offset="0" stopColor={faceFrom} />
@@ -453,8 +466,8 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
           ) : null}
           {selected ? (
             <Rect
-              x={selected.box.x}
-              y={selected.box.y}
+              x={selected.box.x + (dragOffset?.dx || 0)}
+              y={selected.box.y + (dragOffset?.dy || 0)}
               width={selected.box.w}
               height={selected.box.h}
               fill="none"
@@ -474,10 +487,19 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
       {renderUri ? (
         <Svg width={size} height={size} style={StyleSheet.absoluteFillObject} pointerEvents="none">
           <G transform={`scale(${scale / 1})`}>
+            {/* FX-2237o：拖动时选中层由画布跟手画（上层会把静态渲染里的这一层先拿掉）。 */}
+            {dragOffset && selected ? (
+              <G transform={`translate(${dragOffset!.dx}, ${dragOffset!.dy})`}>
+                <G transform={`scale(${scene.target / 800})`}>
+                  {layerIcon(selected, scene.target / 800)}
+                  {layerNode(selected, scene.target / 800)}
+                </G>
+              </G>
+            ) : null}
             {selected ? (
               <Rect
-                x={selected.box.x}
-                y={selected.box.y}
+                x={selected.box.x + (dragOffset?.dx || 0)}
+                y={selected.box.y + (dragOffset?.dy || 0)}
                 width={selected.box.w}
                 height={selected.box.h}
                 fill="none"

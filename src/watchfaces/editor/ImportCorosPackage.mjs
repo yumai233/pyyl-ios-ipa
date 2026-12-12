@@ -723,6 +723,16 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
           ...(slot.aodRect ? { aodRect: { x: slot.aodRect.x, y: slot.aodRect.y, w: slot.aodRect.w, h: slot.aodRect.h } } : {}),
           ...(slot.aodPartRects ? { aodPartRects: JSON.parse(JSON.stringify(slot.aodPartRects)) } : {}),
           ...(slot.icon ? { icon: JSON.parse(JSON.stringify(slot.icon)) } : {}),
+          ...(slot.fontRef ? {
+            font: {
+              id: slot.fontRef.id,
+              kind: slot.fontRef.kind,
+              name: slot.fontRef.name,
+              source: "zip-import",
+              mask: slot.fontRef.mask === true,
+              sourceDir: slot.fontRef.sourceDir,
+            },
+          } : {}),
           ...(slot.color ? { color: slot.color } : {}),
           ...(slot.colorUnset ? { colorUnset: true } : {}),
         })),
@@ -1151,7 +1161,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
       const b = Buffer.from(e.data);
       const size = pngSize(b);
       if (!size.width || !size.height) continue;
-      frames[slot] = { dataUrl: `data:image/png;base64,${b.toString("base64")}`, width: size.width, height: size.height, screen: dirScreen };
+      frames[slot] = { dataUrl: `data:image/png;base64,${b.toString("base64")}`, width: size.width, height: size.height, screen: dirScreen, assetId: String(e.name) };
     }
     if (!frames.on && !frames.off) continue;
     const w = Math.max(frames.on?.width || 0, frames.off?.width || 0) || 40;
@@ -1159,7 +1169,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
     const comp = push("stateIcon", {
       name: label,
       box: { x: pos.x, y: pos.y, w, h },
-      binding: { kind, state: 0, frames: Object.fromEntries(Object.entries(frames).map(([slot, art]) => [slot, { importRole: slot, screen: art.screen, width: art.width, height: art.height }])) },
+      binding: { kind, state: 0, frames: Object.fromEntries(Object.entries(frames).map(([slot, art]) => [slot, { importRole: slot, screen: art.screen, width: art.width, height: art.height, assetId: art.assetId }])) },
       style: {},
     });
     stateIconArt[kind] = frames;

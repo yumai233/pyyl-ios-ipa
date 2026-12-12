@@ -29,6 +29,10 @@ import {Skeleton} from '../../ui/Skeleton';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
+import {Confetti} from '../onboarding/Confetti';
+import {hapticLight, hapticSuccess} from '../../ui/haptics';
+import {openLoginPrompt} from '../../app/loginPrompt';
+import {openMarketDesignAsDraft} from '../editor/openAsEditor';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
@@ -37,8 +41,8 @@ import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {files} from '../../data/local/files';
 import {kv} from '../../data/local/kv';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
-import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../data/local/downloadProgress';
 import {bleSession} from '../../ble/session';
+import {watchConnection} from '../../ble/connection';
 import {assertWatchfaceBin, compilePackage} from '../../engine/bridge';
 import {auth} from '../../ble/auth';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -70,11 +74,15 @@ export function DetailScreen() {
   const [downloaded, setDownloaded] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [busy, setBusy] = useState(false);
+  /* FX-2237i：表盘下载/打包的进度直接画在底部主按钮里（不再弹全局浮层）。 */
+  const [downloadProgress, setDownloadProgress] = useState<number | null | undefined>(undefined);
+  const [downloadStage, setDownloadStage] = useState('');
   // 四态验收开关：长按标题在水印之间循环（正常 → 未下载 → 已下载 → 离线 → 无设计包）
   const [forcedState, setForcedState] = useState<'auto' | InstallState>('auto');
   const [loggedIn, setLoggedIn] = useState(auth.isLoggedIn());
   const [liked, setLiked] = useState(false);
   const [likes, setLikes] = useState(0);
+  const [burst, setBurst] = useState(false);
 
   useEffect(() => {
     setLikes(design?.stats?.likes ?? 0);
@@ -84,6 +92,14 @@ export function DetailScreen() {
   const toggleLike = useCallback(async () => {
     if (!design) return;
     const next = !liked;
+    /* FX-2237ai：点赞 = 成功触感 + 礼花；取消只轻震。 */
+    if (next) {
+      hapticSuccess();
+      setBurst(true);
+      setTimeout(() => setBurst(false), 900);
+    } else {
+      hapticLight();
+    }
     setLiked(next);
     setLikes(v => Math.max(0, v + (next ? 1 : -1)));
     try {
@@ -110,6 +126,13 @@ export function DetailScreen() {
   const toggleFavorite = useCallback(async () => {
     if (!design) return;
     const adding = !isFavorite(design.id);
+    if (adding) {
+      hapticSuccess();
+      setBurst(true);
+      setTimeout(() => setBurst(false), 900);
+    } else {
+      hapticLight();
+    }
     await toggle(design.id);
     if (account.user) {
       const key = encodeURIComponent(design.key || design.id);
@@ -137,7 +160,7 @@ export function DetailScreen() {
     if (!design) return;
     const url = `${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`;
     Alert.alert(design.name, undefined, [
-      {text: '用这个做底稿', onPress: () => nav.navigate('Editor', {designId: design.id, startStep: 1})},
+      {text: '用这个做底稿', onPress: () => void openMarketDesignAsDraft(nav, design)},
       {text: '在浏览器打开', onPress: () => void Linking.openURL(url)},
       {text: '取消', style: 'cancel'},
     ]);
@@ -189,6 +212,11 @@ export function DetailScreen() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  /* FX-2237i：打开表盘就开始在后台静默连回上次的手表，用户不用再等/手动点连接。 */
+  useEffect(() => {
+    void watchConnection.connectSilently();
+  }, []);
 
   const loadComments = useCallback(async (key: string) => {
     try {
@@ -256,21 +284,23 @@ export function DetailScreen() {
          ⇒ 有 ZIP：下载 ZIP → 本机编译；**编译失败就如实报错，不再偷偷换成服务器 BIN**。
          ⇒ 没 ZIP（老作品）：才走服务器按机型现渲染的过渡路径。 */
       let bin: Uint8Array | null = null;
+      setDownloadProgress(0);
+      setDownloadStage('正在下载表盘…');
       const pkg = await downloadBytesWithProgress(
         `${API_BASE}/api/public/design-package?key=${encodeURIComponent(key)}`,
-        {label: '正在下载表盘…'},
+        {label: '正在下载表盘…', silent: true, onProgress: ratio => setDownloadProgress(ratio)},
       );
       if (pkg.ok && pkg.bytes) {
         const zip = pkg.bytes;
-        beginDownloadProgress('正在打包表盘…', null);
+        setDownloadProgress(null);
+        setDownloadStage('正在打包表盘…');
         try {
-          const out = await compilePackage(zip, targetId, (ratio, stage) =>
-            updateDownloadProgress(ratio, stage || '正在打包表盘…'),
-          );
+          const out = await compilePackage(zip, targetId, (ratio, stage) => {
+            setDownloadProgress(ratio);
+            if (stage) setDownloadStage(stage);
+          });
           bin = out.bytes;
-          endDownloadProgress();
         } catch (e) {
-          hideDownloadProgress();
           const why = e instanceof Error ? e.message : String(e);
           throw new Error(`服务器有 ZIP，但在这台手机上没编译成功（${why}）；请重试，持续失败请反馈`);
         }
@@ -279,9 +309,11 @@ export function DetailScreen() {
       }
       if (!bin) {
         /* 老作品没有 ZIP 才走这条：服务器按机型现渲染成品（过渡口径，不是默认）。 */
+        setDownloadProgress(0);
+        setDownloadStage('正在下载表盘…');
         const art = await downloadBytesWithProgress(
           `${API_BASE}/api/public/catalog/artifact?key=${encodeURIComponent(key)}&target=${encodeURIComponent(targetId)}`,
-          {label: '正在下载表盘…'},
+          {label: '正在下载表盘…', silent: true, onProgress: ratio => setDownloadProgress(ratio)},
         );
         if (!art.ok || !art.bytes) {
           throw new Error(art.error ? `这款表盘没有下载成功：${art.error}` : '这款表盘还没有可安装的 ZIP');
@@ -298,6 +330,8 @@ export function DetailScreen() {
       toast.show(e instanceof Error ? `下载失败：${e.message}` : '下载失败', 'err');
       return false;
     } finally {
+      setDownloadProgress(undefined);
+      setDownloadStage('');
       setBusy(false);
     }
   };
@@ -312,13 +346,12 @@ export function DetailScreen() {
         ? '安装到手表（蓝牙）'
         : '登录后安装（蓝牙）'
       : busy
-      ? '正在下载…'
+      ? downloadStage || '正在下载…'
       : '下载并安装（蓝牙）';
 
   const primaryDisabled =
     installState === 'no-package' ||
-    installState === 'offline' ||
-    busy;
+    installState === 'offline';
 
   if (loading) {
     return (
@@ -351,6 +384,11 @@ export function DetailScreen() {
 
   return (
       <Animated.View style={styles.root}>
+        {burst ? (
+          <View pointerEvents="none" style={styles.confetti}>
+            <Confetti size={240} />
+          </View>
+        ) : null}
         <OfflineBanner visible={offline} />
         <ScrollView
           contentContainerStyle={{paddingBottom: 132 + insets.bottom}}
@@ -524,9 +562,11 @@ export function DetailScreen() {
               />
             </View>
           ) : (
-            <Text variant="label" color="muted2" style={styles.commentBody}>
-              登录引力号后可以评论
-            </Text>
+            <Pressable onPress={() => openLoginPrompt('登录引力号后可以评论')} scaleTo={0.98}>
+              <Text variant="label" color="accent" style={styles.commentBody}>
+                登录引力号后可以评论
+              </Text>
+            </Pressable>
           )}
 
           {isExample ? (
@@ -552,6 +592,7 @@ export function DetailScreen() {
         <Button
           label={primaryLabel}
           onPress={() => {
+            if (busy) return;
             if (installState === 'not-downloaded') {
               void doDownload().then(ok => {
                 if (ok) nav.navigate('Install', {designId: design.id, name: design.name, coverUrl: design.coverUrl});
@@ -562,6 +603,7 @@ export function DetailScreen() {
           }}
           disabled={primaryDisabled}
           loading={busy}
+          progress={busy ? (downloadProgress ?? null) : undefined}
           full
         />
         {installState === 'offline' ? (
@@ -581,7 +623,7 @@ export function DetailScreen() {
           label="用这个做底稿"
           variant="secondary"
           size="small"
-          onPress={() => nav.navigate('Editor', {designId: design.id, startStep: 1})}
+          onPress={() => void openMarketDesignAsDraft(nav, design)}
           style={styles.secondary}
         />
       </View>
@@ -592,6 +634,7 @@ export function DetailScreen() {
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg, overflow: 'hidden'},
+  confetti: {...StyleSheet.absoluteFillObject, zIndex: 30},
   centered: {justifyContent: 'center'},
   actions: {
     flexDirection: 'row',

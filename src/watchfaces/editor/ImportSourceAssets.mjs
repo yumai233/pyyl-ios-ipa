@@ -17,6 +17,7 @@ const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /* FX-2185：透传图标层用网页编辑器那一条实现（唯一坐标规则）。 */
 import { passthroughIconPlans } from "./PassthroughIcons.mjs";
+import { STATE_ICON_DEFS } from "./StateIcons.mjs";
 
 /** 纯 JS base64（RN / Node / 浏览器都能跑，不依赖 Buffer / btoa）。 */
 export function base64Of(bytes) {
@@ -237,6 +238,12 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
       pushRef(slot?.icon?.file);
       pushRef(slot?.icon?.assetId);
     }
+    /* FX-2237l：状态图标（蓝牙 / 勿扰）的 on/off 原图也要进素材表 ——
+       否则 DesignRender 的 stateIcon 画家只会报 STATE_ICON_FRAME_MISSING。 */
+    const stateFrames = component?.binding?.frames;
+    if (component?.type === "stateIcon" && stateFrames && typeof stateFrames === "object") {
+      for (const slot of ["on", "off"]) pushRef(stateFrames[slot]?.assetId);
+    }
   }
   pushRef(config.battery_level_percent_icon || config.control_battery_level_percent_icon);
   for (const ref of fileRefs) {
@@ -249,6 +256,94 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
     addAsset(record.rel, urlOf(record), record.entry);
     addAsset(record.full, urlOf(record), record.entry);
     addAsset(normPath(ref), urlOf(record), record.entry);
+  }
+
+  /* FX-2237l：旧草稿 / 旧源包里 stateIcon 的 frames 只有 importRole、没有 assetId。
+     这里按官方 config 的同一对键补回来（`bluetooth_icon` / `bluetooth_off_icon` …），
+     并把素材登记进 assets；这样预览、自绘画布和发布三条路都能拿到同一张图。 */
+  const statePatches = new Map();
+  for (const component of design?.components || []) {
+    if (component?.type !== "stateIcon") continue;
+    const frames = component?.binding?.frames;
+    if (!frames || typeof frames !== "object") continue;
+    const def = STATE_ICON_DEFS[String(component?.binding?.kind || "")];
+    if (!def) continue;
+    const nextFrames = { ...frames };
+    let changed = false;
+    for (const slot of ["on", "off"]) {
+      const frame = frames[slot];
+      if (!frame || typeof frame !== "object") continue;
+      const existing = String(frame.assetId || "").trim();
+      if (existing) {
+        const record = lookup(existing);
+        if (record) {
+          addAsset(existing, urlOf(record), record.entry);
+          addAsset(record.rel, urlOf(record), record.entry);
+          addAsset(record.full, urlOf(record), record.entry);
+        }
+        continue;
+      }
+      const key = slot === "on" ? def.on : def.off;
+      const record = lookup(config[key]);
+      if (!record) continue;
+      nextFrames[slot] = { ...frame, assetId: record.full };
+      addAsset(record.full, urlOf(record), record.entry);
+      addAsset(record.rel, urlOf(record), record.entry);
+      changed = true;
+    }
+    if (changed) statePatches.set(String(component.id), nextFrames);
+  }
+  if (statePatches.size) {
+    design = {
+      ...design,
+      components: (design.components || []).map((component) =>
+        statePatches.has(String(component?.id))
+          ? { ...component, binding: { ...(component.binding || {}), frames: statePatches.get(String(component.id)) } }
+          : component,
+      ),
+    };
+  }
+
+  /* FX-2237n：控件槽每个指标的源包图标（`control_<metric>_icon` / `_icon_pos`）要按页带上。
+     `binding.controlSlots[].icon` 是源包原值；这里换算出母版尺寸（800 / 源机型像素），
+     写进 `style.controlIcons[metric].iconAt`，DesignRender 才会按原位置贴图，
+     而不是把图标塞到文字盒左侧、和数字挤在一起。 */
+  const sourceScreen = Number(design?.importMeta?.sourceConfig?.screen) || 390;
+  const masterScale = 800 / (sourceScreen > 0 ? sourceScreen : 390);
+  const controlStyles = new Map();
+  for (const component of design?.components || []) {
+    const binding = component?.binding || {};
+    if (String(binding.metric || "") !== "complication") continue;
+    const slots = Array.isArray(binding.controlSlots) ? binding.controlSlots : [];
+    const next = { ...(component.style?.controlIcons && typeof component.style.controlIcons === "object" ? component.style.controlIcons : {}) };
+    let changed = false;
+    for (const slot of slots) {
+      const id = String(slot?.id || "");
+      const icon = slot?.icon;
+      if (!id || !icon || typeof icon !== "object") continue;
+      const record = icon.file ? lookup(icon.file) : null;
+      const size = record ? pngSizeOf(record.entry).width * masterScale : 0;
+      const style = {
+        ...(next[id] || {}),
+        ...(record ? { iconAssetId: record.rel } : {}),
+        ...(icon.pos ? { iconAt: { x: Number(icon.pos.x) || 0, y: Number(icon.pos.y) || 0, ...(size > 0 ? { size } : {}) } } : {}),
+      };
+      if (Object.keys(style).length) {
+        next[id] = style;
+        changed = true;
+      }
+    }
+    if (changed) controlStyles.set(String(component.id), next);
+  }
+  if (controlStyles.size) {
+    design = {
+      ...design,
+      components: (design.components || []).map((component) =>
+        controlStyles.has(String(component?.id))
+          ? { ...component, style: { ...(component.style || {}), controlIcons: controlStyles.get(String(component.id)) } }
+          : component,
+      ),
+    };
   }
 
   /* 4) 电量 12 帧（`battery_icon_dir`，与固件同一条目录）。 */

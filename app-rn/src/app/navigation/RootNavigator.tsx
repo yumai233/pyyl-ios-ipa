@@ -1,6 +1,6 @@
 import React from 'react';
 import {BackHandler, Platform, StyleSheet, useWindowDimensions, View} from 'react-native';
-import {useIsFocused, useNavigation, useNavigationState} from '@react-navigation/native';
+import {useNavigation, useNavigationState} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {
@@ -10,7 +10,7 @@ import Animated, {
   useSharedValue,
   withTiming,
 } from 'react-native-reanimated';
-import {dur, easing, motionMs} from '../../design/motion';
+import {easing, motionMs} from '../../design/motion';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigation/bottom-tabs';
 import {colors} from '../../design/tokens';
@@ -26,7 +26,6 @@ import {MarketScreen} from '../../features/market/MarketScreen';
 import {EngageScreen} from '../../features/engage/EngageScreen';
 import {DetailScreen} from '../../features/detail/DetailScreen';
 import {AuthorScreen} from '../../features/author/AuthorScreen';
-import {EditorScreen} from '../../features/editor/EditorScreen';
 import {EditorProScreen} from '../../features/editor-pro/EditorProScreen';
 import {WizardScreen} from '../../features/editor/WizardScreen';
 import {DeviceScreen} from '../../features/device/DeviceScreen';
@@ -65,24 +64,11 @@ const TAB_META: Record<keyof TabParamList, {label: string; icon: IconName; studi
  * 现在只改 opacity（合成层，不触发布局），并把各 tab 改成一启动就挂载（`lazy: false`），
  * 首帧挂载的开销不再落在"点下去的那一帧"。
  */
-let lastTabIndex = 0;
-function TabScene({children, index}: {children: React.ReactNode; index: number}) {
-  const focused = useIsFocused();
-  const progress = useSharedValue(1);
-
-  React.useEffect(() => {
-    if (!focused) return;
-    /* 从详情/其它栈页返回时 focused 也会变 true，但 tab 没变 —— 不要重放动画。 */
-    if (index === lastTabIndex) return;
-    lastTabIndex = index;
-    progress.value = 0;
-    progress.value = withTiming(1, {duration: motionMs(dur.fast)});
-  }, [focused, index, progress]);
-
-  /* FX-2211：去掉 settled state —— 每切一次 tab 少一次整页重渲染（切页卡顿来源之一）。 */
-  const anim = useAnimatedStyle(() => ({opacity: 0.72 + 0.28 * progress.value}));
-
-  return <Animated.View style={[{flex: 1}, anim]}>{children}</Animated.View>;
+function TabScene({children}: {children: React.ReactNode; index: number}) {
+  /* FX-2237t：不透明底 + 不做整屏透明度动画。
+     以前切 tab 时整屏 opacity 从 0.72 起，底下另一页会透出来；
+     安卓上动画偶尔停住，就变成「首页上盖着创作中心草稿卡」的鬼影。 */
+  return <View style={{flex: 1, backgroundColor: colors.bg}}>{children}</View>;
 }
 
 const HomeTab = () => (
@@ -159,14 +145,29 @@ function CreateLaunchOverlay({visible, onClose, origin}: {visible: boolean; onCl
       onClose();
       return;
     }
+    /* FX-2237t：安卓上 withTiming 的完成回调偶尔不回来，overlay 会半透明挂在首页上，
+       看起来就是「创作中心的草稿卡鬼影盖住首页」。加一个 320ms 兜底强制卸载。 */
+    const fallback = setTimeout(() => {
+      setMounted(false);
+      setReady(false);
+      onClose();
+    }, 320);
     progress.value = withTiming(0, {duration: motionMs(160), easing: easing.decel}, finished => {
       if (finished) {
+        clearTimeout(fallback);
         runOnJS(setMounted)(false);
         runOnJS(setReady)(false);
         runOnJS(onClose)();
       }
     });
   }, [progress, onClose, reduceMotion]);
+
+  /* 父级直接把 visible 设回 false（没走 close）时，也要卸载，不能留一层半透明内容。 */
+  React.useEffect(() => {
+    if (visible || !mounted) return;
+    setMounted(false);
+    setReady(false);
+  }, [visible, mounted]);
 
   /* 没有 Modal，Android 返回键要自己拦截，否则会直接退出 App。 */
   const closeRef = React.useRef(close);
@@ -213,6 +214,10 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
   const barWidth = Math.min(width - 32, 520);
+  /* FX-2237i：iOS 底部安全区比安卓大，再叠 +8 会把胶囊推得太高；这里只保留一部分安全区。 */
+  const ios = Platform.OS === 'ios';
+  const barBottom = ios ? Math.max(insets.bottom - 16, 8) : insets.bottom + 8;
+  const fabBottom = ios ? Math.max(insets.bottom - 28, 4) : 13;
   const tabs = state.routes.filter(route => !TAB_META[route.name as keyof TabParamList].studio);
   const currentKey = state.routes[state.index]?.key;
 
@@ -251,7 +256,7 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
   };
 
   return (
-    <View pointerEvents="box-none" style={[styles.barWrap, {paddingBottom: insets.bottom + 8}]}>
+    <View pointerEvents="box-none" style={[styles.barWrap, {paddingBottom: barBottom}]}>
       <View
         style={[
           styles.barPill,
@@ -274,7 +279,7 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
         <View style={styles.barGap} />
         {tabs.slice(2).map(renderTab)}
       </View>
-      <View pointerEvents="box-none" style={styles.barFabSlot}>
+      <View pointerEvents="box-none" style={[styles.barFabSlot, ios && {bottom: fabBottom}]}>
         {textChildren(
           <Pressable
             onPress={onOpenCreate}
@@ -393,11 +398,6 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       <Stack.Screen
         name="Wizard"
         component={WizardScreen}
-        options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}}
-      />
-      <Stack.Screen
-        name="Editor"
-        component={EditorScreen}
         options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}}
       />
       <Stack.Screen

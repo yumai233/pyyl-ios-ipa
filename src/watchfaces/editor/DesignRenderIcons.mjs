@@ -525,6 +525,12 @@ export function metricIconReservesText({ component, binding, style, metric } = {
   if (iconSet && String(iconSet.kind || "").startsWith("status_")) return false;
   if (binding.showWeatherIcon === true || binding.showSunriseIcon === true || binding.showSunsetIcon === true) return false;
   if (kind === "chart_page") return false;
+  /* FX-2237n：控件槽的源包图标自带绝对位置（`iconAt`）⇒ 数字不再为「左侧图标槽」让位；
+     否则数字会被推右、和原图/别的指标叠在一起。 */
+  if (kind === "complication") {
+    const slotStyle = slotIconStyleOf(component, binding, style);
+    if (slotStyle?.iconAt && typeof slotStyle.iconAt === "object") return false;
+  }
   const iconKind = iconKindFor(component, binding, style);
   if (!iconKind) return false;
   return Boolean(metricIconWillPaint(iconKind, style));

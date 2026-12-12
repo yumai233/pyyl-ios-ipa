@@ -78,7 +78,16 @@ export function CollectionDetailScreen() {
       {loading ? (
         <View style={styles.grid}>
           {[0, 1, 2, 3].map(i => (
-            <Skeleton key={i} width={cardWidth} height={cardWidth + 44} style={{borderRadius: radius.lg}} />
+            /* 与真实合集卡同形：面板底 + 12 内边距 + 正圆封面 + 两行名称（FX-2237ak）。 */
+            <View key={i} style={[styles.card, {width: cardWidth}]}>
+              <Skeleton
+                width={cardWidth - space.m * 2}
+                height={cardWidth - space.m * 2}
+                borderRadius={(cardWidth - space.m * 2) / 2}
+              />
+              <Skeleton width={'86%'} height={11} style={{marginTop: space.s}} />
+              <Skeleton width={'54%'} height={11} style={{marginTop: 6}} />
+            </View>
           ))}
         </View>
       ) : error ? (

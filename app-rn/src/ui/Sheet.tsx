@@ -15,6 +15,8 @@ type Props = {
   heightRatio?: number;
   /** 顶部是否显示拖拽把手。 */
   grabber?: boolean;
+  /** 内容本身要滚动时（例如长列表）传 false：避免抽屉 Pan 抢走纵向滚动。 */
+  panEnabled?: boolean;
 };
 
 /**
@@ -25,7 +27,7 @@ type Props = {
  * 时，第二个原生 Modal 会被第一个的 dismiss 吞掉 —— 表现就是「点了没反应」。
  * 所以退回自绘抽屉：高度可控、可拖拽关闭、层叠也稳。
  */
-export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = true}: Props) {
+export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = true, panEnabled = true}: Props) {
   const {height} = useWindowDimensions();
   const sheetHeight = Math.round(height * heightRatio);
   const translateY = useSharedValue<number>(distance.sheet);
@@ -67,6 +69,7 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
   }, [visible]);
 
   const pan = Gesture.Pan()
+    .enabled(panEnabled)
     .onUpdate(e => {
       translateY.value = Math.max(0, e.translationY);
     })

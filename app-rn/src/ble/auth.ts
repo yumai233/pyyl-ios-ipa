@@ -42,10 +42,27 @@ export const COROS_LOGIN_REGIONS = [
 
 export type CorosRegion = (typeof COROS_LOGIN_REGIONS)[number]['id'];
 
-/** 落盘的凭据键（值里没有密码）。 */
+/** 落盘的凭据键（值里没有密码）。FX-2237j：主 + 备份两份，绝不因为一次恢复失败就丢登录。 */
 const CRED_KEY = 'coros:credential';
+const CRED_BACKUP_KEY = 'coros:credential:backup';
 
 let session: CorosSession | null = null;
+
+async function saveCredential(credential: Record<string, unknown>): Promise<void> {
+  await kv.set(CRED_KEY, credential).catch(() => {});
+  await kv.set(CRED_BACKUP_KEY, credential).catch(() => {});
+}
+
+async function readSavedCredential(): Promise<Record<string, unknown> | null> {
+  const primary = await kv.get<Record<string, unknown>>(CRED_KEY);
+  if (primary && primary.userId) return primary;
+  const backup = await kv.get<Record<string, unknown>>(CRED_BACKUP_KEY);
+  if (backup && backup.userId) {
+    await kv.set(CRED_KEY, backup).catch(() => {});
+    return backup;
+  }
+  return null;
+}
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
@@ -98,7 +115,7 @@ export const auth = {
   adoptBackend,
 
   async hasSaved(): Promise<boolean> {
-    return Boolean(await kv.get<Record<string, unknown>>(CRED_KEY));
+    return Boolean(await readSavedCredential());
   },
 
   async login(account: string, password: string, region: CorosRegion = 'cn'): Promise<CorosSession> {
@@ -108,13 +125,18 @@ export const auth = {
       const userId = String(res.userId ?? '');
       if (!userId) throw new Error('登录返回里没有用户 ID');
       session = {userId, unit: Number(res.unit) || 0};
-      /* 立刻固化：下次打开 App 不用再登。失败不影响这次使用，但要留痕给排查。 */
-      try {
-        const exported = await callEngine('exportCredential', {}, 15000);
-        const credential = (exported?.credential ?? null) as Record<string, unknown> | null;
-        if (credential && credential.userId) await kv.set(CRED_KEY, credential);
-      } catch {
-        /* 保存失败只影响「下次自动登录」，本次照常 */
+      /* 立刻固化：下次打开 App 不用再登。失败重试 3 次；仍失败也不影响本次使用。 */
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const exported = await callEngine('exportCredential', {}, 15000);
+          const credential = (exported?.credential ?? null) as Record<string, unknown> | null;
+          if (credential && credential.userId) {
+            await saveCredential(credential);
+            break;
+          }
+        } catch {
+          if (attempt < 2) await sleep(800);
+        }
       }
       /* 顺手把这个用户的高驰会话交给服务器（官方模板目录要用）；没有引力号就跳过。 */
       void adoptBackend();
@@ -124,28 +146,33 @@ export const auth = {
     }
   },
 
-  /** 启动时恢复上次的登录（没有存过 / 私钥坏了 ⇒ false，界面按未登录处理）。 */
+  /** 启动/回前台时恢复上次的登录；失败重试，**绝不因为一次失败删凭据**。 */
   async restore(): Promise<boolean> {
     if (session) return true;
-    const saved = await kv.get<Record<string, unknown>>(CRED_KEY);
+    const saved = await readSavedCredential();
     if (!saved) return false;
     if (!(await waitEngine())) return false;
-    try {
-      const res = await callEngine('restoreCredential', {credential: saved}, 20000);
-      const userId = String(res.userId ?? saved.userId ?? '');
-      if (!userId) throw new Error('恢复登录失败');
-      session = {userId, unit: Number(res.unit) || 0};
-      void adoptBackend();
-      return true;
-    } catch {
-      await kv.remove(CRED_KEY).catch(() => {});
-      return false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const res = await callEngine('restoreCredential', {credential: saved}, 20000);
+        const userId = String(res.userId ?? saved.userId ?? '');
+        if (!userId) throw new Error('恢复登录失败');
+        session = {userId, unit: Number(res.unit) || 0};
+        await saveCredential(saved);
+        void adoptBackend();
+        return true;
+      } catch {
+        if (attempt < 2) await sleep(1200);
+      }
     }
+    /* 凭据可能真的失效，但不清：用户下次手动登录会覆盖；保留才能避免“闪退一次就退登录”。 */
+    return false;
   },
 
   async logout(): Promise<void> {
     session = null;
     await kv.remove(CRED_KEY).catch(() => {});
+    await kv.remove(CRED_BACKUP_KEY).catch(() => {});
     try {
       await callEngine('forgetCredential', {}, 5000);
     } catch {

@@ -1,7 +1,7 @@
 /**
  * EditorTabs.tsx — 编辑器的「功能页签」（对齐参考 App 的功能项，排版用我们自己的）
  *
- * 页签顺序：排列 / 添加 / 从模板开始 / 时钟 / 背景 / 颜色 / 日期 / 实时数据 / 手表状态 / 图标 / 常亮显示
+ * 页签顺序：排列 / 添加 / 时钟 / 背景 / 颜色 / 日期 / 实时数据 / 手表状态 / 图标 / 常亮显示
  * 每个页签只做两件事：展示当前值、通过 `useProEditor` 写模型（一条操作 = 一步撤销）。
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
@@ -31,7 +31,10 @@ import {OfficialFontPicker} from '../../../components/OfficialFontPicker';
 import {corosUserStatus} from '../../../data/remote/corosAccount';
 import {CorosLoginModal} from '../ui/CorosLoginModal';
 import {AccountLoginSheet} from '../../../components/AccountLoginSheet';
+import {InspectorPanel} from './InspectorPanel';
+import {tabForComponent} from '../tabForComponent';
 import {auth} from '../../../ble/auth';
+import {openLoginPrompt} from '../../../app/loginPrompt';
 import {
   importOfficialTemplate,
   listOfficialTemplates,
@@ -43,7 +46,6 @@ import {
 export type EditorTabId =
   | 'arrange'
   | 'add'
-  | 'template'
   | 'clock'
   | 'background'
   | 'colors'
@@ -58,7 +60,6 @@ export type EditorTabId =
 export const EDITOR_TABS: {id: EditorTabId; label: string}[] = [
   {id: 'arrange', label: '排列'},
   {id: 'add', label: '添加'},
-  {id: 'template', label: '从模板开始'},
   {id: 'clock', label: '时钟'},
   {id: 'background', label: '背景'},
   {id: 'colors', label: '颜色'},
@@ -170,12 +171,19 @@ function Card({title, hint, children}: {title?: string; hint?: string; children:
 }
 
 export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: EditorTabId; onChangeTab: (id: EditorTabId) => void}) {
-  const time = editor.timeComponent();
   const component = editor.selectedLayer ? editor.findLayer(editor.selectedLayer.id)?.component ?? null : null;
+  /* FX-2237ae：点了哪个时间/日期元素，时钟/日期页就改那一个，不再永远改第一个。 */
+  const time = component?.type === 'time' ? component : editor.timeComponent();
   const style = component?.style ?? {};
   const background = (editor.project.design.background ?? {}) as Record<string, any>;
   const gradient = background.gradient ?? null;
-  const dateComponent = (editor.project.design.components ?? []).find((item: any) => item.type === 'date');
+  const dateComponent = component?.type === 'date'
+    ? component
+    : (editor.project.design.components ?? []).find((item: any) => item.type === 'date');
+  /* FX-2237af：选中元素所在的页签里直接嵌一份完整 Inspector（与网页端同一套字段）；
+     其它页签保持全局设置，不被选中元素的面板挤占。 */
+  const selectedTab = component ? tabForComponent(component, {aod: editor.aodMode}) : null;
+  const showInspector = Boolean(component && editor.selectedLayer && tab === selectedTab);
   const [busyPhoto, setBusyPhoto] = useState(false);
   const nav = useNavigation<any>();
   /* 官方模板：与网页同一个服务端目录（需要登录会员）。 */
@@ -207,7 +215,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   const [corosBound, setCorosBound] = useState<boolean | null>(null);
 
   useEffect(() => {
-    if (tab !== 'template' && tab !== 'clock') return;
+    if (tab !== 'clock') return;
     let alive = true;
     void corosUserStatus().then(status => {
       if (alive) setCorosBound(Boolean(status.loggedIn));
@@ -329,36 +337,6 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
     [editor.targetId],
   );
 
-  useEffect(() => {
-    if (tab !== 'template') return;
-    if (officialLoaded && !officialNeedLogin) return;
-    if (officialLoading) return;
-    void loadOfficial(officialCatalog);
-  }, [tab, officialCatalog, officialLoaded, officialNeedLogin, officialLoading, loadOfficial]);
-
-  const useOfficial = useCallback(
-    async (item: OfficialTemplate) => {
-      if (importingKey) return;
-      setImportingKey(item.key);
-      try {
-        const result = await importOfficialTemplate(editor.targetId, item.key, officialCatalog);
-        if (!result.ok) {
-          setOfficialError(result.needLogin ? '请登录引力号后使用' : result.message);
-          setOfficialNeedLogin(result.needLogin);
-          if (result.needLogin) setOfficialLoginOpen(true);
-          return;
-        }
-        await editor.importPackage({name: result.name, design: result.design, entries: result.entries});
-        editor.say(`已载入：${result.name}`);
-      } catch (error) {
-        setOfficialError(String((error as Error)?.message ?? error));
-      } finally {
-        setImportingKey('');
-      }
-    },
-    [editor, importingKey, officialCatalog],
-  );
-
   return (
     <View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabStrip}>
@@ -373,6 +351,14 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
           </Pressable>
         ))}
       </ScrollView>
+
+      {showInspector ? (
+        <Card
+          title={`编辑：${String(component?.name || component?.id || '元素')}`}
+          hint="选中什么就能改什么；字段与网页端 Inspector 同一套。">
+          <InspectorPanel editor={editor} layer={editor.selectedLayer!} embedded />
+        </Card>
+      ) : null}
 
       {tab === 'arrange' ? (
         <Card title="排列" hint="点元素选中，拖动或微调；编组后在「颜色」里给组上色。">
@@ -482,68 +468,6 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
 
-      {tab === 'template' ? (
-        <Card title="从模板开始" hint="官方目录需要登录「引力号」（不是高驰账号）；内置模板离线可用。">
-          <Text variant="caption" weight="700" color="muted">内置模板</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
-            {editor.templates().map((item: any) => (
-              <Pressable key={item.id} onPress={() => editor.applyTemplate(item.id)} style={styles.template}>
-                <View style={styles.templateThumb}>
-                  <BuiltInTemplateThumb templateId={item.id} />
-                </View>
-                <Text variant="label" color="muted2" numberOfLines={1}>{item.hint}</Text>
-              </Pressable>
-            ))}
-          </ScrollView>
-
-          <Text variant="caption" weight="700" color="muted" style={styles.sub}>官方模板</Text>
-          <View style={styles.chipRow}>
-            <Chip label="官方模板" active={officialCatalog === 'editable'} onPress={() => { setOfficialCatalog('editable'); setOfficialLoaded(false); }} />
-            <Chip label="官方成品表盘" active={officialCatalog === 'official'} onPress={() => { setOfficialCatalog('official'); setOfficialLoaded(false); }} />
-          </View>
-          {officialCached ? (
-            <Text variant="label" color="muted2">当前显示上次缓存的官方目录；预览/导入仍需要登录。</Text>
-          ) : null}
-          {officialLoading ? (
-            <Text variant="label" color="muted2">正在加载官方模板…</Text>
-          ) : officialNeedLogin ? (
-            <View style={styles.loginBox}>
-              <Text variant="label" color="muted2">
-                先登录「引力号」（不是高驰账号），再绑定你自己的高驰账号即可看官方目录。
-              </Text>
-              <View style={styles.chipRow}>
-                <Chip label="登录引力账号" onPress={() => nav.navigate('Tabs', {screen: 'Profile'})} />
-                <Chip label={corosBound ? '已绑定高驰' : '绑定我的高驰账号'} onPress={() => setCorosOpen(true)} />
-              </View>
-            </View>
-          ) : officialError ? (
-            <Text variant="label" color="warn">{officialError}</Text>
-          ) : officialItems.length ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
-              {officialItems.map(item => (
-                <Pressable
-                  key={item.key}
-                  onPress={() => void useOfficial(item)}
-                  style={styles.officialCard}>
-                  {officialPreviews[item.key] ? (
-                    <Image source={{uri: officialPreviews[item.key]}} style={styles.officialThumb} resizeMode="cover" />
-                  ) : (
-                    <View style={[styles.officialThumb, styles.templateThumb]}>
-                      <Text variant="label" color="muted2">预览</Text>
-                    </View>
-                  )}
-                  <Text variant="label" weight="700" numberOfLines={1}>{item.name}</Text>
-                  <Text variant="label" color="muted2" numberOfLines={1}>{item.themeLabel || item.resolution || ''}</Text>
-                  {importingKey === item.key ? <Text variant="label" color="accent">载入中…</Text> : null}
-                </Pressable>
-              ))}
-            </ScrollView>
-          ) : (
-            <Text variant="label" color="muted2">这个机型暂时没有官方模板。</Text>
-          )}
-        </Card>
-      ) : null}
-
       {tab === 'clock' ? (
         <Card title="时钟" hint="版式、字体、字重、尺寸。">
           <View style={styles.chipRow}>
@@ -579,7 +503,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
             onPick={async item => {
               await editor.applyOfficialFont(item, editor.selectedLayer?.id ?? null);
             }}
-            onLogin={() => nav.navigate('Tabs', {screen: 'Profile'})}
+            onLogin={() => openLoginPrompt('官方字模需要登录引力号')}
             onBindCoros={() => setCorosOpen(true)}
           />
 
@@ -809,6 +733,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
       ) : null}
 
       {tab === 'live' ? (
+        <>
         <Card title="实时数据" hint="最多 10 项，按顺序排：三项在时间下方，其余在上方，超过六项下方再加一行。">
           <Text variant="caption" weight="700" color="muted">健康</Text>
           <View style={styles.chipRow}>
@@ -826,9 +751,25 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
             当前 {(editor.project.design.components ?? []).filter((c: any) => c.type === 'heartRate' || c.type === 'number').length} / 10
           </Text>
         </Card>
+        {component && (component.type === 'number' || component.type === 'heartRate') ? (
+          <Card title="这个实时数据" hint="直接改选中项的指标，不用删了重加。">
+            <View style={styles.chipRow}>
+              {[...HEALTH_METRICS, ...TRAIN_METRICS].map(item => (
+                <Chip
+                  key={item.metric}
+                  label={item.label}
+                  active={String(component.binding?.metric ?? '') === item.metric}
+                  onPress={() => editor.setLiveMetric(component.id, item.metric)}
+                />
+              ))}
+            </View>
+          </Card>
+        ) : null}
+        </>
       ) : null}
 
       {tab === 'status' ? (
+        <>
         <Card title="手表状态" hint="每个位置显示当前状态：蓝牙/飞行、勿扰/睡眠、久坐。">
           <View style={styles.chipRow}>
             <Chip label="蓝牙与飞行模式" onPress={() => editor.addStatusSpot('bluetooth')} />
@@ -836,6 +777,25 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
             <Chip label="久坐提醒" onPress={() => editor.addStatusSpot('sedentary')} />
           </View>
         </Card>
+        {component?.type === 'stateIcon' ? (
+          <Card title="这个状态位" hint="直接改种类；图标在「图标」页换。">
+            <View style={styles.chipRow}>
+              {[
+                ['bluetooth', '蓝牙与飞行模式'],
+                ['noDisturb', '勿扰与睡眠'],
+                ['sedentary', '久坐提醒'],
+              ].map(([kind, label]) => (
+                <Chip
+                  key={kind}
+                  label={label}
+                  active={String(component.binding?.kind ?? '') === kind}
+                  onPress={() => editor.setStatusKind(component.id, kind)}
+                />
+              ))}
+            </View>
+          </Card>
+        ) : null}
+        </>
       ) : null}
 
       {tab === 'chart' ? (
@@ -863,8 +823,9 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
                 key={source.id}
                 label={source.blocked ? `${source.label}（缺字段）` : source.label}
                 onPress={() => {
-                  const page = (editor.project.design.components ?? []).find((c: any) => c.type === 'number' && c.binding?.chartPage);
-                  if (page) editor.setChartReadout(page.binding.chartPage, source.id, true);
+                  const chartId = String(component?.binding?.chartPage || '')
+                    || String((editor.project.design.components ?? []).find((c: any) => c.type === 'number' && c.binding?.chartPage)?.binding?.chartPage || '');
+                  if (chartId) editor.setChartReadout(chartId, source.id, true);
                 }}
               />
             ))}
@@ -1087,6 +1048,15 @@ const styles = StyleSheet.create({
   fontCardOn: {backgroundColor: colors.accentPill},
   fontCurrent: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
   sub: {marginTop: 4},
+  input: {
+    marginTop: 4,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    color: colors.text,
+    fontSize: 14,
+  },
   loadBarBox: {gap: 6, paddingVertical: 8},
   loadBarTrack: {height: 5, borderRadius: 3, backgroundColor: colors.panel2, overflow: 'hidden'},
   loadBarFill: {height: 5, width: '42%', borderRadius: 3, backgroundColor: colors.accent, opacity: 0.65},

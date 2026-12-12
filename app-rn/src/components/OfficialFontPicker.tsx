@@ -154,10 +154,20 @@ export function OfficialFontPicker({
                   }
                 }}
                 style={[styles.card, picking === font.id && styles.cardOn]}>
-                {font.previews && font.previews[0] ? (
-                  <Image source={{uri: font.previews[0]}} style={styles.preview} resizeMode="contain" />
+                {font.previews && font.previews.length ? (
+                  <View style={styles.previewRow}>
+                    {/* 与网页端同一份预览：展示 4 个字形（0/3/7/9），不再只给一个数字。 */}
+                    {font.previews.slice(0, 4).map((src, index) => (
+                      <Image
+                        key={`${font.id}-${index}`}
+                        source={{uri: src}}
+                        style={styles.previewGlyph}
+                        resizeMode="contain"
+                      />
+                    ))}
+                  </View>
                 ) : (
-                  <View style={[styles.preview, styles.previewEmpty]} />
+                  <View style={[styles.previewRow, styles.previewEmpty]} />
                 )}
                 <Text variant="label" weight="700" numberOfLines={1}>{font.name}</Text>
                 <Text variant="label" color="muted2" numberOfLines={1}>
@@ -206,7 +216,17 @@ const styles = StyleSheet.create({
     backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line,
   },
   cardOn: {borderColor: colors.accent},
-  preview: {width: '100%', height: 44, marginBottom: 6},
+  previewRow: {
+    width: '100%',
+    height: 44,
+    marginBottom: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 2,
+    overflow: 'hidden',
+  },
+  previewGlyph: {flex: 1, height: 40},
   previewEmpty: {backgroundColor: colors.sand, borderRadius: radius.sm},
   pickingBox: {marginTop: 4, gap: 4},
   pickingTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, overflow: 'hidden'},

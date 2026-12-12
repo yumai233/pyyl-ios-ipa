@@ -28,13 +28,42 @@ let inject: ((js: string) => void) | null = null;
 let hostReady = false;
 let seq = 0;
 const pending = new Map<string, Pending>();
+const readyWaiters = new Set<() => void>();
 
 export function registerEngineInject(fn: ((js: string) => void) | null): void {
   inject = fn;
+  if (inject && hostReady) {
+    for (const done of [...readyWaiters]) done();
+    readyWaiters.clear();
+  }
 }
 
 export function markEngineReady(ready: boolean): void {
   hostReady = ready;
+  if (ready && inject) {
+    for (const done of [...readyWaiters]) done();
+    readyWaiters.clear();
+  }
+}
+
+/** FX-2237h：引擎页是异步加载的；早到的渲染/编译请求等它就绪，而不是直接失败。 */
+export function waitForEngineReady(timeoutMs = 8000): Promise<void> {
+  if (hostReady && inject) return Promise.resolve();
+  if (!inject && !hostReady) {
+    return Promise.reject(new Error('引擎舱还没挂上：请重启 App（EngineHost 未注册）'));
+  }
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      clearTimeout(timer);
+      readyWaiters.delete(done);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      readyWaiters.delete(done);
+      reject(new Error('引擎舱还在加载，请稍后再试'));
+    }, timeoutMs);
+    readyWaiters.add(done);
+  });
 }
 
 export function isEngineReady(): boolean {
@@ -78,31 +107,31 @@ export function callEngine(
   payload: Record<string, unknown>,
   timeoutMs = 60000,
 ): Promise<Record<string, unknown>> {
-  if (!inject) {
+  if (!inject && !hostReady) {
     return Promise.reject(new Error('引擎舱还没挂上：请重启 App（EngineHost 未注册）'));
   }
-  const send = inject;
-  if (!hostReady) {
-    return Promise.reject(new Error('引擎舱还在加载，请稍后再试'));
-  }
-  const id = nextId();
-  const body = JSON.stringify({...payload, id});
-  // 用字符串再包一层 JSON.stringify，避免 payload 里的引号破坏注入脚本。
-  const js = `window.${FN[kind]}(${JSON.stringify(body)}); true;`;
+  return waitForEngineReady(8000).then(() => {
+    const send = inject;
+    if (!send) throw new Error('引擎舱还没挂上：请重启 App（EngineHost 未注册）');
+    const id = nextId();
+    const body = JSON.stringify({...payload, id});
+    // 用字符串再包一层 JSON.stringify，避免 payload 里的引号破坏注入脚本。
+    const js = `window.${FN[kind]}(${JSON.stringify(body)}); true;`;
 
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`引擎舱超时（${Math.round(timeoutMs / 1000)} 秒没有响应）`));
-    }, timeoutMs);
-    pending.set(id, {resolve, reject, timer});
-    try {
-      send(js);
-    } catch (e) {
-      clearTimeout(timer);
-      pending.delete(id);
-      reject(e instanceof Error ? e : new Error(String(e)));
-    }
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`引擎舱超时（${Math.round(timeoutMs / 1000)} 秒没有响应）`));
+      }, timeoutMs);
+      pending.set(id, {resolve, reject, timer});
+      try {
+        send(js);
+      } catch (e) {
+        clearTimeout(timer);
+        pending.delete(id);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
   });
 }
 

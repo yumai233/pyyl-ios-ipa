@@ -62,6 +62,28 @@ export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, 
         </View>
       ) : null}
 
+      <Pressable
+        onPress={() => onChange({mode: 'follow'})}
+        scaleTo={0.98}
+        style={[styles.followTop, design.aod.mode === 'follow' && styles.followOn]}>
+        <View style={styles.chipMain}>
+          <View style={[styles.chipIcon, design.aod.mode === 'follow' && styles.chipIconOn]}>
+            <Icon name="check" size={14} color={design.aod.mode === 'follow' ? 'onAccent' : 'accent'} />
+          </View>
+          <View style={styles.followMeta}>
+            <Text variant="caption" weight="700" color={design.aod.mode === 'follow' ? 'accent' : 'text'}>
+              一键跟随亮屏
+            </Text>
+            <Text variant="label" color="muted2" numberOfLines={2}>
+              开启后息屏直接用亮屏的布局，不需要单独加元素。
+            </Text>
+          </View>
+        </View>
+      </Pressable>
+
+      <Text variant="label" color="muted2" style={styles.gridHint}>
+        或者自己选几项息屏要显示的数据：
+      </Text>
       <View style={styles.grid}>
         {AOD_KINDS.map(k => {
           const existing = design.aod.layers.find(l => l.kind === k.kind);
@@ -88,20 +110,6 @@ export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, 
           );
         })}
       </View>
-
-      <Pressable
-        onPress={() => onChange({mode: 'follow'})}
-        scaleTo={0.98}
-        style={[styles.follow, design.aod.mode === 'follow' && styles.followOn]}>
-        <View style={styles.chipMain}>
-          <View style={[styles.chipIcon, design.aod.mode === 'follow' && styles.chipIconOn]}>
-            <Icon name="check" size={14} color={design.aod.mode === 'follow' ? 'onAccent' : 'accent'} />
-          </View>
-          <Text variant="caption" weight="600" color={design.aod.mode === 'follow' ? 'accent' : 'muted'}>
-            整个息屏跟随亮屏
-          </Text>
-        </View>
-      </Pressable>
     </View>
   );
 }
@@ -124,6 +132,19 @@ const styles = StyleSheet.create({
   currentName: {flex: 1, minWidth: 0},
   currentDel: {paddingHorizontal: space.s, paddingVertical: 4},
   grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
+  gridHint: {marginTop: space.s, marginBottom: space.s},
+  followTop: {
+    marginBottom: space.s,
+    minHeight: 64,
+    justifyContent: 'center',
+    paddingHorizontal: space.m,
+    paddingVertical: space.m,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.line2,
+    backgroundColor: colors.panel2,
+  },
+  followMeta: {flex: 1, minWidth: 0},
   chip: {
     /* FX-2208：固定两列等宽（48.5%），不再靠 flexGrow + minWidth 猜 —— 四张卡左右一定对齐。 */
     width: '48.5%',
@@ -139,7 +160,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.panel2,
   },
   chipOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
-  chipMain: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  chipMain: {flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0},
   chipIcon: {
     width: 26,
     height: 26,
@@ -149,7 +170,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accentSoft,
   },
   chipIconOn: {backgroundColor: colors.accent},
-  chipLabel: {flex: 1},
+  chipLabel: {flex: 1, minWidth: 0},
   chipLabelOn: {color: colors.accent},
   chipHint: {marginTop: 4},
   follow: {

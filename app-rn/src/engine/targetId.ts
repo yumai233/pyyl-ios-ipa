@@ -22,6 +22,10 @@ export function normalizeTargetId(raw: unknown): string {
   const upper = id.toUpperCase();
   const byHardware = TARGETS.find(t => t.hardware.toUpperCase() === upper);
   if (byHardware) return byHardware.id;
+  /* FX-2237v：注册表里还有一批同分辨率机型（PACE 2 / APEX 4 42mm / KIPRUN…），
+     它们不在 App 的 8 个编译目标里，但必须能收敛到同一个组，否则「机型全」只是看着全、一点就失败。 */
+  const alias = TARGET_ALIASES[upper];
+  if (alias) return alias;
   const byLabel = TARGETS.find(t => t.label.toUpperCase() === upper || `COROS ${t.label}`.toUpperCase() === upper);
   if (byLabel) return byLabel.id;
   /* 390x390 这类分辨率也收敛到机型 id（官方包偶尔写分辨率）。 */
@@ -33,3 +37,32 @@ export function normalizeTargetId(raw: unknown): string {
   }
   return id;
 }
+
+/** 同分辨率 / 同硬件平台的别名 → 8 个编译目标之一（与网页 linkGroup 同口径）。 */
+const TARGET_ALIASES: Record<string, string> = {
+  W335: 'pace-4',            // PACE 4（与 W336 同产品）
+  W542: 'pace-3',            // APEX 4 42mm（240）
+  B18: 'pace-3',             // PACE 2（240）
+  PACE2: 'pace-3',
+  PACEM1: 'pace-3',          // PACE M1（240）
+  W522: 'pace-3',            // APEX 2（240）
+  B17: 'pace-3',             // APEX Pro（240）
+  B15: 'pace-3',             // APEX 46mm（240）
+  B16: 'pace-3',             // VERTIX（240）
+  KIPRUN: 'pace-3',          // KIPRUN GPS 500（240）
+  W521: 'apex-4',            // APEX 2 Pro（260）
+  W521B: 'apex-4',
+  W942B: 'nomad',            // NOMAD revision（260）
+  W280: 'vertix-2',          // VERTIX 2 历史条目（280）
+  'APEX 4 46MM': 'apex-4',
+  'APEX 4 42MM': 'pace-3',
+  'APEX 2 PRO': 'apex-4',
+  'APEX 2': 'pace-3',
+  'APEX PRO': 'pace-3',
+  'APEX 46MM': 'pace-3',
+  'APEX 42MM': 'pace-3',
+  'PACE M1': 'pace-3',
+  'PACE 2': 'pace-3',
+  'VERTIX': 'pace-3',
+  'KIPRUN GPS 500': 'pace-3',
+};

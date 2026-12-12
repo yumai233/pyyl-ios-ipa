@@ -96,6 +96,13 @@ export function buildProjectPackage(project, options = {}) {
   }
 
   /* design 里引用了但包里没有的图片 —— 直接返回 missing，让 UI 说出来。 */
+  /* FX-2237v：官方导入稿的 AOD 背景是 `modeOverrides.aod.background.imageId = aod_bg_import`。
+     旧草稿（修复前导入的）没有这个素材字节，照旧会整单失败；这里只对 **AOD 背景** 做降级：
+     没有字节就把引用清空（不显示 AOD 背景），亮屏/其它图片仍严格校验。 */
+  const aodBg = design?.modeOverrides?.aod?.background;
+  if (aodBg && typeof aodBg === "object" && aodBg.imageId && !assets.has(String(aodBg.imageId))) {
+    aodBg.imageId = null;
+  }
   const { refs, unique } = designAssetRefs(design);
   const missing = [];
   for (const ref of refs) {
