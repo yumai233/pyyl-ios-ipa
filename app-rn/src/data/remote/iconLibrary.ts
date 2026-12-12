@@ -51,11 +51,16 @@ export async function fetchIconPage(options: {source?: string; q?: string; offse
   hasMore: boolean;
   icons: LibraryIcon[];
 }> {
-  const params = new URLSearchParams({for: 'editor'});
-  if (options.source) params.set('source', options.source);
-  if (options.q) params.set('q', options.q);
-  params.set('offset', String(options.offset || 0));
-  params.set('limit', String(options.limit || 120));
+  /* FX-2209：RN 的 URLSearchParams 不支持 set() —— 手拼，避免运行时直接抛错。 */
+  const params = [
+    'for=editor',
+    options.source ? `source=${encodeURIComponent(options.source)}` : '',
+    options.q ? `q=${encodeURIComponent(options.q)}` : '',
+    `offset=${encodeURIComponent(String(options.offset || 0))}`,
+    `limit=${encodeURIComponent(String(options.limit || 120))}`,
+  ]
+    .filter(Boolean)
+    .join('&');
   const body = await json(`${API_BASE}/api/editor/icon-library?${params.toString()}`);
   const icons = (Array.isArray(body.icons) ? body.icons : [])
     .filter((item: any) => item && item.id && item.paint && Array.isArray(item.paint.paths))
@@ -72,10 +77,14 @@ export async function fetchIconPage(options: {source?: string; q?: string; offse
 }
 
 export async function fetchOfficialIcons(options: {screen?: number; q?: string; limit?: number} = {}): Promise<OfficialIcon[]> {
-  const params = new URLSearchParams({for: 'editor'});
-  params.set('limit', String(options.limit || 200));
-  if (options.screen) params.set('screen', String(options.screen));
-  if (options.q) params.set('q', options.q);
+  const params = [
+    'for=editor',
+    `limit=${encodeURIComponent(String(options.limit || 200))}`,
+    options.screen ? `screen=${encodeURIComponent(String(options.screen))}` : '',
+    options.q ? `q=${encodeURIComponent(options.q)}` : '',
+  ]
+    .filter(Boolean)
+    .join('&');
   const body = await json(`${API_BASE}/api/editor/official-icons?${params.toString()}`);
   return (Array.isArray(body.assets) ? body.assets : [])
     .filter((item: any) => item && item.id && Array.isArray(item.frames) && item.frames.length && item.frames[0]?.file)

@@ -29,12 +29,17 @@ export type OfficialFontsResult =
 export async function listOfficialFonts(
   params: {kind?: string; role?: string; limit?: number; q?: string} = {},
 ): Promise<OfficialFontsResult> {
-  const query = new URLSearchParams();
-  if (params.kind) query.set('kind', params.kind);
-  if (params.role) query.set('role', params.role);
-  query.set('limit', String(params.limit ?? 24));
-  if (params.q) query.set('q', params.q);
-  const res = await accountCall('GET', `/api/editor/official-fonts?${query.toString()}`, undefined, 30000);
+  /* FX-2209：React Native 的 URLSearchParams 没实现 set()，一调就报
+     「URLSearchParams.set is not implemented」⇒ 官方字库整页打不开。这里手拼查询串。 */
+  const query = [
+    params.kind ? `kind=${encodeURIComponent(params.kind)}` : '',
+    params.role ? `role=${encodeURIComponent(params.role)}` : '',
+    `limit=${encodeURIComponent(String(params.limit ?? 24))}`,
+    params.q ? `q=${encodeURIComponent(params.q)}` : '',
+  ]
+    .filter(Boolean)
+    .join('&');
+  const res = await accountCall('GET', `/api/editor/official-fonts?${query}`, undefined, 30000);
   if (res.status !== 200 || res.body?.ok !== true) {
     return {
       ok: false,

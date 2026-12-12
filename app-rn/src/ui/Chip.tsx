@@ -60,3 +60,5 @@ const styles = StyleSheet.create({
   content: {flexDirection: 'row', alignItems: 'center'},
   labelWithIcon: {marginLeft: space.xs},
 });
+
+Chip.displayName = 'AppChip';

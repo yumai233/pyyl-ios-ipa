@@ -1,0 +1,309 @@
+/**
+ * AuthorScreen —— App 里的公开作者主页（与网页 `#/author/<slug>` 对齐）。
+ *
+ * 站长 2026-12-12：
+ *   「手机端点不开作者页面；作者页要与网页内容完全对齐，要非常美观；
+ *    详情页要引导用户点开作者页 —— 作者页是接下来重点开发的地方。」
+ *
+ * 内容：头像 / 名字 / 认证 / UID·第 N 位注册 / 简介 / 外链 / 累计获赞·已上架·机型数 /
+ *      最近作品（8 个）+ 查看全部 / 分享主页。访客可看（与列表同一份公开投影）。
+ */
+import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import {FlatList, Linking, Share, StyleSheet, View} from 'react-native';
+import {useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
+import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import {colors, radius, space} from '../../design/tokens';
+import {Text} from '../../ui/Text';
+import {Pressable} from '../../ui/Pressable';
+import {Icon} from '../../ui/Icon';
+import {Avatar} from '../../ui/Avatar';
+import {Button} from '../../ui/Button';
+import {Skeleton} from '../../ui/Skeleton';
+import {Divider} from '../../ui/Divider';
+import {EmptyState} from '../../ui/EmptyState';
+import {ErrorState} from '../../ui/ErrorState';
+import {useToast} from '../../ui/Toast';
+import {DesignCard} from '../market/DesignCard';
+import {useFavorites} from '../../app/providers/FavoritesProvider';
+import {fetchAuthorPage, authorPageUrl, type AuthorPageResult, type PublicAuthor, type AuthorStats} from '../../data/remote/authorPage';
+import type {RootStackParamList} from '../../app/navigation/types';
+import type {Design} from '../../domain/types';
+
+type Nav = NativeStackNavigationProp<RootStackParamList>;
+const PREVIEW = 8;
+
+const LINK_LABEL: Record<string, string> = {
+  coros: '高驰社区',
+  bilibili: '哔哩哔哩',
+  xiaohongshu: '小红书',
+  douyin: '抖音',
+  weibo: '微博',
+  github: 'GitHub',
+  website: '个人主页',
+};
+
+export function AuthorScreen() {
+  const nav = useNavigation<Nav>();
+  const route = useRoute<RouteProp<RootStackParamList, 'Author'>>();
+  const insets = useSafeAreaInsets();
+  const toast = useToast();
+  const {isFavorite, toggle} = useFavorites();
+  const slug = String(route.params?.slug || '');
+
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [author, setAuthor] = useState<PublicAuthor | null>(null);
+  const [designs, setDesigns] = useState<Design[]>([]);
+  const [stats, setStats] = useState<AuthorStats | null>(null);
+  const [all, setAll] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    const res: AuthorPageResult = await fetchAuthorPage(slug);
+    if (res.ok) {
+      setAuthor(res.author);
+      setDesigns(res.designs);
+      setStats(res.stats);
+    } else {
+      setAuthor(null);
+      setError(res.message);
+    }
+    setLoading(false);
+  }, [slug]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  /* 布局：卡片宽度 = (屏宽 - 两栏间距 - 页面留白) / 2 */
+  const [width, setWidth] = useState(0);
+  const cardWidth = Math.max(140, (width - space.screenPadding * 2 - space.m) / 2);
+
+  const shown = useMemo(() => (all ? designs : designs.slice(0, PREVIEW)), [all, designs]);
+  const avatarUri = author?.avatarUrl
+    ? /^https?:\/\//i.test(author.avatarUrl)
+      ? author.avatarUrl
+      : `https://pyyl.club${author.avatarUrl.startsWith('/') ? '' : '/'}${author.avatarUrl}`
+    : undefined;
+
+  const share = async () => {
+    if (!author) return;
+    try {
+      await Share.share({
+        title: `${author.name} 的作者主页`,
+        message: `${author.name} 的表盘主页\n${authorPageUrl(author.slug)}`,
+        url: authorPageUrl(author.slug),
+      });
+    } catch {
+      toast.show('分享失败，可以截图给对方', 'err');
+    }
+  };
+
+  const openDesign = (d: Design) => {
+    nav.navigate('Detail', {designId: d.id, ids: designs.map(x => x.id)});
+  };
+
+  return (
+    <View style={[styles.root, {paddingTop: insets.top}]} onLayout={e => setWidth(e.nativeEvent.layout.width)}>
+      <View style={styles.header}>
+        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.headBtn}>
+          <Icon name="back" size={20} color="text" />
+        </Pressable>
+        <Text variant="headline" weight="700" style={styles.headTitle} numberOfLines={1}>
+          作者主页
+        </Text>
+        <Pressable onPress={() => void share()} accessibilityLabel="分享作者主页" scaleTo={0.9} style={styles.headBtn}>
+          <Icon name="share" size={18} color="text" />
+        </Pressable>
+      </View>
+
+      {loading ? (
+        <View style={styles.body}>
+          <View style={styles.heroCard}>
+            <Skeleton width={72} height={72} style={{borderRadius: 36}} />
+            <View style={{flex: 1, gap: 8, marginLeft: space.m}}>
+              <Skeleton width={'55%'} height={20} />
+              <Skeleton width={'80%'} height={14} />
+              <Skeleton width={'40%'} height={12} />
+            </View>
+          </View>
+          <Skeleton width={'100%'} height={88} style={{marginTop: space.m, borderRadius: radius.lg}} />
+        </View>
+      ) : error ? (
+        <ErrorState reason={error} onRetry={() => void load()} />
+      ) : !author ? (
+        <EmptyState title="作者主页打不开" body="可能已被隐藏，或这位作者还没有已上架的作品。" actionLabel="重试" onAction={() => void load()} />
+      ) : (
+        <FlatList
+          data={shown}
+          keyExtractor={d => d.id}
+          numColumns={2}
+          columnWrapperStyle={shown.length ? styles.row : undefined}
+          contentContainerStyle={{paddingBottom: insets.bottom + 32}}
+          showsVerticalScrollIndicator={false}
+          ListHeaderComponent={
+            <View>
+              <View style={styles.heroCard}>
+                <Avatar name={author.name} uri={avatarUri} size={72} />
+                <View style={styles.heroMain}>
+                  <View style={styles.nameRow}>
+                    <Text variant="title" weight="800" numberOfLines={1} style={styles.name}>
+                      {author.name}
+                    </Text>
+                    {author.verified ? (
+                      <View style={styles.verified} accessibilityLabel="已认证作者">
+                        <Icon name="check" size={11} color="onAccent" strokeWidth={3} />
+                      </View>
+                    ) : null}
+                  </View>
+                  {author.uid != null || author.regNo != null ? (
+                    <Text variant="label" color="muted2" numberOfLines={1}>
+                      {author.uid != null ? `UID ${author.uid}` : ''}
+                      {author.uid != null && author.regNo != null ? ' · ' : ''}
+                      {author.regNo != null ? `第 ${author.regNo} 位注册的跑友` : ''}
+                    </Text>
+                  ) : null}
+                  {author.bio ? (
+                    <Text variant="caption" color="muted" style={styles.bio}>
+                      {author.bio}
+                    </Text>
+                  ) : null}
+                  {author.links.length ? (
+                    <View style={styles.links}>
+                      {author.links.slice(0, 4).map((l, i) => (
+                        <Pressable
+                          key={`${l.type}-${i}`}
+                          onPress={() => void Linking.openURL(l.url).catch(() => toast.show('打不开这个链接', 'err'))}
+                          scaleTo={0.96}
+                          style={styles.linkChip}>
+                          <Icon name="share" size={12} color="accent" />
+                          <Text variant="label" weight="600" color="accent">
+                            跳转到{LINK_LABEL[l.type] || l.type}
+                          </Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  ) : null}
+                </View>
+              </View>
+
+              <View style={styles.statsRow}>
+                <Stat label="累计获赞" value={stats?.likes ?? 0} />
+                <View style={styles.statDivider} />
+                <Stat label="已上架" value={stats?.listed ?? designs.length} />
+                <View style={styles.statDivider} />
+                <Stat label="机型数" value={stats?.models ?? 0} />
+              </View>
+
+              <View style={styles.worksHead}>
+                <Text variant="secondary" weight="700">
+                  {all ? '全部作品' : '最近作品'}
+                </Text>
+                {designs.length > PREVIEW ? (
+                  <Pressable onPress={() => setAll(v => !v)} scaleTo={0.96} style={styles.allBtn}>
+                    <Text variant="label" weight="600" color="accent">
+                      {all ? '收起' : `查看全部作品（${designs.length}）`}
+                    </Text>
+                    <Icon name={all ? 'chevronUp' : 'chevronRight'} size={13} color="accent" />
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+          }
+          ListEmptyComponent={
+            <View style={styles.empty}>
+              <Text variant="caption" color="muted" align="center">
+                这位作者还没有已上架的表盘。TA 可能刚注册、作品还在审核，或者作品还没归属到主页下。
+              </Text>
+            </View>
+          }
+          renderItem={({item, index}) => (
+            <DesignCard
+              design={item}
+              index={index}
+              width={cardWidth}
+              favorite={isFavorite(item.id)}
+              onPress={() => openDesign(item)}
+              onToggleFavorite={() => void toggle(item.id)}
+            />
+          )}
+        />
+      )}
+    </View>
+  );
+}
+
+function Stat({label, value}: {label: string; value: number}) {
+  return (
+    <View style={styles.stat}>
+      <Text variant="title" weight="800">
+        {value}
+      </Text>
+      <Text variant="label" color="muted2">
+        {label}
+      </Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: {flex: 1, backgroundColor: colors.bg},
+  header: {height: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.s},
+  headBtn: {width: 40, height: 40, alignItems: 'center', justifyContent: 'center'},
+  headTitle: {flex: 1, textAlign: 'center'},
+  body: {padding: space.screenPadding},
+  heroCard: {
+    flexDirection: 'row',
+    margin: space.screenPadding,
+    marginBottom: 0,
+    padding: space.l,
+    borderRadius: radius.xl,
+    backgroundColor: colors.surface,
+  },
+  heroMain: {flex: 1, marginLeft: space.m, minWidth: 0, gap: 4},
+  nameRow: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  name: {flexShrink: 1},
+  verified: {
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bio: {lineHeight: 19, marginTop: 2},
+  links: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6},
+  linkChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accentSoft,
+  },
+  statsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: space.screenPadding,
+    marginTop: space.m,
+    paddingVertical: space.m,
+    borderRadius: radius.lg,
+    backgroundColor: colors.surface,
+  },
+  stat: {flex: 1, alignItems: 'center', gap: 2},
+  statDivider: {width: StyleSheet.hairlineWidth, height: 24, backgroundColor: colors.line},
+  worksHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: space.screenPadding,
+    marginTop: space.l,
+    marginBottom: space.s,
+  },
+  allBtn: {flexDirection: 'row', alignItems: 'center', gap: 2},
+  row: {paddingHorizontal: space.screenPadding, gap: space.m},
+  empty: {paddingHorizontal: space.xl, paddingTop: space.l},
+});

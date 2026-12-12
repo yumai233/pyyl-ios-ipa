@@ -1,6 +1,6 @@
 import React from 'react';
 import {BackHandler, Platform, StyleSheet, useWindowDimensions, View} from 'react-native';
-import {useIsFocused, useNavigation} from '@react-navigation/native';
+import {useIsFocused, useNavigation, useNavigationState} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {
@@ -8,29 +8,28 @@ import Animated, {
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
-  withSpring,
   withTiming,
 } from 'react-native-reanimated';
-import {distance, dur, easing, motionMs} from '../../design/motion';
+import {dur, easing, motionMs} from '../../design/motion';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigation/bottom-tabs';
-import Svg, {Circle, Defs, Path, RadialGradient, Stop} from 'react-native-svg';
 import {colors} from '../../design/tokens';
 import {ErrorBoundary} from '../../ui/ErrorBoundary';
-import {KEYLINE_VIEWBOX, keylinePaintOf} from '../../ui/keyline-icons';
 import {Icon, type IconName} from '../../ui/Icon';
 import {MorphIcon} from '../../ui/MorphIcon';
 import {Pressable} from '../../ui/Pressable';
-import {Text} from '../../ui/Text';
+import {Text, textChildren} from '../../ui/Text';
 import type {RootStackParamList, TabParamList} from './types';
 import {HomeScreen} from '../../features/market/HomeScreen';
 import {MarketScreen} from '../../features/market/MarketScreen';
 import {EngageScreen} from '../../features/engage/EngageScreen';
 import {DetailScreen} from '../../features/detail/DetailScreen';
+import {AuthorScreen} from '../../features/author/AuthorScreen';
 import {EditorScreen} from '../../features/editor/EditorScreen';
 import {EditorProScreen} from '../../features/editor-pro/EditorProScreen';
 import {WizardScreen} from '../../features/editor/WizardScreen';
 import {DeviceScreen} from '../../features/device/DeviceScreen';
+import {InstallScreen} from '../../features/install/InstallScreen';
 import {ProfileScreen} from '../../features/profile/ProfileScreen';
 import {CreateTabScreen} from '../../features/create/CreateTabScreen';
 import {DraftsScreen} from '../../features/drafts/DraftsScreen';
@@ -60,43 +59,29 @@ const TAB_META: Record<keyof TabParamList, {label: string; icon: IconName; studi
 };
 
 /**
- * 切 tab：按方向轻推 18px + 淡入（网页 `--view-rise` 同一口径：180ms 减速曲线，不过冲）。
- *
- * FX-2174（站长 2026-12-11）：「整屏的位移动画现在也没有了」——恢复。
- * 但**不再**在切页后截整屏取底色（那才是卡顿根因，见 `barToneProbe` 已停用）。
+ * 切 tab：只做**轻量淡入**（FX-2191：站长 2026-12-11「切页仍然卡顿」）。
+ * 以前是 translateX + opacity 双动画：整屏列表每帧都要重排/重绘，中低端机必卡。
+ * 现在只改 opacity（合成层，不触发布局），并把各 tab 改成一启动就挂载（`lazy: false`），
+ * 首帧挂载的开销不再落在"点下去的那一帧"。
  */
 let lastTabIndex = 0;
 function TabScene({children, index}: {children: React.ReactNode; index: number}) {
   const focused = useIsFocused();
   const progress = useSharedValue(1);
-  const dx = useSharedValue(0);
-  const [settled, setSettled] = React.useState(true);
 
   React.useEffect(() => {
     if (!focused) return;
-    /* 从详情/其它栈页返回时 focused 也会变 true，但 tab 没变 —— 不要重放位移动画。 */
+    /* 从详情/其它栈页返回时 focused 也会变 true，但 tab 没变 —— 不要重放动画。 */
     if (index === lastTabIndex) return;
-    const dir = index >= lastTabIndex ? 1 : -1;
     lastTabIndex = index;
-    setSettled(false);
     progress.value = 0;
-    dx.value = dir * distance.tab;
-    progress.value = withTiming(1, {duration: motionMs(dur.normal), easing: easing.decel}, finished => {
-      if (finished) runOnJS(setSettled)(true);
-    });
-    dx.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel});
-  }, [focused, index, progress, dx]);
+    progress.value = withTiming(1, {duration: motionMs(dur.fast)});
+  }, [focused, index, progress]);
 
-  const anim = useAnimatedStyle(() => ({
-    opacity: 0.55 + 0.45 * progress.value,
-    transform: [{translateX: dx.value}],
-  }));
+  /* FX-2211：去掉 settled state —— 每切一次 tab 少一次整页重渲染（切页卡顿来源之一）。 */
+  const anim = useAnimatedStyle(() => ({opacity: 0.72 + 0.28 * progress.value}));
 
-  return (
-    <Animated.View style={[{flex: 1}, settled ? null : anim]}>
-      {children}
-    </Animated.View>
-  );
+  return <Animated.View style={[{flex: 1}, anim]}>{children}</Animated.View>;
 }
 
 const HomeTab = () => (
@@ -217,212 +202,120 @@ function CreateLaunchOverlay({visible, onClose, origin}: {visible: boolean; onCl
 const FLOATING_BAR_HEIGHT = 62;
 const FLOATING_BAR_GAP = 10;
 
-/** 底栏图标：描边 ↔ 填充（Keyline stroke / fill，交叉淡化 + 轻微弹性缩放）。 */
-/** 加号 → 叉：Keyline plus 同一条路径转 45°，和其他图标同一描边风格。 */
-function PlusCloseIcon({progress, size, color}: {progress: {value: number}; size: number; color: string}) {
-  const paint = keylinePaintOf('plus', false);
-  const style = useAnimatedStyle(() => ({transform: [{rotate: `${progress.value * 45}deg`}]}));
-  if (!paint) return null;
-  return (
-    <Animated.View style={[{width: size, height: size}, style]}>
-      <Svg width={size} height={size} viewBox={KEYLINE_VIEWBOX}>
-        <Path d={paint.d} fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
-      </Svg>
-    </Animated.View>
-  );
-}
-
-function TabMorphIcon({name, color, focused, size = 23}: {name: IconName; color: string; focused: boolean; size?: number}) {
-  const progress = useSharedValue(focused ? 1 : 0);
-  React.useEffect(() => {
-    progress.value = withSpring(focused ? 1 : 0, {damping: 16, stiffness: 190, mass: 0.6});
-  }, [focused, progress]);
-  const key = name === 'dots' ? 'more' : name;
-  const strokePaint = keylinePaintOf(key, false);
-  const fillPaint = keylinePaintOf(key, true);
-  const strokeStyle = useAnimatedStyle(() => ({opacity: 1 - progress.value}));
-  const fillStyle = useAnimatedStyle(() => ({
-    opacity: progress.value,
-    transform: [{scale: 0.82 + 0.18 * progress.value}],
-  }));
-  if (!strokePaint || !fillPaint) {
-    return <Icon name={name} size={size} color={color} filled={focused} />;
-  }
-  return (
-    <View style={{width: size, height: size}}>
-      <Animated.View style={[StyleSheet.absoluteFill, strokeStyle]}>
-        <Svg width={size} height={size} viewBox={KEYLINE_VIEWBOX}>
-          <Path d={strokePaint.d} fill="none" stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
-        </Svg>
-      </Animated.View>
-      <Animated.View style={[StyleSheet.absoluteFill, fillStyle]}>
-        <Svg width={size} height={size} viewBox={KEYLINE_VIEWBOX}>
-          <Path d={fillPaint.d} fill={color} fillRule={(fillPaint.fillRule as any) || 'nonzero'} />
-        </Svg>
-      </Animated.View>
-    </View>
-  );
-}
-
-/** 悬浮底栏：左右/底部留边；iOS 液态玻璃（BlurView），Android 半透明玻璃兜底。 */
-function FloatingTabBar({
-  state,
-  navigation,
-  onOpenCreate,
-  onFabFrame,
-  launchProgress,
-}: BottomTabBarProps & {onOpenCreate: () => void; onFabFrame?: (frame: {x: number; y: number}) => void; launchProgress: {value: number}}) {
+/**
+ * 底栏（FX-2191：站长 2026-12-11「字都是乱的 + 切页卡顿」）。
+ *
+ * 只做最简单的事：一个胶囊 + 4 个 tab + 中间圆钮。
+ * 不用 BlurView / 不用 worklet / 不用 SVG 光晕 —— 那些在安卓上会花屏、也会拖慢切页。
+ */
+function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpenCreate: () => void}) {
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
   const barWidth = Math.min(width - 32, 520);
-  const fabRef = React.useRef<View | null>(null);
-  /* FX-2188：把加号**实测**中心报给创作层动画，别再用屏幕中心猜。 */
-  const reportFab = React.useCallback(() => {
-    const node = fabRef.current as unknown as {measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void} | null;
-    if (!node?.measureInWindow) return;
-    node.measureInWindow((x, y, w, h) => {
-      if (w > 0 && h > 0) onFabFrame?.({x: x + w / 2, y: y + h / 2});
-    });
-  }, [onFabFrame]);
-  React.useEffect(() => {
-    const first = setTimeout(reportFab, 0);
-    const again = setTimeout(reportFab, 160);
-    return () => {
-      clearTimeout(first);
-      clearTimeout(again);
-    };
-  }, [reportFab, width, insets.bottom]);
-  /* 站长 2026-12-11：悬浮底栏要有模糊（Android 也保留）。 */
-  const BlurView = require('@react-native-community/blur').BlurView;
-  /* FX-2172：底栏固定浅色（站长 2026-12-11 明确不要再给圆钮/图标加光晕）。 */
-  const inkIdle = colors.muted2;
-  const inkOn = colors.accent;
   const tabs = state.routes.filter(route => !TAB_META[route.name as keyof TabParamList].studio);
+  const currentKey = state.routes[state.index]?.key;
 
   const renderTab = (route: (typeof state.routes)[number]) => {
-    const index = state.routes.indexOf(route);
     const meta = TAB_META[route.name as keyof TabParamList];
-    const focused = state.index === index;
+    const focused = currentKey === route.key;
     return (
       <Pressable
         key={route.key}
+        accessibilityRole="button"
+        accessibilityLabel={meta.label}
+        accessibilityState={{selected: focused}}
         onPress={() => {
           const event = navigation.emit({type: 'tabPress', target: route.key, canPreventDefault: true});
           if (!focused && !event.defaultPrevented) navigation.navigate(route.name as never);
         }}
-        containerStyle={styles.floatItem}
-        style={styles.floatInner}
-        accessibilityLabel={meta.label}>
-        <View style={styles.floatIconBox}>
-          {/* 选中 Tab 的橙色径向光晕（站长 2026-12-11：光晕保留；
-              但中间那颗橙色圆钮后面不许有）。 */}
-          {focused ? (
-            <View pointerEvents="none" style={styles.iconHalo}>
-              <Svg width={52} height={52}>
-                <Defs>
-                  <RadialGradient id="tabHalo" cx="50%" cy="50%" r="50%">
-                    <Stop offset="0%" stopColor={colors.accent} stopOpacity={0.42} />
-                    <Stop offset="55%" stopColor={colors.accent} stopOpacity={0.16} />
-                    <Stop offset="100%" stopColor={colors.accent} stopOpacity={0} />
-                  </RadialGradient>
-                </Defs>
-                <Circle cx={26} cy={26} r={26} fill="url(#tabHalo)" />
-              </Svg>
+        containerStyle={styles.barItem}
+        style={styles.barItemInner}>
+        {textChildren(
+          <>
+            <View style={[styles.barIconRing, focused && styles.barIconRingOn]}>
+              <Icon name={meta.icon} size={21} color={focused ? 'accent' : 'muted'} filled={focused} />
             </View>
-          ) : null}
-          <TabMorphIcon name={meta.icon} color={focused ? inkOn : inkIdle} focused={focused} size={22} />
-        </View>
-        <Text
-          variant="label"
-          weight="700"
-          color="text"
-          numberOfLines={1}
-          style={[styles.floatLabel, {color: focused ? inkOn : inkIdle}]}
-          align="center">
-          {meta.label}
-        </Text>
+            <Text
+              variant="label"
+              weight={focused ? '800' : '600'}
+              color={focused ? 'accent' : 'muted2'}
+              numberOfLines={1}
+              style={styles.barLabel}>
+              {meta.label}
+            </Text>
+          </>,
+        )}
       </Pressable>
     );
   };
 
   return (
-    <View pointerEvents="box-none" style={[styles.floatWrap, {paddingBottom: insets.bottom + 8}]}>
-      <View style={[styles.floatShadow, {width: barWidth}]}>
-        <View style={[styles.floatBar, Platform.OS !== 'ios' && styles.floatBarSolid]}>
-          {BlurView ? (
-            <BlurView
-              style={StyleSheet.absoluteFill}
-              blurType="light"
-              blurAmount={30}
-              blurRadius={24}
-              downsampleFactor={5}
-              overlayColor="rgba(255,255,255,0.08)"
-              reducedTransparencyFallbackColor={colors.surface}
-            />
-          ) : null}          <View pointerEvents="none" style={styles.glassTint} />
-          <View pointerEvents="none" style={styles.glassRim} />
-
-          <View style={styles.barRow}>
-            {/* FX-2188：左右各占**一半**（绝对定位、精确对称），
-                这样 66px 的空档一定在胶囊正中，不会被 flex 的逐项取整推歪 1–2px。 */}
-            <View style={styles.barHalfLeft}>{tabs.slice(0, 2).map(renderTab)}</View>
-            <View style={styles.barHalfRight}>{tabs.slice(2).map(renderTab)}</View>
-          </View>
-        </View>
-        {/* 圆钮：按胶囊宽度的一半定位（`left:50%` + 半个直径），与屏幕宽度无关。 */}
-        <View pointerEvents="box-none" style={styles.centerSlot}>
-          <View ref={fabRef} collapsable={false} onLayout={reportFab} style={styles.fabMeasure}>
-            <Pressable
-              onPress={onOpenCreate}
-              containerStyle={styles.centerFab}
-              /* 以前这里没有内层对齐：图标在 52px 圆里靠左摆，看起来就是「加号偏左、橙点在右」。 */
-              style={styles.centerFabInner}
-              accessibilityLabel="创作">
-              <PlusCloseIcon progress={launchProgress} size={24} color={colors.onAccent} />
-            </Pressable>
-          </View>
-        </View>
+    <View pointerEvents="box-none" style={[styles.barWrap, {paddingBottom: insets.bottom + 8}]}>
+      <View style={[styles.barPill, {width: barWidth}]}>
+        {tabs.slice(0, 2).map(renderTab)}
+        <View style={styles.barGap} />
+        {tabs.slice(2).map(renderTab)}
+      </View>
+      <View pointerEvents="box-none" style={styles.barFabSlot}>
+        {textChildren(
+          <Pressable
+            onPress={onOpenCreate}
+            containerStyle={styles.centerFab}
+            style={styles.centerFabInner}
+            accessibilityLabel="创作">
+            <Icon name="plus" size={26} color="onAccent" strokeWidth={2.2} />
+          </Pressable>,
+        )}
       </View>
     </View>
   );
 }
 
-function Tabs() {
-  const [launch, setLaunch] = React.useState(false);
-  const [fabCenter, setFabCenter] = React.useState<{x: number; y: number} | null>(null);
-  /* 中间「+」在打开创作层时原地转 45° 变成「×」——同一个画面元素。 */
-  const launchP = useSharedValue(0);
+/**
+ * FX-2204：Android 的原生 push 不会让后一层跟着动。这里在「详情页压栈」时把 Tabs 整体
+ * 左移 20px（与 push 同一个时长），形成 iOS 那种前后分层；出栈时回到 0。
+ * iOS 不需要这段（系统 push 自带视差），所以只在 Android 上跑动画 —— 仍然是同一个组件。
+ */
+function BackdropParallax({children}: {children: React.ReactNode}) {
+  const routeName = useNavigationState(state => String(state?.routes?.[state.index]?.name ?? 'Tabs'));
+  const shift = useSharedValue(0);
   React.useEffect(() => {
-    launchP.value = withTiming(launch ? 1 : 0, {duration: motionMs(dur.detail), easing: easing.standard});
-  }, [launch, launchP]);
+    if (Platform.OS !== 'android') return;
+    shift.value = withTiming(routeName === 'Tabs' ? 0 : -20, {
+      duration: motionMs(220),
+      easing: easing.decel,
+    });
+  }, [routeName, shift]);
+  const style = useAnimatedStyle(() => ({transform: [{translateX: shift.value}]}));
+  return <Animated.View style={[{flex: 1}, style]}>{children}</Animated.View>;
+}
+
+function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {
+  const [launch, setLaunch] = React.useState(false);
   return (
     <>
       <Tab.Navigator
+        initialRouteName={initialTab}
         screenOptions={{
           headerShown: false,
-          lazy: true,
+          /* FX-2191：以前 lazy 让每个 tab 第一次点开才挂载，那一帧就是主要的卡顿来源；
+             现在启动时一次性挂好（freezeOnBlur 保证后台不重渲），切页只做轻量淡入。 */
+          lazy: false,
           freezeOnBlur: true,
         }}
-        tabBar={props => (
-          <FloatingTabBar
-            {...props}
-            onOpenCreate={() => setLaunch(true)}
-            onFabFrame={setFabCenter}
-            launchProgress={launchP}
-          />
-        )}>
+        tabBar={props => <AppTabBar {...props} onOpenCreate={() => setLaunch(true)} />}>
         <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
         <Tab.Screen name="Engage" component={EngageTab} options={{title: '社区'}} />
-        <Tab.Screen name="Create" component={CreateTab} options={{title: '创作'}} />
+        <Tab.Screen name="Create" component={CreateTab} options={{title: '创作', lazy: true}} />
         <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
         <Tab.Screen name="Profile" component={ProfileTab} options={{title: '我的'}} />
       </Tab.Navigator>
-      <CreateLaunchOverlay visible={launch} onClose={() => setLaunch(false)} origin={fabCenter} />
+      <CreateLaunchOverlay visible={launch} onClose={() => setLaunch(false)} />
     </>
   );
 }
 
-export function RootNavigator({appVersion}: {appVersion: string}) {
+export function RootNavigator({appVersion, initialTab}: {appVersion: string; initialTab?: keyof TabParamList}) {
   return (
     <ErrorBoundary>
       <View style={styles.root}>
@@ -436,22 +329,43 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
           gestureEnabled: true,
           contentStyle: {backgroundColor: colors.bg},
         }}>
-      <Stack.Screen name="Tabs" component={Tabs} />
+      <Stack.Screen name="Tabs">
+        {() => (
+          <BackdropParallax>
+            <Tabs initialTab={initialTab} />
+          </BackdropParallax>
+        )}
+      </Stack.Screen>
       <Stack.Screen
         name="Detail"
         component={DetailScreen}
         options={{
           /*
-           * FX-2174（站长 2026-12-11）：「点开表盘整个页面往左移动，层级不合理；
-           * 应该像 iOS 那样，是一个东西盖住当前页面」。
-           * 所以不用 push（整页左移），改成系统全屏模态：新页面从底部盖上来，
-           * 下面的列表与底栏保持不动。
+           * FX-2204（站长 2026-12-12）：「点表盘不要再从下往上弹；要视差转场 ——
+           * 详情页从右侧推进来，后面那层慢慢往左带一下，两帧有明确前后分层。」
+           *
+           * iOS：用系统原生 push（UINavigationController 自带这层视差），不写任何平台组件；
+           * Android：系统 slide_from_right 只推新页，后层不动，所以由 BackdropParallax
+           * 在同一个动画时长里把底下的 Tabs 平移到 -20px，形成前后分层。
            */
-          presentation: 'fullScreenModal',
+          presentation: 'card',
           contentStyle: {backgroundColor: colors.bg},
-          animation: 'slide_from_bottom',
+          animation: Platform.OS === 'ios' ? 'default' : 'slide_from_right',
+          animationDuration: Platform.OS === 'ios' ? 260 : 220,
           gestureEnabled: true,
+          gestureDirection: 'horizontal',
         }}
+      />
+      <Stack.Screen
+        name="Author"
+        options={{
+          presentation: 'card',
+          contentStyle: {backgroundColor: colors.bg},
+          animation: Platform.OS === 'ios' ? 'default' : 'slide_from_right',
+          gestureEnabled: true,
+          gestureDirection: 'horizontal',
+        }}
+        component={AuthorScreen}
       />
       <Stack.Screen
         name="Market"
@@ -471,6 +385,11 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
       <Stack.Screen
         name="EditorPro"
         component={EditorProScreen}
+        options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}}
+      />
+      <Stack.Screen
+        name="Install"
+        component={InstallScreen}
         options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}}
       />
       <Stack.Screen name="Device" component={DeviceScreen} />
@@ -496,68 +415,39 @@ export function RootNavigator({appVersion}: {appVersion: string}) {
 
 const styles = StyleSheet.create({
   root: {flex: 1},
-  floatWrap: {position: 'absolute', left: 0, right: 0, bottom: 0, alignItems: 'center'},
-
-  floatShadow: {
-    borderRadius: 32,
-    backgroundColor: 'transparent',
-    /* 站长 2026-12-10：不要光晕。胶囊的阴影会在橙色圆钮后面投出一圈光，
-       选中项更明显 —— 直接去掉，只留胶囊自己的 1px 高光边。 */
+  /* FX-2191：底栏 = 一个胶囊（半透明白）+ 4 个 tab + 中间圆钮；不用模糊/SVG 光晕。 */
+  barWrap: {position: 'absolute', left: 0, right: 0, bottom: 0, alignItems: 'center'},
+  barPill: {
+    height: FLOATING_BAR_HEIGHT,
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: FLOATING_BAR_HEIGHT / 2,
+    backgroundColor: 'rgba(255,255,255,0.86)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.9)',
+    overflow: 'hidden',
     shadowOpacity: 0,
-    shadowRadius: 0,
-    shadowOffset: {width: 0, height: 0},
     elevation: 0,
   },
-  /* 不再给玻璃条加 elevation：Android 会在橙色圆钮后面投出一圈阴影，看起来像光晕。 */
-  floatBarSolid: {backgroundColor: 'rgba(255,255,255,0.22)', borderColor: 'rgba(255,255,255,0.62)', elevation: 0},
-  floatBar: {
-    height: FLOATING_BAR_HEIGHT,
-    borderRadius: FLOATING_BAR_HEIGHT / 2,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.72)',
-    overflow: 'hidden',
-    justifyContent: 'center',
+  barItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
+  barItemInner: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 4},
+  barIconRing: {
+    width: 34, height: 34, borderRadius: 17,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent',
   },
-  glassTint: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(255,255,255,0.12)',
-  },
-  glassRim: {
+  barIconRingOn: {backgroundColor: colors.accentSoft},
+  barLabel: {fontSize: 10, lineHeight: 13, marginTop: 1, alignSelf: 'stretch', textAlign: 'center'},
+  barGap: {width: 66},
+  barFabSlot: {
     position: 'absolute',
-    left: 14,
-    right: 14,
-    top: 1,
-    height: StyleSheet.hairlineWidth,
-    backgroundColor: 'rgba(255,255,255,0.9)',
-    borderRadius: 1,
-  },
-  barRow: {position: 'relative', height: FLOATING_BAR_HEIGHT},
-  barHalfLeft: {
-    position: 'absolute', left: 0, right: '50%', marginRight: 33,
-    height: FLOATING_BAR_HEIGHT, flexDirection: 'row', alignItems: 'center',
-  },
-  barHalfRight: {
-    position: 'absolute', left: '50%', right: 0, marginLeft: 33,
-    height: FLOATING_BAR_HEIGHT, flexDirection: 'row', alignItems: 'center',
-  },
-  floatItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
-  floatInner: {flex: 1, alignItems: 'center', justifyContent: 'center'},
-  floatIconBox: {width: 24, height: 24, alignItems: 'center', justifyContent: 'center'},
-  /* 选中 Tab 的光晕：52px 径向渐变，以 24px 图标盒为中心（否则会偏到中间圆钮那边）。 */
-  iconHalo: {position: 'absolute', width: 52, height: 52, left: -14, top: -14, alignItems: 'center', justifyContent: 'center'},
-  floatLabel: {fontSize: 10, lineHeight: 13, marginTop: 2, alignSelf: 'stretch'},
-  centerSlot: {
-    position: 'absolute',
-    top: (FLOATING_BAR_HEIGHT - 52) / 2,
     left: '50%',
     marginLeft: -26,
+    bottom: 8 + 5,
     width: 52,
     height: 52,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  /* 量取加号真实位置用（不参与视觉）。 */
-  fabMeasure: {width: 52, height: 52, alignItems: 'center', justifyContent: 'center'},
   centerFabInner: {alignItems: 'center', justifyContent: 'center'},
   revealRoot: {...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60},
   revealBg: {backgroundColor: colors.bg},
@@ -618,3 +508,5 @@ const styles = StyleSheet.create({
   },
   centerBtn: {flex: 1, alignItems: 'center', justifyContent: 'center'},
 });
+
+AppTabBar.displayName = 'AppTabBar';

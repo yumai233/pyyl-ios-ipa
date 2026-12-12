@@ -107,7 +107,7 @@ export function InspectorPanel({editor, layer}: Props) {
 
       {component.type === 'text' ? (
         <>
-          <SectionTitle title="文字内容" subtitle="C-LINK：Shadow / Gradient / Stroke 都在下面的外观里" />
+          <SectionTitle title="文字内容" subtitle="阴影 / 渐变 / 描边都在下面的外观里" />
           <FieldRow label="内容" hint="binding.content">
             <TextField value={String(component.binding?.content ?? '')} onCommit={value => editor.setBindingValue(layer.id, 'content', value)} />
           </FieldRow>
@@ -130,7 +130,7 @@ export function InspectorPanel({editor, layer}: Props) {
 
       {component.type === 'date' ? (
         <>
-          <SectionTitle title="日期" subtitle="13 种语言 + 数字/单词月份 + 星期（C-LINK §2）" />
+          <SectionTitle title="日期" subtitle="13 种语言 + 数字/单词月份 + 星期" />
           <FieldRow label="语言" hint="binding.language">
             <Segmented
               value={String(component.binding?.language ?? 'english')}
@@ -153,7 +153,7 @@ export function InspectorPanel({editor, layer}: Props) {
         </>
       ) : null}
 
-      <SectionTitle title="位置与尺寸" subtitle="单位 = 设计稿 800 坐标（与 Web/C-LINK 同一套）" />
+      <SectionTitle title="位置与尺寸" subtitle="单位 = 设计稿 800 坐标（与网页同一套）" />
       <FieldRow label="X">
         <NumberField value={Math.round(numberOr(box.x))} onCommit={value => editor.setSelectedBox({...box, x: value}, '改 X')} />
       </FieldRow>
@@ -220,7 +220,7 @@ export function InspectorPanel({editor, layer}: Props) {
 
       {extras.length ? (
         <>
-          <SectionTitle title="类型专属" subtitle="来自 C-LINK 的检查器分组（图片 / 形状 / 文字 / 天气 / 电量 / 动画）" />
+          <SectionTitle title="类型专属" subtitle="按类型给出（图片 / 形状 / 文字 / 天气 / 电量 / 动画）" />
           <FieldRow label="可用项" hint="INSPECTOR2_GROUPS">
             <Text variant="caption" color="muted">
               {extras.join(' · ')}

@@ -122,3 +122,5 @@ const styles = StyleSheet.create({
     marginBottom: space.s,
   },
 });
+
+Sheet.displayName = 'AppSheet';

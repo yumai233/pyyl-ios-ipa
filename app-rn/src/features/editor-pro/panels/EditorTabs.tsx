@@ -4,7 +4,7 @@
  * 页签顺序：排列 / 添加 / 从模板开始 / 时钟 / 背景 / 颜色 / 日期 / 实时数据 / 手表状态 / 图标 / 常亮显示
  * 每个页签只做两件事：展示当前值、通过 `useProEditor` 写模型（一条操作 = 一步撤销）。
  */
-import React, {useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {Image, ScrollView, StyleSheet, Switch, TextInput, View} from 'react-native';
 import Slider from '@react-native-community/slider';
 import {launchImageLibrary} from 'react-native-image-picker';
@@ -28,9 +28,11 @@ import {FACE_ICONS, getIconPaint} from '../../../../../src/watchfaces/editor/Fac
 import {listFonts, previewFontFamily, type FontEntry} from '../../../data/local/fonts';
 import {fetchOfficialIcons, type OfficialIcon} from '../../../data/remote/iconLibrary';
 import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
-import {listOfficialFonts, type OfficialFontItem} from '../../../data/remote/officialFonts';
+import {OfficialFontPicker} from '../../../components/OfficialFontPicker';
 import {corosUserStatus} from '../../../data/remote/corosAccount';
 import {CorosLoginModal} from '../ui/CorosLoginModal';
+import {AccountLoginSheet} from '../../../components/AccountLoginSheet';
+import {auth} from '../../../ble/auth';
 import {
   importOfficialTemplate,
   listOfficialTemplates,
@@ -182,18 +184,15 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   const [officialLoading, setOfficialLoading] = useState(false);
   const [officialError, setOfficialError] = useState('');
   const [officialNeedLogin, setOfficialNeedLogin] = useState(false);
+  const [officialLoginOpen, setOfficialLoginOpen] = useState(false);
+  const officialRetried = useRef(false);
   const [officialCached, setOfficialCached] = useState(false);
   const [officialItems, setOfficialItems] = useState<OfficialTemplate[]>([]);
   const [officialPreviews, setOfficialPreviews] = useState<Record<string, string>>({});
   const [officialLoaded, setOfficialLoaded] = useState(false);
   const [importingKey, setImportingKey] = useState('');
-  /* 官方字模（数字帧）：列出→取整帧→写 style.officialFont */
-  const [fontItems, setFontItems] = useState<OfficialFontItem[]>([]);
-  const [fontError, setFontError] = useState('');
-  const [fontNeedLogin, setFontNeedLogin] = useState(false);
-  const [fontLoading, setFontLoading] = useState(false);
-  const [fontLoaded, setFontLoaded] = useState(false);
-  const [applyingFont, setApplyingFont] = useState('');
+  /* FX-2192：官方字模改成**共享弹窗**（与简易编辑器同一个组件），不再在这里内联列表。 */
+  const [fontPickerOpen, setFontPickerOpen] = useState(false);
   const [fontKind, setFontKind] = useState<'digits' | 'week' | 'month'>('digits');
   const [animPlaying, setAnimPlaying] = useState(false);
   const [iconSource, setIconSource] = useState<'builtin' | 'official'>('builtin');
@@ -277,8 +276,6 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
     setCorosBound(true);
     setOfficialLoaded(false);
     setOfficialNeedLogin(false);
-    setFontLoaded(false);
-    setFontNeedLogin(false);
   }, []);
 
   const loadOfficial = useCallback(
@@ -293,6 +290,18 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
           setOfficialItems([]);
           setOfficialError(result.message);
           setOfficialNeedLogin(result.needLogin);
+          if (result.needLogin) {
+            setOfficialError('请登录引力号后使用');
+            setOfficialLoginOpen(true);
+          } else if (/COROS|SESSION|高驰/i.test(String(result.message || result.code || '')) && !officialRetried.current) {
+            officialRetried.current = true;
+            const adopted = await auth.adoptBackend().catch(() => false);
+            if (adopted) {
+              void loadOfficial(catalog);
+              return;
+            }
+            setOfficialError('高驰授权已失效：请到「我的 → 高驰账号」重新登录一次。');
+          }
           return;
         }
         setOfficialCached(Boolean(result.cached));
@@ -322,38 +331,6 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
     void loadOfficial(officialCatalog);
   }, [tab, officialCatalog, officialLoaded, officialNeedLogin, officialLoading, loadOfficial]);
 
-  useEffect(() => {
-    if (tab !== 'clock' || fontLoading) return;
-    if (fontLoaded && !fontNeedLogin) return;
-    let alive = true;
-    (async () => {
-      setFontLoading(true);
-      setFontError('');
-      try {
-        const result = await listOfficialFonts({kind: fontKind, role: fontKind === 'digits' ? 'time' : '', limit: 24});
-        if (!alive) return;
-        if (!result.ok) {
-          setFontError(result.message);
-          setFontNeedLogin(result.needLogin);
-          return;
-        }
-        setFontItems(result.items);
-        setFontNeedLogin(false);
-        setFontError('');
-      } catch (error) {
-        setFontError(String((error as Error)?.message ?? error));
-      } finally {
-        if (alive) {
-          setFontLoading(false);
-          setFontLoaded(true);
-        }
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [tab, fontLoaded, fontLoading, fontNeedLogin, fontKind]);
-
   const useOfficial = useCallback(
     async (item: OfficialTemplate) => {
       if (importingKey) return;
@@ -361,8 +338,9 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
       try {
         const result = await importOfficialTemplate(editor.targetId, item.key, officialCatalog);
         if (!result.ok) {
-          setOfficialError(result.message);
+          setOfficialError(result.needLogin ? '请登录引力号后使用' : result.message);
           setOfficialNeedLogin(result.needLogin);
+          if (result.needLogin) setOfficialLoginOpen(true);
           return;
         }
         await editor.importPackage({name: result.name, design: result.design, entries: result.entries});
@@ -591,59 +569,22 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
           </ScrollView>
           <Text variant="caption" weight="700" color="muted" style={styles.sub}>官方字模</Text>
           <View style={styles.chipRow}>
-            {([['digits', '数字'], ['week', '星期'], ['month', '月份']] as const).map(([id, label]) => (
-              <Chip key={id} label={label} active={fontKind === id} onPress={() => { setFontKind(id); setFontLoaded(false); }} />
-            ))}
+            <Chip
+              label={editor.officialFontName ? `当前：${editor.officialFontName}` : '选择官方字模'}
+              onPress={() => setFontPickerOpen(true)}
+            />
+            {editor.officialFontName ? <Chip label="恢复系统字体" onPress={editor.clearOfficialFont} /> : null}
           </View>
-          {fontLoading ? (
-            <Text variant="label" color="muted2">正在加载官方字模…</Text>
-          ) : fontNeedLogin ? (
-            <View style={styles.loginBox}>
-              <Text variant="label" color="muted2">
-                先登录「引力号」，再绑定高驰账号后可用官方字模（字模本身来自站内字体库）。
-              </Text>
-              <View style={styles.chipRow}>
-                <Chip label="登录引力账号" onPress={() => nav.navigate('Tabs', {screen: 'Profile'})} />
-                <Chip label={corosBound ? '已绑定高驰' : '绑定我的高驰账号'} onPress={() => setCorosOpen(true)} />
-              </View>
-            </View>
-          ) : fontError ? (
-            <Text variant="label" color="warn">{fontError}</Text>
-          ) : fontItems.length ? (
-            <>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
-                {fontItems.map(font => (
-                  <Pressable
-                    key={font.id}
-                    onPress={async () => {
-                      if (applyingFont) return;
-                      setApplyingFont(font.id);
-                      try {
-                        await editor.applyOfficialFont(font);
-                      } finally {
-                        setApplyingFont('');
-                      }
-                    }}
-                    style={[styles.fontCard, applyingFont === font.id && styles.fontCardOn]}>
-                    {font.previews[0] ? (
-                      <Image source={{uri: font.previews[0]}} style={styles.fontPreview} resizeMode="contain" />
-                    ) : (
-                      <View style={styles.fontPreview} />
-                    )}
-                    <Text variant="label" color="muted2" numberOfLines={1}>{font.name}</Text>
-                  </Pressable>
-                ))}
-              </ScrollView>
-              {editor.officialFontName ? (
-                <View style={styles.fontCurrent}>
-                  <Text variant="label" color="muted2" numberOfLines={1}>当前：{editor.officialFontName}</Text>
-                  <Chip label="恢复系统字体" onPress={editor.clearOfficialFont} />
-                </View>
-              ) : null}
-            </>
-          ) : (
-            <Text variant="label" color="muted2">这个机型暂时没有官方字模。</Text>
-          )}
+          <OfficialFontPicker
+            visible={fontPickerOpen}
+            onClose={() => setFontPickerOpen(false)}
+            initialKind={fontKind}
+            onPick={async item => {
+              await editor.applyOfficialFont(item, editor.selectedLayer?.id ?? null);
+            }}
+            onLogin={() => nav.navigate('Tabs', {screen: 'Profile'})}
+            onBindCoros={() => setCorosOpen(true)}
+          />
 
           <Chip
             label="导入字体文件（TTF/OTF）"
@@ -1089,6 +1030,16 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
       <CorosLoginModal visible={corosOpen} onClose={() => setCorosOpen(false)} onBound={afterCorosBound} />
+      <AccountLoginSheet
+        visible={officialLoginOpen}
+        hint="请登录引力号后使用"
+        onClose={() => setOfficialLoginOpen(false)}
+        onLoggedIn={() => {
+          setOfficialLoginOpen(false);
+          officialRetried.current = false;
+          void loadOfficial(officialCatalog);
+        }}
+      />
     </View>
   );
 }

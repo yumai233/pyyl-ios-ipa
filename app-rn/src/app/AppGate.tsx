@@ -8,6 +8,7 @@ import {kv} from '../data/local/kv';
 import {RootNavigator} from './navigation/RootNavigator';
 import {OnboardingScreen} from '../features/onboarding/OnboardingScreen';
 import {watchConnection} from '../ble/connection';
+import {auth} from '../ble/auth';
 
 const POLICY_KEY = 'app:version-policy';
 const ONBOARDING_KEY = 'onboarding:done';
@@ -41,8 +42,7 @@ const navTheme = {
  * - 后台点了「强制最新」/ 设了最低 versionCode，低于它的 App 锁在更新页；
  * - 不做开屏动画；检查期间只有一块纯色底。
  */
-export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVersionCode: number}) {
-  const [state, setState] = useState<'checking' | 'ok' | 'blocked'>('checking');
+export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVersionCode: number}) {  const [state, setState] = useState<'checking' | 'ok' | 'blocked'>('checking');
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
 
@@ -54,9 +54,17 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
   }, []);
 
   /* FX-2171（站长 2026-12-11）：「打开软件默认自动连接上次连接过的手表」。
-     不弹权限、不挡首屏；连不上就安静地留在未连接状态。 */
+     FX-2198：先把固化的高驰登录恢复回来，再连表（SystemBind 认证要用账号密钥）。 */
   useEffect(() => {
-    if (onboarded === true && state === 'ok') void watchConnection.bootstrap();
+    if (onboarded !== true || state !== 'ok') return;
+    let alive = true;
+    (async () => {
+      await auth.restore().catch(() => false);
+      if (alive) void watchConnection.bootstrap();
+    })();
+    return () => {
+      alive = false;
+    };
   }, [onboarded, state]);
 
   useEffect(() => {
@@ -145,7 +153,7 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
     );
   }
 
-  /* 首次进入（或开发者模式重走）：先走一遍「连接手表」引导。 */
+  /* 首次进入（或开发者模式重走）：先登录高驰、当场连手表，连上就进首页。 */
   if (onboarded === false) {
     return (
       <OnboardingScreen

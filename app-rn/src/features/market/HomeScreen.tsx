@@ -15,6 +15,8 @@ import Animated, {
   FadeIn,
   useAnimatedStyle,
   useSharedValue,
+  withDelay,
+  withSequence,
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
@@ -115,33 +117,74 @@ export function HomeScreen() {
   const [sort, setSort] = useState<HomeSort>('recommend');
   const [author, setAuthor] = useState<string | null>(null);
 
-  /* 分类高亮：橙色胶囊在按钮之间弹性滑动（站长：要明显、Q 弹，不能一闪而过）。 */
+  /**
+   * FX-2205（站长 2026-12-12）：「胶囊像水滴一样流过去：前沿先到、后沿半拍跟上，
+   * 中途被拉长、高度略变扁，最后带轻微回弹的弹簧停稳；新图标先缩再弹；文字渐变；
+   * 页面内容沿点击方向轻微推入。约 400ms。」旧的「左右一起弹」已删。
+   *
+   * 实现：把胶囊拆成**左右两条边**分别跑弹簧 —— 前沿先走、后沿延迟 70ms，
+   * 两条边不同刚度 ⇒ 中途宽度自然被拉长；末尾的过冲就是那点回弹。
+   */
   const chipPos = useRef<Record<string, {x: number; w: number}>>({});
-  const chipX = useSharedValue(0);
-  const chipW = useSharedValue(0);
-  const chipPlaced = useRef(false);
-  const placeChip = useCallback(
+  const pillLeft = useSharedValue(0);
+  const pillRight = useSharedValue(0);
+  const pillSquash = useSharedValue(0);
+  const contentShiftX = useSharedValue(0);
+  const tabIndexRef = useRef(HOME_TABS.findIndex(t => t.id === tab));
+  const lastTabRef = useRef<HomeTab>(tab);
+
+  const placePill = useCallback(
     (id: HomeTab, animate: boolean) => {
       const pos = chipPos.current[id];
       if (!pos) return;
-      if (!animate || !chipPlaced.current) {
-        chipX.value = pos.x;
-        chipW.value = pos.w;
-        chipPlaced.current = true;
+      /* 点的是当前这一颗：不动（否则会白推一下内容）。 */
+      if (animate && lastTabRef.current === id) return;
+      lastTabRef.current = id;
+      const targetLeft = pos.x;
+      const targetRight = pos.x + pos.w;
+      const nextIndex = HOME_TABS.findIndex(t => t.id === id);
+      const dir = nextIndex >= tabIndexRef.current ? 1 : -1;
+      tabIndexRef.current = Math.max(0, nextIndex);
+
+      if (!animate) {
+        pillLeft.value = targetLeft;
+        pillRight.value = targetRight;
         return;
       }
-      chipX.value = withSpring(pos.x, {damping: 16, stiffness: 120, mass: 1.05});
-      chipW.value = withSpring(pos.w, {damping: 16, stiffness: 120, mass: 1.05});
+
+      const lead = {damping: 19, stiffness: 230, mass: 0.9};
+      const trail = {damping: 15, stiffness: 150, mass: 1.05};
+      if (dir >= 0) {
+        pillRight.value = withSpring(targetRight, lead);
+        pillLeft.value = withDelay(70, withSpring(targetLeft, trail));
+      } else {
+        pillLeft.value = withSpring(targetLeft, lead);
+        pillRight.value = withDelay(70, withSpring(targetRight, trail));
+      }
+      /* 高度略变扁再回来（130ms 压、270ms 回，合计 400ms）。 */
+      pillSquash.value = withSequence(
+        withTiming(1, {duration: motionMs(130), easing: easing.decel}),
+        withTiming(0, {duration: motionMs(270), easing: easing.standard}),
+      );
+      /* 内容沿点击方向轻微推入，再回到原位。 */
+      contentShiftX.value = dir * 12;
+      contentShiftX.value = withTiming(0, {duration: motionMs(400), easing: easing.decel});
     },
-    [chipX, chipW],
+    [pillLeft, pillRight, pillSquash, contentShiftX],
   );
+
   useEffect(() => {
-    placeChip(tab, true);
-  }, [tab, placeChip]);
+    placePill(tab, true);
+  }, [tab, placePill]);
+
   const chipPillStyle = useAnimatedStyle(() => ({
-    width: chipW.value,
-    transform: [{translateX: chipX.value}],
-    opacity: chipW.value > 0 ? 1 : 0,
+    width: Math.max(0, pillRight.value - pillLeft.value),
+    transform: [{translateX: pillLeft.value}, {scaleY: 1 - 0.12 * pillSquash.value}],
+    opacity: pillRight.value - pillLeft.value > 0 ? 1 : 0,
+  }));
+
+  const contentShiftStyle = useAnimatedStyle(() => ({
+    transform: [{translateX: contentShiftX.value}],
   }));
 
   const [groups, setGroups] = useState<MarketGroup[]>([]);
@@ -322,7 +365,7 @@ export function HomeScreen() {
         </Pressable>
       </View>
 
-      <View style={styles.fill}>
+      <Animated.View style={[styles.fill, contentShiftStyle]}>
         <FlatList
           data={gridItems}
           numColumns={2}
@@ -350,31 +393,22 @@ export function HomeScreen() {
           contentContainerStyle={styles.chipRow}
           style={styles.chipScroll}>
           <Animated.View pointerEvents="none" style={[styles.chipPill, chipPillStyle]} />
-          {HOME_TABS.map(t => {
-            const on = tab === t.id;
-            return (
-              <Pressable
-                key={t.id}
-                onPress={() => {
-                  setTab(t.id);
-                  placeChip(t.id, true);
-                }}
-                scaleTo={0.97}
-                ripple
-                containerStyle={styles.chipClip}
-                onLayout={e => {
-                  const {x, width: w} = e.nativeEvent.layout;
-                  chipPos.current[t.id] = {x, w};
-                  if (tab === t.id) placeChip(t.id, false);
-                }}
-                style={[styles.chip, on ? styles.chipClear : null]}>
-                <Icon name={t.icon} size={13} color={on ? 'onAccent' : 'cocoa'} />
-                <Text variant="label" weight="700" color={on ? 'onAccent' : 'cocoa'}>
-                  {t.label}
-                </Text>
-              </Pressable>
-            );
-          })}
+          {HOME_TABS.map(t => (
+            <HomeTabChip
+              key={t.id}
+              item={t}
+              on={tab === t.id}
+              onPress={() => {
+                setTab(t.id);
+                placePill(t.id, true);
+              }}
+              onLayoutChip={e => {
+                const {x, width: w} = e.nativeEvent.layout;
+                chipPos.current[t.id] = {x, w};
+                if (tab === t.id) placePill(t.id, false);
+              }}
+            />
+          ))}
         </ScrollView>
 
         {tab === 'all' ? <SegmentedControl items={HOME_SORTS} value={sort} onChange={setSort} /> : null}
@@ -564,8 +598,67 @@ export function HomeScreen() {
             />
           }
         />
-      </View>
+      </Animated.View>
     </Animated.View>
+  );
+}
+
+/**
+ * FX-2205：首页分类按钮。
+ * 旧实现只换颜色（一闪而过）；现在：
+ *   · 文字 / 图标用「两层交叉淡入」做颜色过渡（220ms）；
+ *   · 选中的新图标先缩到 0.78 再弹簧回 1（与胶囊同一个 ~400ms 拍子）。
+ * 外观仍是同一颗 chip，没有第二套样式。
+ */
+function HomeTabChip({
+  item,
+  on,
+  onPress,
+  onLayoutChip,
+}: {
+  item: (typeof HOME_TABS)[number];
+  on: boolean;
+  onPress: () => void;
+  onLayoutChip: (e: any) => void;
+}) {
+  const active = useSharedValue(on ? 1 : 0);
+  const pop = useSharedValue(1);
+
+  useEffect(() => {
+    active.value = withTiming(on ? 1 : 0, {duration: motionMs(220), easing: easing.standard});
+    if (on) {
+      pop.value = 0.78;
+      pop.value = withSpring(1, {damping: 12, stiffness: 220, mass: 0.8});
+    }
+  }, [on, active, pop]);
+
+  const offStyle = useAnimatedStyle(() => ({opacity: 1 - active.value}));
+  const onStyle = useAnimatedStyle(() => ({opacity: active.value}));
+  const iconPopStyle = useAnimatedStyle(() => ({transform: [{scale: pop.value}]}));
+
+  return (
+    <Pressable
+      onPress={onPress}
+      scaleTo={0.97}
+      ripple
+      containerStyle={styles.chipClip}
+      onLayout={onLayoutChip}
+      style={[styles.chip, on ? styles.chipClear : null]}>
+      <Animated.View style={[styles.chipLayer, offStyle]}>
+        <Icon name={item.icon} size={13} color="cocoa" />
+        <Text variant="label" weight="700" color="cocoa">
+          {item.label}
+        </Text>
+      </Animated.View>
+      <Animated.View pointerEvents="none" style={[styles.chipLayer, styles.chipLayerOn, onStyle]}>
+        <Animated.View style={iconPopStyle}>
+          <Icon name={item.icon} size={13} color="onAccent" />
+        </Animated.View>
+        <Text variant="label" weight="700" color="onAccent">
+          {item.label}
+        </Text>
+      </Animated.View>
+    </Pressable>
   );
 }
 
@@ -750,6 +843,8 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: colors.sand,
   },
+  chipLayer: {flexDirection: 'row', alignItems: 'center', gap: 5},
+  chipLayerOn: {position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, justifyContent: 'center'},
   chipOn: {backgroundColor: colors.accent},
   chipClip: {borderRadius: 17, overflow: 'hidden'},  cardClip: {borderRadius: radius.card, overflow: 'hidden'},
   sortBar: {paddingHorizontal: space.screenPadding, paddingTop: space.m, paddingBottom: space.s},

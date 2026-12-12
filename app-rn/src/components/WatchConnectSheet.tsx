@@ -106,7 +106,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                 </View>
               </View>
               <Text variant="caption" color="muted" align="center" style={styles.hint}>
-                {conn.scanning ? `正在扫描…（${corosCount} 台高驰）` : '请打开手表「系统 → 配对手表」'}
+                {conn.scanning ? `正在扫描…（${corosCount} 台高驰）` : '把手表放在手机旁边即可'}
               </Text>
             </>
           )}
@@ -206,7 +206,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                   {conn.scanning
                     ? '正在扫描…'
                     : conn.scanElapsed
-                      ? '没有扫到手表：确认手表蓝牙已开、并且官方 COROS App 没有占用连接，然后再试一次。'
+                      ? '没有扫到手表：确认手表已开机、放在手机旁边，然后再试一次。'
                       : '正在扫描…'}
                 </Text>
               ) : null}

@@ -1,5 +1,6 @@
 import type {EditorDesign, Layer, LayerKind, WatchTarget} from '../../../domain/types';
 import {WATCH_TARGETS} from '../../../domain/fixtures';
+import {normalizeTargetId} from '../../../engine/targetId';
 
 export const WALLPAPER_COLORS: [string, string][] = [
   ['#FBF8F2', '#EFE6D6'],
@@ -52,7 +53,14 @@ const KIND_META: Record<LayerKind, {name: string; fontSize: number; color: strin
 export const SINGLETON_KINDS: LayerKind[] = ['time', 'date', 'steps', 'heart', 'battery', 'slot'];
 
 export function targetById(id: string): WatchTarget {
-  return WATCH_TARGETS.find(t => t.id === id) ?? WATCH_TARGETS[1];
+  /* FX-2193：机型 id 可能来自服务端/官方包（W336、390x390、COROS PACE 4…），
+     先收敛成 App 的 id 再查；查不到退回 PACE 4，而不是永远显示 PACE 4 Pro。 */
+  const normalized = normalizeTargetId(id);
+  return (
+    WATCH_TARGETS.find(t => t.id === normalized)
+    ?? WATCH_TARGETS.find(t => t.id === 'pace-4')
+    ?? WATCH_TARGETS[0]
+  );
 }
 
 /* FX-2178：新增元素时找一个不与现有元素重叠的位置（网页 placeNewComponentBox 同一口径：

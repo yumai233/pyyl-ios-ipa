@@ -32,10 +32,17 @@ export function Avatar({name, size = 36, uri}: Props) {
         />
       ) : (
         <Text
-          variant="caption"
           weight="700"
           color={initial ? 'muted' : 'muted2'}
-          style={{fontSize: Math.max(11, size * 0.38)}}>
+          style={[
+            styles.avatarGlyph,
+            {
+              fontSize: Math.max(11, Math.round(size * 0.38)),
+              lineHeight: size,
+              width: size,
+              height: size,
+            },
+          ]}>
           {initial || '·'}
         </Text>
       )}
@@ -44,6 +51,17 @@ export function Avatar({name, size = 36, uri}: Props) {
 }
 
 const styles = StyleSheet.create({
+  /* FX-2226：首字必须落在圆心。以前只靠父容器 justifyContent:center ——
+     Android 的字体上下留白（includeFontPadding）会把字往下顶 1~2px，看起来就是「字偏上/偏下」。
+     现在给字一个和圆同尺寸的盒子 + lineHeight=size + includeFontPadding:false，
+     并显式 textAlign/textAlignVertical 居中，三种平台同一口径。 */
+  avatarGlyph: {
+    textAlign: 'center',
+    textAlignVertical: 'center',
+    includeFontPadding: false,
+    padding: 0,
+    margin: 0,
+  },
   base: {
     backgroundColor: colors.panel2,
     borderWidth: StyleSheet.hairlineWidth,

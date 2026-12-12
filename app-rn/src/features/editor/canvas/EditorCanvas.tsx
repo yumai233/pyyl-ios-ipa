@@ -88,6 +88,12 @@ function DraggableLayer({
   const startW = useSharedValue(layer.w ?? 0.3);
   const startH = useSharedValue(layer.h ?? 0.3);
   const startFont = useSharedValue(layer.fontSize);
+  /* FX-2206：把手拖动时先做实时预览（缩放变换），松手才写真实 w/h/字号。
+     以前只 onEnd 提交 ⇒ 拖的时候画面完全不动，看起来像「把手没反应」。 */
+  const liveW = useSharedValue(1);
+  const liveH = useSharedValue(1);
+  const liveFont = useSharedValue(1);
+  const boxLayer = layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape';
 
   useEffect(() => {
     if (!dragging.value) {
@@ -116,10 +122,21 @@ function DraggableLayer({
         startW.value = layer.w ?? 0.3;
         startH.value = layer.h ?? 0.3;
         startFont.value = layer.fontSize;
+        liveW.value = 1;
+        liveH.value = 1;
+        liveFont.value = 1;
+      })
+      .onUpdate(e => {
+        if (boxLayer) {
+          liveW.value = Math.max(0.15, 1 + (e.translationX * sx) / size / Math.max(0.05, startW.value));
+          liveH.value = Math.max(0.15, 1 + (e.translationY * sy) / size / Math.max(0.05, startH.value));
+        } else {
+          liveFont.value = Math.max(0.4, 1 + (e.translationX * sx) / 2 / Math.max(8, startFont.value));
+        }
       })
       .onEnd(e => {
         dragging.value = false;
-        if (layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape') {
+        if (boxLayer) {
           runOnJS(onChange)(layer.id, {
             w: Math.min(1, Math.max(0.05, startW.value + (e.translationX * sx) / size)),
             h: Math.min(1, Math.max(0.05, startH.value + (e.translationY * sy) / size)),
@@ -129,6 +146,9 @@ function DraggableLayer({
             fontSize: Math.min(200, Math.max(8, startFont.value + (e.translationX * sx) / 2)),
           });
         }
+        liveW.value = 1;
+        liveH.value = 1;
+        liveFont.value = 1;
       });
 
   const pan = Gesture.Pan()
@@ -193,6 +213,8 @@ function DraggableLayer({
     transform: [
       {scale: scale.value * (dragging.value ? 1.02 : 1)},
       {rotate: `${rotation.value}deg`},
+      {scaleX: boxLayer ? liveW.value : liveFont.value},
+      {scaleY: boxLayer ? liveH.value : liveFont.value},
     ],
   }));
 
@@ -247,20 +269,20 @@ const styles = StyleSheet.create({
   },
   selected: {
     borderWidth: 1.5,
-    borderStyle: 'dashed',
     borderColor: colors.accent,
-    borderRadius: radius.sm,
+    borderRadius: radius.md,
   },
   handle: {
     position: 'absolute',
-    width: 7,
-    height: 7,
-    backgroundColor: colors.panel,
-    borderWidth: 1.5,
+    width: 12,
+    height: 12,
+    borderRadius: 6,
+    backgroundColor: colors.surface,
+    borderWidth: 2,
     borderColor: colors.accent,
   },
-  hTL: {left: -4, top: -4},
-  hTR: {right: -4, top: -4},
-  hBL: {left: -4, bottom: -4},
-  hBR: {right: -4, bottom: -4},
+  hTL: {left: -6, top: -6},
+  hTR: {right: -6, top: -6},
+  hBL: {left: -6, bottom: -6},
+  hBR: {right: -6, bottom: -6},
 });

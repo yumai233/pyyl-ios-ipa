@@ -4,6 +4,7 @@ import Animated, {FadeIn, FadeInUp} from 'react-native-reanimated';
 import {colors, radius, space} from '../../../design/tokens';
 import type {EditorDesign, LayerKind, WatchTarget} from '../../../domain/types';
 import {WATCH_TARGETS} from '../../../domain/fixtures';
+import {normalizeTargetId} from '../../../engine/targetId';
 import {CoverArt} from '../../../ui/CoverArt';
 import {Text} from '../../../ui/Text';
 import {Pressable} from '../../../ui/Pressable';
@@ -92,7 +93,7 @@ export function ModelStep({
               return (
                 <Pressable
                   key={t.id}
-                  onPress={() => onChange({targetId: t.id})}
+                  onPress={() => onChange({targetId: normalizeTargetId(t.id)})}
                   scaleTo={0.97}
                   accessibilityLabel={t.label}
                   accessibilityState={{selected: active}}

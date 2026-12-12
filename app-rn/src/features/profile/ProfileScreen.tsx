@@ -22,6 +22,7 @@ import {Avatar} from '../../ui/Avatar';
 import {Icon, type IconName} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {Button} from '../../ui/Button';
+import {AccountLoginSheet} from '../../components/AccountLoginSheet';
 import {Sheet} from '../../ui/Sheet';
 import {useToast} from '../../ui/Toast';
 import {DynamicBrand} from '../../ui/DynamicBrand';
@@ -75,10 +76,6 @@ export function ProfileScreen() {
       if (node) AccessibilityInfo.setAccessibilityFocus(node);
     }, 320);
   }, []);
-  const [handle, setHandle] = useState('');
-  const [password, setPassword] = useState('');
-  const [logging, setLogging] = useState(false);
-  const [loginError, setLoginError] = useState('');
 
   const menuCard = (title: string, icon: IconName, items: MenuItem[]) => (    <View style={styles.card}>
       <View style={styles.cardHead}>
@@ -195,90 +192,12 @@ export function ProfileScreen() {
         ) : null}
       </ScrollView>
 
-      <Modal transparent visible={loginVisible} animationType="fade" onRequestClose={closeLogin}>
-        <KeyboardAvoidingView
-          behavior={isIOS ? 'padding' : 'height'}
-          style={styles.loginStage}>
-          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={closeLogin} />
-          <View accessible accessibilityViewIsModal style={styles.loginCard}>
-<View style={styles.loginBody}>
-                <Text variant="headline" weight="700" style={styles.loginTitle}>
-                  登录引力号
-                </Text>
-                <Text variant="caption" color="muted" style={styles.loginHint}>
-                  用你的引力号登录。
-                </Text>
-                <TextInput
-                  value={handle}
-                  onChangeText={value => { setHandle(value); setLoginError(''); }}
-                  placeholder="账号或邮箱"
-                  placeholderTextColor={colors.muted2}
-                  autoCapitalize="none"
-                  textContentType="none"
-                  autoComplete="off"
-                  style={styles.input}
-                />
-                <TextInput
-                  value={password}
-                  onChangeText={value => { setPassword(value); setLoginError(''); }}
-                  placeholder="密码"
-                  placeholderTextColor={colors.muted2}
-                  secureTextEntry
-                  /* iOS 26 的密码 AutoFill 走 SafariServices，已知会在手势阶段崩（RN #54658）。 */
-                  textContentType="oneTimeCode"
-                  autoComplete="off"
-                  style={styles.input}
-                />
-                {loginError ? (
-                  <Text variant="label" color="err" style={styles.fieldError}>
-                    {loginError}
-                  </Text>
-                ) : null}
-                <Button
-                  label={logging ? '正在登录…' : '登录'}
-                  loading={logging}
-                  disabled={!handle.trim() || !password}
-                  onPress={() => {
-                    setLogging(true);
-                    account
-                      .login(handle, password)
-                      .then(u => {
-                        closeLogin();
-                        setPassword('');
-                        setLoginError('');
-                        toast.show(`已登录：${u.displayName}`, 'ok');
-                      })
-                      .catch(e => setLoginError(e instanceof Error ? e.message : '登录失败'))
-                      .finally(() => setLogging(false));
-                  }}
-                  full
-                />
-                <View style={styles.authLinks}>
-                  <Pressable
-                    onPress={() => {
-                      closeLogin();
-                      nav.navigate('Register');
-                    }}
-                    scaleTo={0.98}>
-                    <Text variant="caption" color="accent">
-                      注册账号
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => {
-                      closeLogin();
-                      nav.navigate('Forgot');
-                    }}
-                    scaleTo={0.98}>
-                    <Text variant="caption" color="muted">
-                      忘记密码
-                    </Text>
-                  </Pressable>
-                </View>
-          </View>
-          </View>
-        </KeyboardAvoidingView>
-      </Modal>
+      <AccountLoginSheet
+        visible={loginVisible}
+        hint="用你的引力号登录：发布、投稿、同步收藏都靠它。"
+        onClose={closeLogin}
+        onLoggedIn={() => toast.show('已登录', 'ok')}
+      />
     </Animated.View>
   );
 }

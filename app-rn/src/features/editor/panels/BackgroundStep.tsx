@@ -54,25 +54,30 @@ export function BackgroundStep({
   return (
     <View style={styles.root}>
       <Text variant="caption" color="muted" style={styles.hint}>
-        默认黑色。也可以选一个纯色，或从相册选照片（选完可以在表盘上拖动）。
+        {hasPhoto ? '照片优先显示；想换回纯色请先移除照片。' : '默认黑色。也可以选一个纯色，或从相册选照片（选完可以在表盘上拖动）。'}
       </Text>
 
-      <Text variant="label" weight="700" style={styles.section}>
-        颜色
-      </Text>
-      <View style={styles.solidRow}>
-        {SOLID.map(color => {
-          const on = !hasPhoto && active.toLowerCase() === color.toLowerCase();
-          return (
-            <Pressable
-              key={color}
-              onPress={() => useSolid(color)}
-              accessibilityLabel={`纯色 ${color}`}
-              style={[styles.solidDot, {backgroundColor: color}, on && styles.solidDotOn]}
-            />
-          );
-        })}
-      </View>
+      {/* 站长 2026-12-12：有照片时颜色不再出现（照片优先展示）；移除照片后颜色才回来。 */}
+      {hasPhoto ? null : (
+        <>
+          <Text variant="label" weight="700" style={styles.section}>
+            颜色
+          </Text>
+          <View style={styles.solidRow}>
+            {SOLID.map(color => {
+              const on = active.toLowerCase() === color.toLowerCase();
+              return (
+                <Pressable
+                  key={color}
+                  onPress={() => useSolid(color)}
+                  accessibilityLabel={`纯色 ${color}`}
+                  style={[styles.solidDot, {backgroundColor: color}, on && styles.solidDotOn]}
+                />
+              );
+            })}
+          </View>
+        </>
+      )}
 
       <Text variant="label" weight="700" style={styles.section}>
         照片

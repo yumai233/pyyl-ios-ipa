@@ -119,8 +119,16 @@ export type Layer = {
   shapeStrokeColor?: string;
   /** 自定义字体（网页字体库的 family 名）；只有文字层会被栅格化，动态组件固件仍用内置字体。 */
   fontFamily?: string;
-  /** FX-2169：官方字模（数字/星期/月份）——帧已按目标高度归一化，进包时写 assets/fonts/<id>/。 */
-  officialFont?: {id: string; kind: 'digits' | 'week' | 'month' | string; name: string; w: number; h: number};
+  /** FX-2169：官方字模（数字/星期/月份）——帧已按目标高度归一化，进包时写 assets/fonts/<id>/。
+   *  FX-2192：`frames` 是客户端的预览帧（简易编辑器画布直接贴帧；发布仍按 id 取整帧）。 */
+  officialFont?: {
+    id: string;
+    kind: 'digits' | 'week' | 'month' | string;
+    name: string;
+    w: number;
+    h: number;
+    frames?: {dataUrl: string; w: number; h: number}[];
+  };
   /** 位图字库的目录 id（发布时由 withFontIds 补齐；这里保存选中的那个）。 */
   fontId?: string;
   /** 字体文件（网页字体库 index.json 的 file 字段，如 open/anton.woff2）。 */

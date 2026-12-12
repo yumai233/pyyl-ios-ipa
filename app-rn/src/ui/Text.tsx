@@ -52,3 +52,5 @@ export function textChildren(children: React.ReactNode): React.ReactNode {
     typeof child === 'string' || typeof child === 'number' ? <Text>{child}</Text> : child,
   );
 }
+
+Text.displayName = 'AppText';

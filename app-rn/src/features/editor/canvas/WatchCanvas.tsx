@@ -8,6 +8,7 @@ import {Text} from '../../../ui/Text';
 import {Icon, type IconName} from '../../../ui/Icon';
 import {CANVAS_SIZE} from '../../../design/tokens';
 import {previewFontFamily} from '../../../data/local/fonts';
+import {glyphLayout} from '../../../data/remote/officialFonts';
 
 type Props = {
   design: EditorDesign;
@@ -64,7 +65,7 @@ const SLOT_ICON: Record<string, IconName> = {
   exercise: 'clock',
 };
 
-export function WatchCanvas({
+function WatchCanvasImpl({
   design,
   size,
   aod = false,
@@ -245,6 +246,14 @@ function LayerView({
   if (!layer.visible) return null;
   const left = layer.x * size;
   const top = layer.y * size;
+  /* FX-2208：网页的斜体是**连续角度**（tan 叠加到 skew），不是 italic 关键字；
+     这里同一公式，倾斜滑杆才会真的歪。 */
+  const skewDeg = (() => {
+    const sx = Math.tan(((Number(layer.skewX) || 0) * Math.PI) / 180);
+    const it = Math.tan(((Number(layer.italicAngle) || 0) * Math.PI) / 180);
+    return (Math.atan(sx - it) * 180) / Math.PI;
+  })();
+  const skewYDeg = Math.atan(Math.tan(((Number(layer.skewY) || 0) * Math.PI) / 180)) * (180 / Math.PI);
 
   return (
     <View
@@ -258,8 +267,8 @@ function LayerView({
           transform: [
             {scale: layer.scale},
             {rotate: `${layer.rotation}deg`},
-            ...(layer.skewX ? [{skewX: `${layer.skewX}deg`}] : []),
-            ...(layer.skewY ? [{skewY: `${layer.skewY}deg`}] : []),
+            ...(Math.abs(skewDeg) > 0.01 ? [{skewX: `${skewDeg}deg`}] : []),
+            ...(Math.abs(skewYDeg) > 0.01 ? [{skewY: `${skewYDeg}deg`}] : []),
           ],
         },
         selected && styles.selected,
@@ -372,6 +381,47 @@ export function LayerVisual({
           ...(round ? null : {borderRadius: 0}),
         }}
       />
+    );
+  }
+
+  /* FX-2192：官方字模（PNG 帧）——与完整编辑器同一套：按帧宽逐格贴，冒号用文字。 */
+  const glyphFrames = layer.officialFont && Array.isArray(layer.officialFont.frames) ? layer.officialFont.frames : null;
+  const glyphText = String(layer.text ?? '');
+  if (glyphFrames && glyphFrames.length && /^[0-9:]+$/.test(glyphText)) {
+    const height = Math.max(6, Number(layer.fontSize || 40) * scale);
+    const boxes = glyphLayout(glyphText, glyphFrames, height);
+    const colonWidth = height * 0.34;
+    const total = boxes.reduce((sum, box) => sum + (box ? box.w : colonWidth), 0);
+    let cursor = layer.x + (layer.align === 'left' ? 0 : layer.align === 'right' ? -total : -total / 2);
+    if (layer.align === 'left') cursor = layer.x;
+    if (layer.align === 'right') cursor = layer.x - total;
+    const top = layer.y - height / 2;
+    return (
+      <G opacity={layer.opacity}>
+        {boxes.map((box, index) => {
+          const at = cursor;
+          cursor += box ? box.w : colonWidth;
+          if (!box) {
+            const char = glyphText[index];
+            return char === ':' ? (
+              <SvgText key={`g${index}`} x={at + colonWidth / 2} y={top + height * 0.68} fill={layer.color} fontSize={height * 0.9} textAnchor="middle">
+                :
+              </SvgText>
+            ) : null;
+          }
+          return (
+            <SvgImage
+              key={`g${index}`}
+              x={at}
+              y={top}
+              width={box.w}
+              height={height}
+              href={{uri: glyphFrames[box.index].dataUrl}}
+              preserveAspectRatio="xMidYMid meet"
+            />
+          );
+        })}
+      </G>
     );
   }
 
@@ -535,4 +585,16 @@ const styles = StyleSheet.create({
     padding: 2,
   },
   aodDim: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.15)'},
+});
+
+/* FX-2211：画布是纯渲染（design 引用 / 尺寸 / 模式 / 选中变化才需要重画）。
+   父级因为收藏、弹窗等无关状态重渲染时直接跳过，省掉一整棵 SVG 的 reconcile。 */
+export const WatchCanvas = React.memo(WatchCanvasImpl, (a, b) => {
+  return (
+    a.design === b.design &&
+    a.size === b.size &&
+    a.aod === b.aod &&
+    a.flat === b.flat &&
+    a.selectedId === b.selectedId
+  );
 });

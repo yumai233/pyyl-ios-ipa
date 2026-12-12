@@ -98,16 +98,23 @@ export async function fontCacheBytes(): Promise<{files: number; bytes: number}> 
   return {files: files.length, bytes: files.reduce((a, f) => a + (Number(f.size) || 0), 0)};
 }
 
-/** RN 不能直接加载 WOFF2：预览按字体类别退回系统族（编译后的 BIN 用真字体）。 */
+/**
+ * RN 不能直接加载 WOFF2/TTF：预览只能退回**系统族**（编译后的 BIN 用真字体）。
+ * FX-2209：以前几乎所有字体都落到 'sans-serif'，用户选了什么看起来都一样；
+ * 现在按族名映射到几档不同的系统族，至少能明显区分衬线 / 等宽 / 窄体 / 手写 / 圆体。
+ */
 export function previewFontFamily(family?: string): string | undefined {
   if (!family) return undefined;
   const f = family.toLowerCase();
-  if (/serif|lora|cinzel|merriweather|baskerville|playfair|noto serif/.test(f)) return 'serif';
-  if (/mono|code|press start|vt323|share tech/.test(f)) return 'monospace';
+  if (/serif|song|宋|明朝|noto serif|lora|cinzel|merriweather|baskerville|playfair/.test(f)) return 'serif';
+  if (/mono|code|等宽|console|vt323|share tech|press start/.test(f)) return 'monospace';
+  if (/condensed|narrow|bebas|anton|barlow|oswald|impact/.test(f)) return 'sans-serif-condensed';
+  if (/hand|script|casual|cursive|round|圆|comic|pacifico|lobster/.test(f)) return 'cursive';
+  if (/bold|black|heavy|标题/.test(f)) return 'sans-serif-medium';
   return 'sans-serif';
 }
 
-type FontUser = {fontFamily?: string; fontFile?: string; fontWeight?: number};
+type FontUser = {fontFamily?: string; fontFile?: string; fontWeight?: number; fontSource?: string};
 
 /**
  * 编译前准备：把设计里用到的字体下载/缓存并注册到引擎舱。
@@ -117,7 +124,7 @@ export async function prepareDesignFonts(
   design: {layers: FontUser[]},
   onProgress?: (label: string) => void,
 ): Promise<string[]> {
-  const used = design.layers.filter(l => l.fontFamily && l.fontFile);
+  const used = design.layers.filter(l => l.fontFamily && (l.fontFile || l.fontSource === 'upload'));
   if (!used.length) return [];
   const catalog = await listFonts();
   const failed: string[] = [];
@@ -126,6 +133,20 @@ export async function prepareDesignFonts(
     const family = String(layer.fontFamily);
     if (seen.has(family)) continue;
     seen.add(family);
+    /* FX-2209：「上传字体」不在字体库目录里，直接把本地文件注册进引擎。 */
+    const local = String(layer.fontFile || '');
+    if (layer.fontSource === 'upload' || /^(file:|\/)/.test(local)) {
+      try {
+        onProgress?.(`注册上传字体 ${family}`);
+        const path = local.replace(/^file:\/\//, '');
+        const b64 = await RNFS.readFile(path, 'base64');
+        await registerFont(family, layer.fontWeight || 400, decodeBase64(b64));
+        continue;
+      } catch (e) {
+        failed.push(`${family}（上传文件读不到：${e instanceof Error ? e.message : '未知错误'}）`);
+        continue;
+      }
+    }
     const entry = catalog.find(f => f.file === layer.fontFile || f.family === family);
     if (!entry) {
       failed.push(`${family}（字体库里没有）`);

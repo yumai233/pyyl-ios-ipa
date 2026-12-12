@@ -95,7 +95,7 @@ export function EditorProScreen() {
     const timer = setTimeout(() => {
       try {
         /* FX-2186/2187：模板工程（还没被改过）直接跑 CorosLink 的 Studio 渲染器，
-           像素与 Link 打开同一个包完全一致（亮屏/息屏都走 Link 的投影）；
+           像素与官方模板打开同一个包完全一致（亮屏/息屏都走同一条投影）；
            一旦用户开始编辑（撤销栈非空），设计已经偏离源包，就回到同源 DesignRender。 */
         const untouched = !editor.host.canUndo();
         const mode = editor.aodMode ? 'aod' : 'bright';

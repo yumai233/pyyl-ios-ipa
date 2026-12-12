@@ -21,6 +21,8 @@ import {AOD_LIVE_VALUE_LIMIT, aodLiveValueCount} from '../../../../../src/watchf
 import {publishRightsOf} from '../../../../../src/watchfaces/editor/PublishRights.mjs';
 import {aodDiffers} from '../../../../../src/watchfaces/editor/DesignModes.mjs';
 import {withFontIds, renderDesignFontAssets} from '../../../../../src/watchfaces/editor/DesignFontExport.mjs';
+import {renderDesignPreview, compilePackage as compilePackageWithBake} from '../../../engine/bridge';
+import {buildRenderPayload} from '../renderPayload';
 import {decodeBase64} from '../../../data/local/base64';
 import {normalizeOfficialFont} from '../../../engine/bridge';
 import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
@@ -61,12 +63,20 @@ function Notice({text, tone = 'info'}: {text: string; tone?: 'info' | 'warn'}) {
 
 /* ---------------- AOD ---------------- */
 
+/* FX-2223：编译链里「静态层」的定义（text/image/shape），只在烘焙时保留这些，
+   动态数值交给固件画，避免把时间/步数冻进背景。 */
+function staticOnlyDesign(design: Record<string, any>): Record<string, any> {
+  const STATIC = new Set(['text', 'image', 'shape']);
+  const components = (design.components ?? []).filter((component: any) =>
+    component && component.visible !== false && STATIC.has(String(component.type)));
+  return {...design, components};
+}
 export function AodPanel({editor}: {editor: ProEditor}) {
   const count = aodLiveValueCount(editor.project.design);
   const differs = aodDiffers(editor.project.design);
   return (
     <ScrollView contentContainerStyle={styles.content}>
-      <SectionTitle title="常亮（AOD）" subtitle="C-LINK：独立位置/缩放/改色/移除；最多 4 个实时值 + 蓝牙/勿扰 + 数字秒" />
+      <SectionTitle title="常亮（AOD）" subtitle="独立位置/缩放/改色/移除；最多 4 个实时值 + 蓝牙/勿扰 + 数字秒" />
       <View style={styles.row}>
         <Button label={editor.aodMode ? '回到亮屏' : '切到常亮'} variant="secondary" onPress={() => editor.setAodMode(!editor.aodMode)} />
         <Button label="清空常亮覆盖" variant="ghost" onPress={() => editor.command('清空常亮覆盖', [{op: 'set_mode_overrides', mode: 'aod', overrides: null}])} />
@@ -115,7 +125,7 @@ export function SimulatePanel({editor}: {editor: ProEditor}) {
           );
         })}
       </View>
-      <Notice text="图表页/控件槽逐项模拟（C-LINK §15）需要按页切场景 —— 本轮只在 sample.values 里给数值；翻页预览 PENDING_DEVICE。" />
+      <Notice text="图表页/控件槽逐项模拟需要按页切场景 —— 本轮只在 sample.values 里给数值；翻页预览 PENDING_DEVICE。" />
       <View style={{height: 60}} />
     </ScrollView>
   );
@@ -172,7 +182,9 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
         for (const component of (editor.project.design as Record<string, any>).components ?? []) {
           if (String(component?.style?.officialFont?.id || '') !== officialId) continue;
           const fontSize = Number(component?.style?.fontSize) || 40;
-          const height = Math.max(8, Math.round((fontSize * targetScreen) / 466));
+          /* FX-2222：fontSize 是 **800 母版 px**（design 里存的就是母版），目标高度 = fontSize × 目标屏 / 800。
+             以前除以 466 ⇒ 字模比布局大约 1.7 倍：表上字形过大、盒子错位。与网页 ensureOfficialFonts({heightScale: screen/800}) 同一条。 */
+          const height = Math.max(8, Math.round((fontSize * targetScreen) / 800));
           /* 官方帧原尺寸各不相同：按组件字号归一化到目标高度，再交给 DesignFontExport。 */
           const norm = await normalizeOfficialFont(officialFrames.map(frame => frame.dataUrl), height);
           byComponent.set(String(component.id), {
@@ -201,12 +213,40 @@ export function PublishPanel({editor}: {editor: ProEditor}) {
       const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string}[] = [];
       for (const targetId of targets) {
         /* 每个机型各打一份设计包（manifest.model 必须与机型一致）。 */
-        const packaged = await buildPublishZip(editor.project, {targetId, name, author: '', fonts});
+        /* FX-2222：与网页同一条 —— 发布前先 withFontIds，把 fontId 写进组件；
+           否则包里带了字模，编译也找不到它（会退回模板字体）。 */
+        const publishProject = {
+          ...editor.project,
+          design: withFontIds(editor.project.design as Record<string, any>, {fallbackToCustom: true}),
+        };
+        const packaged = await buildPublishZip(publishProject, {targetId, name, author: '', fonts});
         if (!packaged.ok || !packaged.zip) {
           throw new Error(packaged.message || '打包失败');
         }
-        const result = await compilePackage(packaged.zip, targetId);
+        /* FX-2223（站长 2026-12-12「必须和 Link 一致」）：静态层不再让编译链凭空重画，
+           而是用**同一个引擎渲染器**烘出目标分辨率 + 800 两张背景，交给编译链 ——
+           混排设计（静态文字/图片 + 动态数值）因此不会错位，字体也与预览同源。 */
+        const staticDesign = staticOnlyDesign(editor.project.design);
+        const bakeProject = {...editor.project, design: staticDesign};
+        const [bgTarget, bg800] = await Promise.all([
+          renderDesignPreview(buildRenderPayload(bakeProject, targetScreen)),
+          renderDesignPreview(buildRenderPayload({...bakeProject}, 800)),
+        ]);
+        const bake = {
+          backgroundPngBase64: String(bgTarget.dataUrl.split(',')[1] || ''),
+          background800PngBase64: String(bg800.dataUrl.split(',')[1] || ''),
+        };
+        const result = await compilePackageWithBake(packaged.zip, targetId, undefined, bake);
         compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
+      }
+      /* FX-2222：动态数值由手表固件画，**只能用字模帧**；没有字模就会用固件字体，
+         与预览（真实字体）不完全一致。这里如实提醒，不假装一致。 */
+      const dynamicTypes = new Set(['time', 'number', 'date', 'battery', 'heartRate']);
+      const missingGlyph = (editor.project.design.components ?? []).filter((component: any) =>
+        component && component.visible !== false && dynamicTypes.has(String(component.type))
+        && !String(component?.style?.officialFont?.id || '').trim());
+      if (missingGlyph.length) {
+        setMessage(`提示：${missingGlyph.length} 个动态数值没有官方字模，表上会用固件字体（字形与预览可能不同）。`);
       }
       if (fontFailures.length) setMessage(`字体提示：${fontFailures.join('；')}（会回退内置字体）`);
       setBins(compiled);
@@ -324,7 +364,7 @@ export function ImportPanel({editor}: {editor: ProEditor}) {
 
   return (
     <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-      <SectionTitle title="导入" subtitle="分享链接 / .corosface / ZIP / DAT / BIN（C-LINK §17）" />
+      <SectionTitle title="导入" subtitle="分享链接 / .corosface / ZIP / DAT / BIN" />
       <TextField value={link} placeholder="粘贴作品分享链接" onCommit={setLink} />
       <View style={styles.row}>
         <Button label="导入分享链接" onPress={importShare} loading={busy} disabled={!link.trim()} />
@@ -438,7 +478,7 @@ export function AutomationPanel({editor}: {editor: ProEditor}) {
   };
   return (
     <ScrollView contentContainerStyle={styles.content}>
-      <SectionTitle title="自动化" subtitle="C-LINK 的 broker：get_document / apply_commands / undo / render_preview / validate / save" />
+      <SectionTitle title="自动化" subtitle="get_document / apply_commands / undo / render_preview / validate / save" />
       <View style={styles.row}>
         <Button label="get_document" variant="secondary" onPress={() => run('get_document', () => ({name: editor.project.name, design: editor.project.design}))} />
         <Button label="validate" variant="secondary" onPress={() => run('validate', () => editor.validation)} />

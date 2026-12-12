@@ -18,7 +18,38 @@ import {deviceLabelOf} from './deviceLabel';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
-type Session = {key: string; label: string; ids: string[]};
+type Session = {
+  key: string;
+  label: string;
+  ids: string[];
+  /** 这台设备最早/最近一次登录与最近活动（毫秒时间戳，0 = 服务端没给）。 */
+  createdAt: number;
+  lastSeenAt: number;
+};
+
+/** 「3 分钟前」这种人话；超过 30 天直接给日期。 */
+function agoOf(ms: number): string {
+  if (!ms || !Number.isFinite(ms)) return '';
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.max(1, Math.round(diff / 60_000))} 分钟前`;
+  if (diff < 86_400_000) return `${Math.max(1, Math.round(diff / 3_600_000))} 小时前`;
+  if (diff < 30 * 86_400_000) return `${Math.max(1, Math.round(diff / 86_400_000))} 天前`;
+  return new Date(ms).toLocaleDateString();
+}
+
+function clockOf(ms: number): string {
+  if (!ms || !Number.isFinite(ms)) return '';
+  const d = new Date(ms);
+  return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+const timeOf = (value: unknown): number => {
+  const n = Number(value);
+  if (Number.isFinite(n) && n > 0) return n;
+  const parsed = Date.parse(String(value || ''));
+  return Number.isFinite(parsed) ? parsed : 0;
+};
 
 function pickArray(body: Record<string, unknown>, keys: string[]): unknown[] {
   for (const key of keys) {
@@ -35,14 +66,24 @@ function groupSessions(raw: unknown[]): Session[] {
     const o = (item ?? {}) as Record<string, unknown>;
     const label = deviceLabelOf(o.userAgent);
     const id = String(o.id ?? '');
+    const createdAt = timeOf(o.createdAt);
+    const lastSeenAt = timeOf(o.lastSeenAt);
     const row = map.get(label);
     if (row) {
       if (id) row.ids.push(id);
+      row.createdAt = Math.min(row.createdAt || createdAt, createdAt || row.createdAt);
+      row.lastSeenAt = Math.max(row.lastSeenAt, lastSeenAt);
     } else {
-      map.set(label, {key: label, label, ids: id ? [id] : []});
+      map.set(label, {
+        key: label,
+        label,
+        ids: id ? [id] : [],
+        createdAt,
+        lastSeenAt: lastSeenAt || createdAt,
+      });
     }
   }
-  return [...map.values()];
+  return [...map.values()].sort((a, b) => b.lastSeenAt - a.lastSeenAt);
 }
 
 /** 「登录设备」：只回答「现在有哪些设备在登录」，一台设备一行。 */
@@ -127,9 +168,23 @@ export function SessionsScreen() {
                 <View key={row.key}>
                   {i > 0 ? <Divider /> : null}
                   <View style={styles.row}>
-                    <Text variant="secondary" weight="700" numberOfLines={1} style={styles.rowTitle}>
-                      {row.label}
-                    </Text>
+                    <View style={styles.rowMeta}>
+                      <Text variant="secondary" weight="700" numberOfLines={1}>
+                        {row.label}
+                      </Text>
+                      <View style={styles.rowSub}>
+                        {row.createdAt ? (
+                          <Text variant="label" color="muted2" numberOfLines={1}>
+                            登录于 {clockOf(row.createdAt)}
+                          </Text>
+                        ) : null}
+                        {row.lastSeenAt ? (
+                          <Text variant="label" color="muted2" numberOfLines={1}>
+                            上次活动 {agoOf(row.lastSeenAt)}
+                          </Text>
+                        ) : null}
+                      </View>
+                    </View>
                     <Button
                       label="退出"
                       variant="ghost"
@@ -158,6 +213,7 @@ const styles = StyleSheet.create({
   body: {padding: space.screenPadding, gap: space.m, paddingBottom: 96},
   card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l},
   row: {flexDirection: 'row', alignItems: 'center', paddingVertical: space.m},
-  rowTitle: {flex: 1, marginRight: space.m},
+  rowMeta: {flex: 1, marginRight: space.m, gap: 3},
+  rowSub: {gap: 1},
   gapTop: {marginTop: space.s},
 });

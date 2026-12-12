@@ -429,7 +429,7 @@ export function useProEditor(options: Options = {}) {
         '本机字库',
       );
     },
-    [timeComponent, setStylePatch, say],
+    [timeComponent, setStylePatch, say, project],
   );
 
   /** 动画帧（预览用；导出需要引擎 build_package）。 */
@@ -497,10 +497,15 @@ export function useProEditor(options: Options = {}) {
 
   /** 应用官方字模：写 style.officialFont（网页端同字段），并取整帧做画布预览。 */
   const applyOfficialFont = useCallback(
-    async (font: {id: string; name?: string; kind?: string}) => {
-        const target = timeComponent();
+    async (font: {id: string; name?: string; kind?: string}, componentId?: string | null) => {
+        /* FX-2192：优先落到**当前选中的那个元素**（时间/数字/日期都行），
+           没选才退回时间层 —— 以前无论选谁都改时间层。 */
+        const picked = componentId ? findLayer(project, componentId)?.component : null;
+        const target = picked && ['time', 'number', 'heartRate', 'battery', 'date', 'text'].includes(String(picked.type))
+          ? picked
+          : timeComponent();
         if (!target) {
-          say('先加一个时间元素');
+          say('先选中一个文字元素');
           return {ok: false as const};
         }
         const frames = await readOfficialFontFrames(font.id);
@@ -558,7 +563,7 @@ export function useProEditor(options: Options = {}) {
         component.type === 'heartRate' || component.type === 'number',
       ).length;
       if (existing >= 10) {
-        say('最多 10 项实时数据（C-LINK 同）');
+        say('最多 10 项实时数据');
         return {ok: false as const};
       }
       const component = createComponent({type: metric === 'heartRate' ? 'heartRate' : 'number', existing: (project.design.components ?? []) as any[]});

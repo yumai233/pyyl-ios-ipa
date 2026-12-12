@@ -13,6 +13,8 @@ import {Icon} from '../../ui/Icon';
 import {Sheet} from '../../ui/Sheet';
 import {Skeleton} from '../../ui/Skeleton';
 import {useToast} from '../../ui/Toast';
+import {AccountLoginSheet} from '../../components/AccountLoginSheet';
+import {auth} from '../../ble/auth';
 import {WatchCanvas} from '../editor/canvas/WatchCanvas';
 import {deleteDraft, readDrafts, saveDraft} from '../../data/local/drafts';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
@@ -100,6 +102,9 @@ export function CreateTabScreen({
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
   const [galleryLoading, setGalleryLoading] = useState(false);
   const [galleryError, setGalleryError] = useState('');
+  /* FX-2200：官方目录要登录引力号 —— 直接弹登录卡片，不再只丢一句红字。 */
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [loginHint, setLoginHint] = useState('请登录引力号后使用');
   const [importingKey, setImportingKey] = useState('');
   const galleryReq = useRef(0);
   const activeModelId = galleryModelId || bleSession.connected?.target?.id || 'pace-4';
@@ -123,7 +128,7 @@ export function CreateTabScreen({
   }, [drafts, query, sort]);
 
   const openGallery = useCallback(
-    async (kind: 'editable' | 'official', modelId = activeModelId) => {
+    async (kind: 'editable' | 'official', modelId = activeModelId, retried = false) => {
       const req = galleryReq.current + 1;
       galleryReq.current = req;
       setCatalog(kind);
@@ -136,6 +141,34 @@ export function CreateTabScreen({
         const res = await accountCall('GET', path, undefined, 30000).catch(() => null);
         if (req !== galleryReq.current) return;
         if (!res || res.status !== 200 || res.body?.ok !== true) {
+          const code = String(res?.body?.code || '');
+          const needAccount =
+            res?.status === 401 || code === 'ACCOUNT_AUTH_REQUIRED' || Boolean(res?.body?.loginRequired);
+          if (needAccount) {
+            /* 站长 2026-12-12：提示「请登录引力号后使用」，并直接弹登录卡片。 */
+            setGalleryOpen(false);
+            setLoginHint(String(res?.body?.message || '请登录引力号后使用'));
+            setLoginOpen(true);
+            return;
+          }
+          const corosish =
+            /COROS_|SESSION/i.test(code) ||
+            Boolean(res?.body?.needCorosLogin) ||
+            /COROS|高驰|session/i.test(String(res?.body?.message || ''));
+          if (corosish) {
+            /* 先用 App 已经固化的高驰 token 重新建立服务器侧会话，成功就再查一次。 */
+            const adopted = await auth.adoptBackend().catch(() => false);
+            if (adopted && !retried) {
+              void openGallery(kind, modelId, true);
+              return;
+            }
+            setGalleryError(
+              adopted
+                ? '高驰授权刚刚刷新过，但目录还是没读出来，请稍后再试。'
+                : '高驰授权已失效：请到「我的 → 高驰账号」重新登录一次（登录后会自动记住）。',
+            );
+            return;
+          }
           setGalleryError(String(res?.body?.message || (kind === 'official' ? '官方表盘没有读出来，请稍后再试。' : '官方模板没有读出来，请稍后再试。')));
           return;
         }
@@ -801,6 +834,15 @@ export function CreateTabScreen({
           )}
         </View>
       </Sheet>
+      <AccountLoginSheet
+        visible={loginOpen}
+        hint={loginHint}
+        onClose={() => setLoginOpen(false)}
+        onLoggedIn={() => {
+          setLoginOpen(false);
+          void openGallery(catalog, activeModelId);
+        }}
+      />
     </Animated.View>
   );
 }

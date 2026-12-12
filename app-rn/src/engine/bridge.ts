@@ -217,17 +217,29 @@ export type PackageCompileResult = Omit<CompileResult, 'warnings'> & {
  * 服务器设计包（ZIP）→ 按连上的手表机型重编 → 真 BIN。
  * 「点安装 → 取对应链接 → 转成 BIN」的主路径。
  */
+export type CompileBake = {
+  /** 静态层由引擎同一渲染器烘好的 PNG（目标分辨率）。 */
+  backgroundPngBase64?: string;
+  /** 同一张图的 800 版本（编译链两档都要）。 */
+  background800PngBase64?: string;
+  /** 源模板 ID（来自工程自己的底包，缺省由引擎决定）。 */
+  srcTemplateId?: string;
+  /** 工程自带底包（starter.dat），编译时优先用它。 */
+  baseZipBase64?: string;
+};
+
 export async function compilePackage(
   packageBytes: Uint8Array,
   targetId: string,
   onProgress?: CompileProgress,
+  bake?: CompileBake,
 ): Promise<PackageCompileResult> {
   if (!packageBytes.length) throw new Error('设计包为空');
   targetId = normalizeTargetId(targetId);
   const model = engineModelFor(targetId);
   if (!WATCH_TARGETS.some(t => t.id === targetId)) throw new Error(`未知机型：${targetId}`);
   onProgress?.(null, '发送设计包到本地引擎');
-  const res = await callEngine('compilePackage', {model, zipBase64: encodeBase64(packageBytes)}, 90000);
+  const res = await callEngine('compilePackage', {model, zipBase64: encodeBase64(packageBytes), ...(bake || {})}, 120000);
   const base64 = String(res.base64 ?? '');
   if (!base64) throw new Error('引擎没有返回字节');
   const bytes = decodeBase64(base64);
@@ -348,9 +360,9 @@ export type LinkRenderPayload = {
 /** FX-2186：直接跑 Link 的 Studio 渲染器（像素与 Link 打开同一个包一致）。 */
 export async function renderLinkStudio(payload: LinkRenderPayload): Promise<{dataUrl: string}> {
   const res = await callEngine('linkRender', payload, 60000);
-  if (res.ok === false) throw new Error(String(res.message || 'Link 渲染失败'));
+  if (res.ok === false) throw new Error(String(res.message || '表盘预览渲染失败'));
   const dataUrl = String(res.dataUrl || '');
-  if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('Link 渲染没有生成 PNG');
+  if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('表盘预览渲染没有生成 PNG');
   return {dataUrl};
 }
 

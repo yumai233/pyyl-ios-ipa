@@ -57,8 +57,36 @@ export async function corosUserLogin(
   return {ok: true, loggedIn: Boolean(res.body.loggedIn), sessionState: String(res.body.sessionState ?? ''), region};
 }
 
-export async function corosUserLogout(): Promise<UserCorosStatus> {
-  const res = await accountCall('POST', '/api/coros/user/logout', {}, 15000);
+/**
+ * FX-2200：把 App 已经拿到的高驰 accessToken 交给服务器，建立「这个用户自己的」服务器侧会话。
+ * 官方模板 / 官方表盘目录靠它去查 COROS；不需要用户再输一次密码。
+ */
+export async function corosUserAdopt(
+  userId: string,
+  accessToken: string,
+  region = 'cn',
+): Promise<UserCorosStatus> {
+  if (!userId || !accessToken) {
+    return {ok: false, loggedIn: false, code: 'COROS_SESSION_INCOMPLETE', message: '缺少高驰会话字段'};
+  }
+  const res = await accountCall(
+    'POST',
+    '/api/coros/user/session',
+    {userId, accessToken, region},
+    20000,
+  );
+  if (res.status !== 200 || res.body?.ok !== true) {
+    return {
+      ok: false,
+      loggedIn: false,
+      code: String(res.body?.code ?? `HTTP_${res.status}`),
+      message: String(res.body?.message ?? '高驰会话建立失败'),
+    };
+  }
+  return {ok: true, loggedIn: Boolean(res.body.loggedIn), region: String(res.body.region ?? region)};
+}
+
+export async function corosUserLogout(): Promise<UserCorosStatus> {  const res = await accountCall('POST', '/api/coros/user/logout', {}, 15000);
   return {
     ok: res.status === 200 && res.body?.ok === true,
     loggedIn: false,

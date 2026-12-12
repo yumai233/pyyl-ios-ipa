@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import Animated, {FadeIn} from 'react-native-reanimated';
+import Animated, {FadeIn, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {
   Alert,
   ScrollView,
@@ -11,11 +11,13 @@ import {
 } from 'react-native';
 import {captureRef} from 'react-native-view-shot';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
+import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
+import RNFS from 'react-native-fs';
 import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
-import {motionEnabled} from '../../design/motion';
+import {motionEnabled, motionMs} from '../../design/motion';
 import type {EditorDesign, Draft, Layer, LayerKind} from '../../domain/types';
 import {WATCH_TARGETS} from '../../domain/fixtures';
 import {Text} from '../../ui/Text';
@@ -31,8 +33,11 @@ import {useAccount} from '../../app/providers/AccountProvider';
 import {getDraft, saveDraft} from '../../data/local/drafts';
 import {files} from '../../data/local/files';
 import {listFonts, prepareDesignFonts, type FontEntry} from '../../data/local/fonts';
+import {decodeBase64} from '../../data/local/base64';
+import {readOfficialFontFrames} from '../../data/remote/officialFonts';
+import {OfficialFontPicker} from '../../components/OfficialFontPicker';
 import {kv} from '../../data/local/kv';
-import {compile, validationErrors, normalizeTargetId} from '../../engine/bridge';
+import {compile, registerFont, validationErrors, normalizeTargetId} from '../../engine/bridge';
 import {designJsonFromEditor} from '../../editor-core/designFromEditor.mjs';
 import {createProject} from '../../editor-core';
 import {saveProProject} from '../../data/local/proProject';
@@ -107,6 +112,7 @@ export function WizardScreen() {
   const [future, setFuture] = useState<EditorDesign[]>([]);
 
   const [busy, setBusy] = useState(false);
+  const [busyStage, setBusyStage] = useState('');
   const [installed, setInstalled] = useState(false);
 
   const [publishOpen, setPublishOpen] = useState(false);
@@ -119,6 +125,7 @@ export function WizardScreen() {
   const [nowText, setNowText] = useState(() => fmtTime(new Date().getHours() * 60 + new Date().getMinutes()));
   const [fontOpen, setFontOpen] = useState(false);
   const [fonts, setFonts] = useState<FontEntry[]>([]);
+  const [officialFontOpen, setOfficialFontOpen] = useState(false);
 
   const canvasRef = useRef<View | null>(null);
   const staticArt = useStaticArtwork(design);
@@ -360,53 +367,98 @@ export function WizardScreen() {
   const prev = nextStepId(step, mip, -1);
   const allOk = check(step).ok;
 
-  /* FX-2178：第 2 步选完照片后，直接在表盘上拖动 / 双指缩放（与网页同一套字段）。 */
-  const patchRef = useRef(patchDesign);
-  patchRef.current = patchDesign;
-  const photoState = useRef({x: 0, y: 0, z: 1});
-  photoState.current = {
-    x: design?.backgroundX ?? 0,
-    y: design?.backgroundY ?? 0,
-    z: design?.backgroundZoom ?? 1,
-  };
-  const photoBase = useRef({x: 0, y: 0, z: 1});
+  /**
+   * FX-2206（站长 2026-12-12）：「照片拖动非常卡，而且 1 倍时完全拖不动。」
+   *
+   * 根因：旧实现 runOnJS(true)，每个指针帧都要 setState 重绘整块 SVG 画布。
+   * 现在手势跑在 UI 线程，直接拖一张 Animated.Image；松手才写回 design。
+   * 1 倍时没有可移动的余量 ⇒ 起手先补一点缩放（1.2×，给 10% 行程），再开始拖。
+   */
+  const photoX = useSharedValue(design?.backgroundX ?? 0);
+  const photoY = useSharedValue(design?.backgroundY ?? 0);
+  const photoZoom = useSharedValue(design?.backgroundZoom ?? 1);
+  const photoBaseX = useSharedValue(0);
+  const photoBaseY = useSharedValue(0);
+  const photoBaseZ = useSharedValue(1);
+  const photoDragging = useSharedValue(0);
   const canvasSizeRef = useRef(236);
   const photoEnabled = step === 'background' && Boolean(design?.backgroundImage);
+
+  /* 面板上的滑杆改了缩放/位置 ⇒ 同步给 UI 线程的共享值（拖动中不打断） */
+  useEffect(() => {
+    if (photoDragging.value) return;
+    photoX.value = design?.backgroundX ?? 0;
+    photoY.value = design?.backgroundY ?? 0;
+    photoZoom.value = design?.backgroundZoom ?? 1;
+  }, [design?.backgroundX, design?.backgroundY, design?.backgroundZoom, photoDragging, photoX, photoY, photoZoom]);
+
+  const commitPhoto = useCallback(
+    (x: number, y: number, z: number) => {
+      patchDesign({backgroundX: x, backgroundY: y, backgroundZoom: z});
+    },
+    [patchDesign],
+  );
+
   const photoGesture = useMemo(
     () =>
       Gesture.Simultaneous(
         Gesture.Pan()
           .enabled(photoEnabled)
-          .runOnJS(true)
           .onBegin(() => {
-            photoBase.current = {...photoState.current};
+            photoDragging.value = 1;
+            /* 1 倍时没有行程：先补到 1.2，保证「一上手就能拖」。 */
+            if (photoZoom.value <= 1.02) photoZoom.value = withTiming(1.2, {duration: motionMs(160)});
+            photoBaseX.value = photoX.value;
+            photoBaseY.value = photoY.value;
+            photoBaseZ.value = Math.max(1.2, photoZoom.value);
           })
           .onUpdate(e => {
             const size = Math.max(1, canvasSizeRef.current);
-            const lim = Math.max(0, (photoBase.current.z - 1) / 2);
-            patchRef.current({
-              backgroundX: Math.max(-lim, Math.min(lim, photoBase.current.x + e.translationX / size)),
-              backgroundY: Math.max(-lim, Math.min(lim, photoBase.current.y + e.translationY / size)),
-            });
+            const lim = Math.max(0, (photoBaseZ.value - 1) / 2);
+            const nx = photoBaseX.value + e.translationX / size;
+            const ny = photoBaseY.value + e.translationY / size;
+            photoX.value = Math.min(lim, Math.max(-lim, nx));
+            photoY.value = Math.min(lim, Math.max(-lim, ny));
+          })
+          .onEnd(() => {
+            photoDragging.value = 0;
+            runOnJS(commitPhoto)(photoX.value, photoY.value, photoZoom.value);
           }),
         Gesture.Pinch()
           .enabled(photoEnabled)
-          .runOnJS(true)
           .onBegin(() => {
-            photoBase.current = {...photoState.current};
+            photoDragging.value = 1;
+            photoBaseZ.value = photoZoom.value;
+            photoBaseX.value = photoX.value;
+            photoBaseY.value = photoY.value;
           })
           .onUpdate(e => {
-            const z = Math.min(2.25, Math.max(1, photoBase.current.z * e.scale));
-            const lim = (z - 1) / 2;
-            patchRef.current({
-              backgroundZoom: z,
-              backgroundX: Math.max(-lim, Math.min(lim, photoState.current.x)),
-              backgroundY: Math.max(-lim, Math.min(lim, photoState.current.y)),
-            });
+            const z = Math.min(2.25, Math.max(1, photoBaseZ.value * e.scale));
+            photoZoom.value = z;
+            const lim = Math.max(0, (z - 1) / 2);
+            photoX.value = Math.min(lim, Math.max(-lim, photoBaseX.value));
+            photoY.value = Math.min(lim, Math.max(-lim, photoBaseY.value));
+          })
+          .onEnd(() => {
+            photoDragging.value = 0;
+            runOnJS(commitPhoto)(photoX.value, photoY.value, photoZoom.value);
           }),
       ),
-    [photoEnabled],
+    [commitPhoto, photoEnabled, photoBaseX, photoBaseY, photoBaseZ, photoDragging, photoX, photoY, photoZoom],
   );
+
+  /* 拖动中的照片：整张贴到圆形画布里，跟手的是它，不是整块 SVG。 */
+  const photoStyle = useAnimatedStyle(() => {
+    const size = canvasSizeRef.current;
+    const side = size * photoZoom.value;
+    return {
+      position: 'absolute' as const,
+      width: side,
+      height: side,
+      left: (size - side) / 2 + photoX.value * size,
+      top: (size - side) / 2 + photoY.value * size,
+    };
+  });
 
   /* ---------------- 编译 / 导出 / 安装 / 发布 ---------------- */
   const compileCurrent = async (): Promise<{bytes: Uint8Array; sha256: string; magic: string}> => {
@@ -419,44 +471,102 @@ export function WizardScreen() {
   };
 
   /**
-   * FX-2181：官方字模只在**完整编辑器**里实现（读官方字库、取帧、进包）。
-   * 简易模式的「官方字库」不再拿开源字体冒充，而是把当前设计转成完整项目后打开 EditorPro。
+   * FX-2192：简易编辑器的「官方字库」也走**同一个弹窗**（OfficialFontPicker），
+   * 选中后把整帧写到当前文字层（`layer.officialFont.frames`），画布按帧显示，不再跳完整编辑器。
    */
-  const openOfficialFontsInPro = async () => {
-    if (!design) return;
-    const mapped = designJsonFromEditor(design);
-    if (!mapped?.ok || !mapped.design) {
-      toast.show(mapped?.message || '这一步的内容还不能转到完整编辑器', 'err');
+  /**
+   * FX-2209：上传字体不再是「打开同一张开源列表」——
+   * 真正选本机 TTF/OTF，复制到 App 目录、注册进引擎，然后落到当前选中元素。
+   * 编译时 prepareDesignFonts 会从这个本地文件再注册一次（BIN 里就是真字体）。
+   */
+  const pickUploadFont = async () => {
+    try {
+      const [picked] = await pick({
+        type: ['public.truetype-font', 'public.opentype-font', 'font/ttf', 'font/otf', 'application/x-font-ttf'],
+        mode: 'import',
+      });
+      if (!picked) return;
+      const copies = await keepLocalCopy({
+        files: [{uri: picked.uri, fileName: picked.name || 'uploaded.ttf'}],
+        destination: 'documentDirectory',
+      });
+      const copy = copies[0];
+      if (!copy || copy.status !== 'success') throw new Error('复制字体文件失败');
+      const family = String(picked.name || 'Uploaded')
+        .replace(/\.(ttf|otf|woff2?)$/i, '')
+        .trim()
+        .slice(0, 40) || 'Uploaded';
+      const b64 = await RNFS.readFile(copy.localUri.replace(/^file:\/\//, ''), 'base64');
+      await registerFont(family, 400, decodeBase64(b64));
+      if (selectedLight) {
+        patchLayer(
+          selectedLight,
+          {fontFamily: family, fontFile: copy.localUri, fontSource: 'upload'},
+          'light',
+          true,
+        );
+      }
+      toast.show(`已应用字体：${family}`, 'ok');
+    } catch (e) {
+      if (isErrorWithCode(e) && e.code === errorCodes.OPERATION_CANCELED) return;
+      toast.show(e instanceof Error ? `上传字体失败：${e.message}` : '上传字体失败', 'err');
+    }
+  };
+
+  const applyOfficialFontToLayer = async (item: {id: string; name?: string; kind?: string}) => {
+    const target = selectedLight || selectedAod;
+    if (!target) {
+      toast.show('先在画布上选一个文字部件', 'err');
       return;
     }
-    try {
-      const id = `pro-${Date.now().toString(36)}`;
-      await saveProProject(id, createProject({design: mapped.design, name: design.name}));
-      await saveDraft({
-        id,
-        name: design.name,
-        targetId: design.targetId,
-        updatedAt: new Date().toISOString(),
-        design,
-        editorMode: 'advanced',
-      });
-      nav.navigate('EditorPro', {designId: id});
-    } catch (e) {
-      toast.show(e instanceof Error ? `打开完整编辑器失败：${e.message}` : '打开完整编辑器失败', 'err');
+    const frames = await readOfficialFontFrames(item.id);
+    if (!frames.ok) {
+      toast.show(frames.message, 'err');
+      return;
     }
+    const first = frames.frames[0];
+    const scope = selectedLight ? 'light' : 'aod';
+    patchLayer(
+      target,
+      {
+        officialFont: {
+          id: item.id,
+          kind: String(item.kind || frames.kind || 'digits'),
+          name: item.name || frames.name || '官方字模',
+          w: first?.w ?? 0,
+          h: first?.h ?? 0,
+          frames: frames.frames,
+        },
+        fontFamily: undefined,
+        fontFile: undefined,
+        fontId: item.id,
+      } as any,
+      scope,
+      true,
+    );
+    toast.show(`已应用官方字模：${item.name || frames.name || ''}`, 'ok');
   };
 
   const install = async () => {
     if (!design) return;
     setBusy(true);
+    setBusyStage('正在编译…');
     try {
       await compileCurrent();
+      setBusyStage('正在准备发送…');
       await persistDraft(false);
-      nav.navigate('Device', {designId: design.id, useSavedBin: true});
+      /* FX-2197：安装屏要拿这张封面当「表盘背景」；画布还在，顺手截一张。 */
+      const cover = await captureCover();
+      nav.navigate('Install', {
+        designId: design.id,
+        name: design.name,
+        coverUrl: cover ? `data:image/png;base64,${cover}` : undefined,
+      });
     } catch (e) {
       toast.show(e instanceof Error ? `没有准备成功：${e.message}` : '没有准备成功', 'err');
     } finally {
       setBusy(false);
+      setBusyStage('');
     }
   };
 
@@ -574,6 +684,18 @@ export function WizardScreen() {
                     onChange={(id, patch) => patchLayer(id, patch, 'light', true)}
                   />
                 </>
+              ) : step === 'background' && design.backgroundImage ? (
+                <>
+                  {/* FX-2206：底图交给 UI 线程的 Animated.Image，拖的时候整张跟着手指走。 */}
+                  <WatchCanvas design={{...design, backgroundImage: undefined}} size={canvasSize} flat />
+                  <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
+                    <Animated.Image
+                      source={{uri: design.backgroundImage}}
+                      resizeMode="cover"
+                      style={photoStyle}
+                    />
+                  </View>
+                </>
               ) : (
                 <WatchCanvas
                   design={design}
@@ -683,7 +805,11 @@ export function WizardScreen() {
             onCommit={(id, patch) => patchLayer(id, patch, 'light', true)}
             onOpenFonts={kind => {
               if (kind === 'official') {
-                void openOfficialFontsInPro();
+                setOfficialFontOpen(true);
+                return;
+              }
+              if (kind === 'upload') {
+                void pickUploadFont();
                 return;
               }
               setFontOpen(true);
@@ -778,8 +904,9 @@ export function WizardScreen() {
         <View style={styles.footGrow} />
         {step === 'publish' ? (
           <Button
-            label={busy ? '正在准备…' : '发送到手表'}
+            label={busy ? busyStage || '正在准备…' : '发送到手表'}
             size="small"
+            loading={busy}
             disabled={busy}
             onPress={() => {
               if (errors.length) {
@@ -805,6 +932,12 @@ export function WizardScreen() {
           />
         ) : null}
       </View>
+
+      <OfficialFontPicker
+        visible={officialFontOpen}
+        onClose={() => setOfficialFontOpen(false)}
+        onPick={applyOfficialFontToLayer}
+      />
 
       <Sheet visible={fontOpen} onClose={() => setFontOpen(false)} heightRatio={0.72}>
         <View style={styles.sheetBody}>

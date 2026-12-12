@@ -224,7 +224,8 @@ export class RemoteMarketRepository implements MarketRepository {
 
   private async loadAll(): Promise<Design[]> {
     if (this.allCache && Date.now() - this.allCache.at < 60_000) return this.allCache.items;
-    /* 网页同源：/api/public/designs 同时给作品与合集（featured / likeCount / groups）。
+    /* FX-2218：`/api/public/catalog` = 网站作品 ∪ App 工程的同一份目录，
+       所以 App 上看到的就是网页上那些表盘（每条还带 installMode：zip / legacy-bin / none）。
        读不到再退回新后台的 BIN 作品清单，保证首页不白。 */
     let items: unknown[] = [];
     let groups: unknown[] = [];
@@ -248,8 +249,8 @@ export class RemoteMarketRepository implements MarketRepository {
   }
 
   async listDesigns(p: ListParams): Promise<{items: Design[]; total: number}> {
-    /* App 只读新后台 BIN 表盘（`/api/public/bin-works`）。
-       旧网页 `/api/public/designs` 有站点访问闸，App 不应再碰它 —— 那正是首页 403 的来源。 */
+    /* FX-2218：目录和服务端 `/api/public/catalog` 同一份（网站作品 ∪ App 工程）；
+       安装口径见 docs/ZIP-FIRST-DISTRIBUTION.md —— 拉 ZIP、本机编译，BIN 不是默认产物。 */
     const all = await this.loadAll();
     const q = (p.q ?? '').trim().toLowerCase();
     const filtered = all.filter(d => {

@@ -37,7 +37,7 @@ import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {files} from '../../data/local/files';
 import {kv} from '../../data/local/kv';
 import {bleSession} from '../../ble/session';
-import {assertWatchfaceBin} from '../../engine/bridge';
+import {assertWatchfaceBin, compilePackage} from '../../engine/bridge';
 import {auth} from '../../ble/auth';
 import type {RootStackParamList} from '../../app/navigation/types';
 
@@ -245,17 +245,41 @@ export function DetailScreen() {
     if (!design) return false;
     setBusy(true);
     try {
-      /* 唯一安装源：后台 BIN 表盘按 key + target 取成品。 */
       const key = design.key || design.id;
       const targetId = bleSession.connected?.target?.id ?? design.models?.[0]?.targetId ?? 'pace-4';
-      const res = await fetch(
-        `${API_BASE}/api/public/catalog/artifact?key=${encodeURIComponent(key)}&target=${encodeURIComponent(targetId)}`,
+
+      /* FX-2218（站长 2026-12-12 再定口径）：
+         「浏览的和网页一模一样；要装就直接拉 ZIP，拉下来自己编译成 BIN 再装。
+           服务器不再默认帮用户存 BIN。」
+         ⇒ 有 ZIP：下载 ZIP → 本机编译；**编译失败就如实报错，不再偷偷换成服务器 BIN**。
+         ⇒ 没 ZIP（老作品）：才走服务器按机型现渲染的过渡路径。 */
+      let bin: Uint8Array | null = null;
+      const pkgRes = await fetch(
+        `${API_BASE}/api/public/design-package?key=${encodeURIComponent(key)}`,
       );
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(String(body.message || '这台手表还没有可安装的版本'));
+      if (pkgRes.ok) {
+        const zip = new Uint8Array(await pkgRes.arrayBuffer());
+        try {
+          const out = await compilePackage(zip, targetId);
+          bin = out.bytes;
+        } catch (e) {
+          const why = e instanceof Error ? e.message : String(e);
+          throw new Error(`服务器有 ZIP，但在这台手机上没编译成功（${why}）；请重试，持续失败请反馈`);
+        }
+      } else if (pkgRes.status !== 404) {
+        throw new Error(`取 ZIP 失败（${pkgRes.status}）`);
       }
-      const bin = new Uint8Array(await res.arrayBuffer());
+      if (!bin) {
+        /* 老作品没有 ZIP 才走这条：服务器按机型现渲染成品（过渡口径，不是默认）。 */
+        const res = await fetch(
+          `${API_BASE}/api/public/catalog/artifact?key=${encodeURIComponent(key)}&target=${encodeURIComponent(targetId)}`,
+        );
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(String(body.message || '这款表盘还没有可安装的 ZIP'));
+        }
+        bin = new Uint8Array(await res.arrayBuffer());
+      }
       assertWatchfaceBin(bin);
       await files.savePackage(design.id, bin);
       await kv.set(`package:target:${design.id}`, targetId);
@@ -368,22 +392,40 @@ export function DetailScreen() {
             </Text>
           ) : null}
 
-          <View style={[styles.authorRow, styles.centered]}>
-            <Avatar name={design.author} size={22} />
-            <Text variant="caption" color="muted" style={styles.authorName}>
-              {design.author ?? '未署名'}
-            </Text>
-            {design.authorVerified ? (
-              <>
-                <View style={styles.verified}>
-                  <Icon name="check" size={10} color="onAccent" strokeWidth={2.6} />
-                </View>
-                <Text variant="label" color="muted2" style={styles.verifiedText}>
-                  已认证作者
+          {/* FX-2216：作者行可点 —— 进入公开作者主页（与网页 #/author/<slug> 对齐）。 */}
+          {(() => {
+            const slug = design.authorSlug || design.authors?.[0]?.slug || '';
+            const open = () => {
+              if (!slug) {
+                toast.show('这位作者还没有公开主页', 'normal');
+                return;
+              }
+              nav.navigate('Author', {slug});
+            };
+            return (
+              <Pressable
+                onPress={open}
+                scaleTo={0.98}
+                accessibilityLabel={`查看作者 ${design.author ?? ''} 的主页`}
+                style={[styles.authorRow, styles.centered, slug ? styles.authorRowLink : null]}>
+                <Avatar name={design.author} size={22} uri={design.authors?.[0]?.avatarUrl} />
+                <Text variant="caption" color={slug ? 'accent' : 'muted'} weight={slug ? '600' : undefined} style={styles.authorName}>
+                  {design.author ?? '未署名'}
                 </Text>
-              </>
-            ) : null}
-          </View>
+                {design.authorVerified ? (
+                  <>
+                    <View style={styles.verified}>
+                      <Icon name="check" size={10} color="onAccent" strokeWidth={2.6} />
+                    </View>
+                    <Text variant="label" color="muted2" style={styles.verifiedText}>
+                      已认证作者
+                    </Text>
+                  </>
+                ) : null}
+                {slug ? <Icon name="chevronRight" size={14} color="accent" /> : null}
+              </Pressable>
+            );
+          })()}
 
           {/* 点赞 / 收藏 / 分享 / 更多：网页有的能力在 App 里补齐，不再只留一个心。 */}
           <View style={styles.actions}>
@@ -504,10 +546,10 @@ export function DetailScreen() {
           onPress={() => {
             if (installState === 'not-downloaded') {
               void doDownload().then(ok => {
-                if (ok) nav.navigate('Device', {designId: design.id, useSavedBin: true});
+                if (ok) nav.navigate('Install', {designId: design.id, name: design.name, coverUrl: design.coverUrl});
               });
             } else if (installState === 'downloaded') {
-              nav.navigate('Device', {designId: design.id, useSavedBin: true});
+              nav.navigate('Install', {designId: design.id, name: design.name, coverUrl: design.coverUrl});
             }
           }}
           disabled={primaryDisabled}
@@ -578,6 +620,7 @@ const styles = StyleSheet.create({
   forced: {marginTop: space.xs},
   name: {fontSize: 24, lineHeight: 30, flexShrink: 1, minWidth: 0, textAlign: 'center'},
   authorRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.s},
+  authorRowLink: {backgroundColor: colors.accentSoft, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 3},
   authorName: {marginLeft: space.s},
   verified: {
     width: 14,

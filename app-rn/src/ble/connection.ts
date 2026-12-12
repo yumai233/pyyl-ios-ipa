@@ -19,6 +19,7 @@ import {bleSession, type ConnectedWatch} from './session';
 import type {ScannedDevice} from './transport';
 import {hasBlePermissions, requestBlePermissions} from './permissions';
 import {listKnownDevices, rememberDevice, type KnownDevice} from './knownDevices';
+import {listBondedDevices, isCorosLike} from './bonded';
 
 export type ConnectionSnapshot = {
   scanning: boolean;
@@ -178,6 +179,20 @@ class WatchConnection {
       });
       return true;
     }
+
+    /* FX-2226：已配对 / 正被高驰 App 连着的手表**不会广播**，扫描永远看不到。
+       把系统配对表补进来（带 MAC，可直接连），与 Link / 朋友那款软件同一做法。 */
+    void listBondedDevices().then(rows => {
+      if (!this.snapshot.scanning) return;
+      const cur = this.snapshot;
+      const next = [...cur.devices];
+      for (const d of rows) {
+        if (!isCorosLike(d.name)) continue;
+        if (next.some(x => x.id === d.id)) continue;
+        next.push({id: d.id, name: d.name || '已配对的手表', rssi: null, coros: true, bonded: true} as ScannedDevice);
+      }
+      if (next.length !== cur.devices.length) this.patch({devices: next});
+    }).catch(() => {});
 
     if (this.scanTimer) clearTimeout(this.scanTimer);
     this.scanTimer = setTimeout(() => {

@@ -9,6 +9,9 @@ export type EngineKind =
   | 'parsePackage'
   | 'registerFont'
   | 'login'
+  | 'exportCredential'
+  | 'restoreCredential'
+  | 'forgetCredential'
   | 'sign'
   | 'bindProfile'
   | 'normalizeFont'
@@ -59,6 +62,9 @@ const FN: Record<EngineKind, string> = {
   parsePackage: '__pyylParsePackage',
   registerFont: '__pyylRegisterFont',
   login: '__pyylLogin',
+  exportCredential: '__pyylExportCredential',
+  restoreCredential: '__pyylRestoreCredential',
+  forgetCredential: '__pyylForgetCredential',
   sign: '__pyylSign',
   bindProfile: '__pyylBindProfile',
   normalizeFont: '__pyylNormalizeFont',

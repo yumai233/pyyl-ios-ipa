@@ -5,6 +5,7 @@ import {
   getAccountToken,
   setAccountToken,
 } from '../../web/account/client';
+import {kv} from '../../data/local/kv';
 
 export type WebsiteUser = {
   handle: string;
@@ -28,6 +29,9 @@ type Ctx = {
 };
 
 const AccountContext = createContext<Ctx | null>(null);
+
+/** FX-2198：身份也要固化 —— 断网启动时先用上次的资料，不再显示成「未登录」。 */
+const USER_KEY = 'account:user';
 
 /**
  * 原生引力号（Bearer token）。
@@ -77,8 +81,10 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
       setError(null);
       const me = await readMe();
       setUser(me);
+      if (me) await kv.set(USER_KEY, me);
+      else await kv.remove(USER_KEY);
     } catch (e) {
-      // 没网：保持当前身份，不挡主流程
+      // 没网：保持当前身份（含上次缓存的资料），不挡主流程
       setError(e instanceof Error ? e.message : String(e));
     }
   }, [readMe]);
@@ -87,16 +93,23 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
     let alive = true;
     const boot = async () => {
       try {
+        /* 先用上次的资料把身份立起来（断网/慢网也不显示成未登录）。 */
+        const cached = await kv.get<WebsiteUser>(USER_KEY);
+        if (cached && alive) setUser(cached);
         const token = await getAccountToken();
         if (!token) {
-          if (alive) setBooting(false);
+          if (alive) {
+            setUser(null);
+            await kv.remove(USER_KEY);
+          }
           return;
         }
-        const me = await readMe();
-        if (!alive) return;
+        const me = await readMe().catch(() => null);
+        if (!alive || !me) return;
         setUser(me);
+        await kv.set(USER_KEY, me);
       } catch {
-        // 离线 / token 过期：按访客处理
+        /* 离线：保留缓存身份 */
       } finally {
         if (alive) setBooting(false);
       }
@@ -120,6 +133,7 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
       const me = await readMe();
       if (!me) throw new Error('登录成功但读不到账号信息，请稍后再试');
       setUser(me);
+      await kv.set(USER_KEY, me);
       return me;
     },
     [readMe],
@@ -132,6 +146,7 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
       // 断网也要能退出本地显示
     }
     await clearAccountToken();
+    await kv.remove(USER_KEY);
     setUser(null);
   }, []);
 

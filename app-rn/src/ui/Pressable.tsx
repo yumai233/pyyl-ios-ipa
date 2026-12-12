@@ -54,3 +54,5 @@ export function Pressable({style, containerStyle, ripple, scaleTo, children, ...
 const styles = StyleSheet.create({
   base: {alignSelf: 'stretch'},
 });
+
+Pressable.displayName = 'AppPressable';

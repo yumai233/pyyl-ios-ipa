@@ -9,7 +9,8 @@
  *
  * 扫描**只认 COROS**（网页 requestDevice 用的是 namePrefix: "COROS"）。
  */
-import {BleManager, ScanMode, type Device, type Subscription} from 'react-native-ble-plx';
+import {Platform} from 'react-native';
+import {BleManager, ConnectionPriority, ScanMode, type Device, type Subscription} from 'react-native-ble-plx';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {
   CHAR_AUX_NOTIFY,
@@ -37,7 +38,7 @@ import {
 import {assertWatchfaceBin} from '../engine/bridge';
 import {friendlyScanError, isCorosDevice} from './scanMatch';
 
-export type ScannedDevice = {id: string; name: string; rssi: number | null; coros?: boolean};
+export type ScannedDevice = {id: string; name: string; rssi: number | null; coros?: boolean; /** FX-2226：系统已配对（不广播，靠配对表拿到） */ bonded?: boolean};
 
 export type InstallStage = 'prepare' | 'compile' | 'auth' | 'encode' | 'slot' | 'chunks' | 'verify';
 export type InstallProgress = {stage: InstallStage; ratio: number; message: string};
@@ -48,6 +49,10 @@ export type WatchInfo = {
   modelNumber: string;
   firmwareRevision: string;
   softwareRevision: string;
+  /* FX-2201：与 C-LINK 同口径的 Device Information 字段（读不到就是空串，界面不显示）。 */
+  serialNumber: string;
+  hardwareRevision: string;
+  manufacturerName: string;
 };
 
 const SERVICE_DEVICE_INFO = '0000180a-0000-1000-8000-00805f9b34fb';
@@ -56,6 +61,10 @@ const SERVICE_GENERIC_ACCESS = '00001800-0000-1000-8000-00805f9b34fb';
 const SERVICE_BATTERY = '0000180f-0000-1000-8000-00805f9b34fb';
 const CHAR_FIRMWARE = '00002a26-0000-1000-8000-00805f9b34fb';
 const CHAR_SOFTWARE = '00002a28-0000-1000-8000-00805f9b34fb';
+/* Device Information 服务里的另外三件（C-LINK 也读这三条）。读不到 = 这台表没有，不报错。 */
+const CHAR_SERIAL = '00002a25-0000-1000-8000-00805f9b34fb';
+const CHAR_HARDWARE = '00002a27-0000-1000-8000-00805f9b34fb';
+const CHAR_MANUFACTURER = '00002a29-0000-1000-8000-00805f9b34fb';
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
@@ -68,7 +77,10 @@ const BLE_STATE_MESSAGE: Record<string, string> = {
   Resetting: '蓝牙正在重启，请两秒后再点一次扫描',
 };
 
-const BLOCK = 4096;
+/* FX-2213：C-LINK 手机端在同一协议下更快；我们能改的是「每块多大」——
+   8KB 一块能把「ready + complete」两次 ACK 往返砍掉一半；手表不接受就退回 4096。 */
+const BLOCK = 8192;
+const BLOCK_FALLBACK = 4096;
 const VERIFY_ATTEMPTS = 8;
 const VERIFY_INTERVAL = 500;
 
@@ -258,8 +270,13 @@ export class BleTransport {
     const device = await this.mgr().connectToDevice(id, {timeout: 15000});
     /* 顺序与原生 App 一致：先发现服务，再要 MTU（反过来的话部分机型会把 MTU 协商吞掉）。 */
     await device.discoverAllServicesAndCharacteristics();
-    await device.requestMTU(247).catch(() => {});
+    /* FX-2210：尽量要更大的 MTU（失败就维持默认，不影响连接）。 */
+    await device.requestMTU(517).catch(() => {});
     this.device = device;
+    /* FX-2210：装表盘时提高 Android 连接优先级（更短的连接间隔 ⇒ 传得更快）；失败忽略。 */
+    if (Platform.OS === 'android') {
+      await device.requestConnectionPriority(ConnectionPriority.High).catch(() => null);
+    }
 
     this.notifySub?.remove();
     this.notifySub = device.monitorCharacteristicForService(
@@ -323,6 +340,9 @@ export class BleTransport {
       modelNumber: await read(SERVICE_DEVICE_INFO, CHAR_MODEL_NUMBER),
       firmwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_FIRMWARE),
       softwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_SOFTWARE),
+      serialNumber: await read(SERVICE_DEVICE_INFO, CHAR_SERIAL),
+      hardwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_HARDWARE),
+      manufacturerName: await read(SERVICE_DEVICE_INFO, CHAR_MANUFACTURER),
     };
     return this.info;
   }
@@ -449,8 +469,9 @@ export class BleTransport {
   }
 
   async readSlots(): Promise<number[]> {
-    const res = await this.controlExchange(new Uint8Array([0]), OPCODE_WATCHFACE_INVENTORY);
-    if (!res) throw new BleTransportError('BLE_SLOTS_FAILED', '读不到手表的表盘槽位。');
+    /* FX-2193：10 秒没回应就明确报错（未登录高驰时手表不会回 0x96）。 */
+    const res = await this.controlExchange(new Uint8Array([0]), OPCODE_WATCHFACE_INVENTORY, 20, 10000);
+    if (!res) throw new BleTransportError('BLE_SLOTS_FAILED', '手表没有回应槽位查询：通常是还没绑定/登录高驰账号（SystemBind 认证没做），或手表不在表盘页。');
     try {
       return normalizeSlots(decodeInventory(res));
     } catch {
@@ -477,7 +498,8 @@ export class BleTransport {
       throw new BleTransportError('BLE_ACK_BAD', `ready ACK 参数不合法（v2=${v2},v4=${v4},v6=${v6}）`);
     }
 
-    let payloadSize = Math.max(17, Math.min(240, v4) - 3);
+    /* FX-2210：以前不管手表说多少都砍到 240 → 每块 18 帧。现在用满手表自己给的 v4（上限 512）。 */
+    let payloadSize = Math.max(17, Math.min(512, v4) - 3);
     for (let attempt = 0; ; attempt++) {
       const frameCount = Math.ceil(block.length / payloadSize);
       if (frameCount > 256) throw new BleTransportError('BLE_TOO_MANY_FRAMES', '块太大，帧数超过 256。');
@@ -491,7 +513,6 @@ export class BleTransport {
           frame[2] = fileIndex;
           frame.set(block.subarray(from, to), 3);
           await this.write(CHAR_BULK_WRITE, SERVICE_BULK, frame);
-          await sleep(3);
         }
         break;
       } catch (e) {
@@ -532,21 +553,32 @@ export class BleTransport {
 
     onPhase('正在传输表盘数据…');
     let offset = 0;
+    let blockSize = BLOCK;
     while (offset < file.length) {
-      const to = Math.min(offset + BLOCK, file.length);
+      const to = Math.min(offset + blockSize, file.length);
       const block = file.subarray(offset, to);
-      await this.sendBlock(encodeBlockHeader(block, offset, file.length, slot), block);
+      try {
+        await this.sendBlock(encodeBlockHeader(block, offset, file.length, slot), block);
+      } catch (e) {
+        const code = e instanceof BleTransportError ? e.code : '';
+        /* 手表不认 8KB 块（少数固件）⇒ 退回 4KB 重发这一块，其余都按 4KB。 */
+        if (blockSize !== BLOCK_FALLBACK && (code === 'BLE_BLOCK_REJECTED' || code === 'BLE_ACK_BAD')) {
+          blockSize = BLOCK_FALLBACK;
+          continue;
+        }
+        throw e;
+      }
       offset = to;
       onProgress(offset, file.length);
     }
 
     onPhase('正在验证安装结果…');
     for (let i = 0; i < VERIFY_ATTEMPTS; i++) {
+      await sleep(i === 0 ? 250 : VERIFY_INTERVAL);
       const now = await this.readSlots();
       if ((now[slot] >>> 0) === (encoded.faceId >>> 0)) {
         return {slot, faceId: encoded.faceId, magic: encoded.magic};
       }
-      await sleep(VERIFY_INTERVAL);
     }
     throw new BleTransportError('BLE_NOT_CONFIRMED', `手表没有确认这个表盘装好了（${VERIFY_ATTEMPTS} 次核对都没对上）。`);
   }

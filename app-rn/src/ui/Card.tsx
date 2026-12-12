@@ -29,3 +29,5 @@ const styles = StyleSheet.create({
   },
   padded: {padding: space.l},
 });
+
+Card.displayName = 'AppCard';

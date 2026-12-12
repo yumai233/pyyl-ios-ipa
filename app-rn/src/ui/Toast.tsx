@@ -1,5 +1,5 @@
 import React, {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
-import {StyleSheet, View} from 'react-native';
+import {Platform, StyleSheet, ToastAndroid, View} from 'react-native';
 import Animated, {FadeInDown, FadeOutDown, useReducedMotion} from 'react-native-reanimated';
 import {colors, radius, shadow, space} from '../design/tokens';
 import {distance, easing, material, motionMs} from '../design/motion';
@@ -29,6 +29,12 @@ export function ToastProvider({children}: {children: React.ReactNode}) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const show = useCallback((text: string, tone: ToastTone = 'normal') => {
+    /* FX-2203：Android 走系统 Toast（底部、原生样式、不占 JS 树）；
+       iOS 没有系统 toast，仍然用下面这一条自绘提示（同一个组件内的分支，不是第二套组件）。 */
+    if (Platform.OS === 'android') {
+      ToastAndroid.show(String(text || ''), tone === 'err' ? ToastAndroid.LONG : ToastAndroid.SHORT);
+      return;
+    }
     seq.current += 1;
     const id = seq.current;
     setMessage({id, text, tone});

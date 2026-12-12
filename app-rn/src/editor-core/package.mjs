@@ -60,6 +60,13 @@ export function buildProjectPackage(project, options = {}) {
     const match = /(?:^|\/)assets\/fonts\/([A-Za-z0-9_-]{1,64})\//.exec(String(entry?.path || "").replace(/\\/g, "/"));
     if (match) fontIds.add(match[1]);
   }
+  /* FX-2222：官方字模是通过 options.fonts 进包的（assets/fonts/<id>/），
+     不是 project.entries —— 不把它们算进来，dropMissingFontRefs 会把引用清掉，
+     结果「带了字模却仍退回模板字体」。 */
+  for (const font of options.fonts ?? []) {
+    const id = String(font?.id || "").trim();
+    if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) fontIds.add(id);
+  }
   const droppedFonts = dropMissingFontRefs(design, fontIds);
   design = droppedFonts.design;
 

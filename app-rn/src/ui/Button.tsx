@@ -104,3 +104,5 @@ const styles = StyleSheet.create({
   content: {flexDirection: 'row', alignItems: 'center'},
   icon: {marginRight: space.s},
 });
+
+Button.displayName = 'AppButton';

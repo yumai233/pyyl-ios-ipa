@@ -125,10 +125,10 @@ const styles = StyleSheet.create({
   currentDel: {paddingHorizontal: space.s, paddingVertical: 4},
   grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
   chip: {
-    /* 不用固定百分比：容器再窄也先保住 150pt，宁可一行一张，也不许四张挤在一起重叠。 */
-    flexGrow: 1,
-    flexBasis: '47%',
-    minWidth: 150,
+    /* FX-2208：固定两列等宽（48.5%），不再靠 flexGrow + minWidth 猜 —— 四张卡左右一定对齐。 */
+    width: '48.5%',
+    flexGrow: 0,
+    flexShrink: 0,
     minHeight: 72,
     justifyContent: 'center',
     paddingHorizontal: space.m,

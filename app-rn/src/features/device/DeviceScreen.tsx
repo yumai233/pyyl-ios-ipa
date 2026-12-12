@@ -16,8 +16,8 @@ import {bleSession} from '../../ble/session';
 import {useWatchConnection} from '../../ble/useWatchConnection';
 import {watchConnection} from '../../ble/connection';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
-import {files} from '../../data/local/files';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
+import {listSlotFaces, type SlotFace} from '../../data/local/slotFaces';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 /**
@@ -29,13 +29,10 @@ import type {RootStackParamList} from '../../app/navigation/types';
 export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const insets = useSafeAreaInsets();
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-  const route = useRoute<RouteProp<RootStackParamList, 'Device'>>();
-  const designId = route.params?.designId;
   const transport = bleSession.transport;
   const conn = useWatchConnection();
   const connected = conn.connected;
   const connectedName = connected?.name ?? null;
-  const installStarted = useRef(false);
 
   const [slots, setSlots] = useState<number[] | null>(null);
   const [slotsLoading, setSlotsLoading] = useState(false);
@@ -48,13 +45,40 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [confetti, setConfetti] = useState(false);
   const [scanVisible, setScanVisible] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [installStage, setInstallStage] = useState('');
-  const [installPct, setInstallPct] = useState(0);
-  const [installSlot, setInstallSlot] = useState<number | null>(null);
-  const [installError, setInstallError] = useState('');
+  const [moreInfo, setMoreInfo] = useState(false);
+  /* FX-2199：我们装过的槽位自己记封面/名字（手表只回 faceId）。 */
+  const [savedFaces, setSavedFaces] = useState<Record<number, SlotFace>>({});
 
   const hasWatch = Boolean(connectedName);
+
+  /* FX-2201：只列**真的读到**的字段；读不到就不出现（不再显示一排「—」）。
+     常用三个（固件/软件/电量）常驻，其余收在「更多」里。 */
+  const infoRows = React.useMemo(() => {
+    const info = connected?.info;
+    const pick = (label: string, value: unknown) => {
+      const text = String(value ?? '').trim();
+      return text && text !== '—' ? {label, value: text} : null;
+    };
+    const common = [
+      pick('固件', info?.firmwareRevision),
+      pick('软件', info?.softwareRevision),
+      connected?.battery == null ? null : {label: '电量', value: `${connected.battery}%`},
+    ].filter(Boolean) as {label: string; value: string}[];
+    const extra = [
+      pick('型号', info?.modelNumber),
+      pick('序列号', info?.serialNumber),
+      pick('硬件版本', info?.hardwareRevision),
+      pick('厂商', info?.manufacturerName),
+      pick('设备名称', info?.deviceName),
+      pick('设备地址', connected?.id),
+      pick(
+        '连接时间',
+        connected?.connectedAt ? new Date(connected.connectedAt).toLocaleString() : '',
+      ),
+    ].filter(Boolean) as {label: string; value: string}[];
+    return {common, extra, all: [...common, ...extra]};
+  }, [connected]);
+
 
   useEffect(() => {
     /* 页面卸载时别把扫描留在原生层；连接本身是全局的，不动它。 */
@@ -112,6 +136,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       setSlotsUnknown(false);
       setSlotsError('');
       void loadSlotFaces(ids);
+      setSavedFaces(await listSlotFaces(bleSession.connected?.id || '').catch(() => ({})));
     } catch (e) {
       /* 读不到时至少按默认 10 个位置显示，不能让整块空白。 */
       setSlots(Array.from({length: 10}, () => 0xffffffff));
@@ -129,38 +154,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       if (bleSession.connected) void loadSlots();
     }, [loadSlots]),
   );
-
-  const startInstall = useCallback(async () => {
-    if (!designId || installing) return;
-    setInstalling(true);
-    setInstallError('');
-    setInstallSlot(null);
-    setInstallPct(0);
-    setInstallStage('准备中…');
-    try {
-      const bin = await files.readPackage(designId);
-      if (!bin) throw new Error('安装包不在了，请回详情页重新下载');
-      const result = await transport.syncWatchface(bin, {
-        onPhase: setInstallStage,
-        onProgress: (sent, total) => setInstallPct(Math.min(100, Math.round((sent / total) * 100))),
-      });
-      setInstallPct(100);
-      setInstallStage('安装完成');
-      setInstallSlot(result.slot + 1);
-      await loadSlots();
-    } catch (e) {
-      setInstallError(e instanceof Error ? e.message : '安装失败');
-    } finally {
-      setInstalling(false);
-    }
-  }, [designId, installing, transport, loadSlots]);
-
-  /* 从详情页点「安装到手表」进来：连上了就直接开始，不再让用户点第二次。 */
-  useEffect(() => {
-    if (!designId || !connectedName || installStarted.current) return;
-    installStarted.current = true;
-    void startInstall();
-  }, [designId, connectedName, startInstall]);
 
   const occupied = (slots || []).filter(id => (id >>> 0) !== 0xffffffff).length;
 
@@ -229,7 +222,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             </View>
           ) : null}
           <Text variant="headline" weight="700" style={styles.watchName}>
-            {hasWatch ? connected?.target?.label || connectedName : '还没有连接手表'}
+            {hasWatch ? connected?.target?.label || connectedName : '未连接手表'}
           </Text>
           {hasWatch ? (
             <View style={styles.statusRow}>
@@ -242,10 +235,10 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           ) : (
             <>
               <Text variant="caption" color="muted" align="center" style={styles.pairHint}>
-                打开手表蓝牙，放在手机旁边。
+                把手表放在手机旁边，点下面的按钮就能找到它。
               </Text>
               <Button
-                label={conn.autoConnecting ? '正在连接上次的手表…' : '扫描附近的高驰手表'}
+                label={conn.autoConnecting ? '正在连接上次的手表…' : '查找我的手表'}
                 full
                 style={{marginTop: space.m}}
                 disabled={conn.autoConnecting}
@@ -257,49 +250,10 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           {hasWatch ? (
             <Text variant="label" color="muted2" style={styles.batteryLabel}>
               电量 {connected?.battery == null ? '未知' : `${connected.battery}%`}
+              {slots ? ` · 已使用 ${slots.filter(id => id > 0 && (id >>> 0) !== 0xffffffff).length} / ${slots.length} 个槽位` : ''}
             </Text>
           ) : null}
         </View>
-
-        {/* 只有从详情页「安装到手表」进来时才出现；平时设备页没有安装入口。 */}
-        {designId ? (
-          <View style={styles.card}>
-            <View style={styles.cardHead}>
-              <Icon name="download" size={17} color="accent" />
-              <Text variant="secondary" weight="700" style={styles.cardTitle}>
-                安装到手表
-              </Text>
-              {installSlot ? (
-                <Text variant="label" color="ok">
-                  已完成
-                </Text>
-              ) : null}
-            </View>
-            {installError ? (
-              <>
-                <Text variant="caption" color="err" style={styles.cardHint}>
-                  {installError}
-                </Text>
-                <Button label="重试" size="small" onPress={() => void startInstall()} style={styles.retryBtn} />
-              </>
-            ) : installSlot ? (
-              <Text variant="caption" color="muted" style={styles.cardHint}>
-                已装到第 {installSlot} 个位置，可在上面「手表上的表盘」里核对。
-              </Text>
-            ) : (
-              <>
-                <View style={styles.installProgressRow}>
-                  <View style={styles.installBarTrack}>
-                    <View style={[styles.installBarFill, {width: `${installPct}%`}]} />
-                  </View>
-                  <Text variant="caption" color="muted" style={styles.installStage}>
-                    {installPct}% · {installStage || '准备中…'}
-                  </Text>
-                </View>
-              </>
-            )}
-          </View>
-        ) : null}
 
         {/* 手表上的表盘：如实列出 10 个位置。 */}
         <View style={styles.card}>
@@ -326,18 +280,30 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 const unknown = slotsUnknown || !slots;
                 const empty = !unknown && (id >>> 0) === 0xffffffff;
                 const meta = unknown || empty ? null : slotMeta[id];
-                const preview = unknown || empty ? '' : slotPreview[id];
+                const savedRaw = unknown || empty ? null : savedFaces[i];
+                /* 槽位里的 faceId 变了 = 用户在手表上换过表盘，老封面不再可信。 */
+                const saved =
+                  savedRaw && (!savedRaw.faceId || (id >>> 0) === (savedRaw.faceId >>> 0)) ? savedRaw : null;
+                const preview = unknown || empty ? '' : slotPreview[id] || (saved?.coverPath ? `file://${saved.coverPath}` : '');
                 return (
                   <View key={i} style={styles.slotTile}>
                     <View style={[styles.slotThumb, !empty && styles.slotThumbOn]}>
                       {preview ? (
-                        <Image source={{uri: preview}} style={styles.slotImage} resizeMode="cover" />
+                        <Image
+                          source={{uri: preview}}
+                          style={[styles.slotImage, !slotPreview[id] && styles.slotImageSaved]}
+                          resizeMode="cover"
+                        />
                       ) : (
                         <WatchIcon size={26} color={empty ? colors.muted2 : colors.accent} />
                       )}
                     </View>
                     <Text variant="label" align="center" numberOfLines={1} color={empty ? 'muted2' : 'text'}>
-                      {unknown ? `位置 ${i + 1}` : empty ? '空位置' : meta?.name || `表盘 ${i + 1}`}
+                      {unknown
+                        ? `位置 ${i + 1}`
+                        : empty
+                          ? '空位置'
+                          : meta?.name || saved?.name || `表盘 ${i + 1}`}
                     </Text>
                   </View>
                 );
@@ -356,38 +322,31 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 设备信息
               </Text>
             </View>
-            <View style={styles.kvRow}>
-              <Text variant="label" color="muted2">固件</Text>
-              <Text variant="caption" weight="600" numberOfLines={1} style={styles.kvValue}>
-                {connected?.info?.firmwareRevision || '—'}
+            {(moreInfo ? infoRows.all : infoRows.common).map(row => (
+              <View key={row.label} style={styles.kvRow}>
+                <Text variant="label" color="muted2">{row.label}</Text>
+                <Text variant="caption" weight="600" numberOfLines={1} style={styles.kvValue}>
+                  {row.value}
+                </Text>
+              </View>
+            ))}
+            {!infoRows.all.length ? (
+              <Text variant="caption" color="muted2" style={styles.cardHint}>
+                这台手表没有返回版本信息（不影响安装表盘）。
               </Text>
-            </View>
-            <View style={styles.kvRow}>
-              <Text variant="label" color="muted2">软件</Text>
-              <Text variant="caption" weight="600" numberOfLines={1} style={styles.kvValue}>
-                {connected?.info?.softwareRevision || '—'}
-              </Text>
-            </View>
-            <View style={styles.kvRow}>
-              <Text variant="label" color="muted2">电量</Text>
-              <Text variant="caption" weight="600">
-                {connected?.battery == null ? '读不到' : `${connected.battery}%`}
-              </Text>
-            </View>
-            <View style={styles.kvRow}>
-              <Text variant="label" color="muted2">设备地址</Text>
-              <Text variant="caption" weight="600" numberOfLines={1} style={styles.kvValue}>
-                {connected?.id || '—'}
-              </Text>
-            </View>
-            <View style={styles.kvRow}>
-              <Text variant="label" color="muted2">连接时间</Text>
-              <Text variant="caption" weight="600">
-                {connected?.connectedAt
-                  ? new Date(connected.connectedAt).toLocaleTimeString()
-                  : '—'}
-              </Text>
-            </View>
+            ) : null}
+            {infoRows.extra.length ? (
+              <Pressable
+                onPress={() => setMoreInfo(v => !v)}
+                scaleTo={0.98}
+                accessibilityLabel={moreInfo ? '收起设备信息' : '查看全部设备信息'}
+                style={styles.moreRow}>
+                <Text variant="label" weight="600" color="accent">
+                  {moreInfo ? '收起' : `更多（${infoRows.extra.length}）`}
+                </Text>
+                <Icon name={moreInfo ? 'chevronUp' : 'chevronDown'} size={14} color="accent" />
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
 
@@ -512,8 +471,9 @@ const styles = StyleSheet.create({
   installProgressRow: {flexDirection: 'row', alignItems: 'center', gap: space.m, marginTop: space.s},
   installBarTrack: {flex: 1, height: 8, borderRadius: 4, backgroundColor: colors.panel2, overflow: 'hidden'},
   installBarFill: {height: 8, borderRadius: 4, backgroundColor: colors.accent},
+  moreRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4, paddingTop: 8},
   installStage: {flex: 1},
-  progressTrack: {
+  installSpin: {marginLeft: 8},  progressTrack: {
     height: 6,
     borderRadius: 3,
     backgroundColor: colors.panel2,
@@ -525,6 +485,7 @@ const styles = StyleSheet.create({
   slotTile: {width: '20%', alignItems: 'center', gap: 4},
   slotThumb: {width: 46, height: 46, borderRadius: 23, backgroundColor: colors.panel2, alignItems: 'center', justifyContent: 'center'},
   slotThumbOn: {backgroundColor: colors.accentSoft},
+  slotImageSaved: {borderRadius: 10},
   slotImage: {width: 46, height: 46, borderRadius: 23},
   slotRow: {flexDirection: 'row', alignItems: 'center', paddingVertical: 7, gap: space.s, width: '48%'},
   slotNum: {width: 26, height: 26, borderRadius: 13, alignItems: 'center', justifyContent: 'center'},

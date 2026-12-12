@@ -82,6 +82,7 @@ function RangeRow({
   max,
   step = 1,
   unit = '',
+  onLive,
   onCommit,
 }: {
   label: string;
@@ -90,6 +91,7 @@ function RangeRow({
   max: number;
   step?: number;
   unit?: string;
+  onLive?: (v: number) => void;
   onCommit: (v: number) => void;
 }) {
   return (
@@ -98,7 +100,7 @@ function RangeRow({
         {label}
       </Text>
       <View style={styles.rangeSlider}>
-        <Slider value={value} min={min} max={max} step={step} onCommit={onCommit} accessibilityLabel={label} />
+        <Slider value={value} min={min} max={max} step={step} onLive={onLive} onCommit={onCommit} accessibilityLabel={label} />
       </View>
       <Text variant="label" color="muted2" style={styles.rangeValue}>
         {Number.isInteger(value) ? Math.round(value) : value.toFixed(2)}
@@ -318,18 +320,41 @@ export function StyleControls({
           </Section>
 
           <Section title="字号与字体">
-            <RangeRow label="字号" value={layer.fontSize} min={8} max={200} unit="px" onCommit={v => onCommit({fontSize: v})} />
+            <RangeRow
+              label="字号"
+              value={layer.fontSize}
+              min={8}
+              max={200}
+              unit="px"
+              /* FX-2206：拖动过程中就实时改字号，松手再记账。 */
+              onLive={v => onLive({fontSize: v})}
+              onCommit={v => onCommit({fontSize: v})}
+            />
             {onOpenFonts ? (
+              /* FX-2207：三个入口改成等宽卡片（图标 + 一行文字），不再是一排小字按钮；
+                 不显示任何「多大」的信息，避免挤出第二行。 */
               <View style={styles.fontRow}>
                 {(
                   [
-                    ['official', '官方字库'],
-                    ['open', '开源字体'],
-                    ['upload', '上传字体'],
+                    ['official', '官方字库', 'star'],
+                    ['open', '开源字体', 'text'],
+                    ['upload', '上传字体', 'image'],
                   ] as const
-                ).map(([kind, label]) => (
-                  <Pressable key={kind} onPress={() => onOpenFonts(kind)} scaleTo={0.96} style={styles.fontBtn}>
-                    <Text variant="label" weight="600" color="muted">
+                ).map(([kind, label, icon]) => (
+                  <Pressable
+                    key={kind}
+                    onPress={() => onOpenFonts(kind)}
+                    scaleTo={0.97}
+                    accessibilityLabel={label}
+                    style={styles.fontBtn}>
+                    <Icon name={icon} size={18} color="accent" />
+                    <Text
+                      variant="label"
+                      weight="600"
+                      color="text"
+                      numberOfLines={1}
+                      allowFontScaling={false}
+                      style={styles.fontBtnLabel}>
                       {label}
                     </Text>
                   </Pressable>
@@ -342,6 +367,8 @@ export function StyleControls({
               min={100}
               max={900}
               step={100}
+              /* FX-2208：加粗多少 = 字重（100–900），拖动时就能看到变化。 */
+              onLive={v => onLive({fontWeight: v})}
               onCommit={v => onCommit({fontWeight: v})}
             />
             {layer.kind === 'time' || (layer.kind === 'text' && (layer.text || '').trim().length > 1) ? (
@@ -359,20 +386,33 @@ export function StyleControls({
       ) : null}
 
       <Section title="位置">
+        {/* FX-2208：与网页 data-fw-pos 同一口径（上面 = 12% 顶 + 半高；下面 = 88% - 半高）。 */}
         <View style={styles.posRow}>
-          {(
-            [
-              ['上面', 0.18],
+          {(() => {
+            const h =
+              layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape'
+                ? layer.h ?? 0.3
+                : Math.min(0.3, Math.max(0.06, ((layer.fontSize || 20) / 466) * 1.5));
+            const spots = [
+              ['上面', 0.12 + h / 2],
               ['中间', 0.5],
-              ['下面', 0.82],
-            ] as const
-          ).map(([label, y]) => (
-            <Pressable key={label} onPress={() => onCommit({y})} scaleTo={0.95} style={styles.posBtn}>
-              <Text variant="label" color="muted">
-                {label}
-              </Text>
-            </Pressable>
-          ))}
+              ['下面', 0.88 - h / 2],
+            ] as const;
+            return spots.map(([label, y]) => {
+              const on = Math.abs(layer.y - y) < 0.02;
+              return (
+                <Pressable
+                  key={label}
+                  onPress={() => onCommit({y: Number(y.toFixed(4))})}
+                  scaleTo={0.95}
+                  style={[styles.posBtn, on && styles.posBtnOn]}>
+                  <Text variant="label" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
+                    {label}
+                  </Text>
+                </Pressable>
+              );
+            });
+          })()}
         </View>
         {isText ? (
           <View style={styles.segRow}>
@@ -395,8 +435,8 @@ export function StyleControls({
         <Section title="效果">
           <View style={styles.segRow}>
             <Toggle label={strokeOn ? '已描边' : '描边'} on={strokeOn} onPress={() => onCommit({strokeWidth: strokeOn ? 0 : 2})} />
-            <Toggle label="加粗" on={bold} onPress={() => onCommit({fontWeight: bold ? 400 : 700})} />
-            <Toggle label="斜体" on={italic} onPress={() => onCommit({italicAngle: italic ? 0 : 12})} />
+            <Toggle label={bold ? '已加粗' : '加粗'} on={bold} onPress={() => onCommit({fontWeight: bold ? 400 : 700})} />
+            <Toggle label={italic ? '已斜体' : '斜体'} on={italic} onPress={() => onCommit({italicAngle: italic ? 0 : 12})} />
           </View>
           <RangeRow
             label="倾斜"
@@ -404,6 +444,7 @@ export function StyleControls({
             min={-45}
             max={45}
             unit="°"
+            onLive={v => onLive({italicAngle: v})}
             onCommit={v => onCommit({italicAngle: v})}
           />
           {strokeOn ? (
@@ -755,13 +796,17 @@ const styles = StyleSheet.create({
   fontRow: {flexDirection: 'row', gap: space.s, marginBottom: space.m},
   fontBtn: {
     flex: 1,
-    height: 38,
+    minWidth: 0,
+    height: 58,
     borderRadius: radius.md,
     backgroundColor: colors.panel2,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 4,
   },
+  fontBtnLabel: {width: '100%', textAlign: 'center'},
   posRow: {flexDirection: 'row', gap: space.s, marginBottom: space.m},
+  posBtnOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
   posBtn: {
     flex: 1,
     paddingVertical: 8,
