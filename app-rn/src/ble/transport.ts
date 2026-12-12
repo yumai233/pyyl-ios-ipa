@@ -77,9 +77,13 @@ const BLE_STATE_MESSAGE: Record<string, string> = {
   Resetting: '蓝牙正在重启，请两秒后再点一次扫描',
 };
 
-/* FX-2213：C-LINK 手机端在同一协议下更快；我们能改的是「每块多大」——
-   8KB 一块能把「ready + complete」两次 ACK 往返砍掉一半；手表不接受就退回 4096。 */
-const BLOCK = 8192;
+/* FX-2237e（站长 2026-12-12 截图「块大小不合法：8192」）：
+   FX-2213 把这一行改成 8192，但协议层的 `BLOCK_BYTES` 还是 4096，
+   `encodeBlockHeader()` 在发送前就把 8192 拒了（错误甚至不是 BleTransportError，
+   所以下面的 4KB 回退根本来不及执行）。
+   现在协议层允许到 8192，但**传输层默认回到 4096**：4KB 是手表已知可用的块，
+   8KB 从未真正发出过（就是这次被拦下的），等真机验证通过再打开。 */
+const BLOCK = 4096;
 const BLOCK_FALLBACK = 4096;
 const VERIFY_ATTEMPTS = 8;
 const VERIFY_INTERVAL = 500;
