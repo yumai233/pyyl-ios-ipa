@@ -9,7 +9,7 @@ import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {colors, radius} from '../../../design/tokens';
 import type {EditorDesign, Layer} from '../../../domain/types';
 import {Pressable} from '../../../ui/Pressable';
-import {LayerVisual} from './WatchCanvas';
+import {LayerVisual, SlotIcon} from './WatchCanvas';
 
 type Patch = Partial<Pick<Layer, 'x' | 'y' | 'scale' | 'rotation' | 'w' | 'h' | 'fontSize'>>;
 
@@ -235,6 +235,9 @@ function DraggableLayer({
           selected && styles.selected,
         ]}>
         <LayerVisual layer={layer} size={size} scale={size / 466} />
+        {layer.kind === 'slot' && layer.slotShowIcon !== false ? (
+          <SlotIcon layer={layer} size={size} scale={size / 466} dim={1} />
+        ) : null}
         {selected ? (
           <>
             <GestureDetector gesture={gTL}>

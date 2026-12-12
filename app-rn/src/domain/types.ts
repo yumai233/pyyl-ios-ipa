@@ -162,7 +162,9 @@ export type Layer = {
   slotMetrics?: string[];
   slotPreview?: string;
   slotShowIcon?: boolean;
-  slotIcons?: Record<string, {icon?: string; color?: string}>;
+  slotIcons?: Record<string, {icon?: string; color?: string; image?: string; size?: number; x?: number; y?: number}>;
+  /** 导入稿的控件槽原值（逐项 rect / icon / 颜色）——原样发布时按 Link 的键写回。 */
+  slotSource?: {slots?: unknown[]; showIcon?: boolean; box?: {x: number; y: number; w: number; h: number}};
   /** 时间 / 日期格式（网页 binding.timeFormat / dateFormat / showWeekday）。 */
   timeFormat?: '24' | '12';
   timeGrouped?: boolean;

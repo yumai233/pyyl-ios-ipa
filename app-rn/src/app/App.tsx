@@ -16,8 +16,8 @@ import {EngineHost} from '../engine/host/EngineHost';
 import {DownloadProgressBar} from '../components/DownloadProgressBar';
 import {LoginPromptHost} from './LoginPromptHost';
 
-export const APP_VERSION = '3.42.116';
-export const APP_VERSION_CODE = 211;
+export const APP_VERSION = '3.42.117';
+export const APP_VERSION_CODE = 212;
 
 /**
  * App 根：GestureHandlerRootView → SafeAreaProvider → 数据/收藏/Toast → AppGate。

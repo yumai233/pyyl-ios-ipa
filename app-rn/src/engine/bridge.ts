@@ -436,6 +436,50 @@ export function editorDesignFromPackage(
         h: Number(entry.height) || 0,
       }));
   };
+  /* FX-2237am：控件槽的**源包图标**（`control_<metric>_icon`）。
+     官方 Link 的表上是「一枚原图 + 读数」，图标尺寸就是帧图本身。
+     简易编辑器以前只能用一个通用字形（还比原图小），于是看起来「两个图标 / 少图标 / 特别小」——
+     这里按 metric 把原图（dataUrl）+ 原尺寸 / 原位置一起带过去，画布直接贴原图。 */
+  const pngSizeCache = new Map<string, {w: number; h: number}>();
+  const entryDataUrl = (entry: {dataUrl?: string; data?: Uint8Array}) =>
+    String(entry.dataUrl || `data:image/png;base64,${encodeBase64(entry.data || new Uint8Array())}`);
+  const findAssetEntry = (assetId: unknown) => {
+    const rel = normPath(assetId);
+    if (!rel) return null;
+    let best: (typeof allEntries)[number] | null = null;
+    let bestLen = Infinity;
+    for (const entry of allEntries) {
+      const path = normPath(entry.name || entry.path);
+      if (!path) continue;
+      if (path === rel || path.endsWith(`/${rel}`) || path.includes(`/${rel}`)) {
+        if (path.length < bestLen) {
+          best = entry;
+          bestLen = path.length;
+        }
+      }
+    }
+    return best;
+  };
+  const assetSize = (entry: {width?: number; height?: number; dataUrl?: string} | null) => {
+    if (!entry) return {w: 0, h: 0};
+    let size = {w: Number(entry.width) || 0, h: Number(entry.height) || 0};
+    if (size.w && size.h) return size;
+    const key = String(entry.dataUrl || '');
+    if (key && pngSizeCache.has(key)) return pngSizeCache.get(key)!;
+    /* entries 一般带 width/height；没有就按 dataUrl 里 PNG 头（IHDR）读一次。 */
+    const m = key.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
+    if (m) {
+      try {
+        const head = decodeBase64(m[1]).slice(0, 24);
+        const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+        if (head.length >= 24) size = {w: view.getUint32(16), h: view.getUint32(20)};
+      } catch {
+        /* 读不到就当没有尺寸，退回字号 */
+      }
+    }
+    if (key) pngSizeCache.set(key, size);
+    return size;
+  };
   /* R01 设计包母版是 800；简单编辑器画布是 466。x/y/w/h 归一化，几何 px 统一乘 466/800。 */
   const master = 800;
   const geomScale = 466 / 800;
@@ -453,11 +497,34 @@ export function editorDesignFromPackage(
       : null;
     const officialFrames = officialStyle?.sourceDir ? fontFramesFor(officialStyle.sourceDir) : [];
     let kind: Layer['kind'] | null = null;
+    /* FX-2237am：状态层（蓝牙 / 勿扰 / HRV / 久坐）与状态图标帧 —— 源包里是 PNG 帧，
+       简易编辑器以前整类丢掉（`if (!kind) continue`），所以「HRV / 久坐图标不见了」。
+       这里把它们当图片层带进来：状态图标用 on 帧，久坐 / HRV 用 stateFrameFills 的第一帧。 */
+    const stateFrames = binding.frames && typeof binding.frames === 'object'
+      ? binding.frames as Record<string, {assetId?: string} | undefined>
+      : null;
+    const stateFrame = stateFrames?.on || stateFrames?.off || null;
+    const stateIconEntry = stateFrame?.assetId ? findAssetEntry(stateFrame.assetId) : null;
+    const statusFill = (() => {
+      const metric = String(binding.metric || '');
+      if (!metric.startsWith('status_')) return null;
+      const fills = (design.stateFrameFills as Record<string, unknown> | undefined)?.[metric.replace(/^status_/, '')];
+      return Array.isArray(fills) && fills.length ? String(fills[0] || '') : '';
+    })();
     if (type === 'time') {
       const part = String(binding.part ?? 'hourMinute');
       kind = part === 'hours' ? 'hours' : part === 'minutes' ? 'minutes' : 'time';
     } else if (type === 'date') kind = binding.part === 'weekday' ? 'weekday' : 'date';
-    else if (type === 'number') kind = binding.metric === 'complication' ? 'slot' : binding.metric === 'calories' ? 'calories' : 'steps';
+    else if (type === 'number') {
+      /* 状态类（久坐 / 睡眠 HRV）是**图形**，不是数字：有原图就按图片层带进来。 */
+      const metric = String(binding.metric || '');
+      kind = metric === 'complication'
+        ? 'slot'
+        : metric.startsWith('status_')
+          ? (statusFill ? 'image' : null)
+          : metric === 'calories' ? 'calories' : 'steps';
+    }
+    else if (type === 'stateIcon') kind = stateIconEntry ? 'image' : null;
     else if (type === 'heartRate') kind = 'heart';
     else if (type === 'battery') kind = 'battery';
     else if (type === 'progress') kind = 'progress';
@@ -522,16 +589,61 @@ export function editorDesignFromPackage(
       dateFormat: typeof binding.dateFormat === 'string' ? binding.dateFormat : undefined,
       showWeekday: binding.showWeekday === true ? true : undefined,
       ...(kind === 'slot'
+        ? (() => {
+            /* 图标按 metric 合并：显式选择（binding.controlIcons）> 样式里的源包图标（style.controlIcons）
+               > 无（画布用一个通用字形兜底）。源包图标把原图 / 原尺寸 / 原位置一起带上。 */
+            const explicit = binding.controlIcons && typeof binding.controlIcons === 'object'
+              ? binding.controlIcons as Record<string, Record<string, any>>
+              : {};
+            const styleIcons = style.controlIcons && typeof style.controlIcons === 'object'
+              ? style.controlIcons as Record<string, Record<string, any>>
+              : {};
+            const slotIcons: Record<string, {icon?: string; color?: string; image?: string; size?: number; x?: number; y?: number}> = {};
+            const metrics = new Set([...Object.keys(styleIcons), ...Object.keys(explicit)]);
+            for (const metric of metrics) {
+              const merged = {...(styleIcons[metric] || {}), ...(explicit[metric] || {})};
+              const assetId = String(merged.iconAssetId || '').trim();
+              const entry = assetId ? findAssetEntry(assetId) : null;
+              const image = entry ? entryDataUrl(entry) : '';
+              const at = merged.iconAt && typeof merged.iconAt === 'object' ? merged.iconAt : null;
+              const frame = assetSize(entry);
+              const atSize = Number(at?.size) > 0 ? Number(at.size) * geomScale : Math.max(frame.w, frame.h) * geomScale;
+              slotIcons[metric] = {
+                ...(typeof merged.icon === 'string' && merged.icon ? {icon: merged.icon} : null),
+                ...(typeof merged.color === 'string' && merged.color ? {color: merged.color} : null),
+                ...(image ? {image} : null),
+                ...(atSize > 0 ? {size: Math.max(6, Math.round(atSize))} : null),
+                ...(at && Number.isFinite(Number(at.x)) && Number.isFinite(Number(at.y))
+                  ? {x: Number(at.x) * geomScale, y: Number(at.y) * geomScale}
+                  : null),
+              };
+            }
+            return {
+              slotMetrics: Array.isArray(binding.controlMetrics) ? binding.controlMetrics.map(String) : ['steps', 'heartRate', 'calories'],
+              slotPreview: String(binding.controlPreview || 'steps'),
+              slotShowIcon: binding.showIcon !== false,
+              slotIcons,
+              /* 原样发布时把源包逐项的 rect / icon 一起写回（与 Link 的 control_* 键一一对应）；
+                 用户挪过盒子就丢弃，改按新盒子算。 */
+              ...(Array.isArray(binding.controlSlots) && binding.controlSlots.length
+                ? {
+                    slotSource: {
+                      slots: JSON.parse(JSON.stringify(binding.controlSlots)),
+                      showIcon: binding.showIcon !== false,
+                      box: {x: Number(box.x) || 0, y: Number(box.y) || 0, w: Number(box.w) || 0, h: Number(box.h) || 0},
+                    },
+                  }
+                : null),
+            };
+          })()
+        : null),
+      ...(kind === 'image'
         ? {
-            slotMetrics: Array.isArray(binding.controlMetrics) ? binding.controlMetrics.map(String) : ['steps', 'heartRate', 'calories'],
-            slotPreview: String(binding.controlPreview || 'steps'),
-            slotShowIcon: binding.showIcon !== false,
-            slotIcons: (binding.controlIcons && typeof binding.controlIcons === 'object'
-              ? binding.controlIcons
-              : {}) as Record<string, {icon?: string; color?: string}>,
+            imageId: String(binding.imageId ?? `imp-img-${i}`),
+            ...(stateIconEntry ? {imageData: entryDataUrl(stateIconEntry)} : statusFill ? {imageData: statusFill} : null),
+            imageLayer: binding.layer === 'foreground' ? 'foreground' : 'background',
           }
         : null),
-      ...(kind === 'image' ? {imageId: String(binding.imageId ?? `imp-img-${i}`), imageLayer: binding.layer === 'foreground' ? 'foreground' : 'background'} : null),
       ...(style.gradient && typeof style.gradient === 'object' ? {textGradient: style.gradient as Layer['textGradient']} : null),
       ...(style.iconGradient && typeof style.iconGradient === 'object' ? {iconGradient: style.iconGradient as Layer['iconGradient']} : null),
       ...(binding.gradient && typeof binding.gradient === 'object' ? {shapeGradient: binding.gradient as Layer['shapeGradient']} : null),

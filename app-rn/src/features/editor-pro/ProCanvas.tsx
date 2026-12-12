@@ -94,11 +94,20 @@ function layerIcon(layer: SceneLayer, scale: number) {
   const glyph = String(style.iconGlyph || '');
   const assetId = String(style.iconAssetId || '');
   if (!glyph && !assetId && layer.binding?.showIcon !== true) return null;
-  const size = Math.max(8, layer.box.h * 0.9);
+  /* FX-2237am：控件槽的源包图标有**绝对位置 + 原尺寸**（`style.iconAt`，源包 800 母版坐标）；
+     以前一律放到文字盒左边、尺寸按 box.h × 0.9 —— 看起来就是「比官方小、还会多一枚」。
+     有 iconAt 就按原位置原尺寸贴（Link 就是这么贴的）。 */
+  const at = style.iconAt && typeof style.iconAt === 'object'
+    && Number.isFinite(Number((style.iconAt as any).x))
+    && Number.isFinite(Number((style.iconAt as any).y))
+    ? (style.iconAt as {x: number; y: number; size?: number})
+    : null;
+  const atSize = Number(at?.size) > 0 ? Number(at!.size) * scale : 0;
+  const size = Math.max(8, atSize || layer.box.h * 0.9);
   const offsetX = (Number(style.iconOffsetX) || 0) * scale;
   const offsetY = (Number(style.iconOffsetY) || 0) * scale;
-  const x = layer.box.x - size - layer.box.w * 0.02 + offsetX;
-  const y = layer.box.y + (layer.box.h - size) / 2 + offsetY;
+  const x = at ? Number(at.x) * scale + offsetX : layer.box.x - size - layer.box.w * 0.02 + offsetX;
+  const y = at ? Number(at.y) * scale + offsetY : layer.box.y + (layer.box.h - size) / 2 + offsetY;
   const color = String(style.iconColor || layer.color || style.color || "#ffffff");
   if (layer.iconUri) {
     return (

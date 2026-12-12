@@ -56,6 +56,9 @@ const SLOT_SAMPLE: Record<string, string> = {
   exercise: '42:10',
 };
 
+/* FX-2237am：控件槽的指标 → 通用字形。
+   源包带图标时画原图（见 SlotIcon），这里只给「没有源包图标」的槽兜底。
+   以前只有 6 项，HRV / 久坐这类一律掉到 sliders（看起来就是「图标丢了」）。 */
 const SLOT_ICON: Record<string, IconName> = {
   steps: 'dial',
   heartRate: 'heart',
@@ -63,6 +66,30 @@ const SLOT_ICON: Record<string, IconName> = {
   distance: 'compass',
   battery: 'battery',
   exercise: 'clock',
+  floors: 'layers',
+  elevation: 'shape',
+  temperature: 'info',
+  sunrise: 'star',
+  sunset: 'star',
+  date_year: 'clock',
+  hrv: 'heart',
+  sleep_hrv: 'heart',
+  rhr: 'heart',
+  sedentary: 'clock',
+  stress: 'info',
+  stamina: 'shape',
+  sleep_score: 'star',
+  training_load: 'shape',
+  recovery: 'heart',
+  notification: 'info',
+  weather_temp: 'cloud',
+  weather_temp_min: 'cloud',
+  weather_temp_max: 'cloud',
+  weather_wind: 'cloud',
+  weather_rainfall: 'cloud',
+  weather_humidity: 'cloud',
+  weather_uv: 'cloud',
+  weather_aqi: 'cloud',
 };
 
 function WatchCanvasImpl({
@@ -274,6 +301,53 @@ function LayerView({
         selected && styles.selected,
       ]}>
       <LayerVisual layer={layer} size={size} scale={scale} dim={dim} time={time} values={values} />
+      {layer.kind === 'slot' && layer.slotShowIcon !== false ? (
+        <SlotIcon layer={layer} size={size} scale={scale} dim={dim} />
+      ) : null}
+    </View>
+  );
+}
+
+/**
+ * FX-2237am：控件槽的**唯一**图标（与官方 Link 同一套位置/大小）。
+ *
+ *  · 源包带图标（导入稿：`control_<metric>_icon` + `_icon_pos`）⇒ 贴原图，尺寸就是帧图原尺寸；
+ *  · 用户自己选的图标 ⇒ 画那一个字形；
+ *  · 都没有 ⇒ 用该指标的默认字形。
+ * 图标按源包绝对坐标定位（相对本图层中心），不会再塞到文字行里把读数挤偏。
+ */
+export function SlotIcon({layer, size, scale, dim}: {layer: Layer; size: number; scale: number; dim: number}) {
+  const metric = layer.slotPreview || 'steps';
+  const spec = layer.slotIcons?.[metric];
+  const px = Math.max(8, Number(spec?.size) || layer.fontSize * scale * 0.95);
+  const iconSize = Math.max(8, px * (layer.iconScale ?? 1));
+  /* spec.x / spec.y 是 466 画布坐标（bridge 里已按 466/800 换算）；换成「相对图层中心」的偏移。 */
+  const hasAt = Number.isFinite(Number(spec?.x)) && Number.isFinite(Number(spec?.y));
+  const left = hasAt ? Number(spec!.x) * scale - layer.x * size : -iconSize - 2;
+  const top = hasAt ? Number(spec!.y) * scale - layer.y * size : -iconSize / 2;
+  const offsetX = (layer.iconOffsetX ?? 0) * scale;
+  const offsetY = (layer.iconOffsetY ?? 0) * scale;
+  const opacity = layer.opacity * dim;
+  if (spec?.image) {
+    return (
+      <Image
+        source={{uri: spec.image}}
+        style={{
+          position: 'absolute',
+          left: left + offsetX,
+          top: top + offsetY,
+          width: iconSize,
+          height: iconSize,
+          opacity,
+        }}
+        resizeMode="contain"
+      />
+    );
+  }
+  const iconName = ((spec?.icon as IconName) || SLOT_ICON[metric] || 'sliders') as IconName;
+  return (
+    <View style={{position: 'absolute', left: left + offsetX, top: top + offsetY, opacity}}>
+      <Icon name={iconName} size={iconSize} color={spec?.color || layer.iconColor || layer.color} />
     </View>
   );
 }
@@ -478,34 +552,26 @@ export function LayerVisual({
     );
   }
 
-  if (layer.kind === 'slot' && layer.slotShowIcon !== false) {
-    const iconName =
-      ((layer.slotIcons?.[layer.slotPreview || 'steps']?.icon as IconName) || SLOT_ICON[layer.slotPreview || 'steps'] || 'sliders');
+  /* FX-2237am：控件槽只画**一个**图标，且优先贴源包原图。
+     官方 Link 的表上是「图标 + 读数」；以前这里把图标和读数排成一行、用的是通用字形
+     （`fontSize × 0.8` 那么小），导入稿的源包图标在简易编辑器里根本不出现 ——
+     于是看起来就是「少图标 / 特别小」。
+     现在：图标在 LayerView 里按绝对位置单独画（源包原图 / 原尺寸），这里只画读数，
+     不再把图标塞进文字行（也就不会再把文字挤偏、不会出现第二枚图标）。 */
+  if (layer.kind === 'slot') {
     return (
-      <View
+      <Text
         style={{
-          flexDirection: 'row',
-          alignItems: 'center',
+          fontSize,
+          lineHeight: fontSize * 1.15,
+          color: layer.color,
+          fontWeight: (layer.fontWeight ?? 500) as TextStyle['fontWeight'],
+          fontFamily: previewFontFamily(layer.fontFamily),
           opacity: layer.opacity * dim,
-          transform: [{translateX: (layer.iconOffsetX ?? 0) * scale}, {translateY: (layer.iconOffsetY ?? 0) * scale}],
+          textAlign: layer.align ?? 'center',
         }}>
-        <Icon
-          name={iconName}
-          size={Math.max(10, fontSize * 0.8 * (layer.iconScale ?? 1))}
-          color={layer.iconColor ?? layer.color}
-        />
-        <Text
-          style={{
-            marginLeft: 4,
-            fontSize,
-            lineHeight: fontSize * 1.15,
-            color: layer.color,
-            fontWeight: (layer.fontWeight ?? 500) as TextStyle['fontWeight'],
-            fontFamily: previewFontFamily(layer.fontFamily),
-          }}>
-          {content}
-        </Text>
-      </View>
+        {content}
+      </Text>
     );
   }
 

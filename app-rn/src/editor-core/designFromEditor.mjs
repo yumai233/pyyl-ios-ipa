@@ -127,6 +127,21 @@ function componentOfLayer(layer, index) {
     binding.controlMetrics = Array.isArray(layer.slotMetrics) ? layer.slotMetrics.map(String) : ['steps', 'heartRate', 'calories'];
     binding.controlPreview = String(layer.slotPreview || 'steps');
     binding.showIcon = layer.slotShowIcon !== false;
+    /* FX-2237am：导入稿的逐项矩形 / 图标原样写回（Link 的 control_<metric>_{rect,icon,icon_pos}）。
+       盒子没被挪动才写回；挪过就按新盒子重算，避免「拖了却弹回原处」。 */
+    const src = layer.slotSource;
+    if (src && Array.isArray(src.slots) && src.slots.length && src.box) {
+      const tol = 1.2;
+      const sameBox =
+        Math.abs(w - Number(src.box.w || 0)) <= tol &&
+        Math.abs(h - Number(src.box.h || 0)) <= tol &&
+        Math.abs(cx - (Number(src.box.x || 0) + Number(src.box.w || 0) / 2)) <= tol &&
+        Math.abs(cy - (Number(src.box.y || 0) + Number(src.box.h || 0) / 2)) <= tol;
+      if (sameBox) {
+        binding.controlSlots = JSON.parse(JSON.stringify(src.slots));
+        binding.showIcon = src.showIcon !== false;
+      }
+    }
   }
 
   return {
