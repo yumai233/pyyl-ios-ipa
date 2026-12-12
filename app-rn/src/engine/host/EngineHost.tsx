@@ -18,10 +18,10 @@ export function EngineHost() {
     handleEngineMessage(event.nativeEvent.data);
   }, []);
 
-  const source =
-    Platform.OS === 'android'
-      ? {uri: 'file:///android_asset/engine/engine.html'}
-      : {html: ENGINE_HTML};
+  /* FX-2231：登录要用 crypto.subtle，它只在安全上下文可用。
+   file:// / loadHTMLString 在真机上都拿不到 subtle（截图报错就是它）⇒
+   引擎页改由 **https 公开地址**加载（页面本身仍是同一份 JS，不含凭据）。 */
+const source = {uri: 'https://pyyl.club/download/engine.html'};
 
   return (
     <View style={styles.host} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
