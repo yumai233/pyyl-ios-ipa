@@ -91,7 +91,7 @@ export function CorosLoginModal({
                 key={item.id}
                 onPress={() => setRegion(item.id)}
                 style={[styles.region, region === item.id && styles.regionOn]}>
-                <Text variant="caption" weight={region === item.id ? '800' : '600'} color={region === item.id ? 'accent' : 'muted'}>
+                <Text variant="caption" weight={region === item.id ? '800' : '600'} color={region === item.id ? 'accent' : 'muted'} style={{textAlign: 'center'}}>
                   {item.label}
                 </Text>
               </Pressable>
@@ -126,7 +126,8 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg,
   },
   regions: {flexDirection: 'row', gap: 8},
-  region: {paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: colors.sand},
+  /* FX-2227：中国 / 欧洲 / 全球 三个按钮等宽排一行（以前由文字撑开，宽窄不一）。 */
+  region: {flex: 1, alignItems: 'center', paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.pill, backgroundColor: colors.sand},
   regionOn: {backgroundColor: colors.accentPill},
   actions: {flexDirection: 'row', justifyContent: 'flex-end', gap: 10, paddingTop: 4},
   cancel: {paddingHorizontal: 16, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.sand},
