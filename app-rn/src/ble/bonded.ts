@@ -19,7 +19,8 @@ export async function listBondedDevices(): Promise<BondedDevice[]> {
     const rows = await mod.list();
     return (Array.isArray(rows) ? rows : [])
       .map((r: any) => ({id: String(r?.id || ''), name: String(r?.name || '')}))
-      .filter(d => /^[0-9A-F:]{17}$/i.test(d.id));
+      /* Android 给 MAC（AA:BB:…），iOS 给 CBPeripheral.identifier 的 UUID —— 两种都要收 */
+      .filter(d => /^[0-9A-F:]{17}$/i.test(d.id) || /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i.test(d.id));
   } catch {
     return [];
   }
