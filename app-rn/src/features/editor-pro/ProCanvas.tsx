@@ -377,7 +377,9 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
   return (
     <View style={[styles.wrap, {width: size, height: size}]} {...responder.panHandlers}>
       {renderUri ? (
-        <Image source={{uri: renderUri}} style={StyleSheet.absoluteFillObject} resizeMode="contain" />
+        <Image
+        fadeDuration={0}
+        source={{uri: renderUri}} style={StyleSheet.absoluteFillObject} resizeMode="contain" />
       ) : null}
       <Svg width={size} height={size} opacity={renderUri ? 0 : 1}>
         <Defs>

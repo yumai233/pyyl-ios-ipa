@@ -89,9 +89,15 @@ export function EditorProScreen() {
 
   const [renderUri, setRenderUri] = useState<string | null>(null);
   const renderSeq = useRef(0);
+  /* FX-2236：同一份设计（含目标机型 / 亮屏息屏）不重复渲染 —— 撤销栈变化、
+     面板开关这类「version 变了但画面没变」的情况直接复用上一张图。 */
+  const lastRenderKey = useRef('');
   useEffect(() => {
     let alive = true;
     const seq = ++renderSeq.current;
+    const renderKey = [editor.target, editor.aodMode ? 'aod' : 'bright', editor.version, JSON.stringify(editor.project.design)].join('|');
+    if (renderKey === lastRenderKey.current) return () => { alive = false; };
+    /* 140ms 防抖：拖动/连续改属性时只在停手后出一次图（原来 90ms 会排队）。 */
     const timer = setTimeout(() => {
       try {
         /* FX-2186/2187：模板工程（还没被改过）直接跑 CorosLink 的 Studio 渲染器，
@@ -108,7 +114,10 @@ export function EditorProScreen() {
             .then(result => ({dataUrl: result.dataUrl}));
         void job
           .then(result => {
-            if (alive && seq === renderSeq.current) setRenderUri(result.dataUrl);
+            if (alive && seq === renderSeq.current) {
+              lastRenderKey.current = renderKey;
+              setRenderUri(result.dataUrl);
+            }
           })
           .catch(() => {
             /* 引擎渲染失败时退回 ProCanvas 自绘（不把画布变空白）。 */
@@ -117,7 +126,7 @@ export function EditorProScreen() {
       } catch {
         if (alive && seq === renderSeq.current) setRenderUri(null);
       }
-    }, 90);
+    }, 140);
     return () => {
       alive = false;
       clearTimeout(timer);
