@@ -10,6 +10,7 @@
  *   · 装机：`ble/writeWatchface`（与设备页同一条协议）。
  */
 import React, {useMemo, useState} from 'react';
+import {useNavigation} from '@react-navigation/native';
 import {ScrollView, Share, StyleSheet, View} from 'react-native';
 import {colors, radius, space} from '../../../design/tokens';
 import {Pressable} from '../../../ui/Pressable';
@@ -24,6 +25,8 @@ import {withFontIds, renderDesignFontAssets} from '../../../../../src/watchfaces
 import {renderDesignPreview, compilePackage as compilePackageWithBake} from '../../../engine/bridge';
 import {buildRenderPayload} from '../renderPayload';
 import {decodeBase64} from '../../../data/local/base64';
+import {files} from '../../../data/local/files';
+import {kv} from '../../../data/local/kv';
 import {normalizeOfficialFont} from '../../../engine/bridge';
 import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
 import {compilePackage} from '../../../engine/bridge';
@@ -383,88 +386,40 @@ export function ImportPanel({editor}: {editor: ProEditor}) {
 /* ---------------- 装机 ---------------- */
 
 export function InstallPanel({editor}: {editor: ProEditor}) {
-  const [slots, setSlots] = useState<number[] | null>(null);
-  const [progress, setProgress] = useState('');
+  const nav = useNavigation<any>();
   const [message, setMessage] = useState('');
-  const [connectOpen, setConnectOpen] = useState(false);
-  const conn = useWatchConnection();
-  const watch = conn.connected;
+  const [busy, setBusy] = useState(false);
 
-  const readSlots = async () => {
+  /* FX-2235（站长 2026-12-12）：装机**只有一套面板**（features/install/InstallScreen）。
+     旧的面板自己读槽位、自己写表：连接状态不由它维护，才会出现「显示已连接、读槽位却手表已断开」。
+     这里只做一件事：把编译好的 BIN 存成本机包 → 打开共用安装面板。 */
+  const openInstall = async () => {
+    if (!editor.bin) { setMessage('先到「发布」里编译 BIN'); return; }
+    setBusy(true);
     setMessage('');
     try {
-      const ids = await bleSession.transport.readSlots();
-      setSlots(ids);
-      setMessage(`槽位：${ids.map(id => (id === 0xffffffff ? '空' : id.toString(16))).join(' / ')}`);
+      const designId = String((editor.project as any)?.design?.id || (editor.project as any)?.id || `pro-${Date.now()}`);
+      await files.savePackage(designId, editor.bin.bytes);
+      try { await kv.set(`package:target:${designId}`, editor.targetId); } catch { /* 目标机型缓存失败不拦安装 */ }
+      nav.navigate('Install', {designId, name: (editor.project as any)?.name || '我的表盘'});
     } catch (error) {
-      setMessage(`读槽位失败：${String((error as Error).message ?? error)}`);
-    }
-  };
-
-  const install = async (slot: number) => {
-    if (!editor.bin) {
-      setMessage('先到「发布」里编译 BIN');
-      return;
-    }
-    if (!watch) {
-      setConnectOpen(true);
-      return;
-    }
-    setMessage('');
-    try {
-      await writeWatchface(bleSession.transport, editor.bin.bytes, slot, p => setProgress(`${p.stage} ${Math.round(p.ratio * 100)}% ${p.message}`));
-      editor.markInstalled();
-      setMessage(`已写入槽位 ${slot}（现在可以发布）`);
-    } catch (error) {
-      setMessage(`安装失败：${String((error as Error).message ?? error)}`);
+      setMessage(`准备安装包失败：${String((error as Error).message ?? error)}`);
     } finally {
-      setProgress('');
+      setBusy(false);
     }
   };
 
   return (
     <ScrollView contentContainerStyle={styles.content}>
-      <SectionTitle title="装机" subtitle="直接写到你当前连接的手表；没连接就在这里连，不用再跑去设备页。" />
-      <Notice
-        text={
-          watch
-            ? `已连接：${watch.name}${watch.battery != null ? ` · ${watch.battery}%` : ''}`
-            : '还没有连接手表。点「连接手表」扫描附近的手表，或直接连上次那只。'
-        }
-      />
-      {!watch ? (
-        <View style={styles.row}>
-          <Button label="连接手表" variant="secondary" onPress={() => setConnectOpen(true)} />
-        </View>
-      ) : null}
+      <SectionTitle title="装机" subtitle="和 App 其它地方同一套安装面板：连接、槽位、进度都在那里。" />
+      <Notice text={editor.bin ? `已编译：${editor.bin.model || editor.targetId} · ${Math.round((editor.bin.bytes?.length || 0) / 1024)} KB` : '还没有编译 BIN。先到「发布」编译，再来装机。'} />
+      {message ? <Notice tone="warn" text={message} /> : null}
       <View style={styles.row}>
-        <Button label="读槽位" variant="secondary" onPress={readSlots} disabled={!watch} />
+        <Button label={busy ? '准备中…' : '打开安装面板'} onPress={() => void openInstall()} disabled={busy || !editor.bin} />
       </View>
-      {slots ? (
-        <View style={styles.wrap}>
-          {slots.map((id, index) => (
-            <Pressable key={`${id}-${index}`} accessibilityRole="button" onPress={() => install(index)} style={styles.chip}>
-              <Text variant="caption" weight="700">
-                槽 {index + 1} · {id === 0xffffffff ? '空' : id.toString(16)}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-      ) : null}
-      {progress ? <Notice text={progress} /> : null}
-      {message ? <Notice text={message} /> : null}
-      <Notice text="写入时请把手表戴在手上、保持亮屏，过程大约 1–3 分钟，中途不要离开。" />
-      <View style={{height: 60}} />
-      <WatchConnectSheet
-        visible={connectOpen}
-        onClose={() => setConnectOpen(false)}
-        onConnected={() => void readSlots()}
-      />
     </ScrollView>
   );
 }
-
-/* ---------------- 自动化 ---------------- */
 
 export function AutomationPanel({editor}: {editor: ProEditor}) {
   const [output, setOutput] = useState('');

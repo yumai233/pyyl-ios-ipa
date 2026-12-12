@@ -28,6 +28,12 @@ const source = {uri: 'https://pyyl.club/download/engine.html'};
       <WebView
         ref={ref}
         source={source}
+        /* FX-2236：隐藏引擎舱不参与滚动/回弹，走硬件层，少一层合成开销。 */
+        scrollEnabled={false}
+        overScrollMode="never"
+        androidLayerType="hardware"
+        contentInsetAdjustmentBehavior="never"
+        showsVerticalScrollIndicator={false}
         originWhitelist={['*']}
         javaScriptEnabled
         domStorageEnabled={false}

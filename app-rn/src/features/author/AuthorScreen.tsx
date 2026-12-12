@@ -143,6 +143,10 @@ export function AuthorScreen() {
           columnWrapperStyle={shown.length ? styles.row : undefined}
           contentContainerStyle={{paddingBottom: insets.bottom + 32}}
           showsVerticalScrollIndicator={false}
+          initialNumToRender={6}
+          maxToRenderPerBatch={6}
+          windowSize={5}
+          removeClippedSubviews
           ListHeaderComponent={
             <View>
               <View style={styles.heroCard}>

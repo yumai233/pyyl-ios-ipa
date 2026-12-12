@@ -83,6 +83,9 @@ class WatchConnection {
   };
   private listeners = new Set<Listener>();
   private scanTimer: ReturnType<typeof setTimeout> | null = null;
+  /* FX-2236：扫描结果批量刷新（每台设备一次 setState 会把扫描页卡死）。 */
+  private pendingScanDevices: ScannedDevice[] = [];
+  private scanFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastScanTap = 0;
   private autoTried = false;
 
@@ -161,9 +164,19 @@ class WatchConnection {
     try {
       bleSession.transport.scan(
         d => {
-          const cur = this.snapshot;
-          if (cur.devices.some(x => x.id === d.id)) return;
-          this.patch({devices: [...cur.devices, d]});
+          if (this.snapshot.devices.some(x => x.id === d.id)) return;
+          if (this.pendingScanDevices.some(x => x.id === d.id)) return;
+          this.pendingScanDevices.push(d);
+          if (this.scanFlushTimer) return;
+          this.scanFlushTimer = setTimeout(() => {
+            this.scanFlushTimer = null;
+            const add = this.pendingScanDevices;
+            this.pendingScanDevices = [];
+            if (!add.length) return;
+            const cur = this.snapshot;
+            const merged = [...cur.devices, ...add.filter(x => !cur.devices.some(y => y.id === x.id))];
+            this.patch({devices: merged});
+          }, 180);
         },
         msg => {
           if (this.scanTimer) clearTimeout(this.scanTimer);

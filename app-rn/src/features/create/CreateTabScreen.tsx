@@ -110,7 +110,8 @@ export function CreateTabScreen({
   const activeModelId = galleryModelId || bleSession.connected?.target?.id || 'pace-4';
   const targetLabel = targetById(activeModelId)?.label || 'PACE 4';
   /* FX-2179：列表改成一行 3 个（网页端同款密度）；预览框按三列宽度算，不再整屏一张。 */
-  const galleryTile = Math.max(72, Math.round((width - space.xl * 2 - space.s * 2) / 3) - 12);
+  /* FX-2234：三列等宽 —— 可用宽 = 屏宽 - 两侧留白 - 两个列间距；卡片再留 12px 内边距给文字。 */
+  const galleryTile = Math.max(72, Math.floor((width - space.xl * 2 - space.s * 2) / 3));
 
   useFocusEffect(
     useCallback(() => {
@@ -773,7 +774,7 @@ export function CreateTabScreen({
             <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.galleryScroll}>
               <View style={styles.galleryGrid3}>
                 {Array.from({length: 6}).map((_, index) => (
-                  <View key={index} style={styles.galleryCardSkeleton}>
+                  <View key={index} style={[styles.galleryCardSkeleton, {width: galleryTile + 12}]}>
                     <Skeleton width="100%" height={galleryTile} borderRadius={radius.md} />
                     <Skeleton width="70%" height={10} style={{marginTop: 6}} />
                   </View>
@@ -808,7 +809,7 @@ export function CreateTabScreen({
                 <Pressable
                   onPress={() => void importItem(item)}
                   scaleTo={0.97}
-                  style={styles.galleryCard}>
+                  style={[styles.galleryCard, {width: galleryTile + 12}]}>
                   <View style={[styles.galleryImgBox, {height: galleryTile}]}>
                     {item.previewUrl ? (
                       <Image source={{uri: item.previewUrl}} style={styles.galleryImg} resizeMode="contain" />
@@ -1009,10 +1010,10 @@ const styles = StyleSheet.create({
   galleryList: {flex: 1, marginTop: space.s},
   galleryScroll: {paddingTop: space.s, paddingBottom: space.xl, gap: space.s},
   galleryRow: {gap: space.s},
-  galleryGrid3: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
+  galleryGrid3: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, paddingHorizontal: space.xl},
   galleryCard: {
-    flex: 1,
-    maxWidth: '31.5%',
+    /* FX-2234：显式宽度由 galleryTile + padding 决定（见组件里 style 数组），
+       这里不再用 flex:1 / 百分比 —— 那会在 FlatList 行里被压成一条细线。 */
     backgroundColor: colors.panel,
     borderRadius: radius.md,
     padding: 6,
@@ -1020,7 +1021,6 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   galleryCardSkeleton: {
-    width: '31.5%',
     backgroundColor: colors.panel,
     borderRadius: radius.md,
     padding: 6,
