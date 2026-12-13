@@ -10,7 +10,7 @@
  * 发布/导入/装机/自动化/图层/属性 收进「更多」，避免首屏堆满入口。
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Alert, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
+import {Alert, BackHandler, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
 import Animated, {useAnimatedScrollHandler, useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import {useNavigation, useRoute} from '@react-navigation/native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -67,6 +67,26 @@ export function EditorProScreen() {
     return () => clearInterval(timer);
   }, [animFrames.length]);
   const previewFrameUri = animFrames.length ? animFrames[animTick % animFrames.length] : null;
+
+  /* FX-2237aq：手机返回键先关弹层，再回上一层；绝不直接退出软件。 */
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (sheet) {
+        setSheet(null);
+        return true;
+      }
+      if (addOpen) {
+        setAddOpen(false);
+        return true;
+      }
+      if (navigation.canGoBack()) {
+        navigation.goBack();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [sheet, addOpen, navigation]);
 
   /* FX-2237p：预览自动适应可用高度（不再手动拖分隔条）。
      网页端 Link 的画布会跟着可用区域自己缩放；这里同样按「屏高 - 安全区」的 46% 取，

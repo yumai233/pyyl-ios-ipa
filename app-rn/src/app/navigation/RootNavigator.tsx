@@ -185,7 +185,7 @@ function CreateLaunchOverlay({visible, onClose, origin}: {visible: boolean; onCl
   if (!mounted) return null;
 
   return (
-    <View style={styles.revealRoot} pointerEvents="auto">
+    <View style={styles.revealRoot} pointerEvents={visible ? 'auto' : 'none'}>
       <Animated.View style={[StyleSheet.absoluteFill, styles.revealBg, backdropStyle]} />
       {!reduceMotion ? (
         <Animated.View

@@ -63,7 +63,7 @@ export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, 
       ) : null}
 
       <Pressable
-        onPress={() => onChange({mode: 'follow'})}
+        onPress={() => onChange({mode: design.aod.mode === 'follow' ? 'custom' : 'follow'})}
         scaleTo={0.98}
         style={[styles.followTop, design.aod.mode === 'follow' && styles.followOn]}>
         <View style={styles.chipMain}>
@@ -72,29 +72,39 @@ export function AodStep({design, selectedId, onChange, onAddAodLayer, onSelect, 
           </View>
           <View style={styles.followMeta}>
             <Text variant="caption" weight="700" color={design.aod.mode === 'follow' ? 'accent' : 'text'}>
-              一键跟随亮屏
+              {design.aod.mode === 'follow' ? '一键跟随亮屏（已开启）' : '一键跟随亮屏'}
             </Text>
             <Text variant="label" color="muted2" numberOfLines={2}>
-              开启后息屏直接用亮屏的布局，不需要单独加元素。
+              {design.aod.mode === 'follow'
+                ? '再点一下可改成「单独加息屏元素」。'
+                : '开启后息屏直接用亮屏的布局，不需要单独加元素。'}
             </Text>
           </View>
         </View>
       </Pressable>
 
       <Text variant="label" color="muted2" style={styles.gridHint}>
-        或者自己选几项息屏要显示的数据：
+        {design.aod.mode === 'follow'
+          ? '跟随亮屏时下面的按钮不可用；要单独加元素，先关掉「一键跟随亮屏」。'
+          : '或者自己选几项息屏要显示的数据：'}
       </Text>
       <View style={styles.grid}>
         {AOD_KINDS.map(k => {
           const existing = design.aod.layers.find(l => l.kind === k.kind);
           const exists = Boolean(existing);
+          const follow = design.aod.mode === 'follow';
           return (
             <Pressable
               key={k.kind}
-              onPress={() => (existing && onSelect ? onSelect(existing.id) : onAddAodLayer(k.kind))}
+              onPress={() => {
+                if (follow) return;
+                if (existing && onSelect) onSelect(existing.id);
+                else onAddAodLayer(k.kind);
+              }}
+              disabled={follow}
               scaleTo={0.97}
-              accessibilityLabel={exists ? `${k.label}，已添加` : `添加息屏${k.label}`}
-              style={[styles.chip, exists && styles.chipOn]}>
+              accessibilityLabel={follow ? '跟随亮屏时不可单独添加' : exists ? `${k.label}，已添加` : `添加息屏${k.label}`}
+              style={[styles.chip, exists && styles.chipOn, follow && styles.chipDisabled]}>
               <View style={styles.chipMain}>
                 <View style={[styles.chipIcon, exists && styles.chipIconOn]}>
                   <Icon name={k.icon} size={14} color={exists ? 'onAccent' : 'accent'} />
@@ -160,6 +170,8 @@ const styles = StyleSheet.create({
     backgroundColor: colors.panel2,
   },
   chipOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  /* FX-2237aq：跟随亮屏时，单独加元素的按钮不可用（灰掉，不响应）。 */
+  chipDisabled: {opacity: 0.45},
   chipMain: {flexDirection: 'row', alignItems: 'center', gap: 8, minWidth: 0},
   chipIcon: {
     width: 26,

@@ -90,7 +90,9 @@ const styles = StyleSheet.create({
   mip: {marginBottom: space.s},
   grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
   card: {
-    width: '48.5%',
+    flexBasis: '47%',
+    flexGrow: 1,
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: space.m,

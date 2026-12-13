@@ -174,6 +174,9 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
                     scaleTo={0.97}
                     accessibilityLabel={`地区：${item.label}`}
                     accessibilityState={{selected: on}}
+                    /* FX-2237ap：三个地区按钮等宽铺满一行，左右与上面的输入框对齐。
+                       Pressable 的 `style` 落在内层，外层容器不吃 flex —— 必须给 containerStyle。 */
+                    containerStyle={styles.regionCell}
                     style={[styles.regionRow, on && styles.regionRowOn]}>
                     <Text variant="secondary" weight={on ? '700' : '600'} color={on ? 'accent' : 'text'}>
                       {item.label}
@@ -269,8 +272,9 @@ const styles = StyleSheet.create({
   input: {flex: 1, marginLeft: space.s, color: colors.text, padding: 0},
   eye: {padding: space.xs},
   regions: {flexDirection: 'row', gap: space.s},
+  /* 外层容器负责三等分（Pressable 的 style 只作用于内层）。 */
+  regionCell: {flex: 1},
   regionRow: {
-    flex: 1,
     height: 52,
     borderRadius: radius.md,
     backgroundColor: colors.panel2,

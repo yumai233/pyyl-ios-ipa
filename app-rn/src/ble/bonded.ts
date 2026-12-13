@@ -9,12 +9,16 @@ import {listKnownDevices} from './knownDevices';
 
 export type BondedDevice = {id: string; name: string; connected?: boolean};
 
-const COROS_NAME = /PACE|APEX|NOMAD|VERTIX|DURA|COROS/i;
+/* 与扫描侧（ble/scanMatch.ts）同一口径：COROS 要么独立成词，要么型号打头。
+   以前是 `/PACE|APEX|.../` 裸包含 —— 一串随机蓝牙名里只要碰巧有 DURA/PACE 也会被当成高驰。 */
+const COROS_NAME = /(^|[\s_-])coros([\s_-]|$)/i;
+const COROS_MODEL = /^(pace|apex|vertix|nomad|dura)\b/i;
 const MAC = /^[0-9A-F:]{17}$/i;
 const UUID = /^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$/i;
 
 export function isCorosLike(name: string): boolean {
-  return COROS_NAME.test(String(name || ''));
+  const text = String(name || '').trim();
+  return Boolean(text) && (COROS_NAME.test(text) || COROS_MODEL.test(text));
 }
 
 export async function listBondedDevices(): Promise<BondedDevice[]> {

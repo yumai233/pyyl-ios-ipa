@@ -92,6 +92,20 @@ const SLOT_ICON: Record<string, IconName> = {
   weather_aqi: 'cloud',
 };
 
+const TEXT_LIKE = new Set(['time', 'hours', 'minutes', 'date', 'weekday', 'steps', 'calories', 'heart', 'battery', 'progress', 'slot', 'text']);
+
+/** FX-2237aq：息屏「跟随亮屏」时，亮屏的深色字在黑底上根本看不见（看起来就是「全黑」）。
+ *  预览按手表的行为把深色文字提成白色（只改预览，不动设计稿）。 */
+function aodReadableLayer(layer: Layer): Layer {
+  if (!TEXT_LIKE.has(layer.kind)) return layer;
+  const hex = String(layer.color || '').trim();
+  const m = hex.match(/^#([0-9a-f]{6})$/i);
+  if (!m) return layer;
+  const n = parseInt(m[1], 16);
+  const lum = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
+  return lum < 0.55 ? {...layer, color: '#FFFFFF'} : layer;
+}
+
 function WatchCanvasImpl({
   design,
   size,
@@ -104,10 +118,11 @@ function WatchCanvasImpl({
   flat = false,
 }: Props) {
   const scale = size / CANVAS_SIZE;
+  const aodCustom = design.aod.mode === 'custom';
   const layers = aod
-    ? design.aod.mode === 'custom' && design.aod.layers.length
+    ? aodCustom && design.aod.layers.length
       ? design.aod.layers
-      : design.layers
+      : design.layers.map(aodReadableLayer)
     : design.layers;
   const ordered = [...layers].sort((a, b) => {
     const rank = (l: Layer) =>
@@ -398,6 +413,11 @@ export function LayerVisual({
           if (!layer.showSeconds) return base;
           return base.length === 5 ? `${base}:36` : base;
         })()
+      /* FX-2237aq：时 / 分可以分开摆放（网页端就是这样）；冒号用 text 层单独调。 */
+      : layer.kind === 'hours'
+      ? (time ?? DEFAULT_TEXT.time).slice(0, 2)
+      : layer.kind === 'minutes'
+      ? (time ?? DEFAULT_TEXT.time).slice(3, 5)
       : layer.kind === 'date' || layer.kind === 'weekday'
       ? (() => {
           if (layer.dateFormat === 'weekday' || layer.kind === 'weekday') return '周日';

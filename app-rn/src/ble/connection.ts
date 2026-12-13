@@ -222,9 +222,14 @@ class WatchConnection {
       const cur = this.snapshot;
       const next = [...cur.devices];
       for (const d of rows) {
-        if (!d.connected && !isCorosLike(d.name)) continue;
+        /* FX-2237ap：以前「已配对 + 当前连着」一律标成高驰 —— 站长那里一串乱码
+           蓝牙名（D3B8008236DC0002580700WP0）就混进了「只看高驰」。
+           现在只有名字真的像高驰（PACE / APEX / VERTIX / NOMAD / DURA / COROS）才算高驰；
+           其它已配对设备只在「显示全部」里出现。 */
+        const coros = isCorosLike(d.name);
+        if (!d.connected && !coros) continue;
         if (next.some(x => x.id === d.id)) continue;
-        next.push({id: d.id, name: d.name || '已配对的手表', rssi: null, coros: true, bonded: true} as ScannedDevice);
+        next.push({id: d.id, name: d.name || '已配对的手表', rssi: null, coros, bonded: true} as ScannedDevice);
       }
       /* FX-2232：附近设备可能上百个 —— 只看高驰优先，最多保留 40 条，避免列表卡死/闪退。 */
       const ordered = next.slice().sort((x, y) => {

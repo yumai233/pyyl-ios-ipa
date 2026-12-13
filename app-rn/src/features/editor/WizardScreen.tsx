@@ -2,6 +2,8 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import Animated, {FadeIn, runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {
   Alert,
+  BackHandler,
+  Modal,
   ScrollView,
   Share,
   StyleSheet,
@@ -126,6 +128,8 @@ export function WizardScreen() {
   const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
   const [compiledBin, setCompiledBin] = useState<{bytes: Uint8Array; targetId: string; magic: string; sha256: string} | null>(null);
   const [publishing, setPublishing] = useState(false);
+  /* FX-2237aq：最后一步先只做「模拟」，点右下角「发布」才切到发布页（同一屏两态）。 */
+  const [publishOpen, setPublishOpen] = useState(false);
   /* FX-2237ac：测试页的模拟状态放到页面级 —— 圆形预览固定在顶部，下面的控件单独滚动。 */
   const [simAod, setSimAod] = useState(false);
   const [simMinutes, setSimMinutes] = useState(10 * 60 + 24);
@@ -404,6 +408,23 @@ export function WizardScreen() {
     patchDesign(patch);
   };
 
+  /* FX-2237aq：编辑器内的手机返回键只回上一层，绝不退出软件。
+     （发布页 → 回到模拟；其它步骤 → 关闭编辑器回创作中心/上一页。） */
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (publishOpen) {
+        setPublishOpen(false);
+        return true;
+      }
+      if (nav.canGoBack()) {
+        nav.goBack();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [publishOpen, nav]);
+
   /* ---------------- 步骤与硬闸 ---------------- */
   const target = design ? targetById(design.targetId) : null;
   const mip = Boolean(target?.mip);
@@ -427,6 +448,7 @@ export function WizardScreen() {
     checkStep(id, {hasModel: Boolean(target), hasTime});
 
   const go = (id: StepId) => {
+    setPublishOpen(false);
     setStep(id);
     if (id === 'style' && design && !selectedLight) setSelectedLight(design.layers[0]?.id ?? null);
     if (id === 'aodStyle' && design && !selectedAod) setSelectedAod(design.aod.layers[0]?.id ?? null);
@@ -794,6 +816,30 @@ export function WizardScreen() {
   };
 
   /* ---------------- 渲染 ---------------- */
+  /* FX-2237ao：这几个 hook 必须**在**早退之前调用。
+     以前它们写在 `if (!design) return <正在打开…>` 之后 ⇒ 第一帧（草稿还没读到）少跑 3 个 hook，
+     读到草稿后多跑 3 个，React 直接抛「Rendered more hooks than during the previous render」。 */
+  const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, ['elements', 'style', 'aodElements', 'aodStyle'].includes(step) ? 236 : 280);
+  canvasSizeRef.current = canvasSize;
+  /* FX-2237ad：与网页端同一手感 —— 下方面板往下滚，圆形预览平滑缩小（最小 110），滚回顶部恢复。 */
+  const MIN_PREVIEW = 110;
+  const scrollY = useSharedValue(0);
+  const onScroll = useAnimatedScrollHandler(event => {
+    scrollY.value = event.contentOffset.y;
+  });
+  const circleStyle = useAnimatedStyle(() => {
+    const t = Math.min(1, Math.max(0, scrollY.value / 160));
+    const target = Math.min(canvasSize, MIN_PREVIEW);
+    const size = canvasSize + (target - canvasSize) * t;
+    return {width: size, height: size};
+  });
+  const scaleStyle = useAnimatedStyle(() => {
+    const t = Math.min(1, Math.max(0, scrollY.value / 160));
+    const target = Math.min(canvasSize, MIN_PREVIEW);
+    const k = target / canvasSize;
+    return {transform: [{scale: k + (1 - k) * (1 - t)}]};
+  });
+
   if (!design || !current) {
     return (
       <View style={styles.loading}>
@@ -815,28 +861,7 @@ export function WizardScreen() {
         progress: 60,
       }
     : undefined);
-  const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, ['elements', 'style', 'aodElements', 'aodStyle'].includes(step) ? 236 : 280);
-  canvasSizeRef.current = canvasSize;
   const showCanvas = true;
-
-  /* FX-2237ad：与网页端同一手感 —— 下方面板往下滚，圆形预览平滑缩小（最小 110），滚回顶部恢复。 */
-  const MIN_PREVIEW = 110;
-  const scrollY = useSharedValue(0);
-  const onScroll = useAnimatedScrollHandler(event => {
-    scrollY.value = event.contentOffset.y;
-  });
-  const circleStyle = useAnimatedStyle(() => {
-    const t = Math.min(1, Math.max(0, scrollY.value / 160));
-    const target = Math.min(canvasSize, MIN_PREVIEW);
-    const size = canvasSize + (target - canvasSize) * t;
-    return {width: size, height: size};
-  });
-  const scaleStyle = useAnimatedStyle(() => {
-    const t = Math.min(1, Math.max(0, scrollY.value / 160));
-    const target = Math.min(canvasSize, MIN_PREVIEW);
-    const k = target / canvasSize;
-    return {transform: [{scale: k + (1 - k) * (1 - t)}]};
-  });
 
   return (
     <View style={styles.root}>
@@ -1092,17 +1117,80 @@ export function WizardScreen() {
           )
         ) : null}
         {step === 'publish' ? (
-          <>
-            <PublishBody
-              errors={errors}
-              aod={simAod}
-              setAod={setSimAod}
-              minutes={simMinutes}
-              setMinutes={setSimMinutes}
-              sceneId={simSceneId}
-              setSceneId={setSimSceneId}
-              setRandomValues={setSimRandomValues}
-            />
+          <PublishBody
+            errors={errors}
+            aod={simAod}
+            setAod={setSimAod}
+            minutes={simMinutes}
+            setMinutes={setSimMinutes}
+            sceneId={simSceneId}
+            setSceneId={setSimSceneId}
+            setRandomValues={setSimRandomValues}
+          />
+        ) : null}
+        </Animated.View>
+      </Animated.ScrollView>
+
+      <View style={[styles.footer, {paddingBottom: Math.max(insets.bottom, space.m)}]}>
+        {prev ? (
+          <Button label="上一步" variant="secondary" size="small" onPress={() => go(prev)} style={styles.footBtn} />
+        ) : (
+          <View style={styles.footBtn} />
+        )}
+        <View style={styles.footGrow} />
+        {step === 'publish' ? (
+          <Button
+            label="发布"
+            size="small"
+            onPress={() => {
+              const verdict = check(step);
+              if (!verdict.ok) {
+                toast.show(verdict.message, 'err');
+                return;
+              }
+              setPublishOpen(true);
+            }}
+          />
+        ) : next ? (
+          <Button
+            label="下一步"
+            size="small"
+            onPress={() => {
+              const verdict = check(step);
+              if (!verdict.ok) {
+                toast.show(verdict.message, 'err');
+                return;
+              }
+              go(next);
+            }}
+          />
+        ) : null}
+      </View>
+
+      {/* FX-2237ar（站长 2026-12-13）：「发布面板单独一个界面」——
+          模拟页点「发布」后整屏滑入这一页（不是挤在模拟下面的一坨控件）。 */}
+      <Modal
+        visible={publishOpen}
+        animationType="slide"
+        presentationStyle="fullScreen"
+        onRequestClose={() => setPublishOpen(false)}>
+        <View style={[styles.publishScreen, {paddingTop: Math.max(insets.top, 8)}]}>
+          <View style={styles.publishHead}>
+            <Pressable
+              onPress={() => setPublishOpen(false)}
+              accessibilityLabel="返回模拟"
+              scaleTo={0.9}
+              style={styles.publishBack}>
+              <Icon name="back" size={20} color="text" />
+            </Pressable>
+            <Text variant="headline" weight="700" style={styles.publishTitle}>
+              发布
+            </Text>
+            <View style={styles.publishBack} />
+          </View>
+          <ScrollView
+            contentContainerStyle={{paddingBottom: insets.bottom + 28}}
+            showsVerticalScrollIndicator={false}>
             <PublishActions
               initialModel={PUBLISH_MODELS.find(item => item.targetId === bleSession.connected?.target?.id) ?? DEFAULT_PUBLISH_MODEL}
               compiled={compiledModel ? {label: `已为 ${compiledModel.label}（${compiledModel.resolution}px）编译`} : null}
@@ -1142,35 +1230,9 @@ export function WizardScreen() {
               }}
               onShare={url => void Share.share({message: url, url})}
             />
-          </>
-        ) : null}
-        </Animated.View>
-      </Animated.ScrollView>
-
-      <View style={[styles.footer, {paddingBottom: Math.max(insets.bottom, space.m)}]}>
-        {prev ? (
-          <Button label="上一步" variant="secondary" size="small" onPress={() => go(prev)} style={styles.footBtn} />
-        ) : (
-          <View style={styles.footBtn} />
-        )}
-        <View style={styles.footGrow} />
-        {step === 'publish' ? (
-          <Text variant="caption" color="muted2" style={styles.footBtn}>在上面选机型后编译</Text>
-        ) : next ? (
-          <Button
-            label="下一步"
-            size="small"
-            onPress={() => {
-              const verdict = check(step);
-              if (!verdict.ok) {
-                toast.show(verdict.message, 'err');
-                return;
-              }
-              go(next);
-            }}
-          />
-        ) : null}
-      </View>
+          </ScrollView>
+        </View>
+      </Modal>
 
       <OfficialFontPicker
         visible={officialFontOpen}
@@ -1514,6 +1576,16 @@ const styles = StyleSheet.create({
     borderTopColor: colors.line,
     backgroundColor: colors.bg,
   },
+  /* 独立发布页（整屏） */
+  publishScreen: {flex: 1, backgroundColor: colors.bg},
+  publishHead: {
+    height: 52,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: space.m,
+  },
+  publishBack: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
+  publishTitle: {flex: 1, textAlign: 'center'},
   footBtn: {minWidth: 84},
   footGrow: {flex: 1},
   sheetBody: {paddingHorizontal: space.screenPadding, paddingTop: space.l, paddingBottom: 40},

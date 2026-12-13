@@ -435,11 +435,15 @@ export function ElementsStep({
     addWithImage(kind);
   };
 
-  const timeOptions: {label: string; extra: Partial<Layer>}[] = [
+  const timeOptions: {label: string; extra: Partial<Layer>; kind?: LayerKind}[] = [
     {label: '24 小时 · 时:分', extra: {timeFormat: '24', timeGrouped: true, showSeconds: false}},
     {label: '24 小时 · 时 分', extra: {timeFormat: '24', timeGrouped: false, showSeconds: false}},
     {label: '12 小时 · 时:分', extra: {timeFormat: '12', timeGrouped: true, showSeconds: false}},
     {label: '带秒 · 时:分:秒', extra: {timeFormat: '24', timeGrouped: true, showSeconds: true}},
+    /* FX-2237aq：与网页端一样，时 / 分 / 冒号可以**分开**摆、分开调。 */
+    {label: '只要小时（分开摆）', extra: {}, kind: 'hours'},
+    {label: '只要分钟（分开摆）', extra: {}, kind: 'minutes'},
+    {label: '冒号（单独调大小/颜色）', extra: {text: ':', fontSize: 48, name: '冒号'}, kind: 'text'},
   ];
   const dateOptions: {label: string; extra: Partial<Layer>}[] = [
     {label: '12月07日', extra: {dateFormat: 'MM月DD日', showWeekday: false}},
@@ -536,7 +540,7 @@ export function ElementsStep({
             <Pressable
               key={opt.label}
               onPress={() => {
-                const kind = formatKind === 'time' ? 'time' : 'date';
+                const kind = (opt as {kind?: LayerKind}).kind ?? (formatKind === 'time' ? 'time' : 'date');
                 setFormatKind(null);
                 addWithImage(kind, opt.extra);
               }}

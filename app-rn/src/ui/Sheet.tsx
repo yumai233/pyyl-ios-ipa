@@ -91,7 +91,9 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
 
   return (
     <Modal visible transparent animationType="none" onRequestClose={onClose} statusBarTranslucent>
-      <View style={styles.root}>
+      {/* FX-2237ap：退场动画期间（或回调没回来时）也不许再吃触摸 —— 全屏 Modal 留在屏上
+          会让整页「什么都点不了」，这是本仓库反复踩过的坑（FX-2179）。 */}
+      <View style={styles.root} pointerEvents={visible ? 'auto' : 'none'}>
         <Animated.View style={[styles.backdrop, backdropStyle]}>
           <RNPressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭面板" />
         </Animated.View>

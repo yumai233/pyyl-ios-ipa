@@ -184,7 +184,6 @@ export function makeLayer(kind: LayerKind, index: number): Layer {
 
 export function createBlankDesign(targetId = 'pace-4'): EditorDesign {
   const target = targetById(targetId);
-  const time = {...makeLayer('time', 1), color: '#FFFFFF'};
   return {
     id: `draft-${Date.now()}`,
     name: '未命名表盘',
@@ -192,7 +191,9 @@ export function createBlankDesign(targetId = 'pace-4'): EditorDesign {
     /* FX-2178：默认黑底（网页同款），需要别的颜色在「选壁纸」里改。 */
     palette: ['#000000', '#000000'],
     backgroundGradient: {enabled: false, from: '#000000', to: '#000000', angle: 45, type: 'linear'},
-    layers: [time],
+    /* FX-2237aq（站长 2026-12-13）：「一进去就有默认时间」不合理 ——
+       空白稿就是空的，时间 / 日期 / 数据全部由用户自己加（时、分、冒号也能分开加）。 */
+    layers: [],
     aod: {mode: 'follow', backgroundColor: '#000000', layers: []},
     updatedAt: new Date().toISOString(),
   };

@@ -78,6 +78,12 @@ async function waitEngine(timeoutMs = 15000): Promise<boolean> {
 
 function friendly(message: string): string {
   const text = String(message || '');
+  /* FX-2237ap：引擎只给了错误码时也要说人话（1029 = 账号/密码不对，站长实测就是密码打错）。 */
+  const code = (text.match(/\b(10\d\d|11\d\d)\b/) ?? [])[1] || '';
+  if (code === '1029' || code === '1030' || code === '1031' || code === '1032') {
+    return '账号或密码不对，请检查邮箱/手机号和密码后重试。';
+  }
+  if (code === '1028') return '这个账号还没有注册过高驰，请先在 COROS App 里注册。';
   if (/Failed to fetch|Network request failed|网络/i.test(text)) return '网络不通，请检查手机网络';
   if (/HTTP\s*\d+/i.test(text)) return `COROS 服务返回 ${(text.match(/HTTP\s*\d+/i) ?? ['HTTP 错误'])[0]}`;
   if (/账号|密码|account|password/i.test(text)) return `账号或密码不对（${text}）`;

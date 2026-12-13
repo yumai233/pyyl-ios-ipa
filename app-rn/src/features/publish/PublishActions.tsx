@@ -166,32 +166,40 @@ export function PublishActions({
           <View style={styles.row}>
             <Button label="自己用：安装到手表" onPress={() => onInstall(model)} loading={installing} disabled={compiling || installing || publishing} />
           </View>
-          {/* 统一的上传/发布：两个编辑器都问同一句「要不要上传到社区」。 */}
-          <View style={styles.ask}>
-            <Text variant="caption" weight="700">要上传到社区吗？</Text>
-            <Text variant="label" color="muted2">
-              上传后会出现在社区；之后可以在「我的表盘」下架。
-            </Text>
-            <View style={styles.row}>
-              {communitySkipped ? (
-                <Button label="再上传到社区" variant="ghost" onPress={() => setCommunitySkipped(false)} />
-              ) : (
-                <>
-                  <Button
-                    label={publishLabel}
-                    onPress={() => onPublish(model, meta)}
-                    loading={publishing}
-                    disabled={!canPublish || compiling || installing || publishing}
-                  />
-                  <Button label="暂不上传" variant="ghost" onPress={() => setCommunitySkipped(true)} />
-                </>
-              )}
-            </View>
-          </View>
+          {/* FX-2237aq（站长 2026-12-13）：「先装，装完再问要不要上传到社区」——
+              没装成功之前不出现社区询问，避免用户以为必须先发布才能自己用。 */}
           {installed ? (
-            <View style={styles.notice}>
-              <Text variant="caption" color="ok" weight="700">已装到手表</Text>
-            </View>
+            <>
+              <View style={styles.notice}>
+                <Text variant="caption" color="ok" weight="700">已装到手表</Text>
+              </View>
+              <View style={styles.ask}>
+                <Text variant="caption" weight="700">要上传到社区吗？</Text>
+                <Text variant="label" color="muted2">
+                  上传后会出现在社区；不上传就只留在「我的表盘」，自己随时可以装。
+                </Text>
+                <View style={styles.row}>
+                  {communitySkipped ? (
+                    <>
+                      <Text variant="label" color="muted" style={styles.savedHint}>
+                        已存到「我的表盘」，只有你自己能看到。
+                      </Text>
+                      <Button label="再上传到社区" variant="ghost" onPress={() => setCommunitySkipped(false)} />
+                    </>
+                  ) : (
+                    <>
+                      <Button
+                        label={publishLabel}
+                        onPress={() => onPublish(model, meta)}
+                        loading={publishing}
+                        disabled={!canPublish || compiling || installing || publishing}
+                      />
+                      <Button label="只自己用" variant="ghost" onPress={() => setCommunitySkipped(true)} />
+                    </>
+                  )}
+                </View>
+              </View>
+            </>
           ) : null}
           {!canPublish ? (
             <View style={styles.row}>
@@ -263,4 +271,5 @@ const styles = StyleSheet.create({
     marginVertical: 6,
     gap: 4,
   },
+  savedHint: {alignSelf: 'center'},
 });

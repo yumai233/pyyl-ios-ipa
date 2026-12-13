@@ -30,8 +30,6 @@ import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
 import {isFullDesign, openDraftInEditor, openMarketDesignAsDraft} from '../editor/openAsEditor';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {entriesFromSourceFiles, dataUrlBytes} from '../../data/remote/officialEntries';
-import {ProCanvas} from '../editor-pro/ProCanvas';
-import {buildScene, createBlankProject} from '../../editor-core';
 import {bleSession} from '../../ble/session';
 import type {RootStackParamList} from '../../app/navigation/types';
 
@@ -93,15 +91,15 @@ function ImportRing() {
 }
 
 
-/** 完整模式草稿缩略图：优先用真实封面（官方导入时保存的官方预览），没有才退回 scene 真渲染。 */
+/**
+ * 完整模式草稿缩略图。
+ *
+ * FX-2237ap（站长 2026-12-13：「导入模板回到创作中心就卡住」）：
+ * 以前没有封面时会 `createBlankProject` + `buildScene` + `ProCanvas` **在列表里现算一张表盘**，
+ * 官方模板动辄几十个组件 —— 每张卡都要把整棵 SVG 建一遍，JS 线程被占满，整个界面像死掉。
+ * 现在只用「已有图片」：真实封面 → 服务端背景图 → 一个静态占位（不再建场景）。
+ */
 function ProDraftThumb({design, size}: {design: any; size: number}) {
-  const scene = React.useMemo(() => {
-    try {
-      return buildScene(createBlankProject({design}), {target: 120, withImages: false});
-    } catch {
-      return null;
-    }
-  }, [design]);
   const cover = typeof design?.coverUri === 'string' ? design.coverUri : '';
   if (cover) {
     return (
@@ -123,10 +121,9 @@ function ProDraftThumb({design, size}: {design: any; size: number}) {
       />
     );
   }
-  if (!scene) return <View style={[styles.draftProPreview, {width: size, height: size}]} />;
   return (
-    <View pointerEvents="none">
-      <ProCanvas scene={scene} size={size} selectedId={null} zoom={1} onSelect={() => {}} onDragEnd={() => {}} onZoom={() => {}} />
+    <View style={[styles.draftProPreview, styles.draftProEmpty, {width: size, height: size}]}>
+      <Icon name="sliders" size={22} color="muted2" />
     </View>
   );
 }
@@ -160,6 +157,11 @@ export function CreateTabScreen({
   const afterClose = useCallback((fn: () => void) => {
     setTimeout(fn, 240);
   }, []);
+  /* FX-2237aq：从「创作」浮层进编辑器前先关掉浮层 —— 否则它一直挂在编辑器后面，
+     手机返回键会被它截走（看起来像「返回直接退出软件」）。 */
+  const leaveOverlay = useCallback(() => {
+    if (embedded) onClose?.();
+  }, [embedded, onClose]);
   const [galleryOpen, setGalleryOpen] = useState(false);
   /* FX-2237q：导入完成后先问「完整 / 简易编辑器」，不再直接跳完整编辑器。 */
   const [editorChoice, setEditorChoice] = useState<{
@@ -478,12 +480,15 @@ export function CreateTabScreen({
       design: choice.design as any,
       editorMode: 'advanced',
     }).catch(() => {});
-    afterClose(() => nav.navigate('EditorPro', {
-      designId: choice.id,
-      targetId: choice.targetId,
-      fromCreate: true,
-    }));
-  }, [afterClose, editorChoice, nav]);
+    afterClose(() => {
+      leaveOverlay();
+      nav.navigate('EditorPro', {
+        designId: choice.id,
+        targetId: choice.targetId,
+        fromCreate: true,
+      });
+    });
+  }, [afterClose, editorChoice, leaveOverlay, nav]);
 
   const chooseSimpleEditor = useCallback(() => {
     const choice = editorChoice;
@@ -498,11 +503,14 @@ export function CreateTabScreen({
     /* 一个元素都还原不出来时，别把用户丢进一张空白简易稿：直接进完整编辑器并说明原因。 */
     if (!simple.layers?.length) {
       toast.show('这款官方表盘的元素没法在简易编辑器里还原，已改用完整编辑器打开。', 'normal');
-      afterClose(() => nav.navigate('EditorPro', {
-        designId: choice.id,
-        targetId: choice.targetId,
-        fromCreate: true,
-      }));
+      afterClose(() => {
+        leaveOverlay();
+        nav.navigate('EditorPro', {
+          designId: choice.id,
+          targetId: choice.targetId,
+          fromCreate: true,
+        });
+      });
       return;
     }
     setPendingSimpleDesign(choice.id, simple);
@@ -514,8 +522,11 @@ export function CreateTabScreen({
       design: simple,
       editorMode: 'wizard',
     }).catch(() => {});
-    afterClose(() => nav.navigate('Wizard', {designId: choice.id, fromCreate: true}));
-  }, [afterClose, editorChoice, nav, toast]);
+    afterClose(() => {
+      leaveOverlay();
+      nav.navigate('Wizard', {designId: choice.id, fromCreate: true});
+    });
+  }, [afterClose, editorChoice, leaveOverlay, nav, toast]);
 
   /* 「外部链接」= 作品 key：草稿就继续草稿，市场作品就生成一份底稿，两条都只进简易 / 完整两个编辑器。 */
   const commitImportLink = useCallback(async () => {
@@ -530,7 +541,8 @@ export function CreateTabScreen({
     setImportText('');
     const draft = await drafts.find(d => d.id === key);
     if (draft) {
-      openDraftInEditor(nav, draft.id, draft.design);
+      leaveOverlay();
+    openDraftInEditor(nav, draft.id, draft.design);
       return;
     }
     setImportBusy(true);
@@ -540,6 +552,7 @@ export function CreateTabScreen({
         toast.show('没有找到这个作品', 'err');
         return;
       }
+      leaveOverlay();
       await openMarketDesignAsDraft(nav, remote);
     } catch (e) {
       toast.show(e instanceof Error ? `导入失败：${e.message}` : '导入失败', 'err');
@@ -574,6 +587,7 @@ export function CreateTabScreen({
           design: design as any,
           editorMode: 'advanced',
         });
+        leaveOverlay();
         nav.navigate('EditorPro', {designId: id});
         return;
       }
@@ -591,6 +605,7 @@ export function CreateTabScreen({
         editorMode: 'wizard',
         wizardStep: 'model',
       });
+      leaveOverlay();
       nav.navigate('Wizard', {designId: id});
     } catch (e) {
       toast.show(e instanceof Error ? `导入失败：${e.message}` : '导入失败', 'err');
@@ -641,6 +656,7 @@ export function CreateTabScreen({
       }
       if (!added) throw new Error('这份备份里没有可导入的草稿');
       toast.show(`已导入 ${added} 份草稿`, 'ok');
+      leaveOverlay();
       openDraftInEditor(nav, firstId, firstDesign);
     } catch (e) {
       if (isErrorWithCode(e) && e.code === errorCodes.OPERATION_CANCELED) return;
@@ -787,6 +803,7 @@ export function CreateTabScreen({
                       setSelected(prev => prev.includes(d.id) ? prev.filter(x => x !== d.id) : [...prev, d.id]);
                       return;
                     }
+                    leaveOverlay();
                     openDraftInEditor(nav, d.id, d.design);
                   }}
                   onLongPress={() => {
@@ -853,7 +870,10 @@ export function CreateTabScreen({
           <Pressable
             onPress={() => {
               setModeOpen(false);
-              afterClose(() => nav.navigate('EditorPro', {fromCreate: true}));
+              afterClose(() => {
+                leaveOverlay();
+                nav.navigate('EditorPro', {fromCreate: true});
+              });
             }}
             scaleTo={0.98}
             style={styles.modeRow}>
@@ -873,7 +893,10 @@ export function CreateTabScreen({
           <Pressable
             onPress={() => {
               setModeOpen(false);
-              afterClose(() => nav.navigate('Wizard', {fromCreate: true}));
+              afterClose(() => {
+                leaveOverlay();
+                nav.navigate('Wizard', {fromCreate: true});
+              });
             }}
             scaleTo={0.98}
             style={styles.modeRow}>
@@ -1260,6 +1283,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.line,
   },
+  /* FX-2237ap：没有封面时用静态占位，不再在列表里现算一张表盘。 */
+  draftProEmpty: {backgroundColor: colors.panel2},
   draftMore: {position: 'absolute', top: space.s, right: space.s, width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
   draftName: {marginBottom: 2},
   empty: {paddingVertical: space.xxl, alignItems: 'center', gap: space.m},
