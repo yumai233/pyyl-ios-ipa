@@ -11,10 +11,11 @@
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, BackHandler, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
-import Animated, {useAnimatedScrollHandler, useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
+import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {useNavigation, useRoute} from '@react-navigation/native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
+import {motionMs} from '../../design/motion';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {renderDesignPreview} from '../../engine/bridge';
@@ -39,7 +40,7 @@ const MORE_ROWS: {id: SheetId; label: string; icon: 'layers' | 'sliders' | 'clou
   {id: 'layers', label: '图层', icon: 'layers'},
   {id: 'inspector', label: '属性', icon: 'sliders'},
   {id: 'import', label: '导入', icon: 'download'},
-  {id: 'install', label: '装机', icon: 'bluetooth'},
+  {id: 'install', label: '装机 / 发布', icon: 'bluetooth'},
   {id: 'automation', label: '自动化', icon: 'settings'},
 ];
 
@@ -53,6 +54,9 @@ export function EditorProScreen() {
   const [sheet, setSheet] = useState<SheetId | null>(null);
   const [zoom, setZoom] = useState(1);
   const [addOpen, setAddOpen] = useState(false);
+  /* FX-2237at：多选（与网页端左侧「多选」同一件事）——点画布累加/取消，批量隐藏/锁定/删除。 */
+  const [multiMode, setMultiMode] = useState(false);
+  const [multiIds, setMultiIds] = useState<string[]>([]);
   /* FX-2237n：控件槽 / 图表页的「预览第几页」只影响画布，不改设计稿。 */
   const [controlPage, setControlPage] = useState<string | null>(null);
   const [chartPreview, setChartPreview] = useState<string | null>(null);
@@ -103,24 +107,23 @@ export function EditorProScreen() {
     [width, height, insets.top, insets.bottom],
   );
 
-  /* FX-2237ad：与网页端同一手感 —— 参数面板往下滚，圆形预览从 full 平滑缩到 MIN；
-     滚回顶部再恢复。只在 UI 线程改宽高/缩放，不触发 React 重渲染，所以不卡。 */
+  /* FX-2237at（站长 2026-12-13）：「预览缩放太卡、特别容易闪动，一直在算上下滑动」——
+     以前按 scrollY 逐帧插值（16ms 一次 + 每帧改宽高），滚动时一直在重算。
+     现在只做**两档**：滚过 120 收起、回到 60 以内展开；只在跨阈值时切一次 + 一次 180ms 动画。
+     预览本身永远钉在顶部（不参与滚动），收起后左右两轨只留撤销 / 重做 / 多选。 */
   const MIN_PREVIEW = 120;
-  const scrollY = useSharedValue(0);
-  const onScroll = useAnimatedScrollHandler(event => {
-    scrollY.value = event.contentOffset.y;
-  });
-  const circleStyle = useAnimatedStyle(() => {
-    const t = Math.min(1, Math.max(0, scrollY.value / 160));
-    const target = Math.min(previewSize, MIN_PREVIEW);
-    const size = previewSize + (target - previewSize) * t;
-    return {width: size, height: size};
-  });
-  const scaleStyle = useAnimatedStyle(() => {
-    const t = Math.min(1, Math.max(0, scrollY.value / 160));
-    const target = Math.min(previewSize, MIN_PREVIEW);
-    return {transform: [{scale: target / previewSize + (1 - target / previewSize) * (1 - t)}]};
-  });
+  const [compact, setCompact] = useState(false);
+  const previewW = useSharedValue(previewSize);
+  useEffect(() => {
+    previewW.value = withTiming(compact ? Math.min(previewSize, MIN_PREVIEW) : previewSize, {duration: motionMs(180)});
+  }, [compact, previewSize, previewW]);
+  const circleStyle = useAnimatedStyle(() => ({width: previewW.value, height: previewW.value}));
+  const scaleStyle = useAnimatedStyle(() => ({transform: [{scale: previewW.value / previewSize}]}));
+  const onScroll = (e: {nativeEvent: {contentOffset: {y: number}}}) => {
+    const y = e.nativeEvent.contentOffset.y;
+    if (!compact && y > 120) setCompact(true);
+    else if (compact && y < 60) setCompact(false);
+  };
 
   /* FX-2237n：与网页 `feWatchBack` 同一套「下一页」——先翻图表页，没有多页时才切控件槽指标。
      预览只改本地 view（不改设计稿）；画布和引擎渲染都吃这份 previewDesign。 */
@@ -420,76 +423,184 @@ export function EditorProScreen() {
           <Text variant="label" color="muted2">编辑画布 {editor.target}×{editor.target} · 发布时选机型</Text>
         </View>
         <View style={styles.headerRight}>
-          <Pressable accessibilityRole="button" accessibilityLabel="撤销" onPress={editor.undo} disabled={!editor.host.canUndo()} style={[styles.headerBtn, !editor.host.canUndo() && styles.disabled]}>
-            <Icon name="undo" size={20} color="text" />
-          </Pressable>
-          <Pressable accessibilityRole="button" accessibilityLabel="重做" onPress={editor.redo} disabled={!editor.host.canRedo()} style={[styles.headerBtn, !editor.host.canRedo() && styles.disabled]}>
-            <Icon name="redo" size={20} color="text" />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="安装到手表"
-            onPress={() => setSheet('install')}
-            style={styles.headerBtn}>
-            <Icon name="bluetooth" size={20} color="text" />
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="保存到我的表盘"
-            onPress={() => {
-              void editor.save().then(ok => ok && editor.say('已保存到我的表盘'));
-            }}
-            disabled={editor.saving}
-            style={[styles.headerBtn, editor.saving && styles.disabled]}>
-            <Icon name="check" size={20} color="text" />
-          </Pressable>
+          {/* FX-2237at：撤销 / 重做 / 保存 / 安装 搬到预览左右两轨（与网页端一致），
+              顶栏只留「更多」，避免同一动作两处入口。 */}
           <Pressable accessibilityRole="button" accessibilityLabel="更多" onPress={() => setSheet('more')} style={styles.headerBtn}>
             <Icon name="more" size={20} color="text" />
           </Pressable>
         </View>
       </View>
 
-      {/* FX-2237ad：预览固定在顶部；滚动下方菜单时圆形预览平滑缩小（网页端手感），
-          只用 UI 线程的宽高/缩放动画，不重渲染画布。 */}
+      {/* FX-2237ad / FX-2237at：预览永远钉在顶部（不参与滚动）；
+          左右两轨放动作（与网页端一致），滚动只切两档，不再逐帧缩放。 */}
       <View style={styles.previewBlock}>
-        <Animated.View style={[styles.previewCircle, circleStyle]}>
-          <Animated.View style={[styles.previewScale, {width: previewSize, height: previewSize}, scaleStyle]}>
-            <ProCanvas
-              scene={previewScene}
-              size={previewSize}
-              selectedId={editor.selection}
-              zoom={zoom}
-              aodDim={editor.aodDim}
-              onSelect={id => {
-                editor.setSelection(id);
-                if (!id) return;
-                /* FX-2237ae：点中哪个元素，就打开能改它的页签（时间→时钟、日期→日期、
-                   数据→实时数据、背景图→背景、文字/形状→排列…），不再一律跳“排列”。 */
-                const hit = findLayer(editor.project, id);
-                setTab(tabForComponent(hit?.component, {aod: editor.aodMode}));
+        <View style={styles.previewWrap}>
+          <View style={styles.rail}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="撤销"
+              onPress={editor.undo}
+              disabled={!editor.host.canUndo()}
+              style={[styles.railBtn, !editor.host.canUndo() && styles.disabled]}>
+              <Icon name="undo" size={18} color="text" />
+              <Text variant="label" color="muted" style={styles.railLabel}>撤销</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="重做"
+              onPress={editor.redo}
+              disabled={!editor.host.canRedo()}
+              style={[styles.railBtn, !editor.host.canRedo() && styles.disabled]}>
+              <Icon name="redo" size={18} color="text" />
+              <Text variant="label" color="muted" style={styles.railLabel}>重做</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="多选"
+              accessibilityState={{selected: multiMode}}
+              onPress={() => {
+                setMultiMode(v => !v);
+                setMultiIds([]);
               }}
-              onDragEnd={endDrag}
-              onDragStart={startDrag}
-              onDragCancel={cancelDrag}
-              settleDrag={settleDrag}
-              onZoom={setZoom}
-              onLongPress={id => editor.toggleLock(id)}
-              onGroup={(a, b) => editor.groupWith(a, b)}
-              previewFrameUri={previewFrameUri}
-              renderUri={dragBaseUri && (dragging || settleDrag) ? dragBaseUri : renderUri}
-            />
-            {pageTarget ? (
+              style={[styles.railBtn, multiMode && styles.railBtnOn]}>
+              <Icon name="layers" size={18} color={multiMode ? 'accent' : 'text'} />
+              <Text variant="label" color={multiMode ? 'accent' : 'muted'} style={styles.railLabel}>多选</Text>
+            </Pressable>
+          </View>
+
+          <Animated.View style={[styles.previewCircle, circleStyle]}>
+            <Animated.View style={[styles.previewScale, {width: previewSize, height: previewSize}, scaleStyle]}>
+              <ProCanvas
+                scene={previewScene}
+                size={previewSize}
+                selectedId={editor.selection}
+                selectedIds={multiMode ? multiIds : undefined}
+                zoom={zoom}
+                aodDim={editor.aodDim}
+                onSelect={id => {
+                  if (multiMode) {
+                    if (!id) return;
+                    setMultiIds(ids => (ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id]));
+                    editor.setSelection(id);
+                    return;
+                  }
+                  editor.setSelection(id);
+                  if (!id) return;
+                  /* FX-2237ae：点中哪个元素，就打开能改它的页签（时间→时钟、日期→日期、
+                     数据→实时数据、背景图→背景、文字/形状→排列…），不再一律跳“排列”。 */
+                  const hit = findLayer(editor.project, id);
+                  setTab(tabForComponent(hit?.component, {aod: editor.aodMode}));
+                }}
+                onDragEnd={endDrag}
+                onDragStart={startDrag}
+                onDragCancel={cancelDrag}
+                settleDrag={settleDrag}
+                onZoom={setZoom}
+                onLongPress={id => editor.toggleLock(id)}
+                onGroup={(a, b) => editor.groupWith(a, b)}
+                previewFrameUri={previewFrameUri}
+                renderUri={dragBaseUri && (dragging || settleDrag) ? dragBaseUri : renderUri}
+              />
+              {pageTarget ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="下一页"
+                  onPress={stepPage}
+                  scaleTo={0.92}
+                  style={styles.watchNext}>
+                  <Icon name="chevronRight" size={18} color="onAccent" />
+                </Pressable>
+              ) : null}
+            </Animated.View>
+          </Animated.View>
+
+          {/* 收起后只保留左边一轨（撤销 / 重做 / 多选）——与站长口径一致。 */}
+          {compact ? (
+            <View style={styles.rail} />
+          ) : (
+            <View style={styles.rail}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="下一页"
-                onPress={stepPage}
-                scaleTo={0.92}
-                style={styles.watchNext}>
-                <Icon name="chevronRight" size={18} color="onAccent" />
+                accessibilityLabel="亮屏 / 息屏预览"
+                onPress={() => editor.setAodMode(!editor.aodMode)}
+                style={[styles.railBtn, editor.aodMode && styles.railBtnOn]}>
+                <Icon name={editor.aodMode ? 'eyeOff' : 'eye'} size={18} color={editor.aodMode ? 'accent' : 'text'} />
+                <Text variant="label" color={editor.aodMode ? 'accent' : 'muted'} style={styles.railLabel}>
+                  {editor.aodMode ? '息屏' : '亮屏'}
+                </Text>
               </Pressable>
-            ) : null}
-          </Animated.View>
-        </Animated.View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="安装到手表"
+                onPress={() => setSheet('install')}
+                style={styles.railBtn}>
+                <Icon name="bluetooth" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>安装</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="保存到我的表盘"
+                onPress={() => {
+                  void editor.save().then(ok => ok && editor.say('已保存到我的表盘'));
+                }}
+                disabled={editor.saving}
+                style={[styles.railBtn, editor.saving && styles.disabled]}>
+                <Icon name="check" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>保存</Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
+
+        {multiMode ? (
+          <View style={styles.multiBar}>
+            <Text variant="label" weight="700" color="accent">
+              已选 {multiIds.length}
+            </Text>
+            <View style={styles.multiActions}>
+              <Button
+                label="隐藏"
+                size="small"
+                variant="secondary"
+                disabled={!multiIds.length}
+                onPress={() => {
+                  editor.command('隐藏所选', multiIds.map(id => ({op: 'set_visibility', id, visible: false})));
+                  setMultiIds([]);
+                }}
+              />
+              <Button
+                label="锁定"
+                size="small"
+                variant="secondary"
+                disabled={!multiIds.length}
+                onPress={() => {
+                  editor.command('锁定所选', multiIds.map(id => ({op: 'set_locked', id, locked: true})));
+                  setMultiIds([]);
+                }}
+              />
+              <Button
+                label="删除"
+                size="small"
+                variant="secondary"
+                disabled={!multiIds.length}
+                onPress={() => {
+                  editor.command('删除所选', multiIds.map(id => ({op: 'remove_component', id})));
+                  setMultiIds([]);
+                  editor.setSelection(null);
+                }}
+              />
+              <Button
+                label="完成"
+                size="small"
+                onPress={() => {
+                  setMultiMode(false);
+                  setMultiIds([]);
+                }}
+              />
+            </View>
+          </View>
+        ) : null}
+
         <View style={styles.previewRow}>
           <Pressable onPress={() => setTab('arrange')} style={[styles.arrangeChip, tab === 'arrange' && styles.arrangeChipOn]}>
             <Icon name="sliders" size={15} color={tab === 'arrange' ? 'accent' : 'text'} />
@@ -512,7 +623,7 @@ export function EditorProScreen() {
         contentContainerStyle={{paddingBottom: 40 + insets.bottom}}
         showsVerticalScrollIndicator={false}
         onScroll={onScroll}
-        scrollEventThrottle={16}
+        scrollEventThrottle={64}
         keyboardShouldPersistTaps="handled">
         {/* 页签 + 内容 */}
         <EditorTabs editor={editor} tab={tab} onChangeTab={setTab} />
@@ -612,6 +723,25 @@ const styles = StyleSheet.create({
   title: {flex: 1, alignItems: 'center'},
   disabled: {opacity: 0.3},
   previewBlock: {alignItems: 'center', paddingTop: 4, backgroundColor: colors.bg},
+  /* FX-2237at：预览两侧的动作轨（左：撤销/重做/多选；右：亮息/安装/保存）。 */
+  previewWrap: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6},
+  rail: {width: 52, alignItems: 'center', gap: 10},
+  railBtn: {alignItems: 'center', justifyContent: 'center', paddingVertical: 4, width: 48},
+  railBtnOn: {backgroundColor: colors.accentSoft, borderRadius: radius.md},
+  railLabel: {marginTop: 2, fontSize: 10},
+  multiBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space.s,
+    alignSelf: 'stretch',
+    paddingHorizontal: space.m,
+    paddingVertical: 6,
+    backgroundColor: colors.accentSoft,
+    borderRadius: radius.md,
+    marginTop: 4,
+  },
+  multiActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
   previewCircle: {alignItems: 'center', justifyContent: 'center'},
   previewScale: {alignItems: 'center', justifyContent: 'center'},
   watchNext: {

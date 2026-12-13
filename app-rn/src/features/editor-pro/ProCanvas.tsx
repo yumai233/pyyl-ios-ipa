@@ -41,6 +41,8 @@ type Props = {
   renderUri?: string | null;
   /** 常亮预览亮度 0.25–1（只影响预览）。 */
   aodDim?: number;
+  /** FX-2237at：多选时把每一个选中层都画虚线框（拖动仍只作用于 selectedId）。 */
+  selectedIds?: string[];
 };
 
 const MASTER = 800;
@@ -308,12 +310,17 @@ function layerNode(layer: SceneLayer, scale: number) {
   );
 }
 
-export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, settleDrag, previewFrameUri, renderUri}: Props) {
+export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, settleDrag, previewFrameUri, renderUri}: Props) {
   const [drag, setDrag] = useState<{dx: number; dy: number; guides: {v: number[]; h: number[]}} | null>(null);
   const tapRef = useRef<{id: string; at: number} | null>(null);
   const longTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragRef = useRef({started: false, dx: 0, dy: 0, pinch: 0, zoom});
   const selected = scene.layers.find(layer => layer.id === selectedId) ?? null;
+  /* FX-2237at：多选时每个选中层都画虚线框（拖动只动 selectedId 那一层）。 */
+  const extraSelected = (selectedIds ?? [])
+    .filter(id => id !== selectedId)
+    .map(id => scene.layers.find(layer => layer.id === id))
+    .filter(Boolean) as SceneLayer[];
   const dragOffset = drag ?? settleDrag;
   const bg = scene.background ?? {color: "#000000", opacity: 1, gradient: null, imageUri: null};
   const gradient = bg.gradient && bg.gradient.enabled !== false ? bg.gradient : null;
@@ -473,6 +480,19 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
           {scene.mode === 'aod' && !renderUri ? (
             <Circle cx={size / 2} cy={size / 2} r={size / 2 - size * 0.035} fill="#000000" opacity={Math.max(0, 1 - aodDim)} />
           ) : null}
+          {extraSelected.map(layer => (
+            <Rect
+              key={`sel-${layer.id}`}
+              x={layer.box.x}
+              y={layer.box.y}
+              width={layer.box.w}
+              height={layer.box.h}
+              fill="none"
+              stroke={colors.accent}
+              strokeWidth={1.5}
+              strokeDasharray="4 3"
+            />
+          ))}
           {selected ? (
             <Rect
               x={selected.box.x + (dragOffset?.dx || 0)}
@@ -505,6 +525,19 @@ export function ProCanvas({scene, size, selectedId, zoom, onSelect, onDragEnd, o
                 </G>
               </G>
             ) : null}
+            {extraSelected.map(layer => (
+              <Rect
+                key={`rsel-${layer.id}`}
+                x={layer.box.x}
+                y={layer.box.y}
+                width={layer.box.w}
+                height={layer.box.h}
+                fill="none"
+                stroke={colors.accent}
+                strokeWidth={1.5}
+                strokeDasharray="4 3"
+              />
+            ))}
             {selected ? (
               <Rect
                 x={selected.box.x + (dragOffset?.dx || 0)}

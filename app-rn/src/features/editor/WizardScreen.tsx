@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import Animated, {FadeIn, runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import Animated, {FadeIn, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {
   Alert,
   BackHandler,
@@ -821,24 +821,23 @@ export function WizardScreen() {
      读到草稿后多跑 3 个，React 直接抛「Rendered more hooks than during the previous render」。 */
   const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, ['elements', 'style', 'aodElements', 'aodStyle'].includes(step) ? 236 : 280);
   canvasSizeRef.current = canvasSize;
-  /* FX-2237ad：与网页端同一手感 —— 下方面板往下滚，圆形预览平滑缩小（最小 110），滚回顶部恢复。 */
+  /* FX-2237ad / FX-2237at：圆形预览钉在顶部；滚动只切两档（见下），不再逐帧插值。 */
   const MIN_PREVIEW = 110;
-  const scrollY = useSharedValue(0);
-  const onScroll = useAnimatedScrollHandler(event => {
-    scrollY.value = event.contentOffset.y;
-  });
-  const circleStyle = useAnimatedStyle(() => {
-    const t = Math.min(1, Math.max(0, scrollY.value / 160));
-    const target = Math.min(canvasSize, MIN_PREVIEW);
-    const size = canvasSize + (target - canvasSize) * t;
-    return {width: size, height: size};
-  });
-  const scaleStyle = useAnimatedStyle(() => {
-    const t = Math.min(1, Math.max(0, scrollY.value / 160));
-    const target = Math.min(canvasSize, MIN_PREVIEW);
-    const k = target / canvasSize;
-    return {transform: [{scale: k + (1 - k) * (1 - t)}]};
-  });
+  /* FX-2237at（站长 2026-12-13）：「预览缩放太卡、特别容易闪动，一直在算上下滑动」——
+     以前每一帧都按 scrollY 连续插值（16ms 一次 worklet + 宽度变化），滚动时一直在重算。
+     现在只做**两档**：滚过 120 收起、回到 60 以内展开，只在跨阈值时切一次 + 一次 180ms 动画。 */
+  const [compact, setCompact] = useState(false);
+  const previewW = useSharedValue(canvasSize);
+  useEffect(() => {
+    previewW.value = withTiming(compact ? MIN_PREVIEW : canvasSize, {duration: motionMs(180)});
+  }, [compact, canvasSize, previewW]);
+  const circleStyle = useAnimatedStyle(() => ({width: previewW.value, height: previewW.value}));
+  const scaleStyle = useAnimatedStyle(() => ({transform: [{scale: previewW.value / canvasSize}]}));
+  const onScroll = (e: {nativeEvent: {contentOffset: {y: number}}}) => {
+    const y = e.nativeEvent.contentOffset.y;
+    if (!compact && y > 120) setCompact(true);
+    else if (compact && y < 60) setCompact(false);
+  };
 
   if (!design || !current) {
     return (
@@ -882,6 +881,23 @@ export function WizardScreen() {
             {design.name}
           </Text>
         </View>
+        {/* FX-2237at：与网页端一致 —— 撤销 / 重做放在顶栏，随时能点。 */}
+        <Pressable
+          onPress={undo}
+          disabled={!history.length}
+          accessibilityLabel="撤销"
+          scaleTo={0.9}
+          style={[styles.headCircle, !history.length && styles.headDisabled]}>
+          <Icon name="undo" size={18} color="text" />
+        </Pressable>
+        <Pressable
+          onPress={redo}
+          disabled={!future.length}
+          accessibilityLabel="重做"
+          scaleTo={0.9}
+          style={[styles.headCircle, !future.length && styles.headDisabled]}>
+          <Icon name="redo" size={18} color="text" />
+        </Pressable>
         <Pressable
           onPress={() => void persistDraft(true)}
           accessibilityLabel="保存草稿（每次编辑都会自动保存）"
@@ -974,7 +990,7 @@ export function WizardScreen() {
         contentContainerStyle={styles.body}
         showsVerticalScrollIndicator={false}
         onScroll={onScroll}
-        scrollEventThrottle={16}
+        scrollEventThrottle={64}
         keyboardShouldPersistTaps="handled">
         <View style={styles.rail}>
           {steps.map((s, i) => {
@@ -1450,6 +1466,7 @@ const styles = StyleSheet.create({
   },
   headCircleOff: {opacity: 0.45},
   headTitle: {flex: 1, alignItems: 'center', marginHorizontal: space.s},
+  headDisabled: {opacity: 0.35},
   handlesBtn: {
     paddingHorizontal: space.m,
     paddingVertical: 8,
