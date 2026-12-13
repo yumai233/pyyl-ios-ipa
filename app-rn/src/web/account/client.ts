@@ -1,7 +1,7 @@
 /**
  * client.ts — 原生账号通道（不再借网页 WebView / Cookie）
  *
- * 站长 2026-12-07：「App 完全独立于网页端」。
+ * App 使用原生 Bearer 会话通道；它与网页共用账号数据，不依赖网页页面或 Cookie。
  * 登录：`POST /api/account/login` 直接拿会话 token（服务端同时接受 `Authorization: Bearer`）。
  * token 存在 AsyncStorage；每次请求带 Bearer，服务端 `siteTokenOf()` 落回同一个
  * `accountRepo.sessionUser()`，所以账号数据只有一份，不靠网页页面。

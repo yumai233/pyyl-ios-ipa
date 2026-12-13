@@ -14,8 +14,7 @@ import {Sheet} from '../../ui/Sheet';
 import {Skeleton} from '../../ui/Skeleton';
 import {useToast} from '../../ui/Toast';
 import {AccountLoginSheet} from '../../components/AccountLoginSheet';
-import {WatchCanvas} from '../editor/canvas/WatchCanvas';
-import {deleteDraft, readDrafts, saveDraft} from '../../data/local/drafts';
+import {deleteDraft, listDrafts, saveDraft, type DraftMeta} from '../../data/local/drafts';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import RNFS from 'react-native-fs';
 import {accountCall, accountGetImageUri} from '../../web/account/client';
@@ -28,6 +27,7 @@ import {setPendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {editorDesignFromPackage, parseDesignPackage} from '../../engine/bridge';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
 import {isFullDesign, openDraftInEditor, openMarketDesignAsDraft} from '../editor/openAsEditor';
+import {mark} from '../../app/breadcrumb';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {entriesFromSourceFiles, dataUrlBytes} from '../../data/remote/officialEntries';
 import {bleSession} from '../../ble/session';
@@ -99,35 +99,6 @@ function ImportRing() {
  * 官方模板动辄几十个组件 —— 每张卡都要把整棵 SVG 建一遍，JS 线程被占满，整个界面像死掉。
  * 现在只用「已有图片」：真实封面 → 服务端背景图 → 一个静态占位（不再建场景）。
  */
-function ProDraftThumb({design, size}: {design: any; size: number}) {
-  const cover = typeof design?.coverUri === 'string' ? design.coverUri : '';
-  if (cover) {
-    return (
-      <Image
-        source={{uri: cover}}
-        style={[styles.draftProPreview, {width: size, height: size}]}
-        resizeMode="contain"
-      />
-    );
-  }
-  /* 旧稿没有 coverUri：官方导入稿至少有服务端背景图（带样式），先显示它，别画出空白 ProCanvas。 */
-  const background = typeof design?.background?.dataUri === 'string' ? design.background.dataUri : '';
-  if (background.startsWith('data:image') || background.startsWith('file://')) {
-    return (
-      <Image
-        source={{uri: background}}
-        style={[styles.draftProPreview, {width: size, height: size}]}
-        resizeMode="cover"
-      />
-    );
-  }
-  return (
-    <View style={[styles.draftProPreview, styles.draftProEmpty, {width: size, height: size}]}>
-      <Icon name="sliders" size={22} color="muted2" />
-    </View>
-  );
-}
-
 const dateText = (iso: string) => {
   const d = new Date(iso);
   if (!Number.isFinite(d.getTime())) return '';
@@ -145,7 +116,7 @@ export function CreateTabScreen({
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
   const {repo} = useDataSource();
-  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [drafts, setDrafts] = useState<DraftMeta[]>([]);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<'recent' | 'name'>('recent');
   const [selectMode, setSelectMode] = useState(false);
@@ -206,7 +177,7 @@ export function CreateTabScreen({
 
   useFocusEffect(
     useCallback(() => {
-      void readDrafts().then(setDrafts);
+      void listDrafts().then(setDrafts);
     }, []),
   );
 
@@ -552,7 +523,8 @@ export function CreateTabScreen({
     const draft = await drafts.find(d => d.id === key);
     if (draft) {
       leaveOverlay();
-    openDraftInEditor(nav, draft.id, draft.design);
+      mark(`nav:${draft.editorMode === 'advanced' ? 'EditorPro' : 'Wizard'}:${draft.id}`);
+      nav.navigate(draft.editorMode === 'advanced' ? 'EditorPro' : 'Wizard', {designId: draft.id, fromCreate: true});
       return;
     }
     setImportBusy(true);
@@ -703,7 +675,7 @@ export function CreateTabScreen({
               <Pressable
                 onPress={async () => {
                   for (const id of selected) await deleteDraft(id);
-                  setDrafts(await readDrafts());
+                  setDrafts(await listDrafts());
                   setSelected([]);
                   setSelectMode(false);
                   toast.show(`已删除 ${selected.length} 份草稿`, 'ok');
@@ -801,10 +773,10 @@ export function CreateTabScreen({
           <View style={styles.grid}>
             {list.map(d => {
               const target = targetById(d.targetId);
-              /* 完整模式草稿 = 内核 design（components），没有简易模式的 layers；
-                 这里只做「安全预览 + 正确入口」，入口只有简易 / 完整两套编辑器。 */
-              const advanced = Array.isArray((d.design as any)?.components) && !Array.isArray((d.design as any)?.layers);
-              const elementCount = advanced ? (d.design as any).components.length : d.design.layers.length;
+              /* FX-2237ay：列表只用索引元数据（不再把每份草稿几 MB 的设计读出来）；
+                 预览用保存好的封面，没有封面就静态占位。 */
+              const advanced = d.editorMode === 'advanced';
+              const elementCount = d.elements ?? 0;
               return (
                 <Pressable
                   key={d.id}
@@ -814,7 +786,8 @@ export function CreateTabScreen({
                       return;
                     }
                     leaveOverlay();
-                    openDraftInEditor(nav, d.id, d.design);
+                    mark(`nav:${advanced ? 'EditorPro' : 'Wizard'}:${d.id}`);
+                    nav.navigate(advanced ? 'EditorPro' : 'Wizard', {designId: d.id, fromCreate: true});
                   }}
                   onLongPress={() => {
                     setSelectMode(true);
@@ -828,10 +801,24 @@ export function CreateTabScreen({
                     </View>
                   ) : null}
                   <View style={styles.draftPreview}>
-                    {advanced ? (
-                      <ProDraftThumb design={d.design} size={previewSize} />
+                    {d.coverUri ? (
+                      <Image
+                        source={{uri: d.coverUri}}
+                        style={{width: previewSize, height: previewSize, borderRadius: previewSize / 2}}
+                        resizeMode="cover"
+                      />
                     ) : (
-                      <WatchCanvas design={d.design} size={previewSize} flat />
+                      <View
+                        style={{
+                          width: previewSize,
+                          height: previewSize,
+                          borderRadius: previewSize / 2,
+                          backgroundColor: colors.panel2,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}>
+                        <Icon name={advanced ? 'sliders' : 'dial'} size={26} color="muted2" />
+                      </View>
                     )}
                   </View>
                   <Pressable

@@ -32,6 +32,7 @@ import {useToast} from '../../ui/Toast';
 import {Slider} from '../../ui/Slider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {openLoginPrompt} from '../../app/loginPrompt';
+import {mark} from '../../app/breadcrumb';
 import {getDraft, saveDraft} from '../../data/local/drafts';
 import {takePendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {files} from '../../data/local/files';
@@ -153,17 +154,21 @@ export function WizardScreen() {
 
   /* ---------------- 载入草稿 ---------------- */
   useEffect(() => {
+    mark('wizard:load:start');
     let alive = true;
     (async () => {
       const id = route.params?.designId;
       /* FX-2237u：官方导入的简易工程先吃内存，超大字体帧/背景不必等 AsyncStorage。 */
       const pending = id ? takePendingSimpleDesign(id) : null;
+      mark('wizard:load:getDraft');
       const draft = pending ? null : (id ? await getDraft(id).catch(() => null) : null);
+      mark('wizard:load:draft-ok');
       const baseRaw = pending ?? draft?.design ?? createBlankDesign(bleSession.connected?.target?.id);
       /* 官方导入的草稿 targetId 可能是 W336 这类硬件码，先收敛成 App 的机型 id。 */
       const base = {...baseRaw, targetId: normalizeTargetId(baseRaw.targetId)};
       if (!alive) return;
       setDesign(base);
+      mark('wizard:load:ok');
       const wanted = (route.params?.startStep || (pending ? 'style' : draft?.wizardStep) || 'model') as StepId;
       setStep(WIZARD_STEPS.some(s => s.id === wanted) ? wanted : 'model');
     })();

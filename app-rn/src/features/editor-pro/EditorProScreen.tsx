@@ -25,6 +25,7 @@ import {Button} from '../../ui/Button';
 import {ProCanvas} from './ProCanvas';
 import {useProEditor, findLayer} from './useProEditor';
 import {tabForComponent} from './tabForComponent';
+import {mark} from '../../app/breadcrumb';
 import {EditorTabs, EDITOR_TABS, type EditorTabId} from './panels/EditorTabs';
 import {ConfigPanel} from './panels/ConfigPanel';
 import {InspectorPanel} from './panels/InspectorPanel';
@@ -70,6 +71,14 @@ export function EditorProScreen() {
     return () => clearInterval(timer);
   }, [animFrames.length]);
   const previewFrameUri = animFrames.length ? animFrames[animTick % animFrames.length] : null;
+
+  /* FX-2237ay：面包屑 —— 崩了也能知道走到哪一步（诊断页可见）。 */
+  useEffect(() => {
+    mark('editorpro:mount');
+  }, []);
+  useEffect(() => {
+    if (!editor.loading) mark('editorpro:project-ok');
+  }, [editor.loading]);
 
   /* FX-2237aq：手机返回键先关弹层，再回上一层；绝不直接退出软件。 */
   useEffect(() => {
@@ -259,9 +268,10 @@ export function EditorProScreen() {
   const dragSeq = useRef(0);
   const dragCache = useRef<{id: string; key: string; uri: string} | null>(null);
   const settleRef = useRef(false);
+  /* FX-2237ay：拖动底图的 key 也不再序列化整份设计（导入稿几十 MB，会卡死）。 */
   const dragBaseKey = useMemo(
-    () => [editor.target, editor.aodMode ? 'aod' : 'bright', JSON.stringify(previewDesign)].join('|'),
-    [editor.target, editor.aodMode, previewDesign],
+    () => [editor.target, editor.aodMode ? 'aod' : 'bright', editor.version].join('|'),
+    [editor.target, editor.aodMode, editor.version],
   );
   const renderDragBase = useCallback(async (id: string) => {
     const baseDesign = {
@@ -346,7 +356,17 @@ export function EditorProScreen() {
   useEffect(() => {
     let alive = true;
     const seq = ++renderSeq.current;
-    const renderKey = [editor.target, editor.aodMode ? 'aod' : 'bright', editor.version, JSON.stringify(previewDesign)].join('|');
+    /* FX-2237ay：以前这里是 `JSON.stringify(previewDesign)` —— 导入稿的背景/字体帧有几十 MB，
+       每渲染一次就同步序列化一遍，直接卡死十几秒。改成用「版本 + 目标 + 模式 + 翻页」当键，
+       `editor.version` 每次改动都会变，效果一样但不再序列化整份设计。 */
+    const renderKey = [
+      editor.target,
+      editor.aodMode ? 'aod' : 'bright',
+      editor.version,
+      currentControlPage,
+      currentChartPage,
+      editor.selection ?? '',
+    ].join('|');
     if (renderKey === lastRenderKey.current) return () => { alive = false; };
     /* 140ms 防抖：拖动/连续改属性时只在停手后出一次图（原来 90ms 会排队）。 */
     const timer = setTimeout(() => {

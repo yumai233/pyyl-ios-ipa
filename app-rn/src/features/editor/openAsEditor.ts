@@ -13,6 +13,7 @@ import type {Design} from '../../domain/types';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {saveDraft} from '../../data/local/drafts';
 import {designIdForListing} from '../../engine/bridge';
+import {mark} from '../../app/breadcrumb';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -25,9 +26,11 @@ export function isFullDesign(design: unknown): boolean {
 /** 继续编辑一份草稿：完整设计进完整编辑器，其余一律进简易编辑器。 */
 export function openDraftInEditor(nav: Nav, id: string, design: unknown, fromCreate = true): void {
   if (isFullDesign(design)) {
+    mark(`nav:EditorPro:${id}`);
     nav.navigate('EditorPro', {designId: id, fromCreate});
     return;
   }
+  mark(`nav:Wizard:${id}`);
   nav.navigate('Wizard', {designId: id, fromCreate});
 }
 
@@ -47,5 +50,6 @@ export async function openMarketDesignAsDraft(nav: Nav, design: Design, targetId
     editorMode: 'wizard',
     wizardStep: 'model',
   }).catch(() => {});
+  mark(`nav:Wizard:${id}`);
   nav.navigate('Wizard', {designId: id, fromCreate: true});
 }

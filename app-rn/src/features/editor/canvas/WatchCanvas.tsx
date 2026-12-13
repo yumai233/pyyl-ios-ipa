@@ -138,6 +138,26 @@ function WatchCanvasImpl({
         {width: size, height: size, borderRadius: size / 2},
         !flat && styles.ring,
       ]}>
+      {/* FX-2237ay：背景照片用普通 <Image> 画，不再塞进 <SvgImage>。
+          react-native-svg 处理几 MB 的 base64 背景会卡到几十秒（安卓实测），而这里外层
+          本来就有 overflow:hidden + 圆形圆角，用普通 Image 视觉一致、快一个量级。 */}
+      {!aod && design.backgroundImage ? (
+        (() => {
+          const zoom = Math.max(1, Math.min(2.25, design.backgroundZoom ?? 1));
+          const w = size * zoom;
+          const h = size * zoom;
+          const x = (size - w) / 2 + (design.backgroundX ?? 0) * size;
+          const y = (size - h) / 2 + (design.backgroundY ?? 0) * size;
+          return (
+            <Image
+              source={{uri: design.backgroundImage}}
+              style={{position: 'absolute', left: x, top: y, width: w, height: h}}
+              resizeMode="cover"
+              fadeDuration={0}
+            />
+          );
+        })()
+      ) : null}
       <Svg width={size} height={size} viewBox={`0 0 ${CANVAS_SIZE} ${CANVAS_SIZE}`}>
         <Defs>
           <ClipPath id="dialClip">
@@ -181,25 +201,7 @@ function WatchCanvasImpl({
           })()}
         </Defs>
         <G clipPath="url(#dialClip)">
-          {!aod && design.backgroundImage ? (
-            (() => {
-              const zoom = Math.max(1, Math.min(2.25, design.backgroundZoom ?? 1));
-              const w = CANVAS_SIZE * zoom;
-              const h = CANVAS_SIZE * zoom;
-              const x = (CANVAS_SIZE - w) / 2 + (design.backgroundX ?? 0) * CANVAS_SIZE;
-              const y = (CANVAS_SIZE - h) / 2 + (design.backgroundY ?? 0) * CANVAS_SIZE;
-              return (
-                <SvgImage
-                  href={{uri: design.backgroundImage}}
-                  x={x}
-                  y={y}
-                  width={w}
-                  height={h}
-                  preserveAspectRatio="xMidYMid slice"
-                />
-              );
-            })()
-          ) : (
+          {!aod && design.backgroundImage ? null : (
             <Rect
               x={0}
               y={0}

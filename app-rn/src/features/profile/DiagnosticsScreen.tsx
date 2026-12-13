@@ -10,6 +10,7 @@ import {Button} from '../../ui/Button';
 import {EmptyState} from '../../ui/EmptyState';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {clearCrashLog, readCrashLog, type CrashEntry} from '../../app/crashLog';
+import {readCrumbs} from '../../app/breadcrumb';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -29,12 +30,16 @@ export function DiagnosticsScreen() {
   const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const [list, setList] = useState<CrashEntry[]>([]);
+  const [crumbs, setCrumbs] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
 
   const reload = useCallback(() => {
     setLoading(true);
-    void readCrashLog()
-      .then(setList)
+    void Promise.all([readCrashLog(), readCrumbs()])
+      .then(([entries, steps]) => {
+        setList(entries);
+        setCrumbs(steps);
+      })
       .finally(() => setLoading(false));
   }, []);
 
@@ -72,6 +77,19 @@ export function DiagnosticsScreen() {
 
         {!loading && !list.length ? (
           <EmptyState title="还没有记录" body="如果 App 出过错，这里会出现最近 20 条。" />
+        ) : null}
+
+        {crumbs.length ? (
+          <View style={styles.card}>
+            <Text variant="label" weight="700" color="accent">
+              最近走过的步骤（面包屑）
+            </Text>
+            {crumbs.slice(-12).map((line, i) => (
+              <Text key={`${line}-${i}`} variant="label" color="muted2" style={styles.crumb} selectable>
+                {line}
+              </Text>
+            ))}
+          </View>
         ) : null}
 
         {list.map((e, i) => (
@@ -127,6 +145,7 @@ const styles = StyleSheet.create({
   },
   row: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
   msg: {lineHeight: 20},
+  crumb: {marginTop: 2, lineHeight: 15},
   stack: {lineHeight: 15},
   actions: {marginTop: space.s},
 });
