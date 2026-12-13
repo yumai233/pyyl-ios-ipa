@@ -6,11 +6,12 @@ import {colors, radius} from '../../design/tokens';
 import {shape} from '../../design/platform';
 import {Cover} from '../../ui/Cover';
 import {Pressable} from '../../ui/Pressable';
+import {setDetailOrigin} from '../../ui/detailOrigin';
+import {useRef} from 'react';
 import {Text} from '../../ui/Text';
 import {MorphIcon} from '../../ui/MorphIcon';
 import {motionMs, dur} from '../../design/motion';
 import {CARD_CHROME, CARD_GEOMETRY, cardBoxHeight, coverSize} from '../../ui/cardGeometry';
-import {Confetti} from '../onboarding/Confetti';
 import {hapticLight, hapticSuccess} from '../../ui/haptics';
 
 type Props = {
@@ -54,25 +55,32 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
       return {};
     }
   });
-  const [burst, setBurst] = React.useState(false);
   const pressFavorite = React.useCallback(() => {
     if (favorite) {
       hapticLight();
     } else {
-      /* FX-2237ai：加收藏 = 成功触感 + 卡片上一小簇礼花；取消只轻震。 */
       hapticSuccess();
-      setBurst(true);
-      setTimeout(() => setBurst(false), 900);
     }
     onToggleFavorite();
   }, [favorite, onToggleFavorite]);
 
-  /* FX-2172：点卡片直接导航（系统原生转场）。旧实现先量一次封面位置再 navigate，
-     多一次 UI 线程往返，点下去会晚一拍才响应，看起来就是「闪一下」。 */
+  /* FX-2237cm：点卡片时量一次封面在窗口里的矩形，交给详情页做「从卡片长到详情」的连续动画。 */
+  const thumbRef = useRef<View | null>(null);
+  const openCard = React.useCallback(() => {
+    const node = thumbRef.current as unknown as {measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void} | null;
+    if (node?.measureInWindow) {
+      node.measureInWindow((x, y, w, h) => {
+        setDetailOrigin({x, y, w, h, coverUrl: design.coverUrl, palette: design.palette, seed: design.id});
+        onPress();
+      });
+      return;
+    }
+    onPress();
+  }, [design.coverUrl, design.id, design.palette, onPress]);
 
   return (
     <Pressable
-      onPress={onPress}
+      onPress={openCard}
       scaleTo={0.985}
       ripple
       containerStyle={styles.clip}
@@ -86,13 +94,8 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
         </View>
       ) : null}
 
-      {burst ? (
-        <View pointerEvents="none" style={styles.confetti}>
-          <Confetti size={120} />
-        </View>
-      ) : null}
-
-      <View style={[styles.thumb, {width: coverW, height: coverH}]}>
+      
+      <View ref={thumbRef as any} collapsable={false} style={[styles.thumb, {width: coverW, height: coverH}]}>
         <Cover coverUrl={design.coverUrl} palette={design.palette} seed={design.id} size={coverW} height={coverH} rounded={coverW / 2} fit="cover" />
       </View>
 

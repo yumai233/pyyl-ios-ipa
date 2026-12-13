@@ -239,6 +239,7 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
         targetId,
         (ratio, stage) => updateDownloadProgress(ratio ?? 0, stage || '正在打包表盘…'),
         bake,
+        (editor.project.design as Record<string, any>).publishMeta ?? null,
       );
       compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
       /* FX-2222：动态数值由手表固件画，**只能用字模帧**；没有字模就会用固件字体，
@@ -258,15 +259,17 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
       /* FX-2237r：编译成功就落一份「我的表盘」（本机草稿 + 工程），但**不上云**。 */
       await editor.save().catch(() => {});
       setMessage(`编译完成：${model.label}（${targetId}）${compiled[0].magic} ${compiled[0].bytes.length}B`);
+      return compiled;
     } catch (error) {
       hideDownloadProgress();
       setMessage(`编译失败：${String((error as Error).message ?? error)}`);
+      return null;
     } finally {
       setBusy('');
     }
   };
 
-  const publish = async (model: PublishModel, meta: {name: string; description: string; author: string}) => {
+  const publish = async (model: PublishModel, meta: {name: string; description: string; author: string; coverDataUrl?: string}) => {
     setBusy('publish');
     setMessage('');
     try {
@@ -276,6 +279,7 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
         authorName: meta.author,
         description: meta.description,
         targetId: model.targetId,
+        coverDataUrl: meta.coverDataUrl,
         bins: bins.map(item => ({targetId: item.targetId, bytes: item.bytes})),
       });
       const url = `${API_BASE}/user#d=${encodeURIComponent(result.key || result.id)}`;
@@ -288,18 +292,15 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
     }
   };
 
-  const installNow = async () => {
-    if (!bins.length) {
-      setMessage('先编译 BIN');
-      return;
-    }
+  const installWithBin = async (bin: {targetId: string; bytes: Uint8Array}) => {
     setBusy('install');
     setMessage('');
     try {
       const designId = String((editor.project as any)?.design?.id || (editor.project as any)?.id || `pro-${Date.now()}`);
-      const bin = bins[0];
       await files.savePackage(designId, bin.bytes);
       try { await kv.set(`package:target:${designId}`, bin.targetId); } catch { /* 目标机型缓存失败不拦安装 */ }
+      /* FX-2237ck：先关掉整屏发布页，再去装机页（否则 Modal 会盖在装机页上面）。 */
+      onClose?.();
       nav.navigate('Install', {designId, name: editor.project.name});
     } catch (error) {
       setMessage(`准备安装包失败：${String((error as Error).message ?? error)}`);
@@ -308,9 +309,34 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
     }
   };
 
+  const installNow = async () => {
+    const bin = bins[0];
+    if (!bin) {
+      setMessage('先编译 BIN');
+      return;
+    }
+    await installWithBin(bin);
+  };
+
+  /** FX-2237cc：一个按钮 = 编译 + 安装（站长：「点发布就自动编译，不要先编译再发布」）。 */
+  const compileAndInstall = async (model: PublishModel) => {
+    const built = await compile(model);
+    const bin = built?.[0];
+    if (!bin) return;
+    await installWithBin(bin);
+  };
+
   return (
-    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+    <View style={{flex: 1}}>
+      {rights.ok === false ? (
+        <View style={styles.row}>
+          <Notice tone="warn" text={`发布权属：${rights.reason ?? '不可发布'}`} />
+        </View>
+      ) : null}
       <PublishActions
+        fill
+        onClose={onClose}
+        connectedModel={initialModel}
         initialModel={initialModel}
         compiled={bins.length && compiledModel
           ? {
@@ -323,23 +349,14 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
         canPublish={rights.ok !== false}
         onLogin={() => openLoginPrompt('上传到社区需要登录引力号')}
         onCompile={model => void compile(model)}
-        onInstall={() => void installNow()}
+        onInstall={model => void compileAndInstall(model)}
         onPublish={(model, meta) => void publish(model, meta)}
         onShare={url => void Share.share({message: url, url})}
         defaultName={editor.project.name}
+        publishMeta={(editor.project.design as Record<string, any>).publishMeta ?? {}}
+        onPublishMetaChange={patch => editor.setPublishMeta(patch)}
       />
-      {rights.ok === false ? (
-        <View style={styles.row}>
-          <Notice tone="warn" text={`发布权属：${rights.reason ?? '不可发布'}`} />
-        </View>
-      ) : null}
-      {onClose ? (
-        <View style={styles.row}>
-          <Button label="取消" variant="ghost" onPress={onClose} />
-        </View>
-      ) : null}
-      <View style={{height: 40}} />
-    </ScrollView>
+    </View>
   );
 }
 

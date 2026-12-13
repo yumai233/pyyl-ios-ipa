@@ -59,7 +59,7 @@ export function TextField({value, onCommit, placeholder, keyboard = 'default'}: 
       style={styles.input}
       value={draft}
       placeholder={placeholder}
-      placeholderTextColor={colors.tertiary}
+      placeholderTextColor={colors.muted2}
       keyboardType={keyboard === 'numeric' ? 'numbers-and-punctuation' : 'default'}
       autoCapitalize="none"
       autoCorrect={false}

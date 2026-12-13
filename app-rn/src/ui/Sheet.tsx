@@ -17,6 +17,10 @@ type Props = {
   grabber?: boolean;
   /** 内容本身要滚动时（例如长列表）传 false：避免抽屉 Pan 抢走纵向滚动。 */
   panEnabled?: boolean;
+  /** FX-2237cl（站长 2026-12-14）：像 Link 一样，抓住顶部横条往上一拉就变全屏。 */
+  expandable?: boolean;
+  /** 拉满后的高度比例（默认 0.96，留出状态栏）。 */
+  expandedRatio?: number;
 };
 
 /**
@@ -27,12 +31,16 @@ type Props = {
  * 时，第二个原生 Modal 会被第一个的 dismiss 吞掉 —— 表现就是「点了没反应」。
  * 所以退回自绘抽屉：高度可控、可拖拽关闭、层叠也稳。
  */
-export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = true, panEnabled = true}: Props) {
+export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = true, panEnabled = true, expandable = true, expandedRatio = 0.96}: Props) {
   const {height} = useWindowDimensions();
   const sheetHeight = Math.round(height * heightRatio);
+  const fullHeight = Math.max(sheetHeight, Math.min(Math.round(height * expandedRatio), height - 32));
   const translateY = useSharedValue<number>(distance.sheet);
   const opacity = useSharedValue(0);
   const backdrop = useSharedValue(0);
+  /* 可拉伸的「当前高度」：半屏 ↔ 全屏。 */
+  const expandHeight = useSharedValue<number>(sheetHeight);
+  const dragStart = useSharedValue<number>(sheetHeight);
   const [mounted, setMounted] = React.useState(visible);
 
   useEffect(() => {
@@ -68,8 +76,38 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
     return () => clearTimeout(timer);
   }, [visible]);
 
+  useEffect(() => {
+    if (visible) expandHeight.value = sheetHeight;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, sheetHeight]);
+
+  /* FX-2237cl：抓顶部横条往上/下拉（半屏 ↔ 全屏）；拉过 18% 就关。 */
+  const expandPan = Gesture.Pan()
+    .enabled(expandable)
+    .onBegin(() => {
+      dragStart.value = expandHeight.value;
+    })
+    .onUpdate(e => {
+      const next = Math.max(sheetHeight, Math.min(fullHeight, dragStart.value - e.translationY));
+      expandHeight.value = next;
+    })
+    .onEnd(e => {
+      const current = expandHeight.value;
+      const mid = (sheetHeight + fullHeight) / 2;
+      if (e.velocityY > 900 || current < sheetHeight * 0.82) {
+        expandHeight.value = withTiming(sheetHeight, {duration: motionMs(dur.normal), easing: easing.decel});
+        runOnJS(onClose)();
+        return;
+      }
+      const goFull = e.velocityY < -450 || (e.velocityY <= 450 && current > mid);
+      expandHeight.value = withTiming(goFull ? fullHeight : sheetHeight, {
+        duration: motionMs(dur.detail),
+        easing: easing.spring,
+      });
+    });
+
   const pan = Gesture.Pan()
-    .enabled(panEnabled)
+    .enabled(panEnabled && !expandable)
     .onUpdate(e => {
       translateY.value = Math.max(0, e.translationY);
     })
@@ -84,7 +122,7 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
   /* FX-2237aw：worklet 抛错会跨 JSI abort —— 兜住（出错就保持原位）。 */
   const animStyle = useAnimatedStyle(() => {
     try {
-      return {transform: [{translateY: translateY.value}], opacity: opacity.value};
+      return {height: expandHeight.value, transform: [{translateY: translateY.value}], opacity: opacity.value};
     } catch {
       return {};
     }
@@ -108,8 +146,18 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
           <RNPressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭面板" />
         </Animated.View>
         <GestureDetector gesture={pan}>
-          <Animated.View style={[styles.sheet, {height: sheetHeight}, animStyle]}>
-            {grabber ? <View style={styles.grabber} /> : null}
+          <Animated.View style={[styles.sheet, animStyle]}>
+            {grabber ? (
+              expandable ? (
+                <GestureDetector gesture={expandPan}>
+                  <View style={styles.grabberWrap} accessibilityLabel="上拉全屏 / 下拉收起">
+                    <View style={styles.grabber} />
+                  </View>
+                </GestureDetector>
+              ) : (
+                <View style={styles.grabber} />
+              )
+            ) : null}
             {textChildren(children)}
           </Animated.View>
         </GestureDetector>
@@ -120,7 +168,7 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
 
 const styles = StyleSheet.create({
   root: {flex: 1, justifyContent: 'flex-end'},
-  backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(26,26,26,0.28)'},
+  backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: colors.overlay},
   sheet: {
     backgroundColor: colors.panel,
     borderTopLeftRadius: shape.sheet,
@@ -134,8 +182,9 @@ const styles = StyleSheet.create({
     height: 4,
     borderRadius: radius.pill,
     backgroundColor: colors.line2,
-    marginBottom: space.s,
   },
+  /* FX-2237cl：横条自己的触控区（比 4px 高得多，方便往上拉）。 */
+  grabberWrap: {alignItems: 'center', justifyContent: 'center', paddingVertical: 10, marginTop: -space.s, marginBottom: space.xs},
 });
 
 Sheet.displayName = 'AppSheet';

@@ -70,7 +70,7 @@ export function CorosLoginModal({
             value={email}
             onChangeText={setEmail}
             placeholder="高驰账号（邮箱）"
-            placeholderTextColor={colors.tertiary}
+            placeholderTextColor={colors.muted2}
             autoCapitalize="none"
             autoCorrect={false}
             keyboardType="email-address"
@@ -80,7 +80,7 @@ export function CorosLoginModal({
             value={password}
             onChangeText={setPassword}
             placeholder="密码"
-            placeholderTextColor={colors.tertiary}
+            placeholderTextColor={colors.muted2}
             secureTextEntry
             autoCapitalize="none"
             autoCorrect={false}

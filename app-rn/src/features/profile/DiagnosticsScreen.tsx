@@ -1,4 +1,4 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useState} from 'react';
 import {Alert, ScrollView, Share, StyleSheet, View} from 'react-native';
 import {useNavigation} from '@react-navigation/native';
@@ -66,13 +66,7 @@ export function DiagnosticsScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.topbar}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700">
-          诊断日志
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="诊断日志" onBack={() => nav.goBack()} />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         <Text variant="label" color="muted" style={styles.hint}>

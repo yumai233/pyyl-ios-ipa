@@ -50,6 +50,12 @@ export const dur = {
   /** 图标旋转 / 骨架 shimmer */
   spinner: 900,
   shimmer: 1200,
+  /** 按钮/进度条脉冲（不确定态） */
+  pulse: 620,
+  /** 扫描环慢呼吸 */
+  scanPulse: 1800,
+  /** 创作页加载环一圈 */
+  spinFast: 1100,
   /** 连接成功的礼花（一次性） */
   confetti: 1100,
   /** 扫描虚线环转一圈 */
@@ -171,10 +177,9 @@ export function chipPop() {
 export function likePop() {
   if (!motionEnabled()) return withTiming(1, {duration: 0});
   return withSequence(
-    withTiming(1.32, {duration: motionMs(91), easing: easing.spring}),
-    withTiming(0.94, {duration: motionMs(65), easing: easing.spring}),
-    withTiming(1, {duration: motionMs(104), easing: easing.spring}),
-  );
+      withTiming(1.08, {duration: motionMs(90), easing: easing.spring}),
+      withTiming(1, {duration: motionMs(110), easing: easing.spring}),
+    );
 }
 
 /** 进场延迟：网页卡片网格 28ms 一档、封顶 200ms。 */

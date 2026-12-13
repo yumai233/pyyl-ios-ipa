@@ -1,4 +1,4 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
@@ -91,13 +91,7 @@ export function AuthorHomeScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700">
-          我的作者主页
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="我的作者主页" onBack={() => nav.goBack()} />
 
       {!account.user ? (
         <EmptyState

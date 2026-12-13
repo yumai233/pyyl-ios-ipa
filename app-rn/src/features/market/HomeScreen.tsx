@@ -2,7 +2,6 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   FlatList,
-  Platform,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -32,7 +31,7 @@ import {Avatar} from '../../ui/Avatar';
 import {Chip} from '../../ui/Chip';
 import {Skeleton} from '../../ui/Skeleton';
 import {CardSkeleton} from '../../ui/CardSkeleton';
-import {CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
+import {CARD_CHROME, CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
 import {EmptyState} from '../../ui/EmptyState';
 import {SegmentedControl} from '../../ui/SegmentedControl';
 import {ErrorState} from '../../ui/ErrorState';
@@ -807,11 +806,8 @@ function BannerCarousel({
   );
 }
 
-/* Android 拿不到桃色阴影（elevation 只会画灰影），改用 1px 暖色描边：更平、更省一次合成。 */
-const cardChrome =
-  Platform.OS === 'ios'
-    ? shadow.card
-    : ({borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line} as const);
+/* 卡片外壳与市场卡片同一份（CARD_CHROME）：1px 暖色描边 + 桃色柔光，两端同形。 */
+const cardChrome = CARD_CHROME;
 
 const styles = StyleSheet.create({
   searchBtn: {
@@ -828,8 +824,8 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 0,
     top: 0,
-    height: 34,
-    borderRadius: 17,
+    height: 32,
+    borderRadius: 16,
     backgroundColor: colors.accent,
   },
   chipClear: {backgroundColor: 'transparent'},
@@ -838,15 +834,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    height: 34,
-    paddingHorizontal: 14,
+    height: 32,
+    paddingHorizontal: space.m,
     borderRadius: radius.pill,
     backgroundColor: colors.sand,
   },
   chipLayer: {flexDirection: 'row', alignItems: 'center', gap: 5},
   chipLayerOn: {position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, justifyContent: 'center'},
   chipOn: {backgroundColor: colors.accent},
-  chipClip: {borderRadius: 17, overflow: 'hidden'},  cardClip: {borderRadius: radius.card, overflow: 'hidden'},
+  chipClip: {borderRadius: 16, overflow: 'hidden'},  cardClip: {borderRadius: radius.card, overflow: 'hidden'},
   sortBar: {paddingHorizontal: space.screenPadding, paddingTop: space.m, paddingBottom: space.s},
   sortPill: {
     flexDirection: 'row',
@@ -855,7 +851,8 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     borderRadius: radius.pill,
     padding: 4,
-    ...cardChrome,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
   },
   sortItem: {
     flexDirection: 'row',

@@ -1,4 +1,5 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
+import {IconButton} from '../../ui/IconButton';
 import React, {useCallback, useMemo, useState} from 'react';
 import {Alert, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
@@ -226,16 +227,12 @@ export function DraftsScreen() {
   };
 
   return (
-    <View style={styles.root}>
-      <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700" style={styles.title}>
-          我的表盘
-        </Text>
-        <Pressable onPress={() => void load()} accessibilityLabel="刷新" scaleTo={0.9} style={styles.circle}>
-          <Icon name="refresh" size={18} color="text" />
-        </Pressable>
-      </View>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
+      <PageHeader
+        title="我的表盘"
+        onBack={() => nav.goBack()}
+        right={<IconButton name="refresh" label="刷新" onPress={() => void load()} />}
+      />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         <Text variant="caption" color="muted" style={styles.summary}>

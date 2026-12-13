@@ -1,6 +1,6 @@
 {
   "name": "PyylApp",
-  "version": "3.42.146",
+  "version": "3.42.154",
   "private": true,
   "scripts": {
     "android": "react-native run-android",

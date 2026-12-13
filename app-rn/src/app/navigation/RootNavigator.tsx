@@ -1,16 +1,14 @@
 import React from 'react';
 import {BackHandler, Platform, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useNavigation, useNavigationState} from '@react-navigation/native';
-import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
-import {easing, motionMs} from '../../design/motion';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigation/bottom-tabs';
 import {colors} from '../../design/tokens';
+import {nav} from '../../design/platform';
 import {ErrorBoundary} from '../../ui/ErrorBoundary';
 import {Icon, type IconName} from '../../ui/Icon';
-import {MorphIcon} from '../../ui/MorphIcon';
 import {BlurView} from '@react-native-community/blur';
 import {Pressable} from '../../ui/Pressable';
 import {Text, textChildren} from '../../ui/Text';
@@ -19,6 +17,8 @@ import {HomeScreen} from '../../features/market/HomeScreen';
 import {MarketScreen} from '../../features/market/MarketScreen';
 import {EngageScreen} from '../../features/engage/EngageScreen';
 import {DetailScreen} from '../../features/detail/DetailScreen';
+import {TabFade} from '../../ui/TabFade';
+import {EnterFade} from '../../ui/EnterFade';
 import {AuthorScreen} from '../../features/author/AuthorScreen';
 import {EditorProScreen} from '../../features/editor-pro/EditorProScreen';
 import {LoginPromptHost} from '../LoginPromptHost';
@@ -64,7 +64,11 @@ function TabScene({children}: {children: React.ReactNode; index: number}) {
   /* FX-2237t：不透明底 + 不做整屏透明度动画。
      以前切 tab 时整屏 opacity 从 0.72 起，底下另一页会透出来；
      安卓上动画偶尔停住，就变成「首页上盖着创作中心草稿卡」的鬼影。 */
-  return <View style={{flex: 1, backgroundColor: colors.bg}}>{children}</View>;
+  return (
+    <View style={{flex: 1, backgroundColor: colors.bg}}>
+      <TabFade>{children}</TabFade>
+    </View>
+  );
 }
 
 const HomeTab = () => (
@@ -102,12 +106,7 @@ const ProfileTab = () => (
  * 现在只动一个 52px 的小圆（不生成大纹理），内容**立刻挂载**、200ms 淡入。
  */
 /**
- * 点底栏加号：创作中心直接全屏盖上（不再做橙色圆扩散动画）。
- *
- * FX-2237bf（站长 2026-12-13）：崩溃堆栈终于指明——
- * `TypeError: Object is not a function`，发生在 **RootNavigator 里一个跑在帧回调上的 worklet**。
- * 这个文件里只有这个浮层和 `BackdropParallax` 用动画线程，而它们纯属装饰。
- * 装饰性动画换来一个会把 App 打死的 worklet 不值得 ⇒ 全部改回普通 View，文件里零 worklet。
+ * 点底栏加号：创作中心直接全屏盖上；进入时只在内容层做轻量淡入。
  */
 function CreateLaunchOverlay({visible, onClose}: {visible: boolean; onClose: () => void; origin?: {x: number; y: number} | null}) {
   const [mounted, setMounted] = React.useState(visible);
@@ -145,14 +144,15 @@ function CreateLaunchOverlay({visible, onClose}: {visible: boolean; onClose: () 
     <View style={styles.revealRoot} pointerEvents={visible ? 'auto' : 'none'}>
       <View style={[StyleSheet.absoluteFill, styles.revealBg]} />
       <View style={[StyleSheet.absoluteFill, styles.revealContent]}>
-        <CreateTabScreen embedded onClose={close} />
+        <EnterFade>
+          <CreateTabScreen embedded onClose={close} />
+        </EnterFade>
       </View>
     </View>
   );
 }
 
-const FLOATING_BAR_HEIGHT = 62;
-const FLOATING_BAR_GAP = 10;
+const FLOATING_BAR_HEIGHT = nav.height;
 
 /**
  * 底栏（FX-2191：站长 2026-12-11「字都是乱的 + 切页卡顿」）。
@@ -215,8 +215,8 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
         ]}>
         {Platform.OS === 'ios' ? (
           /* FX-2237d（站长 2026-12-12）：「iOS 底部悬浮 tab 栏后面的模糊似乎已经没有了」。
-             FX-2191 为了安卓不花屏去掉了 BlurView；这里只给 iOS 加回来，安卓仍用原来的胶底，
-             避免重新引入安卓白块/花屏。模糊层不接触摸，内容仍在它上面。 */
+             这是**有平台原因**的材质差异：iOS 用系统材质模糊，Android 保持实色胶底
+             （FX-2191 实测安卓 BlurView 会白块/花屏）。形状、高度、图标、字号两端一致。*/
           <BlurView
             pointerEvents="none"
             style={StyleSheet.absoluteFill}
@@ -245,41 +245,6 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
 }
 
 /**
- * FX-2204：Android 的原生 push 不会让后一层跟着动。这里在「详情页压栈」时把 Tabs 整体
- * 左移 20px（与 push 同一个时长），形成 iOS 那种前后分层；出栈时回到 0。
- * iOS 不需要这段（系统 push 自带视差），所以只在 Android 上跑动画 —— 仍然是同一个组件。
- */
-/**
- * FX-2204 的「Tabs 整体左移 20px」视差：**已移除**（FX-2237bf）。
- *
- * 它靠一个跑在 UI 线程上的 worklet 每帧改 `translateX`；崩溃堆栈正指向
- * `RootNavigator` 里的 worklet 抛 `TypeError: Object is not a function`。
- * 这是纯装饰（仅安卓、推进详情/编辑器时那 20px），不值得为它冒原生崩溃的险。
- */
-/**
- * FX-2204 / FX-2237bt：推进详情页时的「视差」——让下面的 Tabs 往左退 20px，
- * 上面的卡片盖住下面一层（站长 2026-12-13：「希望是视差卡片，上面的层盖住下面的层」）。
- *
- * 安全边界（FX-2237bf 的教训）：这里**只**做两件事 ——
- *   · JS 线程把共享值 `shift` 用 `withTiming(..., easing)` 推向目标值（**不传完成回调**）；
- *   · worklet 里只读这个共享值算 transform（不调用任何 JS 函数、不碰 setTimeout/clearTimeout）。
- * 之前那次原生崩溃是「withTiming 的完成回调在 UI 线程里调了 clearTimeout」，与这里无关。
- */
-function BackdropParallax({children}: {children: React.ReactNode}) {
-  const routeName = useNavigationState(state => String(state?.routes?.[state.index]?.name ?? 'Tabs'));
-  const shift = useSharedValue(0);
-  React.useEffect(() => {
-    if (Platform.OS !== 'android') return;
-    shift.value = withTiming(routeName === 'Tabs' ? 0 : -22, {
-      duration: motionMs(240),
-      easing: easing.decel,
-    });
-  }, [routeName, shift]);
-  const style = useAnimatedStyle(() => ({transform: [{translateX: shift.value}]}));
-  return <Animated.View style={[styles.parallaxRoot, style]}>{children}</Animated.View>;
-}
-
-/**
  * FX-2237au：给两个编辑器各包一层 ErrorBoundary ——
  * 渲染崩了也不会整页死掉，能看到错误并「返回上一层」，同时写进崩溃日志。
  */
@@ -305,6 +270,7 @@ function withEditorBoundary(Component: React.ComponentType<any>) {
  * 而且 JS 层什么都看不到（原生重建过程中出错）。
  */
 const WizardWithBoundary = withEditorBoundary(WizardScreen);
+const DetailWithBoundary = withEditorBoundary(DetailScreen);
 const EditorProWithBoundary = withEditorBoundary(EditorProScreen);
 
 /* 设置页要显示版本号：用模块级变量 + 稳定组件，避免内联渲染函数
@@ -354,23 +320,14 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
           contentStyle: {backgroundColor: colors.bg},
         }}>
       <Stack.Screen name="Tabs">
-        {() => (
-          <BackdropParallax>
-            <Tabs initialTab={initialTab} />
-          </BackdropParallax>
-        )}
+        {() => <Tabs initialTab={initialTab} />}
       </Stack.Screen>
       <Stack.Screen
         name="Detail"
-        component={DetailScreen}
+        component={DetailWithBoundary}
         options={{
-          /*
-           * FX-2237bx（站长 2026-12-13）：「首页进详情页要视差遮罩，不要整屏左右平移」。
-           * 改成**透明模态 + 自己做卡片进入动画**（在 DetailScreen 里：scale 0.96→1、
-           * 上浮 26px、底下一层遮罩；返回时先收回再 pop）：
-           *   · 底下的列表保持可见（并配合 BackdropParallax 后退 22px）；
-           *   · 详情页是一张盖上去的圆角卡片（顶部 22px 圆角 + 投影）。
-           */
+          /* FX-2237cm：透明模态不播放系统整页转场；DetailScreen 只让卡片封面从来源位置飞入，
+             页面内容轻淡入。无来源矩形（收藏/作者入口）时退化为普通淡入。 */
           presentation: 'transparentModal',
           contentStyle: {backgroundColor: 'transparent'},
           animation: 'none',
@@ -445,21 +402,21 @@ const styles = StyleSheet.create({
     borderRadius: FLOATING_BAR_HEIGHT / 2,
     backgroundColor: 'rgba(255,255,255,0.86)',
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.9)',
+    borderColor: colors.line,
     overflow: 'hidden',
     shadowOpacity: 0,
     elevation: 0,
   },
-  /* iOS：半透明白 + 系统材质模糊（BlurView 在最底层，不接触摸）。 */
+  /* iOS：系统材质模糊（与 Android 实色胶底是**有平台原因**的材质差异）。 */
   barPillIos: {backgroundColor: 'rgba(255,255,255,0.42)'},
   barItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
-  barItemInner: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 4},
+  barItemInner: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: nav.padTop},
   barIconRing: {
-    width: 34, height: 34, borderRadius: 17,
+    width: nav.pillW, height: nav.pillH, borderRadius: nav.pillRadius,
     alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent',
   },
   barIconRingOn: {backgroundColor: colors.accentSoft},
-  barLabel: {fontSize: 10, lineHeight: 13, marginTop: 1, alignSelf: 'stretch', textAlign: 'center'},
+  barLabel: {fontSize: nav.label, lineHeight: 13, marginTop: 1, alignSelf: 'stretch', textAlign: 'center'},
   barGap: {width: 66},
   barFabSlot: {
     position: 'absolute',
@@ -474,7 +431,6 @@ const styles = StyleSheet.create({
   centerFabInner: {alignItems: 'center', justifyContent: 'center'},
   revealRoot: {...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60},
   revealBg: {backgroundColor: colors.bg},
-  parallaxRoot: {flex: 1},
   revealContent: {backgroundColor: colors.bg},
   centerFab: {
     width: 52,
@@ -491,39 +447,6 @@ const styles = StyleSheet.create({
     shadowOffset: {width: 0, height: 0},
     elevation: 0,
   },
-  tabBar: {
-    backgroundColor: colors.surface,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-    elevation: 0,
-    paddingTop: 6,
-  },
-  tabItem: {paddingVertical: 0, justifyContent: 'center'},
-  tabPressed: {opacity: 0.72},
-  navPill: {
-    width: 64,
-    height: 32,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  navPillOn: {backgroundColor: colors.accentSoft},
-  /* 底栏上那颗跟着 tab 滑动的胶囊（只安卓显示）。 */
-  indicatorBg: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: colors.surface,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-  },
-  indicator: {
-    position: 'absolute',
-    top: 10,
-    width: 64,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: colors.accentPill,
-  },
-  centerBtn: {flex: 1, alignItems: 'center', justifyContent: 'center'},
 });
 
 AppTabBar.displayName = 'AppTabBar';

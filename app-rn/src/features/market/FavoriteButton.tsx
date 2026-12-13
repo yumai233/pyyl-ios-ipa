@@ -6,7 +6,6 @@ import {likePop} from '../../design/motion';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {hapticLight, hapticSuccess} from '../../ui/haptics';
-import {Confetti} from '../onboarding/Confetti';
 
 type Props = {
   active: boolean;
@@ -20,15 +19,9 @@ type Props = {
 export function FavoriteButton({active, onPress, size = 32, tone = 'card'}: Props) {
   const scale = useSharedValue(1);
   const anim = useAnimatedStyle(() => ({transform: [{scale: scale.value}]}));
-  const [burst, setBurst] = React.useState(false);
   const press = React.useCallback(() => {
-    if (active) {
-      hapticLight();
-    } else {
-      hapticSuccess();
-      setBurst(true);
-      setTimeout(() => setBurst(false), 900);
-    }
+    if (active) hapticLight();
+    else hapticSuccess();
     scale.value = likePop();
     onPress();
   }, [active, onPress, scale]);
@@ -45,12 +38,7 @@ export function FavoriteButton({active, onPress, size = 32, tone = 'card'}: Prop
         {width: size, height: size, borderRadius: size / 2},
         tone === 'onImage' ? styles.onImage : styles.card,
       ]}>
-      {burst ? (
-        <Animated.View pointerEvents="none" style={styles.confetti}>
-          <Confetti size={96} />
-        </Animated.View>
-      ) : null}
-      <Animated.View style={anim}>
+            <Animated.View style={anim}>
         <Icon
           name="heart"
           size={Math.round(size * 0.5)}
@@ -64,7 +52,6 @@ export function FavoriteButton({active, onPress, size = 32, tone = 'card'}: Prop
 
 const styles = StyleSheet.create({
   base: {alignItems: 'center', justifyContent: 'center'},
-  confetti: {...StyleSheet.absoluteFillObject, zIndex: 5},
   card: {backgroundColor: colors.panel},
   onImage: {...shadow.sm, backgroundColor: colors.panel, borderRadius: radius.pill},
 });

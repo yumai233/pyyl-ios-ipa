@@ -1,4 +1,4 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useState} from 'react';
 import {ScrollView, StyleSheet, View} from 'react-native';
 import {useFocusEffect} from '@react-navigation/native';
@@ -133,13 +133,7 @@ export function SessionsScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="title" weight="700">
-          登录设备
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="登录设备" onBack={() => nav.goBack()} />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         {!account.user ? (
@@ -210,7 +204,7 @@ const styles = StyleSheet.create({
   header: {height: 56, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.l},
   back: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
   body: {padding: space.screenPadding, gap: space.m, paddingBottom: 96},
-  card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l},
+  card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line},
   row: {flexDirection: 'row', alignItems: 'center', paddingVertical: space.m},
   rowMeta: {flex: 1, marginRight: space.m, gap: 3},
   rowSub: {gap: 1},

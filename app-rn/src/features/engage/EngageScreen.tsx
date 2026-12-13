@@ -578,11 +578,11 @@ function VoteButton({
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   topbar: {
+    height: 52,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: space.screenPadding,
-    paddingTop: space.m,
   },
   logo: {width: 108, height: 34},
   searchInput: {

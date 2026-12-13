@@ -38,17 +38,28 @@ export const colors = {
   secondary: '#8B7F77',
   tertiary: '#BDB2A9',
   glow: '#E8B79A',
+  /** Android 触摸波纹（系统反馈的唯一颜色；与 sandDeep 同族，两端观感一致）。 */
+  ripple: 'rgba(138,100,80,0.16)',
+  /** 全站浮层遮罩唯一色（Sheet / 模态）。 */
+  overlay: 'rgba(26,26,26,0.28)',
 } as const;
 
 export type ColorName = keyof typeof colors;
 
 export const radius = {
+  /** 小控件 / 徽标 / 进度条 */
   sm: 10,
+  /** 输入框 / toast / 次级按钮 */
   md: 14,
-  lg: 20,
+  /** 内层面板 / 行卡片（与主卡片同一档，避免同页 20/22 两种圆角） */
+  lg: 22,
+  /** 大面板 / 底部抽屉 */
   xl: 28,
+  /** 市场/作品卡片（= lg，保留语义名） */
   card: 22,
+  /** 封面缩略图 */
   thumb: 16,
+  /** 胶囊 / 正圆 */
   pill: 999,
 } as const;
 

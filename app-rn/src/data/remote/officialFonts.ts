@@ -23,19 +23,30 @@ export type OfficialFontItem = {
 };
 
 export type OfficialFontsResult =
-  | {ok: true; items: OfficialFontItem[]; total: number}
+  | {
+      ok: true;
+      items: OfficialFontItem[];
+      total: number;
+      hasMore: boolean;
+      kinds: {id: string; label: string; count: number}[];
+      roles: {id: string; label: string; count: number}[];
+      view: 'unique' | 'face';
+    }
   | {ok: false; code: string; message: string; needLogin: boolean};
 
 export async function listOfficialFonts(
-  params: {kind?: string; role?: string; limit?: number; q?: string} = {},
+  params: {kind?: string; role?: string; limit?: number; q?: string; view?: 'unique' | 'face'; offset?: number; ids?: string[]} = {},
 ): Promise<OfficialFontsResult> {
   /* FX-2209：React Native 的 URLSearchParams 没实现 set()，一调就报
      「URLSearchParams.set is not implemented」⇒ 官方字库整页打不开。这里手拼查询串。 */
   const query = [
     params.kind ? `kind=${encodeURIComponent(params.kind)}` : '',
     params.role ? `role=${encodeURIComponent(params.role)}` : '',
+    `view=${params.view === 'face' ? 'face' : 'unique'}`,
+    `offset=${encodeURIComponent(String(params.offset ?? 0))}`,
     `limit=${encodeURIComponent(String(params.limit ?? 24))}`,
     params.q ? `q=${encodeURIComponent(params.q)}` : '',
+    params.ids?.length ? `ids=${encodeURIComponent(params.ids.slice(0, 200).join(','))}` : '',
   ]
     .filter(Boolean)
     .join('&');
@@ -49,9 +60,23 @@ export async function listOfficialFonts(
     };
   }
   const fonts = Array.isArray(res.body.fonts) ? (res.body.fonts as Record<string, unknown>[]) : [];
+  const listOf = (raw: unknown): {id: string; label: string; count: number}[] =>
+    Array.isArray(raw)
+      ? (raw as Record<string, unknown>[])
+          .map(item => ({
+            id: String(item.id ?? ''),
+            label: String(item.label ?? item.id ?? ''),
+            count: Number(item.count) || 0,
+          }))
+          .filter(item => item.id)
+      : [];
   return {
     ok: true,
     total: Number(res.body.total) || fonts.length,
+    hasMore: res.body.hasMore === true,
+    kinds: listOf(res.body.kinds),
+    roles: listOf(res.body.roles),
+    view: res.body.view === 'face' ? 'face' : 'unique',
     items: fonts.map(font => ({
       id: String(font.id ?? ''),
       name: String(font.name ?? '官方字模'),

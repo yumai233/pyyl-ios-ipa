@@ -1,4 +1,4 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useState} from 'react';
 import {ScrollView, StyleSheet, View} from 'react-native';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
@@ -86,13 +86,7 @@ export function SubmissionsScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700">
-          我的投稿
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="我的投稿" onBack={() => nav.goBack()} />
 
       {!account.user ? (
         <EmptyState title="还没有登录" body="登录引力号后才能查看投稿记录。" actionLabel="登录引力号" onAction={() => openLoginPrompt('投稿记录需要登录引力号')} />

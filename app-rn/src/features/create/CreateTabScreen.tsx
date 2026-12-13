@@ -5,6 +5,7 @@ import {useFocusEffect, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, shadow, space} from '../../design/tokens';
+import {dur} from '../../design/motion';
 import type {Draft, EditorDesign} from '../../domain/types';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
@@ -82,7 +83,7 @@ async function persistCover(uri: string, id: string): Promise<string> {
 function ImportRing() {
   const spin = useSharedValue(0);
   React.useEffect(() => {
-    spin.value = withRepeat(withTiming(1, {duration: 1100, easing: Easing.linear}), -1, false);
+    spin.value = withRepeat(withTiming(1, {duration: dur.spinFast, easing: Easing.linear}), -1, false);
     return () => {
       spin.value = 0;
     };
@@ -872,6 +873,35 @@ export function CreateTabScreen({
           <Text variant="caption" color="muted" style={styles.sheetHint}>
             用哪个编辑器打开？
           </Text>
+          {/* FX-2237cm：视觉上先引导「简易编辑器」；完整编辑器弱化成次要入口。 */}
+          <Pressable
+            onPress={() => {
+              setModeOpen(false);
+              afterClose(() => {
+                leaveOverlay();
+                nav.navigate('Wizard', {fromCreate: true});
+              });
+            }}
+            scaleTo={0.98}
+            style={[styles.modeRow, styles.modeRowPrimary]}>
+            <View style={[styles.modeIcon, styles.modeIconPrimary]}>
+              <Icon name="dial" size={22} color="onAccent" />
+            </View>
+            <View style={styles.modeMeta}>
+              <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
+                <Text variant="secondary" weight="800">
+                  简易编辑器
+                </Text>
+                <View style={styles.modeBadge}>
+                  <Text variant="label" weight="800" color="accent">推荐</Text>
+                </View>
+              </View>
+              <Text variant="label" color="muted2" style={styles.modeDesc}>
+                8 步向导，边看边改；官方字体和背景都会带过去。
+              </Text>
+            </View>
+            <Icon name="chevronRight" size={16} color="accent" />
+          </Pressable>
           <Pressable
             onPress={() => {
               setModeOpen(false);
@@ -882,38 +912,15 @@ export function CreateTabScreen({
             }}
             scaleTo={0.98}
             style={styles.modeRow}>
-            <View style={styles.modeIcon}>
-              <Icon name="sliders" size={22} color="accent" />
+            <View style={[styles.modeIcon, styles.modeIconQuiet]}>
+              <Icon name="sliders" size={20} color="muted" />
             </View>
             <View style={styles.modeMeta}>
-              <Text variant="secondary" weight="700">
+              <Text variant="secondary" weight="600" color="muted">
                 完整编辑器
               </Text>
               <Text variant="label" color="muted2" style={styles.modeDesc}>
-                全部页签 + 原始键，适合深度调整。
-              </Text>
-            </View>
-            <Icon name="chevronRight" size={16} color="muted2" />
-          </Pressable>
-          <Pressable
-            onPress={() => {
-              setModeOpen(false);
-              afterClose(() => {
-                leaveOverlay();
-                nav.navigate('Wizard', {fromCreate: true});
-              });
-            }}
-            scaleTo={0.98}
-            style={styles.modeRow}>
-            <View style={styles.modeIcon}>
-              <Icon name="dial" size={22} color="accent" />
-            </View>
-            <View style={styles.modeMeta}>
-              <Text variant="secondary" weight="700">
-                简易编辑器
-              </Text>
-              <Text variant="label" color="muted2" style={styles.modeDesc}>
-                8 步向导，边看边改；官方字体和背景都会带过去。
+                全部页签 + 原始键，适合深度调整（进阶）。
               </Text>
             </View>
             <Icon name="chevronRight" size={16} color="muted2" />
@@ -933,54 +940,75 @@ export function CreateTabScreen({
             选好来源后，用简易 / 完整编辑器打开。
           </Text>
           <View style={styles.importPickList}>
-            <Button
-              label="官方模板（挑一款现成的改）"
-              full
-              onPress={() => {
-                setImportPickOpen(false);
-                /* FX-2237av：先关抽屉再开下一个（同一个 Modal 里连续切换会卡死在转场）。 */
-                afterClose(() => void openGallery('editable'));
-              }}
-            />
-            <Button
-              label="官方表盘（把成品改成自己的）"
-              variant="secondary"
-              full
-              onPress={() => {
-                setImportPickOpen(false);
-                afterClose(() => void openGallery('official'));
-              }}
-            />
-            <Button
-              label="外部链接（分享链接 / 作品 key）"
-              variant="secondary"
-              full
-              onPress={() => {
-                setImportPickOpen(false);
-                afterClose(() => setImportLinkOpen(true));
-              }}
-            />
-            <Button
-              label={importBusy ? '正在导入…' : '外部草稿（.corosface 文件）'}
-              variant="secondary"
-              full
-              disabled={importBusy}
-              onPress={() => {
-                setImportPickOpen(false);
-                /* FX-2237av：系统文件选择必须等抽屉完全卸载后再拉 ——
-                   在 Modal 还没退场时打开 picker，安卓会卡死在「回不来的原生界面」。 */
-                setTimeout(() => void importBundleNow(), 550);
-              }}
-            />
-            <Button
-              label="外部 ZIP（测试版专用）"
-              variant="secondary"
-              full
-              onPress={() => {
-                setImportPickOpen(false);
-                afterClose(() => setImportZipOpen(true));
-              }}
-            />
+            {[
+              {
+                key: 'editable',
+                label: '官方模板',
+                hint: '挑一款现成的改',
+                icon: 'layers' as const,
+                run: () => {
+                  setImportPickOpen(false);
+                  afterClose(() => void openGallery('editable'));
+                },
+              },
+              {
+                key: 'official',
+                label: '官方表盘',
+                hint: '把成品改成自己的',
+                icon: 'dial' as const,
+                run: () => {
+                  setImportPickOpen(false);
+                  afterClose(() => void openGallery('official'));
+                },
+              },
+              {
+                key: 'link',
+                label: '外部链接',
+                hint: '分享链接 / 作品 key',
+                icon: 'cloud' as const,
+                run: () => {
+                  setImportPickOpen(false);
+                  afterClose(() => setImportLinkOpen(true));
+                },
+              },
+              {
+                key: 'draft',
+                label: '外部草稿',
+                hint: '.corosface 文件',
+                icon: 'download' as const,
+                run: () => {
+                  setImportPickOpen(false);
+                  setTimeout(() => void importBundleNow(), 550);
+                },
+              },
+              {
+                key: 'zip',
+                label: '外部 ZIP',
+                hint: '.zip 文件 / 地址',
+                icon: 'folder' as const,
+                run: () => {
+                  setImportPickOpen(false);
+                  afterClose(() => setImportZipOpen(true));
+                },
+              },
+            ].map(item => (
+              <Pressable
+                key={item.key}
+                accessibilityRole="button"
+                accessibilityLabel={`${item.label}：${item.hint}`}
+                onPress={item.run}
+                scaleTo={0.98}
+                style={styles.importRow}>
+                <View style={styles.importRowIcon}>
+                  <Icon name={item.icon} size={19} color="muted" />
+                </View>
+                <View style={{flex: 1, minWidth: 0}}>
+                  <Text variant="secondary" weight="600">{item.label}</Text>
+                  <Text variant="label" color="muted2" numberOfLines={1}>{item.hint}</Text>
+                </View>
+                <Icon name="chevronRight" size={16} color="muted2" />
+              </Pressable>
+            ))}
             <Button label="取消" variant="ghost" full onPress={() => setImportPickOpen(false)} />
           </View>
         </View>
@@ -1339,6 +1367,25 @@ const styles = StyleSheet.create({
   galleryBody: {flex: 1},
   sheetHint: {marginTop: 4, marginBottom: space.m},
   sheetGap: {marginTop: space.m},
+  importRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.m,
+    paddingVertical: 12,
+    paddingHorizontal: space.m,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  importRowIcon: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.sand,
+  },
   importPickList: {marginTop: space.s, gap: space.s},
   importLinkInput: {
     marginTop: space.s,
@@ -1358,6 +1405,11 @@ const styles = StyleSheet.create({
     marginBottom: space.s,
   },
   modeRowMuted: {opacity: 0.72},
+  /* FX-2237cm：简易编辑器是主入口；完整编辑器弱化。 */
+  modeRowPrimary: {backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.accent},
+  modeIconPrimary: {backgroundColor: colors.accent},
+  modeIconQuiet: {backgroundColor: colors.sand},
+  modeBadge: {paddingHorizontal: 8, paddingVertical: 1, borderRadius: radius.pill, backgroundColor: colors.accentPill},
   modeIcon: {
     width: 44,
     height: 44,

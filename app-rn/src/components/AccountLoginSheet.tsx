@@ -19,6 +19,7 @@ import {
 } from 'react-native';
 import {colors, radius, shadow, space} from '../design/tokens';
 import {Text} from '../ui/Text';
+import {Icon} from '../ui/Icon';
 import {Button} from '../ui/Button';
 import {Pressable} from '../ui/Pressable';
 import {useAccount} from '../app/providers/AccountProvider';
@@ -87,9 +88,7 @@ export function AccountLoginSheet({
               accessibilityLabel="关闭"
               style={styles.headSide}>
               <View style={styles.closeCircle}>
-                <Text variant="secondary" weight="700" color="muted">
-                  ✕
-                </Text>
+                <Icon name="close" size={16} color="muted" />
               </View>
             </Pressable>
           </View>

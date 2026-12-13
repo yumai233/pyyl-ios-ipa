@@ -10,17 +10,19 @@
  * 现在只留这一份：谁画卡片、谁画骨架都从这里取，改一个数字两边同时变。
  */
 
-import {Platform, StyleSheet} from 'react-native';
+import {StyleSheet} from 'react-native';
 import {colors, shadow} from '../design/tokens';
 
 /**
- * 卡片外壳：iOS 用桃色柔光阴影（Caramel Drawer），安卓用发丝线（elevation 只会画灰影还多一层合成）。
- * 真卡与骨架共用 —— 否则 iOS 上骨架是平的、真卡带阴影，又对不上。
+ * 卡片外壳：**两端同一份** —— 1px 暖色描边 + 桃色柔光。
+ * iOS 画 `shadow*`，Android 由 elevation 代劳（RN 的阴影实现差异，允许）；
+ * 形状、描边、底色完全相同，骨架与真卡也共用这一份（否则 iOS 上骨架是平的、真卡带阴影）。
  */
-export const CARD_CHROME =
-  Platform.OS === 'ios'
-    ? shadow.card
-    : ({borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line} as const);
+export const CARD_CHROME = {
+  ...shadow.card,
+  borderWidth: StyleSheet.hairlineWidth,
+  borderColor: colors.line,
+} as const;
 
 export const CARD_GEOMETRY = {
   /** 卡片自身左右内边距（封面内缩） */

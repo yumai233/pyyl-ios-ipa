@@ -726,7 +726,7 @@ export function StyleControls({
         </Text>
       ) : null}
 
-      <Sheet visible={iconOpen} onClose={() => setIconOpen(false)} heightRatio={0.5}>
+      <Sheet visible={iconOpen} onClose={() => setIconOpen(false)} heightRatio={0.5} expandable>
         <View style={styles.iconSheet}>
           <Text variant="headline" weight="700">
             换图标

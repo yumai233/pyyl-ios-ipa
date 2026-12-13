@@ -1,4 +1,4 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import React, {useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useNavigation} from '@react-navigation/native';
@@ -49,13 +49,7 @@ export function MeCenterScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700">
-          账号资料
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="账号资料" onBack={() => nav.goBack()} />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         {!account.user ? (
@@ -223,7 +217,7 @@ const styles = StyleSheet.create({
   header: {height: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.l},
   back: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
   body: {padding: space.screenPadding, gap: space.m, paddingBottom: 96},
-  card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l},
+  card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line},
   gapTop: {marginTop: space.s},
   nameRow: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.s},
   input: {

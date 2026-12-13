@@ -42,6 +42,7 @@ import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFon
 import {decodeBase64} from '../../data/local/base64';
 import {readOfficialFontFrames} from '../../data/remote/officialFonts';
 import {OfficialFontPicker} from '../../components/OfficialFontPicker';
+import {OpenFontPicker} from '../editor-pro/panels/OpenFontPicker';
 import {kv} from '../../data/local/kv';
 import {compile, registerFont, renderDesignPreview, validationErrors, normalizeTargetId} from '../../engine/bridge';
 import {buildWizardPayload} from './wizard/wizardPreview';
@@ -913,12 +914,16 @@ export function WizardScreen() {
         })
           .then(async built => {
             if (!built || !alive || seq !== previewSeq.current) return;
+            /* FX-2237cb：把「素材缺什么 / 渲染成没成」记进面包屑（诊断页可查）。 */
+            if (built.warnings.length) mark(`wiz:warn:${built.warnings.slice(0, 3).join('|').slice(0, 120)}`);
             const out = await renderDesignPreview(built.payload);
             if (!alive || seq !== previewSeq.current) return;
             setPreviewUri(out.dataUrl);
+            mark('wiz:preview:ok');
           })
-          .catch(() => {
+          .catch(error => {
             if (!alive || seq !== previewSeq.current) return;
+            mark(`wiz:preview:fail:${String((error as Error)?.message ?? error).slice(0, 80)}`);
             if (n < 3) {
               previewRetry.current = setTimeout(() => attempt(n + 1), 600 * (n + 1));
               return;
@@ -1053,8 +1058,9 @@ export function WizardScreen() {
                     design={design}
                     size={canvasSize}
                     transparentBase
-                    /* 有引擎底图时，叠加层只画被选中的那一层（否则会重影）。 */
-                    onlyLayerId={previewUri ? selectedLight : null}
+                    /* 有引擎底图时，叠加层只画被选中的那一层；**没选中就一层都不画**
+                       （以前 `null` 等于「不过滤」，于是引擎图 + 矢量层叠了两遍，看起来「两层字叠在一起」）。 */
+                    onlyLayerId={previewUri ? selectedLight ?? '__none__' : null}
                     selectedId={selectedLight}
                     handles={handles}
                     onSelect={id => {
@@ -1362,7 +1368,8 @@ export function WizardScreen() {
                   toast.show(errors[0], 'err');
                   return;
                 }
-                void install();
+                /* FX-2237cc：一个按钮 = 编译 + 安装（与完整编辑器同一口径）。 */
+                void compileCurrent().then(() => install()).catch(() => {});
               }}
               onPublish={(model, meta) => {
                 changeModel({targetId: model.targetId});
@@ -1381,78 +1388,13 @@ export function WizardScreen() {
         onLogin={() => openLoginPrompt('官方字模需要登录引力号')}
       />
 
-      <Sheet visible={fontOpen} onClose={() => setFontOpen(false)} heightRatio={0.72}>
-        <View style={styles.sheetBody}>
-          <Text variant="headline" weight="700" style={styles.sheetTitle}>
-            选择字体
-          </Text>
-          <Text variant="caption" color="muted" style={styles.sheetHint}>
-            与完整编辑器同一份字体库；官方字模点下面的「官方字库」。
-          </Text>
-          <ScrollView style={styles.fontList} showsVerticalScrollIndicator={false}>
-            {fonts.map(f => (
-              <Pressable
-                key={f.id}
-                disabled={Boolean(fontApplying)}
-                onPress={() => void applyOpenFont(f, fontScope)}
-                style={[styles.fontItem, fontApplying === f.id && styles.fontItemOn]}>
-                <Text variant="secondary" weight="600" style={{fontFamily: previewFontFamily(f.family)}}>
-                  {f.nameZh}
-                </Text>
-                <Text variant="label" color="muted2">
-                  {(f.categories || []).join(' · ')}
-                </Text>
-                <Text variant="body" style={{fontFamily: previewFontFamily(f.family), fontSize: 22}}>
-                  10:08
-                </Text>
-                {/* FX-2237ab：下载进度就画在这套字体下面；下载完才真正应用。 */}
-                {fontProgress[f.id] !== undefined ? (
-                  <View style={styles.fontProgressBox}>
-                    <View style={styles.fontProgressTrack}>
-                      <View
-                        style={[
-                          styles.fontProgressFill,
-                          {width: `${Math.round((fontProgress[f.id] ?? 0) * 100)}%`},
-                        ]}
-                      />
-                    </View>
-                    <Text variant="label" color="muted2">
-                      {fontApplying === f.id
-                        ? `下载中 ${Math.round((fontProgress[f.id] ?? 0) * 100)}%`
-                        : '准备中…'}
-                    </Text>
-                  </View>
-                ) : null}
-              </Pressable>
-            ))}
-            {fontsLoading ? (
-              <View style={styles.fontLoadBox}>
-                <Text variant="caption" color="muted2">正在读取字体库…</Text>
-                <View style={styles.fontLoadTrack}>
-                  <View style={styles.fontLoadFill} />
-                </View>
-              </View>
-            ) : null}
-            {!fontsLoading && !fonts.length ? (
-              <Text variant="caption" color="muted2">
-                还没有可用字体；联网后会从字体库加载。
-              </Text>
-            ) : null}
-          </ScrollView>
-          <Button
-            label="清除字体（跟随内置）"
-            variant="secondary"
-            full
-            onPress={() => {
-              const targetId = fontScope === 'aod' ? selectedAod : selectedLight;
-              if (targetId) {
-                patchLayer(targetId, {fontFamily: undefined, fontFile: undefined}, fontScope, true);
-              }
-              setFontOpen(false);
-            }}
-          />
-        </View>
-      </Sheet>
+      <OpenFontPicker
+        visible={fontOpen}
+        onClose={() => setFontOpen(false)}
+        onPick={font => void applyOpenFont(font, fontScope)}
+        progress={fontProgress}
+        applying={fontApplying}
+      />
 
 
     </View>

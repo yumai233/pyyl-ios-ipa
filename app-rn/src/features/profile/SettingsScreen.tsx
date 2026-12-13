@@ -1,4 +1,4 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useState} from 'react';
 import {Alert, Image, Modal, ScrollView, StyleSheet, Switch, View, Share} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
@@ -85,13 +85,7 @@ export function SettingsScreen({version}: {version: string}) {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700">
-          设置
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="设置" onBack={() => nav.goBack()} />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         <View style={styles.card}>
@@ -330,7 +324,7 @@ const styles = StyleSheet.create({
   header: {height: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.l},
   back: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
   body: {padding: space.screenPadding, gap: space.m},
-  card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l},
+  card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line},
   cardTitle: {marginBottom: space.m},
   linkRow: {
     flexDirection: 'row',

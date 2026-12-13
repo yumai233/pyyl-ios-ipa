@@ -1,4 +1,4 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useState} from 'react';
 import {ScrollView, StyleSheet, View} from 'react-native';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
@@ -39,13 +39,7 @@ export function OfflineCenterScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700">
-          离线内容
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="离线内容" onBack={() => nav.goBack()} />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         {empty ? (
@@ -168,7 +162,7 @@ const styles = StyleSheet.create({
     gap: space.xs,
   },
   okText: {marginTop: space.xs},
-  card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l},
+  card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line},
   cardHead: {flexDirection: 'row', justifyContent: 'space-between', marginBottom: space.s},
   row: {
     flexDirection: 'row',

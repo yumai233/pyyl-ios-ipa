@@ -9,6 +9,7 @@ import React, {useEffect, useRef} from 'react';
 import {Animated, StyleSheet, View} from 'react-native';
 import {Text} from '../ui/Text';
 import {colors, radius, space} from '../design/tokens';
+import {dur} from '../design/motion';
 import {useDownloadProgress} from '../data/local/downloadProgress';
 
 export function DownloadProgressBar() {
@@ -22,8 +23,8 @@ export function DownloadProgressBar() {
     }
     const loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(pulse, {toValue: 1, duration: 620, useNativeDriver: true}),
-        Animated.timing(pulse, {toValue: 0.35, duration: 620, useNativeDriver: true}),
+        Animated.timing(pulse, {toValue: 1, duration: dur.pulse, useNativeDriver: true}),
+        Animated.timing(pulse, {toValue: 0.35, duration: dur.pulse, useNativeDriver: true}),
       ]),
     );
     loop.start();
@@ -81,6 +82,6 @@ const styles = StyleSheet.create({
   head: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginBottom: 6},
   label: {flex: 1, minWidth: 0},
   percent: {minWidth: 56, textAlign: 'right'},
-  track: {height: 6, borderRadius: 3, backgroundColor: colors.panel2, overflow: 'hidden'},
+  track: {height: 6, borderRadius: 3, backgroundColor: 'transparent', overflow: 'hidden'},
   fill: {height: 6, borderRadius: 3, backgroundColor: colors.accent},
 });

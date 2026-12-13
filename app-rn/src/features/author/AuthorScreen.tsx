@@ -5,7 +5,7 @@
  *   「手机端点不开作者页面；作者页要与网页内容完全对齐，要非常美观；
  *    详情页要引导用户点开作者页 —— 作者页是接下来重点开发的地方。」
  *
- * 内容：头像 / 名字 / 认证 / UID·第 N 位注册 / 简介 / 外链 / 累计获赞·已上架·机型数 /
+ * 内容：头像 / 名字 / 认证 / UID·第 N 位注册 / 简介 / 外链 / 累计获赞·已上架 /
  *      最近作品（8 个）+ 查看全部 / 分享主页。访客可看（与列表同一份公开投影）。
  */
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
@@ -18,7 +18,8 @@ import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
 import {Avatar} from '../../ui/Avatar';
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
+import {IconButton} from '../../ui/IconButton';
 import {Button} from '../../ui/Button';
 import {Skeleton} from '../../ui/Skeleton';
 import {Divider} from '../../ui/Divider';
@@ -108,15 +109,11 @@ export function AuthorScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]} onLayout={e => setWidth(e.nativeEvent.layout.width)}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700" style={styles.headTitle} numberOfLines={1}>
-          作者主页
-        </Text>
-        <Pressable onPress={() => void share()} accessibilityLabel="分享作者主页" scaleTo={0.9} style={styles.headBtn}>
-          <Icon name="share" size={18} color="text" />
-        </Pressable>
-      </View>
+      <PageHeader
+        title="作者主页"
+        onBack={() => nav.goBack()}
+        right={<IconButton name="share" label="分享作者主页" onPress={() => void share()} />}
+      />
 
       {loading ? (
         <View style={styles.body}>
@@ -196,8 +193,6 @@ export function AuthorScreen() {
                 <Stat label="累计获赞" value={stats?.likes ?? 0} />
                 <View style={styles.statDivider} />
                 <Stat label="已上架" value={stats?.listed ?? designs.length} />
-                <View style={styles.statDivider} />
-                <Stat label="机型数" value={stats?.models ?? 0} />
               </View>
 
               <View style={styles.worksHead}>

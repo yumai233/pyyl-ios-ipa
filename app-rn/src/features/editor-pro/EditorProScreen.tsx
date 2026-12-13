@@ -10,12 +10,15 @@
  * 发布/导入/装机/自动化/图层/属性 收进「更多」，避免首屏堆满入口。
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Alert, BackHandler, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
+import {Alert, BackHandler, Modal, ScrollView, StyleSheet, TextInput, useWindowDimensions, View} from 'react-native';
+import {launchImageLibrary} from 'react-native-image-picker';
 import {useNavigation, useRoute} from '@react-navigation/native';
 import Animated, {runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
 import {Icon} from '../../ui/Icon';
+import type {IconName} from '../../ui/Icon';
+import {Chip} from '../../ui/Chip';
 import {Pressable} from '../../ui/Pressable';
 import {BackButton} from '../../ui/BackButton';
 import {renderDesignPreview} from '../../engine/bridge';
@@ -28,21 +31,18 @@ import {CanvasStage} from '../editor/canvas/CanvasStage';
 import {useProEditor, findLayer} from './useProEditor';
 import {tabForComponent} from './tabForComponent';
 import {mark} from '../../app/breadcrumb';
-import {EditorTabs, EDITOR_TABS, type EditorTabId} from './panels/EditorTabs';
-import {InspectorPanel} from './panels/InspectorPanel';
-import {ErrorBoundary} from '../../ui/ErrorBoundary';
+import {EditorTabs, EditorAddBar, type EditorTabId} from './panels/EditorTabs';
 import {LayersPanel} from './panels/LayersPanel';
-import {AutomationPanel, ImportPanel, InstallPublishPanel} from './panels/ExtrasPanels';
+import {FeedbackSheet} from './panels/FeedbackSheet';
+import {InstallPublishPanel} from './panels/ExtrasPanels';
 import {buildScene} from '../../editor-core';
 
-type SheetId = 'more' | 'layers' | 'inspector' | 'import' | 'install' | 'automation';
+type SheetId = 'more' | 'elements' | 'import' | 'install' | 'automation' | 'guides' | 'preview' | 'face';
 
 const MORE_ROWS: {id: SheetId; label: string; icon: 'layers' | 'sliders' | 'cloud' | 'download' | 'bluetooth' | 'settings' | 'device'}[] = [
-  {id: 'layers', label: '图层', icon: 'layers'},
-  {id: 'inspector', label: '属性', icon: 'sliders'},
-  {id: 'import', label: '导入', icon: 'download'},
-  {id: 'install', label: '装机 / 发布', icon: 'bluetooth'},
-  {id: 'automation', label: '自动化', icon: 'settings'},
+  /* FX-2237ck（站长 2026-12-14）：COROS 固件没有上/中/下层序，所以这里不叫「图层」，
+     叫「元素」；导入在创作中心已有入口、装机/发布在右上角「发布」、自动化整块不要。 */
+  {id: 'elements', label: '元素', icon: 'layers'},
 ];
 
 export function EditorProScreen() {
@@ -51,11 +51,32 @@ export function EditorProScreen() {
   const insets = useSafeAreaInsets();
   const {width, height} = useWindowDimensions();
   const editor = useProEditor({designId: route.params?.designId, targetId: route.params?.targetId});
-  const [tab, setTab] = useState<EditorTabId>('arrange');
+  const [tab, setTab] = useState<EditorTabId>('home');
   const [sheet, setSheet] = useState<SheetId | null>(null);
   const [zoom, setZoom] = useState(1);
   /* FX-2237bm：网格开关（与网页端同一件事）。 */
   const [grid, setGrid] = useState(false);
+  /* FX-2237cf（站长 2026-12-14「完全按照网页端」）：辅助线面板的状态 ——
+     吸附 / 网格间距 / 标尺 / 安全区 + 内缩 / 参考线。 */
+  const [gridSize, setGridSize] = useState(8);
+  const [ruler, setRuler] = useState(false);
+  const [snapOn, setSnapOn] = useState(true);
+  const [safeInset, setSafeInset] = useState<number | null>(null);
+  const [guideLines, setGuideLines] = useState<{v: number[]; h: number[]}>({v: [], h: []});
+  /* 全屏预览（网页「全屏」）。 */
+  const [fullscreen, setFullscreen] = useState(false);
+  /* 画布下方那行小字里的时间（网页「我的表盘 3 · 本机草稿 · 00:13」）。 */
+  const [nowLabel, setNowLabel] = useState(() => {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  });
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const d = new Date();
+      setNowLabel(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
   /* FX-2237br（站长：「网页上预览会随上下拖动缩放，两边按钮也随之只留常用的，为什么 App 没有」）：
      和网页对齐的做法 —— 但**不能**在滚动里 setState（那正是之前「滚一下就闪」的原因）。
      现在滚动位移只在 UI 线程写进共享值，预览尺寸/缩放/次要按钮的淡出全在 UI 线程算，
@@ -65,6 +86,10 @@ export function EditorProScreen() {
   const [collapsed, setCollapsed] = useState(false);
   const minPreviewScale = 0.55;
   const [addOpen, setAddOpen] = useState(false);
+  /* 添加到表盘的搜索（网页 `#feAddSearch`）。 */
+  const [addQuery, setAddQuery] = useState('');
+  /* 顶栏「反馈 Bug」。 */
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   /* FX-2237at：多选（与网页端左侧「多选」同一件事）——点画布累加/取消，批量隐藏/锁定/删除。 */
   const [multiMode, setMultiMode] = useState(false);
   const [multiIds, setMultiIds] = useState<string[]>([]);
@@ -82,6 +107,11 @@ export function EditorProScreen() {
     return () => clearInterval(timer);
   }, [animFrames.length]);
   const previewFrameUri = animFrames.length ? animFrames[animTick % animFrames.length] : null;
+
+  /* FX-2237cd：取消选中就回到「表盘」总览，避免停在上一个元素的页里却什么都没有。 */
+  useEffect(() => {
+    if (!editor.selectedLayer) setTab(current => (current === 'home' ? current : 'home'));
+  }, [editor.selectedLayer]);
 
   /* FX-2237ay：面包屑 —— 崩了也能知道走到哪一步（诊断页可见）。 */
   useEffect(() => {
@@ -273,6 +303,8 @@ export function EditorProScreen() {
   /* FX-2237o：拖动跟手——选中层先从静态图里拿掉，由 ProCanvas 按手指位移实时画。 */
   const [dragging, setDragging] = useState(false);
   const [dragBaseUri, setDragBaseUri] = useState<string | null>(null);
+  /* FX-2237ca：拖动时用「上一张整图」裁出选中层来跟手（与松手后的像素一致）。 */
+  const [dragSpriteUri, setDragSpriteUri] = useState<string | null>(null);
   const [settleDrag, setSettleDrag] = useState<{dx: number; dy: number} | null>(null);
   const dragIdRef = useRef('');
   const dragSeq = useRef(0);
@@ -313,6 +345,8 @@ export function EditorProScreen() {
     settleRef.current = false;
     setSettleDrag(null);
     dragIdRef.current = id;
+    /* 拿当前这张整图当「选中层的像素来源」——拖动过程就与松手后的画面完全一致。 */
+    setDragSpriteUri(renderUri);
     const cached = dragCache.current;
     if (cached && cached.id === id && cached.key === dragBaseKey) {
       setDragBaseUri(cached.uri);
@@ -332,6 +366,7 @@ export function EditorProScreen() {
     setDragging(false);
     setDragBaseUri(null);
     setSettleDrag(null);
+    setDragSpriteUri(null);
   }, []);
   const endDrag = useCallback((dx: number, dy: number) => {
     editor.moveSelectedBy(dx, dy, '拖动');
@@ -438,6 +473,7 @@ export function EditorProScreen() {
                 dragIdRef.current = '';
                 setSettleDrag(null);
                 setDragBaseUri(null);
+                setDragSpriteUri(null);
               }
             });
         } catch {
@@ -475,20 +511,93 @@ export function EditorProScreen() {
   const previewInnerStyle = useAnimatedStyle(() => ({
     transform: [{scale: 1 - (1 - minPreviewScale) * collapse.value}],
   }));
-  /* 次要按钮：跟着收起进度淡出，收起后不可点。 */
-  const secondaryStyle = useAnimatedStyle(() => ({
-    opacity: 1 - Math.min(1, collapse.value * 2.2),
-  }));
+  /* FX-2237ci（站长 2026-12-14）：「缩小之后下方内容也得跟上去」「缩小只保留亮屏息屏（左）+
+     撤销重做（右）」「要连贯的动画」。
+     ⇒ 收起时：左轨只剩亮屏/息屏；右轨换成撤销/重做；其余按钮的高度和透明度一起收，
+        这样整块预览区真的变矮，下面内容跟着上移（不再留一大段空白）。 */
+  const railFade = () => Math.min(1, collapse.value * 2.2);
+  const leftExtraStyle = useAnimatedStyle(() => {
+    const v = railFade();
+    return {opacity: 1 - v, height: (1 - v) * 148, overflow: 'hidden'};
+  });
+  const lookGroupStyle = useAnimatedStyle(() => {
+    const v = railFade();
+    return {opacity: 1 - v, height: (1 - v) * 252, overflow: 'hidden'};
+  });
+  const compactGroupStyle = useAnimatedStyle(() => {
+    const v = railFade();
+    return {opacity: v, height: v * 96, overflow: 'hidden'};
+  });
 
   const sheetTitle = useMemo(() => {
     if (!sheet) return '';
-    const titles: Record<string, string> = {more: '更多', layers: '图层', inspector: '属性', import: '导入', install: '安装 / 发布', automation: '自动化'};
+    const titles: Record<string, string> = {more: '更多', elements: '元素', guides: '辅助线', preview: '预览与检查', face: '表盘设置'};
     return titles[sheet] ?? '';
   }, [sheet]);
 
+  /* FX-2237cf：添加到表盘的分组（网页 addPickerGroups：时钟 / 日期 / 健康 / 训练 / 设计 / 设备）。 */
+  const ADD_GROUPS = useMemo(() => {
+    const add = (fn: () => void) => () => {
+      try {
+        fn();
+      } catch {
+        Alert.alert('添加失败', '这个类型还需要先导入素材（图片 / 字库）。');
+      }
+      setAddOpen(false);
+      setAddQuery('');
+    };
+    const group = (name: string, items: {label: string; icon: IconName; run: () => void}[]) => ({group: name, items});
+    return [
+      group('时钟', [
+        {label: '时间', icon: 'clock' as const, run: add(() => { editor.addComponent('time'); })},
+        {label: '指针时钟', icon: 'clock' as const, run: add(() => { editor.addComponent('analog'); })},
+      ]),
+      group('日期', [
+        {label: '月份', icon: 'compass' as const, run: add(() => { editor.addComponent('date', {name: '月份', binding: {part: 'month'}}); })},
+        {label: '几号', icon: 'compass' as const, run: add(() => { editor.addComponent('date', {name: '日', binding: {part: 'day'}}); })},
+        {label: '星期', icon: 'compass' as const, run: add(() => { editor.addComponent('date', {name: '星期', binding: {part: 'week'}}); })},
+        {label: '年份', icon: 'text' as const, run: add(() => { editor.addLiveMetric('date_year'); })},
+      ]),
+      group('健康', [
+        {label: '心率', icon: 'heart' as const, run: add(() => { editor.addLiveMetric('heartRate'); })},
+        {label: '步数', icon: 'text' as const, run: add(() => { editor.addLiveMetric('steps'); })},
+        {label: '卡路里', icon: 'text' as const, run: add(() => { editor.addLiveMetric('kcal'); })},
+        {label: '压力', icon: 'heart' as const, run: add(() => { editor.addLiveMetric('stress'); })},
+        {label: '体能', icon: 'battery' as const, run: add(() => { editor.addLiveMetric('stamina'); })},
+        {label: '睡眠评分', icon: 'eyeOff' as const, run: add(() => { editor.addLiveMetric('sleepScore'); })},
+      ]),
+      group('训练', [
+        {label: '运动时长', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('exercise'); })},
+        {label: '今日跑步', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('todayRun'); })},
+        {label: '今日骑行', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('todayBike'); })},
+        {label: '今日游泳', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('todaySwim'); })},
+        {label: '今日爬升', icon: 'text' as const, run: add(() => { editor.addLiveMetric('todayElev'); })},
+        {label: '本周跑步', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('weekRun'); })},
+        {label: '本周骑行', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('weekBike'); })},
+      ]),
+      group('设计', [
+        {label: '文字', icon: 'text' as const, run: add(() => { editor.addComponent('text'); })},
+        {label: '形状', icon: 'shape' as const, run: add(() => { editor.addComponent('shape'); })},
+        {
+          label: '图片',
+          icon: 'image' as const,
+          run: add(() => {
+            void launchImageLibrary({mediaType: 'photo', selectionLimit: 1}, response => {
+              const uri = response.assets?.[0]?.uri;
+              if (uri) editor.addImageFromUri(uri);
+            });
+          }),
+        },
+      ]),
+      group('设备', [
+        {label: '电量', icon: 'battery' as const, run: add(() => { editor.addComponent('battery'); })},
+      ]),
+    ];
+  }, [editor]);
+
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      {/* 顶栏 */}
+      {/* 顶栏（网页 `.fe-top`）：返回 / 保存 / 发布；项目名与状态在画布下方那一行。 */}
       <View style={styles.header}>
         <BackButton
           onPress={() => {
@@ -496,17 +605,38 @@ export function EditorProScreen() {
             else navigation.goBack();
           }}
         />
-        <View style={styles.title}>
-          <Text variant="body" weight="800" numberOfLines={1}>{editor.project.name}</Text>
-          <Text variant="label" color="muted2">编辑画布 {editor.target}×{editor.target} · 发布时选机型</Text>
-        </View>
-        <View style={styles.headerRight}>
-          {/* FX-2237at：撤销 / 重做 / 保存 / 安装 搬到预览左右两轨（与网页端一致），
-              顶栏只留「更多」，避免同一动作两处入口。 */}
-          <Pressable accessibilityRole="button" accessibilityLabel="更多" onPress={() => setSheet('more')} style={styles.headerBtn}>
-            <Icon name="more" size={20} color="text" />
-          </Pressable>
-        </View>
+        <View style={{flex: 1}} />
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="保存"
+          onPress={() => {
+            void editor.save().then(ok => ok && editor.say('已保存到我的表盘'));
+          }}
+          disabled={editor.saving}
+          style={[styles.headerBtn, editor.saving && styles.disabled]}>
+          <Icon name="check" size={20} color="text" />
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="反馈 Bug"
+          onPress={() => setFeedbackOpen(true)}
+          style={styles.headerBtn}>
+          <Icon name="info" size={20} color="text" />
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="发布"
+          onPress={() => setSheet('install')}
+          style={styles.publishBtn}>
+          <Icon name="cloud" size={16} color="onAccent" />
+          <Text variant="label" weight="700" color="onAccent">发布</Text>
+        </Pressable>
+      </View>
+
+      {/* 网页 FX-2026d：品牌水印两行，放在预览上方、不遮内容。 */}
+      <View style={styles.brandRow}>
+        <Text variant="caption" weight="800" color="accent">高驰表盘 · 跑有引力</Text>
+        <Text variant="label" color="muted2">微信公众号 跑有引力</Text>
       </View>
 
       {/* FX-2237ad / FX-2237at：预览永远钉在顶部（不参与滚动）；
@@ -514,25 +644,44 @@ export function EditorProScreen() {
       <View style={styles.previewBlock}>
         <View style={styles.previewWrap}>
           <View style={styles.rail}>
+            {/* 网页左侧编辑轨：亮屏 / 息屏 / 撤销 / 重做 / 多选 */}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="撤销"
-              onPress={editor.undo}
-              disabled={!editor.host.canUndo()}
-              style={[styles.railBtn, !editor.host.canUndo() && styles.disabled]}>
-              <Icon name="undo" size={18} color="text" />
-              <Text variant="label" color="muted" style={styles.railLabel}>撤销</Text>
+              accessibilityLabel="亮屏"
+              accessibilityState={{selected: !editor.aodMode}}
+              onPress={() => editor.setAodMode(false)}
+              style={[styles.railBtn, !editor.aodMode && styles.railBtnOn]}>
+              <Icon name="eye" size={18} color={!editor.aodMode ? 'accent' : 'text'} />
+              <Text variant="label" color={!editor.aodMode ? 'accent' : 'muted'} style={styles.railLabel}>亮屏</Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="重做"
-              onPress={editor.redo}
-              disabled={!editor.host.canRedo()}
-              style={[styles.railBtn, !editor.host.canRedo() && styles.disabled]}>
-              <Icon name="redo" size={18} color="text" />
-              <Text variant="label" color="muted" style={styles.railLabel}>重做</Text>
+              accessibilityLabel="息屏"
+              accessibilityState={{selected: editor.aodMode}}
+              onPress={() => editor.setAodMode(true)}
+              style={[styles.railBtn, editor.aodMode && styles.railBtnOn]}>
+              <Icon name="eyeOff" size={18} color={editor.aodMode ? 'accent' : 'text'} />
+              <Text variant="label" color={editor.aodMode ? 'accent' : 'muted'} style={styles.railLabel}>息屏</Text>
             </Pressable>
-            <Animated.View style={[{alignItems: 'center'}, secondaryStyle]} pointerEvents={collapsed ? 'none' : 'auto'}>
+            <Animated.View style={[styles.railGroup, leftExtraStyle]} pointerEvents={collapsed ? 'none' : 'auto'}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="撤销"
+                onPress={editor.undo}
+                disabled={!editor.host.canUndo()}
+                style={[styles.railBtn, !editor.host.canUndo() && styles.disabled]}>
+                <Icon name="undo" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>撤销</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="重做"
+                onPress={editor.redo}
+                disabled={!editor.host.canRedo()}
+                style={[styles.railBtn, !editor.host.canRedo() && styles.disabled]}>
+                <Icon name="redo" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>重做</Text>
+              </Pressable>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="多选"
@@ -559,6 +708,19 @@ export function EditorProScreen() {
                 zoom={zoom}
                 aodDim={editor.aodDim}
                 grid={grid}
+                gridSize={gridSize}
+                ruler={ruler}
+                snap={snapOn}
+                safeInset={safeInset}
+                guideLines={guideLines}
+                onGuideChange={(kind, index, value) =>
+                  setGuideLines(current => {
+                    const next = kind === 'v' ? {...current, v: [...current.v]} : {...current, h: [...current.h]};
+                    const list = kind === 'v' ? next.v : next.h;
+                    if (index >= 0 && index < list.length) list[index] = value;
+                    return next;
+                  })
+                }
                 onSelect={id => {
                   if (multiMode) {
                     if (!id) return;
@@ -582,6 +744,7 @@ export function EditorProScreen() {
                 onGroup={(a, b) => editor.groupWith(a, b)}
                 previewFrameUri={previewFrameUri}
                 renderUri={dragBaseUri && (dragging || settleDrag) ? dragBaseUri : renderUri}
+                dragSpriteUri={dragSpriteUri}
               />
               </CanvasStage>
               {pageTarget ? (
@@ -600,61 +763,81 @@ export function EditorProScreen() {
             </Animated.View>
           </Animated.View>
 
-          {/* 右侧动作轨：收起时淡出（与网页「只留常用按钮」一致） */}
-          <Animated.View style={[styles.rail, secondaryStyle]} pointerEvents={collapsed ? 'none' : 'auto'}>
+          {/* 右侧动作轨（网页右侧「看与查」）：展开时 预览/辅助/全屏/表盘设置/更多；
+              收起时只剩 撤销/重做（站长 2026-12-14 的排法：左亮息、右撤销重做）。 */}
+          <View style={styles.rail}>
+            <Animated.View style={[styles.railGroup, lookGroupStyle]} pointerEvents={collapsed ? 'none' : 'auto'}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="亮屏 / 息屏预览"
-                onPress={() => editor.setAodMode(!editor.aodMode)}
-                style={[styles.railBtn, editor.aodMode && styles.railBtnOn]}>
-                <Icon name={editor.aodMode ? 'eyeOff' : 'eye'} size={18} color={editor.aodMode ? 'accent' : 'text'} />
-                <Text variant="label" color={editor.aodMode ? 'accent' : 'muted'} style={styles.railLabel}>
-                  {editor.aodMode ? '息屏' : '亮屏'}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="安装到手表"
-                onPress={() => setSheet('install')}
+                accessibilityLabel="预览"
+                onPress={() => setSheet('preview')}
                 style={styles.railBtn}>
-                <Icon name="bluetooth" size={18} color="text" />
-                <Text variant="label" color="muted" style={styles.railLabel}>安装</Text>
+                <Icon name="eye" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>预览</Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="保存到我的表盘"
-                onPress={() => {
-                  void editor.save().then(ok => ok && editor.say('已保存到我的表盘'));
-                }}
-                disabled={editor.saving}
-                style={[styles.railBtn, editor.saving && styles.disabled]}>
-                <Icon name="check" size={18} color="text" />
-                <Text variant="label" color="muted" style={styles.railLabel}>保存</Text>
-              </Pressable>
-              {/* FX-2237by：网格 / 缩放**并进右侧动作轨**（原来在预览下方另起一排，
-                  而且「亮屏」在两边重复）——现在一列排完，预览下方只留页签条。 */}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="网格"
-                accessibilityState={{selected: grid}}
-                onPress={() => setGrid(v => !v)}
-                style={[styles.railBtn, grid && styles.railBtnOn]}>
-                <Icon name="layers" size={18} color={grid ? 'accent' : 'text'} />
-                <Text variant="label" color={grid ? 'accent' : 'muted'} style={styles.railLabel}>网格</Text>
+                accessibilityLabel="辅助"
+                onPress={() => setSheet('guides')}
+                style={[styles.railBtn, (grid || ruler || safeInset !== null) && styles.railBtnOn]}>
+                <Icon name="layers" size={18} color={grid || ruler || safeInset !== null ? 'accent' : 'text'} />
+                <Text variant="label" color={grid || ruler || safeInset !== null ? 'accent' : 'muted'} style={styles.railLabel}>辅助</Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="缩放"
-                onPress={() => setZoom(z => {
-                  const steps = [0.75, 1, 1.25, 1.5, 2];
-                  const at = steps.findIndex(step => step > z + 0.001);
-                  return steps[at < 0 ? 0 : at];
-                })}
+                accessibilityLabel="全屏"
+                onPress={() => setFullscreen(true)}
                 style={styles.railBtn}>
-                <Text variant="label" weight="700" color="muted">{Math.round(zoom * 100)}%</Text>
-                <Text variant="label" color="muted2" style={styles.railLabel}>缩放</Text>
+                <Icon name="forward" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>全屏</Text>
               </Pressable>
-          </Animated.View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="表盘设置"
+                onPress={() => setSheet('face')}
+                style={styles.railBtn}>
+                <Icon name="image" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>表盘设置</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="更多"
+                onPress={() => setSheet('more')}
+                style={styles.railBtn}>
+                <Icon name="more" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>更多</Text>
+              </Pressable>
+            </Animated.View>
+            <Animated.View style={[styles.railGroup, compactGroupStyle]} pointerEvents={collapsed ? 'auto' : 'none'}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="撤销"
+                onPress={editor.undo}
+                disabled={!editor.host.canUndo()}
+                style={[styles.railBtn, !editor.host.canUndo() && styles.disabled]}>
+                <Icon name="undo" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>撤销</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="重做"
+                onPress={editor.redo}
+                disabled={!editor.host.canRedo()}
+                style={[styles.railBtn, !editor.host.canRedo() && styles.disabled]}>
+                <Icon name="redo" size={18} color="text" />
+                <Text variant="label" color="muted" style={styles.railLabel}>重做</Text>
+              </Pressable>
+            </Animated.View>
+          </View>
+        </View>
+
+        {/* 网页 .fe-doc-line：画布下方一行小字（名字 · 本机草稿 · 时间） */}
+        <View style={styles.docLine}>
+          <Text variant="caption" weight="800" numberOfLines={1}>{editor.project.name}</Text>
+          <Text variant="label" color="muted2">·</Text>
+          <View style={styles.docDot} />
+          <Text variant="label" color="muted2">本机草稿</Text>
+          <Text variant="label" color="muted2">· {nowLabel}</Text>
         </View>
 
         {multiMode ? (
@@ -708,6 +891,15 @@ export function EditorProScreen() {
 
       </View>
 
+      {/* FX-2237cd：固定导轨（不随内容滚动）—— 添加元素 / 已添加 / 当前对象。 */}
+      <EditorAddBar
+        editor={editor}
+        onAdd={() => setAddOpen(true)}
+        onLayers={() => setSheet('elements')}
+        onTab={setTab}
+        onClear={() => editor.setSelection(null)}
+      />
+
       {/* FX-2237br：滚动回调回到「UI 线程」——和网页一样，滚动时预览缩放、次要按钮淡出，
           但**不 setState**（之前「滚一下就闪」是 JS 线程每帧重渲染导致的）。 */}
       <Animated.ScrollView
@@ -718,46 +910,208 @@ export function EditorProScreen() {
         scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled">
         {/* 页签 + 内容 */}
-        <EditorTabs editor={editor} tab={tab} onChangeTab={setTab} />
+        <EditorTabs editor={editor} tab={tab} onChangeTab={setTab} onAdd={() => setAddOpen(true)} onLayers={() => setSheet('elements')} multiIds={multiMode ? multiIds : []} />
       </Animated.ScrollView>
 
-      {/* 添加元素（复用页签里的添加） */}
-      <Sheet visible={addOpen} onClose={() => setAddOpen(false)} heightRatio={0.5}>
+      {/* 反馈 Bug（与网页同一个收件箱） */}
+      <FeedbackSheet visible={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
+
+      {/* 添加到表盘（网页 `showAddPicker`：分组 + 搜索，不再是一排 9 个类型） */}
+      <Sheet visible={addOpen} onClose={() => setAddOpen(false)} heightRatio={0.72} expandable>
         <View style={styles.sheetHead}>
-          <Text variant="headline" weight="800">添加元素</Text>
+          <Text variant="headline" weight="800">添加到表盘</Text>
           <Pressable onPress={() => setAddOpen(false)} style={styles.headerBtn}><Icon name="close" size={20} color="text" /></Pressable>
         </View>
-        <View style={styles.addGrid}>
-          {[
-            ['time', '时间'],
-            ['analog', '指针'],
-            ['date', '日期'],
-            ['heartRate', '心率'],
-            ['number', '数字'],
-            ['battery', '电量'],
-            ['text', '文字'],
-            ['shape', '形状'],
-          ].map(([type, label]) => (
-            <Pressable
-              key={type}
-              onPress={() => {
-                const result = editor.addComponent(type);
-                if (result.ok) setAddOpen(false);
-                else Alert.alert('添加失败', '这个类型还需要先导入素材（图片 / 字库）。');
-              }}
-              style={styles.addCell}>
-              <Text variant="caption" weight="700">{label}</Text>
-            </Pressable>
-          ))}
+        <View style={styles.addSearch}>
+          <Icon name="search" size={18} color="muted2" />
+          <TextInput
+            value={addQuery}
+            onChangeText={setAddQuery}
+            placeholder="搜索时间、健康、训练…"
+            placeholderTextColor={colors.muted2}
+            style={styles.addSearchInput}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+        </View>
+        <ScrollView contentContainerStyle={styles.addList} keyboardShouldPersistTaps="handled">
+          {ADD_GROUPS.map(group => {
+            const items = group.items.filter(item => !addQuery.trim() || item.label.includes(addQuery.trim()) || group.group.includes(addQuery.trim()));
+            if (!items.length) return null;
+            return (
+              <View key={group.group}>
+                <Text variant="label" weight="700" color="muted" style={styles.addSec}>{group.group}</Text>
+                <View style={styles.addGrid}>
+                  {items.map(item => (
+                    <Pressable
+                      key={item.label}
+                      accessibilityRole="button"
+                      accessibilityLabel={item.label}
+                      onPress={item.run}
+                      style={styles.addCell}>
+                      <View style={styles.addIco}>
+                        <Icon name={item.icon} size={16} color="muted" />
+                      </View>
+                      <Text variant="caption" weight="700" style={styles.addCellText} numberOfLines={1}>{item.label}</Text>
+                      <Icon name="plus" size={16} color="accent" />
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+            );
+          })}
+          {!ADD_GROUPS.some(group => group.items.some(item => !addQuery.trim() || item.label.includes(addQuery.trim()))) ? (
+            <Text variant="label" color="muted2" style={styles.addEmpty}>没有找到这一项，换个词试试。</Text>
+          ) : null}
+        </ScrollView>
+        <View style={styles.addFoot}>
+          <Button label="取消" variant="ghost" onPress={() => setAddOpen(false)} />
         </View>
       </Sheet>
 
       {/* 更多 / 图层 / 属性 / 发布 / 导入 / 装机 / 自动化 / 机型 / 配置 */}
-      <Sheet visible={Boolean(sheet)} onClose={() => setSheet(null)} heightRatio={0.66}>
+      {/* 发布：整屏页（不再是底部半屏弹窗；底部动作条固定） */}
+      <Modal visible={sheet === 'install'} animationType="slide" onRequestClose={() => setSheet(null)}>
+        <View style={[styles.publishPage, {paddingTop: insets.top}]}>
+          <View style={styles.publishHead}>
+            <Text variant="body" weight="800" style={{flex: 1}}>发布表盘</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel="关闭发布" onPress={() => setSheet(null)} style={styles.headerBtn}>
+              <Icon name="close" size={20} color="text" />
+            </Pressable>
+          </View>
+          <InstallPublishPanel editor={editor} onClose={() => setSheet(null)} />
+        </View>
+      </Modal>
+
+      <Sheet visible={Boolean(sheet) && sheet !== 'install'} onClose={() => setSheet(null)} heightRatio={0.66} expandable>
         <View style={styles.sheetHead}>
           <Text variant="headline" weight="800">{sheetTitle}</Text>
           <Pressable onPress={() => setSheet(null)} style={styles.headerBtn}><Icon name="close" size={20} color="text" /></Pressable>
         </View>
+        {sheet === 'guides' ? (
+          <ScrollView contentContainerStyle={styles.moreList}>
+            <Pressable accessibilityRole="button" onPress={() => setSnapOn(v => !v)} style={styles.guideRow}>
+              <View style={[styles.checkBox, snapOn && styles.checkBoxOn]}>{snapOn ? <Icon name="check" size={14} color="onAccent" /> : null}</View>
+              <View style={styles.guideText}>
+                <Text variant="body" weight="700">吸附</Text>
+                <Text variant="label" color="muted2">靠近边缘 / 中心自动对齐；拖动时按这一档生效。</Text>
+              </View>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={() => setGrid(v => !v)} style={styles.guideRow}>
+              <View style={[styles.checkBox, grid && styles.checkBoxOn]}>{grid ? <Icon name="check" size={14} color="onAccent" /> : null}</View>
+              <View style={styles.guideText}>
+                <Text variant="body" weight="700">网格</Text>
+                <Text variant="label" color="muted2">只看不发布，用来对齐间距。</Text>
+              </View>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={() => setRuler(v => !v)} style={styles.guideRow}>
+              <View style={[styles.checkBox, ruler && styles.checkBoxOn]}>{ruler ? <Icon name="check" size={14} color="onAccent" /> : null}</View>
+              <View style={styles.guideText}>
+                <Text variant="body" weight="700">标尺</Text>
+                <Text variant="label" color="muted2">画布上每 25px 一格、每 100px 标数字。</Text>
+              </View>
+            </Pressable>
+            <View style={styles.guideSub}>
+              <View style={styles.guideSubHead}>
+                <Text variant="caption" weight="700">网格间距</Text>
+                <Text variant="label" color="muted2">{gridSize}px</Text>
+              </View>
+              <View style={styles.guideChips}>
+                {[4, 8, 12, 16, 25].map(size => (
+                  <Chip key={size} label={`${size}px`} selected={gridSize === size} onPress={() => setGridSize(size)} />
+                ))}
+              </View>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setSafeInset(v => (v === null ? 0.03 : null))}
+              style={styles.guideRow}>
+              <View style={[styles.checkBox, safeInset !== null && styles.checkBoxOn]}>{safeInset !== null ? <Icon name="check" size={14} color="onAccent" /> : null}</View>
+              <View style={styles.guideText}>
+                <Text variant="body" weight="700">安全区</Text>
+                <Text variant="label" color="muted2">圆屏边缘的提醒圈。</Text>
+              </View>
+            </Pressable>
+            <View style={styles.guideSub}>
+              <View style={styles.guideSubHead}>
+                <Text variant="caption" weight="700">安全区内缩</Text>
+                <Text variant="label" color="muted2">{Math.round((safeInset ?? 0) * 100)}%</Text>
+              </View>
+              <View style={styles.guideChips}>
+                {[0.03, 0.05, 0.08].map(size => (
+                  <Chip key={size} label={`${Math.round(size * 100)}%`} selected={Math.abs((safeInset ?? -1) - size) < 0.001} onPress={() => setSafeInset(size)} />
+                ))}
+              </View>
+            </View>
+            <View style={styles.guideSub}>
+              <Text variant="caption" weight="700">参考线</Text>
+              <Text variant="label" color="muted2" style={styles.guideHint}>
+                点下面「拖出竖线 / 横线」先在画布中间放一条，再在画布上按住那条线拖到想要的位置；不用了点清空。
+              </Text>
+              <View style={styles.guideChips}>
+                <Chip
+                  label="拖出竖线"
+                  onPress={() => setGuideLines(g => ({...g, v: [...g.v, Math.round(editor.target / 2)]}))}
+                />
+                <Chip
+                  label="拖出横线"
+                  onPress={() => setGuideLines(g => ({...g, h: [...g.h, Math.round(editor.target / 2)]}))}
+                />
+                <Chip label="清空参考线" onPress={() => setGuideLines({v: [], h: []})} />
+              </View>
+            </View>
+            <View style={{height: 8}} />
+            <Button label="完成" onPress={() => setSheet(null)} />
+          </ScrollView>
+        ) : null}
+
+        {sheet === 'preview' ? (
+          <ScrollView contentContainerStyle={styles.moreList}>
+            <Pressable accessibilityRole="button" onPress={() => { setSheet(null); setFullscreen(true); }} style={styles.moreRow}>
+              <Icon name="eye" size={20} color="text" />
+              <Text variant="body" weight="600" style={{flex: 1}}>实时预览（全屏）</Text>
+              <Icon name="chevronRight" size={16} color="muted2" />
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={() => setSheet('install')} style={styles.moreRow}>
+              <Icon name="cloud" size={20} color="text" />
+              <Text variant="body" weight="600" style={{flex: 1}}>编译 / 安装 / 发布</Text>
+              <Icon name="chevronRight" size={16} color="muted2" />
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={() => { void editor.save().then(ok => ok && editor.say('已保存到我的表盘')); }} style={styles.moreRow}>
+              <Icon name="check" size={20} color="text" />
+              <Text variant="body" weight="600" style={{flex: 1}}>保存到我的表盘</Text>
+              <Icon name="chevronRight" size={16} color="muted2" />
+            </Pressable>
+          </ScrollView>
+        ) : null}
+
+        {sheet === 'face' ? (
+          <ScrollView contentContainerStyle={styles.moreList}>
+            {([
+              ['background', '背景', '底色 / 渐变 / 背景图片', 'image'],
+              ['colors', '颜色', '主题预设与各角色配色', 'sliders'],
+              ['aod', '常亮显示', '息屏单独调整', 'eyeOff'],
+            ] as const).map(([id, label, hint, icon]) => (
+              <Pressable
+                key={id}
+                accessibilityRole="button"
+                onPress={() => {
+                  editor.setSelection(null);
+                  setTab(id);
+                  setSheet(null);
+                }}
+                style={styles.moreRow}>
+                <Icon name={icon} size={20} color="text" />
+                <View style={{flex: 1}}>
+                  <Text variant="body" weight="600">{label}</Text>
+                  <Text variant="label" color="muted2">{hint}</Text>
+                </View>
+                <Icon name="chevronRight" size={16} color="muted2" />
+              </Pressable>
+            ))}
+          </ScrollView>
+        ) : null}
+
         {sheet === 'more' ? (
           <ScrollView contentContainerStyle={styles.moreList}>
             {MORE_ROWS.map(row => (
@@ -769,16 +1123,10 @@ export function EditorProScreen() {
             ))}
           </ScrollView>
         ) : null}
-        {sheet === 'layers' ? <LayersPanel editor={editor} /> : null}
-        {sheet === 'inspector' ? (
-          /* FX-2182：属性面板按导入稿的字段渲染，偶发单个字段异常不应该把整页顶掉。 */
-          <ErrorBoundary>
-            {editor.selectedLayer ? <InspectorPanel editor={editor} layer={editor.selectedLayer} /> : <Text color="muted" style={styles.empty}>先在画布上选一个部件。</Text>}
-          </ErrorBoundary>
-        ) : null}
-        {sheet === 'import' ? <ImportPanel editor={editor} /> : null}
-        {sheet === 'install' ? <InstallPublishPanel editor={editor} onClose={() => setSheet(null)} /> : null}
-        {sheet === 'automation' ? <AutomationPanel editor={editor} /> : null}
+        {sheet === 'elements' ? <LayersPanel editor={editor} /> : null}
+        
+
+        
               </Sheet>
 
       {editor.toast ? (
@@ -788,22 +1136,81 @@ export function EditorProScreen() {
       ) : null}
 
       {/* FX-2237bl：悬浮「＋」以前压在下方面板文字上；添加入口就在页签条里，这里去掉。 */}
+      {/* FX-2237cf：全屏预览（网页「全屏」） */}
+      <Modal visible={fullscreen} animationType="fade" onRequestClose={() => setFullscreen(false)}>
+        <View style={styles.fullWrap}>
+          <View style={styles.fullHead}>
+            <Text variant="caption" weight="800" color="onAccent">全屏预览</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel="关闭全屏" onPress={() => setFullscreen(false)} style={styles.fullClose}>
+              <Icon name="close" size={20} color="onAccent" />
+            </Pressable>
+          </View>
+          <View style={{flex: 1, alignItems: 'center', justifyContent: 'center'}}>
+            {(() => {
+              const side = Math.max(200, Math.min(width, height - 140));
+              return (
+                <CanvasStage size={side}>
+                  <ProCanvas
+                    scene={previewScene}
+                    size={side}
+                    selectedId={null}
+                    zoom={1}
+                    aodDim={editor.aodDim}
+                    onSelect={() => {}}
+                    onDragEnd={() => {}}
+                    onZoom={() => {}}
+                    previewFrameUri={previewFrameUri}
+                    renderUri={renderUri}
+                  />
+                </CanvasStage>
+              );
+            })()}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+  /* FX-2237ck：整屏发布页。 */
+  publishPage: {flex: 1, backgroundColor: colors.bg},
+  publishHead: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: space.s,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+  },
   scroll: {flex: 1},
   header: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.s, paddingVertical: 6},
   headerBtn: {width: 40, height: 40, alignItems: 'center', justifyContent: 'center'},
+  publishBtn: {
+    height: 32,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accent,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  /* FX-2237cf：品牌两行（网页 .fe-brand-lines）。 */
+  brandRow: {alignItems: 'center', gap: 1, paddingBottom: 6},
+  /* 画布下方一行小字（网页 .fe-doc-line）。 */
+  docLine: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 2, paddingBottom: 6, maxWidth: '92%'},
+  docDot: {width: 7, height: 7, borderRadius: 4, backgroundColor: colors.ok},
   headerRight: {flexDirection: 'row', alignItems: 'center'},
   title: {flex: 1, alignItems: 'center'},
   disabled: {opacity: 0.3},
-  previewBlock: {alignItems: 'center', paddingTop: 4, backgroundColor: colors.bg},
+  previewBlock: {alignItems: 'center', paddingTop: 4, backgroundColor: colors.bg, zIndex: 10, elevation: 10},
   /* FX-2237at：预览两侧的动作轨（左：撤销/重做/多选；右：亮息/安装/保存）。 */
   previewWrap: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6},
   rail: {width: 52, alignItems: 'center', gap: 10},
+  /* FX-2237ci：轨道里可收起的一组（高度/透明度跟 collapse 一起变，内容自然上移）。 */
+  railGroup: {alignItems: 'center', gap: 10},
   railBtn: {alignItems: 'center', justifyContent: 'center', paddingVertical: 4, width: 48},
   railBtnOn: {backgroundColor: colors.accentSoft, borderRadius: radius.md},
   railLabel: {marginTop: 2, fontSize: 10},
@@ -853,8 +1260,39 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   sheetHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.l, paddingBottom: 4},
-  addGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, paddingHorizontal: space.l, paddingBottom: 40},
-  addCell: {width: '30%', minWidth: 96, paddingVertical: space.m, alignItems: 'center', borderRadius: radius.lg, backgroundColor: colors.sand},
+  addGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, paddingHorizontal: 0},
+  addCell: {width: '48%', minHeight: 46, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: radius.md, backgroundColor: colors.sand},
+  addCellText: {flex: 1, minWidth: 0},
+  addIco: {width: 26, height: 26, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.panel},
+  addSearch: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginHorizontal: space.l,
+    marginTop: 6,
+    paddingHorizontal: 12,
+    height: 42,
+    borderRadius: radius.md,
+    backgroundColor: colors.sand,
+  },
+  addSearchInput: {flex: 1, minWidth: 0, color: colors.text, fontSize: 14, paddingVertical: 0},
+  addList: {paddingHorizontal: space.l, paddingTop: 6, paddingBottom: 20},
+  addSec: {paddingTop: 12, paddingBottom: 6},
+  addEmpty: {paddingTop: 16},
+  addFoot: {paddingHorizontal: space.l, paddingTop: 6, paddingBottom: 10},
+  /* 辅助线（网页 .fe-guides 那张卡）。 */
+  guideRow: {flexDirection: 'row', alignItems: 'flex-start', gap: 12, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line},
+  guideText: {flex: 1, minWidth: 0, gap: 2},
+  checkBox: {width: 22, height: 22, borderRadius: 6, borderWidth: 1.5, borderColor: colors.line, alignItems: 'center', justifyContent: 'center', marginTop: 1},
+  checkBoxOn: {backgroundColor: colors.accent, borderColor: colors.accent},
+  guideSub: {paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line, gap: 6},
+  guideSubHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
+  guideChips: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
+  guideHint: {lineHeight: 18},
+  /* 全屏预览。 */
+  fullWrap: {flex: 1, backgroundColor: '#0b0b0c'},
+  fullHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingTop: 12},
+  fullClose: {width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.12)'},
   moreList: {paddingHorizontal: space.l, paddingBottom: 40},
   moreHint: {paddingTop: 4, paddingBottom: 8},
   moreRow: {flexDirection: 'row', alignItems: 'center', gap: space.m, paddingVertical: 14, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line},

@@ -233,13 +233,14 @@ export async function compilePackage(
   targetId: string,
   onProgress?: CompileProgress,
   bake?: CompileBake,
+  publishMeta?: Record<string, any> | null,
 ): Promise<PackageCompileResult> {
   if (!packageBytes.length) throw new Error('设计包为空');
   targetId = normalizeTargetId(targetId);
   const model = engineModelFor(targetId);
   if (!WATCH_TARGETS.some(t => t.id === targetId)) throw new Error(`未知机型：${targetId}`);
   onProgress?.(null, '发送设计包到本地引擎');
-  const res = await callEngine('compilePackage', {model, zipBase64: encodeBase64(packageBytes), ...(bake || {})}, 120000);
+  const res = await callEngine('compilePackage', {model, zipBase64: encodeBase64(packageBytes), ...(bake || {}), ...(publishMeta ? {publishMeta} : {})}, 120000);
   const base64 = String(res.base64 ?? '');
   if (!base64) throw new Error('引擎没有返回字节');
   const bytes = decodeBase64(base64);

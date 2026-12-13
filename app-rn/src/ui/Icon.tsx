@@ -1,9 +1,7 @@
 import React from 'react';
-import Svg, {Path} from 'react-native-svg';
+import {SvgXml} from 'react-native-svg';
 import {colors, type ColorName} from '../design/tokens';
-import {MATERIAL_FILLED_SYMBOL, MATERIAL_PATHS, MATERIAL_SYMBOL, MATERIAL_VIEWBOX} from './material-icons';
-import {customPaintFor} from './morph-icons';
-import {KEYLINE_VIEWBOX, keylinePaintOf} from './keyline-icons';
+import {APP_ICON_MAP, TABLER_ICONS, TABLER_VERSION} from './tabler-icons';
 
 export type IconName =
   | 'dial'
@@ -58,58 +56,42 @@ type Props = {
   name: IconName;
   size?: number;
   color?: ColorName | string;
-  /** 保留旧接口（自家图标是填充路径，线宽不生效）。 */
+  /** 描边粗细（Tabler 线框，默认 1.75；选中/激活可略粗）。 */
   strokeWidth?: number;
-  /** 只对 heart / star 有效：实心变体。 */
+  /** 选中 / 激活态：只加粗描边，不换成填充（保持同一套线框语言）。 */
   filled?: boolean;
 };
 
 /**
- * 全站唯一静态图标组件。
+ * App 唯一静态图标组件 —— Tabler Icons（MIT），与网页同一套。
  *
- * 站长 2026-12-09：不要 Google Material 那套。现在分两层：
- *   ① 自有路径（`morph-icons.ts`）—— 这些同时参与形变（+ / × / ⌄ / ♥ / ☆ / ▶ / ⏸ / ☰ / 👁）；
- *   ② 没自绘的语义仍走 Material Symbols（同 web 一份），保证不缺图标。
- * 需要「图标之间形变」的场合请直接用 `MorphIcon`（progress 驱动）。
+ * 数据来自 `tabler-icons.ts`（由 tools/build-tabler-icons.mjs 从 Tabler 官方
+ * v3.58.0 outline SVG 生成）。语义名到 Tabler 的映射在 `APP_ICON_MAP`，
+ * 业务页面只写这里的 IconName，不写原始 SVG。
+ *
+ * 「图标之间形变」仍走 `MorphIcon`（独立动画组件，不参与本图标系统的语义映射）。
  */
-export function Icon({name, size = 24, color = 'text', filled = false, strokeWidth = 2}: Props) {
+export function Icon({name, size = 24, color = 'text', filled = false, strokeWidth}: Props) {
   const c = color in colors ? colors[color as ColorName] : color;
-  /* 站长 2026-12-09：内置图标统一用 Keyline Icons（MIT）；默认描边，filled=填充。 */
-  const keyline = keylinePaintOf(name === 'dots' ? 'more' : name, filled);
-  if (keyline) {
-    return (
-      <Svg width={size} height={size} viewBox={KEYLINE_VIEWBOX} accessibilityElementsHidden>
-        <Path
-          d={keyline.d}
-          fill={filled ? c : 'none'}
-          fillRule={(keyline.fillRule as any) || 'nonzero'}
-          stroke={filled ? undefined : c}
-          strokeWidth={filled ? undefined : strokeWidth}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      </Svg>
-    );
+  const tabler = APP_ICON_MAP[name];
+  const body = tabler ? TABLER_ICONS[tabler] : undefined;
+  if (!body) {
+    if (__DEV__) console.error(`[Icon] 未映射的图标：${name}（Tabler ${TABLER_VERSION}）`);
+    return <SvgXml xml={wrap('<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 4 2c-.8.6-1.5 1.2-1.5 2.5"/><path d="M12 17.5v.01"/>', size, c, 1.75)} width={size} height={size} />;
   }
-  const custom = customPaintFor(name, filled);
-  if (custom) {
-    return (
-      <Svg width={size} height={size} viewBox="0 0 24 24" accessibilityElementsHidden>
-        <Path d={custom.d} fill={c} fillRule={custom.fillRule ?? 'nonzero'} />
-      </Svg>
-    );
-  }
-  const symbol = (filled && MATERIAL_FILLED_SYMBOL[name]) || MATERIAL_SYMBOL[name] || 'help';
-  const d = MATERIAL_PATHS[symbol];
-  if (!d) return null;
-  return (
-    <Svg width={size} height={size} viewBox={MATERIAL_VIEWBOX} accessibilityElementsHidden>
-      <Path d={d} fill={c} />
-    </Svg>
-  );
+  const weight = strokeWidth ?? (filled ? 2.2 : 1.75);
+  /* 选中 / 收藏：Tabler 是线框，但「实心」本身承载语义（收藏星/心），
+     这里给闭合轮廓补 fill —— 只有显式 filled=true 的调用点会走到。 */
+  return <SvgXml xml={wrap(body, size, c, weight, filled ? c : 'none')} width={size} height={size} />;
 }
 
-/** 这个语义是否已经有自家路径（没有就说明回退 Material）。 */
+function wrap(body: string, size: number, color: string, weight: number, fill: string = 'none'): string {
+  const stroke = String(color).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  const fillAttr = String(fill).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="${fillAttr}" stroke="${stroke}" stroke-width="${weight}" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+}
+
+/** 兼容旧调用：现在所有 IconName 都有 Tabler 映射。 */
 export function hasOwnIcon(name: IconName): boolean {
-  return Boolean(customPaintFor(name));
+  return Boolean(APP_ICON_MAP[name]);
 }

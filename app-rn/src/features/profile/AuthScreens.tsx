@@ -5,7 +5,7 @@ import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
 import {Button} from '../../ui/Button';
@@ -56,13 +56,7 @@ export function RegisterScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700">
-          注册账号
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="注册账号" onBack={() => nav.goBack()} />
       <ScrollView contentContainerStyle={styles.body}>
         <Text variant="caption" color="muted" style={styles.hint}>
           注册后可以收藏、投稿和评论。用的是引力号，不是 COROS 账号。
@@ -102,13 +96,7 @@ export function ForgotScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700">
-          找回密码
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="找回密码" onBack={() => nav.goBack()} />
       <ScrollView contentContainerStyle={styles.body}>
         <Text variant="caption" color="muted" style={styles.hint}>
           填账号或邮箱；如果账号存在且留有邮箱，站点会发重置链接。没有邮箱的账号请联系站长。

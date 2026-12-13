@@ -18,7 +18,6 @@ export type RootStackParamList = {
   EditorPro: {designId?: string; targetId?: string; fromCreate?: boolean} | undefined;
   Device: {designId?: string; useSavedBin?: boolean} | undefined;
   Install: {designId: string; name?: string; coverUrl?: string};
-  Battery: undefined;
   Drafts: undefined;
   Favorites: undefined;
   OfflineCenter: undefined;

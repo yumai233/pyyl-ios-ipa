@@ -1,6 +1,7 @@
 import React, {useEffect, useRef} from 'react';
 import {ActivityIndicator, Animated, StyleSheet, View, type TextStyle, type ViewStyle} from 'react-native';
 import {colors, radius, space} from '../design/tokens';
+import {dur} from '../design/motion';
 import {Pressable} from './Pressable';
 import {Text} from './Text';
 
@@ -48,8 +49,8 @@ export function Button({
     }
     const loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(pulse, {toValue: 1, duration: 620, useNativeDriver: true}),
-        Animated.timing(pulse, {toValue: 0.35, duration: 620, useNativeDriver: true}),
+        Animated.timing(pulse, {toValue: 1, duration: dur.pulse, useNativeDriver: true}),
+        Animated.timing(pulse, {toValue: 0.35, duration: dur.pulse, useNativeDriver: true}),
       ]),
     );
     loop.start();

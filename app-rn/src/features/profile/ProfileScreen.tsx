@@ -112,7 +112,7 @@ export function ProfileScreen() {
         contentContainerStyle={{paddingTop: insets.top + space.l, paddingBottom: insets.bottom + 100}}
         showsVerticalScrollIndicator={false}>
         <View style={styles.topbar}>
-          <Text variant="headline" weight="700" style={styles.headline}>
+          <Text variant="headline" weight="700">
             个人中心
           </Text>
           <DynamicBrand brand={site.brand} height={34} />
@@ -205,13 +205,13 @@ export function ProfileScreen() {
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   topbar: {
+    height: 52,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: space.screenPadding,
     marginBottom: space.l,
   },
-  headline: {fontSize: 26},
   brandLogo: {width: 108, height: 34},
   profileCard: {
     marginHorizontal: space.screenPadding,

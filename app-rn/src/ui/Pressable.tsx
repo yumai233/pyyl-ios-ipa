@@ -3,6 +3,7 @@ import {Platform, StyleSheet} from 'react-native';
 import {Pressable as RNPressable, type PressableProps, type StyleProp, type ViewStyle} from 'react-native';
 import Animated, {useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import {motion} from '../design/motion';
+import {colors} from '../design/tokens';
 import {textChildren} from './Text';
 
 type Props = PressableProps & {
@@ -42,7 +43,7 @@ export function Pressable({style, containerStyle, ripple, scaleTo, children, ...
       {...rest}
       style={containerStyle}
       android_ripple={
-        useRipple ? {color: 'rgba(138,100,80,0.16)', borderless: false, foreground: false} : undefined
+        useRipple ? {color: colors.ripple, borderless: false, foreground: false} : undefined
       }
       onPressIn={e => {
         if (!useRipple) scale.value = motion.press.in();

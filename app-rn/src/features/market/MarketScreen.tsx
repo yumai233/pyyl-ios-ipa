@@ -108,7 +108,9 @@ export function MarketScreen() {
   }, [q, filter, modelId]);
 
   return (
-    <Animated.View entering={ZoomIn.duration(260)} style={[styles.root, {paddingTop: insets.top}]}>
+    <Animated.View
+      entering={ZoomIn.duration(motionMs(dur.accent)).easing(easing.standard)}
+      style={[styles.root, {paddingTop: insets.top}]}>
       <OfflineBanner visible={offline} />
       <View style={styles.topbar}>
         <BackButton onPress={() => nav.goBack()} />

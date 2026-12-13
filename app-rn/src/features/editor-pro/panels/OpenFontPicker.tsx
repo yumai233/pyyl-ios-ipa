@@ -1,0 +1,358 @@
+/**
+ * OpenFontPicker.tsx —— 开源字体库（与网页 `showOpenFontLibrary` 同一套）
+ *
+ * 站长 2026-12-14（网页截图 3）：
+ *   「换字体、换开源字体跟网页完全不一样，很多功能都缺失……网页还有收藏 / 最近使用 / 分类计数 / 分页。」
+ *
+ * 数据：`/api/editor/font-library`（manifest 给分类计数，列表支持 q/category/coverage/offset/limit）。
+ * 收藏 / 最近使用只存本机（kv），不占服务器。
+ */
+import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {Sheet} from '../../../ui/Sheet';
+import {Text} from '../../../ui/Text';
+import {Pressable} from '../../../ui/Pressable';
+import {Button} from '../../../ui/Button';
+import {Icon} from '../../../ui/Icon';
+import {colors, radius, space} from '../../../design/tokens';
+import {kv} from '../../../data/local/kv';
+import {fetchFontManifest, listFontPage, previewFontFamily, type FontEntry, type FontManifest} from '../../../data/local/fonts';
+
+const PAGE = 24;
+const FAV_KEY = 'open-fonts:fav';
+const RECENT_KEY = 'open-fonts:recent';
+const SAMPLE = '10:08 跑有引力 Grun';
+
+function sizeLabel(bytes: number): string {
+  if (!bytes) return '';
+  return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+export function OpenFontPicker({
+  visible,
+  onClose,
+  onPick,
+  onPreview,
+  progress,
+  applying,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  onPick: (font: FontEntry) => void | Promise<void>;
+  onPreview?: (font: FontEntry) => void;
+  /** 由调用方注入的下载进度（0–1）与正在应用的字体 id（和网页一样，进度就在卡片下面）。 */
+  progress?: Record<string, number | null>;
+  applying?: string;
+}) {
+  const [manifest, setManifest] = useState<FontManifest | null>(null);
+  const [query, setQuery] = useState('');
+  const [category, setCategory] = useState('');
+  const [coverage, setCoverage] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [total, setTotal] = useState(0);
+  const [items, setItems] = useState<FontEntry[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [favs, setFavs] = useState<string[]>([]);
+  const [recent, setRecent] = useState<string[]>([]);
+  const [favMode, setFavMode] = useState(false);
+  const [recentMode, setRecentMode] = useState(false);
+  const [previewId, setPreviewId] = useState('');
+  const [previewFont, setPreviewFont] = useState<FontEntry | null>(null);
+
+  useEffect(() => {
+    void kv.get<string[]>(FAV_KEY).then(value => setFavs(Array.isArray(value) ? value.map(String) : []));
+    void kv.get<string[]>(RECENT_KEY).then(value => setRecent(Array.isArray(value) ? value.map(String) : []));
+    void fetchFontManifest().then(setManifest);
+  }, []);
+
+  const saveFavs = (next: string[]) => {
+    setFavs(next);
+    void kv.set(FAV_KEY, next).catch(() => {});
+  };
+  const toggleFav = (id: string) => {
+    saveFavs(favs.includes(id) ? favs.filter(item => item !== id) : [...favs, id]);
+  };
+  const pushRecent = (id: string) => {
+    const next = [id, ...recent.filter(item => item !== id)].slice(0, 12);
+    setRecent(next);
+    void kv.set(RECENT_KEY, next).catch(() => {});
+  };
+
+  const load = useCallback(
+    async (nextOffset: number, mode: {fav?: boolean; recent?: boolean} = {}) => {
+      setBusy(true);
+      setError('');
+      try {
+        if (mode.fav || mode.recent) {
+          const ids = mode.fav ? favs : recent;
+          if (!ids.length) {
+            setItems([]);
+            setTotal(0);
+            setHasMore(false);
+            return;
+          }
+          const found = await Promise.all(
+            ids.slice(0, 60).map(async id => {
+              const page = await listFontPage({q: id, offset: 0, limit: 1});
+              return page.families.find(font => font.id === id) ?? null;
+            }),
+          );
+          const list = found.filter((font): font is FontEntry => Boolean(font));
+          setItems(list);
+          setTotal(list.length);
+          setHasMore(false);
+          return;
+        }
+        const page = await listFontPage({q: query.trim(), category, coverage, offset: nextOffset, limit: PAGE});
+        setItems(current => (nextOffset === 0 ? page.families : [...current, ...page.families]));
+        setTotal(page.total);
+        setHasMore(page.hasMore);
+      } catch (e) {
+        setError(String((e as Error).message ?? e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [category, coverage, favs, query, recent],
+  );
+
+  /* 打开 / 换条件 ⇒ 从第一页读。 */
+  useEffect(() => {
+    if (!visible) return;
+    setOffset(0);
+    setPreviewId('');
+    setPreviewFont(null);
+    void load(0, {fav: favMode, recent: recentMode});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, category, coverage, favMode, recentMode]);
+
+  /* 收藏集合变了（在「收藏」页里取消收藏）⇒ 重读。 */
+  useEffect(() => {
+    if (!visible || !favMode) return;
+    void load(0, {fav: true});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [favs.length]);
+
+  /* 搜索防抖。 */
+  useEffect(() => {
+    if (!visible) return;
+    const timer = setTimeout(() => {
+      setFavMode(false);
+      setRecentMode(false);
+      setOffset(0);
+      void load(0);
+    }, 260);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query]);
+
+  const catItems = useMemo(() => {
+    const list = [{id: '', label: '全部', count: manifest?.total || total}];
+    for (const item of manifest?.categories ?? []) list.push({id: item.id, label: item.id, count: item.count});
+    return list;
+  }, [manifest, total]);
+
+  const setMode = (mode: '' | 'fav' | 'recent') => {
+    setFavMode(mode === 'fav');
+    setRecentMode(mode === 'recent');
+    setOffset(0);
+    // 模式变化由上面的 effect 触发加载。
+  };
+
+  return (
+    <Sheet visible={visible} onClose={onClose} heightRatio={0.88} expandable>
+      <View style={styles.head}>
+        <View style={{flex: 1}}>
+          <Text variant="headline" weight="800">开源字体库</Text>
+          <Text variant="label" color="muted2">
+            全部随站点离线提供；卡片上的字形由预览子集即时渲染，完整字体只在你「使用」时才下载。
+          </Text>
+        </View>
+      </View>
+
+      <View style={styles.tools}>
+        <TextInput
+          value={query}
+          onChangeText={setQuery}
+          placeholder="搜索字体名称 / 中文名 / 风格"
+          placeholderTextColor={colors.muted2}
+          style={styles.search}
+          autoCapitalize="none"
+          autoCorrect={false}
+        />
+      </View>
+      <View style={styles.filterRow}>
+        {[
+          ['', '全部覆盖'],
+          ['cjk', '含中文'],
+          ['non-cjk', '不含中文'],
+        ].map(([id, label]) => (
+          <Pressable
+            key={label}
+            onPress={() => { setFavMode(false); setRecentMode(false); setCoverage(id); }}
+            style={[styles.chip, coverage === id && styles.chipOn]}>
+            <Text variant="label" weight="700" color={coverage === id ? 'accent' : 'text'}>{label}</Text>
+          </Pressable>
+        ))}
+      </View>
+
+      <View style={styles.filterRow}>
+        {catItems.map(item => (
+          <Pressable
+            key={item.id || 'all'}
+            onPress={() => { setFavMode(false); setRecentMode(false); setCategory(item.id); }}
+            style={[styles.chip, category === item.id && !favMode && !recentMode && styles.chipOn]}>
+            <Text variant="label" weight="700" color={category === item.id && !favMode && !recentMode ? 'accent' : 'text'}>
+              {item.label} {item.count}
+            </Text>
+          </Pressable>
+        ))}
+        <Pressable onPress={() => setMode('fav')} style={[styles.chip, favMode && styles.chipFav]}>
+          <Icon name="star" size={12} color={favMode ? 'accent' : 'muted'} filled={favMode} />
+          <Text variant="label" weight="700" color={favMode ? 'accent' : 'muted'}>收藏 {favs.length || ''}</Text>
+        </Pressable>
+        <Pressable onPress={() => setMode('recent')} style={[styles.chip, recentMode && styles.chipFav]}>
+          <Text variant="label" weight="700" color={recentMode ? 'accent' : 'muted'}>最近使用</Text>
+        </Pressable>
+      </View>
+
+      <Text variant="label" color="muted2" style={styles.sum}>
+        {favMode ? `收藏 · ${total} 个字体` : recentMode ? `最近使用 · ${total} 个字体` : `${total} 个字体${category ? ` · ${category}` : ''}`}
+      </Text>
+
+      {previewFont ? (
+        <View style={styles.previewCard}>
+          <Text variant="caption" weight="700">{previewFont.nameZh || previewFont.family}</Text>
+          <Text style={[styles.previewLine, {fontFamily: previewFontFamily(previewFont.family)}]}>{SAMPLE}</Text>
+          <Pressable onPress={() => setPreviewFont(null)} style={styles.previewClose}>
+            <Text variant="label" color="muted2">收起预览</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      <ScrollView style={{flex: 1}} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
+        {items.map(font => {
+          const name = font.nameZh && font.nameZh !== font.id ? `${font.nameZh} · ${font.id}` : font.id;
+          const liked = favs.includes(font.id);
+          return (
+            <View key={font.id} style={styles.card}>
+              <View style={styles.cardHead}>
+                <Text variant="caption" weight="700" numberOfLines={1} style={{flex: 1}}>{name}</Text>
+                <Pressable accessibilityLabel={liked ? '取消收藏' : '收藏'} onPress={() => toggleFav(font.id)} hitSlop={8}>
+                  <Icon name="star" size={18} color={liked ? 'accent' : 'muted2'} filled={liked} />
+                </Pressable>
+              </View>
+              <Text style={[styles.sample, {fontFamily: previewFontFamily(font.family)}]} numberOfLines={1}>{SAMPLE}</Text>
+              <Text variant="label" color="muted2" numberOfLines={1}>
+                {[font.coverage, font.weight, sizeLabel(font.bytes), font.license].filter(Boolean).join(' · ')}
+              </Text>
+              <View style={styles.actions}>
+                <Button
+                  label={previewId === font.id ? '收起' : '预览'}
+                  variant="secondary"
+                  size="small"
+                  onPress={() => {
+                    setPreviewId(previewId === font.id ? '' : font.id);
+                    setPreviewFont(previewId === font.id ? null : font);
+                    onPreview?.(font);
+                  }}
+                />
+                <Button
+                  label={applying === font.id ? '下载中…' : '使用'}
+                  size="small"
+                  disabled={Boolean(applying)}
+                  onPress={() => {
+                    pushRecent(font.id);
+                    void onPick(font);
+                  }}
+                />
+              </View>
+              {progress && progress[font.id] !== undefined ? (
+                <View style={styles.progressBox}>
+                  <View style={styles.progressTrack}>
+                    <View style={[styles.progressFill, {width: `${Math.round((progress[font.id] ?? 0) * 100)}%`}]} />
+                  </View>
+                  <Text variant="label" color="muted2">
+                    {applying === font.id ? `下载中 ${Math.round((progress[font.id] ?? 0) * 100)}%` : '准备中…'}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          );
+        })}
+        {!items.length && !busy ? (
+          <Text variant="label" color="muted2" style={styles.empty}>
+            {error ? `字体目录没读出来：${error}` : '没有匹配的字体。'}
+          </Text>
+        ) : null}
+        {busy ? <Text variant="label" color="muted2" style={styles.empty}>正在读取字体库…</Text> : null}
+      </ScrollView>
+
+      <View style={styles.foot}>
+        <Text variant="label" color="muted2">
+          {total ? `${Math.min(offset + 1, total)}–${Math.min(offset + PAGE, total)} / ${total}` : ''}
+        </Text>
+        <View style={styles.footActions}>
+          {hasMore ? (
+            <Button
+              label={busy ? '加载中…' : '下一页'}
+              variant="secondary"
+              size="small"
+              disabled={busy}
+              onPress={() => {
+                const next = offset + PAGE;
+                setOffset(next);
+                void load(next);
+              }}
+            />
+          ) : null}
+          <Button label="关闭" variant="ghost" size="small" onPress={onClose} />
+        </View>
+      </View>
+    </Sheet>
+  );
+}
+
+const styles = StyleSheet.create({
+  head: {flexDirection: 'row', alignItems: 'flex-start', gap: space.m, paddingHorizontal: space.l},
+  tools: {paddingHorizontal: space.l, paddingTop: 6},
+  search: {
+    height: 42,
+    borderRadius: radius.md,
+    backgroundColor: colors.sand,
+    paddingHorizontal: 12,
+    color: colors.text,
+    fontSize: 14,
+  },
+  filterRow: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: space.l, paddingTop: 8},
+  chip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.line,
+  },
+  chipOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
+  chipFav: {backgroundColor: colors.accentPill, borderColor: colors.accent},
+  sum: {paddingHorizontal: space.l, paddingTop: 8, paddingBottom: 2},
+  previewCard: {marginHorizontal: space.l, marginTop: 6, padding: space.m, borderRadius: radius.lg, backgroundColor: colors.sand, gap: 4},
+  previewLine: {fontSize: 22, color: colors.text},
+  previewClose: {alignSelf: 'flex-end'},
+  list: {paddingHorizontal: space.l, paddingTop: 6, paddingBottom: 16, gap: 10},
+  card: {padding: space.m, borderRadius: radius.lg, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, gap: 4},
+  cardHead: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  sample: {fontSize: 20, color: colors.text, paddingVertical: 4},
+  actions: {flexDirection: 'row', justifyContent: 'flex-end', gap: 8, paddingTop: 2},
+  progressBox: {gap: 4, paddingTop: 4},
+  progressTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, overflow: 'hidden'},
+  progressFill: {height: 4, borderRadius: 2, backgroundColor: colors.accent, opacity: 0.7},
+  empty: {paddingVertical: 16},
+  foot: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.l, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.line},
+  footActions: {flexDirection: 'row', gap: 8},
+});

@@ -13,6 +13,7 @@ import {Linking, ScrollView, StyleSheet, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {useAnimatedStyle, useSharedValue, withDelay, withRepeat, withTiming} from 'react-native-reanimated';
 import {colors, radius, space} from '../design/tokens';
+import {dur} from '../design/motion';
 import {Text} from '../ui/Text';
 import {Button} from '../ui/Button';
 import {Icon} from '../ui/Icon';
@@ -38,7 +39,6 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
   const insets = useSafeAreaInsets();
   const toast = useToast();
   const conn = useWatchConnection();
-  const [showAll, setShowAll] = useState(false);
   const started = useRef(false);
 
   useEffect(() => {
@@ -49,7 +49,6 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
     }
     if (started.current) return;
     started.current = true;
-    setShowAll(false);
     /* 无论当前是否连着都重新扫：站长点「扫描附近设备」就是要换一只表；
        旧实现先 await 断连再扫，断连一慢就卡住。 */
     void watchConnection.startScan();
@@ -73,7 +72,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
   };
 
   const corosCount = conn.devices.filter(d => d.coros).length;
-  const listed = (showAll ? conn.devices : conn.devices.filter(d => d.coros))
+  const listed = conn.devices.filter(d => d.coros)
     .slice()
     .sort((a, b) => Number(Boolean(b.coros)) - Number(Boolean(a.coros)) || (b.rssi ?? -999) - (a.rssi ?? -999));
 
@@ -155,23 +154,6 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
             </View>
           ) : null}
 
-          {conn.scanElapsed || conn.devices.length ? (
-            <View style={styles.filterRow}>
-              <Pressable onPress={() => setShowAll(false)} style={[styles.chip, !showAll && styles.chipOn]}>
-                <Text variant="caption" weight={!showAll ? '700' : '600'} color={!showAll ? 'accent' : 'muted'}>
-                  只看高驰（{corosCount}）
-                </Text>
-              </Pressable>
-              {conn.devices.length > corosCount ? (
-                <Pressable onPress={() => setShowAll(true)} style={[styles.chip, showAll && styles.chipOn]}>
-                  <Text variant="caption" weight={showAll ? '700' : '600'} color={showAll ? 'accent' : 'muted'}>
-                    显示全部（{conn.devices.length}）
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-          ) : null}
-
           {!conn.connected ? (
             <View style={styles.list}>
               {listed.map(d => (
@@ -236,7 +218,7 @@ function ScanPulse({delay}: {delay: number}) {
     transform: [{scale: 0.5 + p.value * 0.9}],
   }));
   useEffect(() => {
-    p.value = withDelay(delay, withRepeat(withTiming(1, {duration: 1800}), -1, false));
+    p.value = withDelay(delay, withRepeat(withTiming(1, {duration: dur.scanPulse}), -1, false));
   }, [delay, p]);
   return <Animated.View pointerEvents="none" style={[styles.pulse, style]} />;
 }

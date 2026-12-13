@@ -414,6 +414,86 @@ export function useProEditor(options: Options = {}) {
     [command],
   );
 
+  /** FX-2237cg：(网页「已添加 → 成组」) 把当前多选的图层编成一组。 */
+  const groupSelection = useCallback(
+    (ids: string[]) => {
+      const list = (ids ?? []).filter(Boolean);
+      if (list.length < 2) return {ok: false as const};
+      const id = `g_${Date.now().toString(36)}`;
+      return command('成组', [{op: 'group', id, name: '组', layerIds: list}]);
+    },
+    [command],
+  );
+
+  /** 解组：选中层所在的组（或选中的就是组 id）。 */
+  const ungroupSelection = useCallback(
+    (id?: string) => {
+      const target = id || selection || '';
+      const groups = (project.design as Record<string, any>).editorGroups ?? [];
+      const group = (groups as any[]).find(item => item && (item.id === target || (item.componentIds ?? []).includes(target)));
+      if (!group) return {ok: false as const};
+      return command('解组', [{op: 'ungroup', id: String(group.id)}]);
+    },
+    [command, selection, project],
+  );
+
+  /** FX-2237cg：负号等「配置资产」的替换（网页 ConfigAssets 的同一份 design 字段）。 */
+  const setConfigAsset = useCallback(
+    (key: string, override: Record<string, any> | null) => {
+      const id = `config:${key}`;
+      const design = project.design as Record<string, any>;
+      const current = {...(design.configAssetOverrides ?? {})};
+      if (override === null) delete current[id];
+      else current[id] = {...(current[id] ?? {}), ...override};
+      const removed = (Array.isArray(design.removedLayers) ? design.removedLayers : []).filter((item: any) => item !== id);
+      const value: Record<string, any> = {configAssetOverrides: current};
+      if (removed.length) value.removedLayers = removed;
+      return command('部件样式', [{op: 'merge', path: '/design', value}]);
+    },
+    [command, project],
+  );
+
+  /** 删除部件（网页「删除」= removedLayers 记账，不删组件）。 */
+  const removeConfigAsset = useCallback(
+    (key: string) => {
+      const id = `config:${key}`;
+      const design = project.design as Record<string, any>;
+      const removed = Array.from(new Set([...(Array.isArray(design.removedLayers) ? design.removedLayers : []), id]));
+      return command('删除部件', [{op: 'merge', path: '/design', value: {removedLayers: removed}}]);
+    },
+    [command, project],
+  );
+
+  /** FX-2237ch：发布高级设置（网页「高级发布设置」）——写 design.publishMeta，编译时传给引擎。 */
+  const setPublishMeta = useCallback(
+    (patch: Record<string, any>) => {
+      const design = project.design as Record<string, any>;
+      const current = {...(design.publishMeta ?? {})};
+      for (const key of Object.keys(patch)) {
+        const value = patch[key];
+        if (value === undefined || value === null || value === '') delete current[key];
+        else current[key] = value;
+      }
+      return command('发布设置', [{op: 'merge', path: '/design', value: {publishMeta: current}}]);
+    },
+    [command, project],
+  );
+
+  /** 恢复部件（从 removedLayers 里拿出来 + 清掉替换）。 */
+  const restoreConfigAsset = useCallback(
+    (key: string) => {
+      const id = `config:${key}`;
+      const design = project.design as Record<string, any>;
+      const current = {...(design.configAssetOverrides ?? {})};
+      delete current[id];
+      const removed = (Array.isArray(design.removedLayers) ? design.removedLayers : []).filter((item: any) => item !== id);
+      const value: Record<string, any> = {configAssetOverrides: current};
+      if (removed.length) value.removedLayers = removed;
+      return command('恢复部件', [{op: 'merge', path: '/design', value}]);
+    },
+    [command, project],
+  );
+
   /** 本机 PNG 字库（00–09 帧）：与官方字模同一条渲染路径。 */
   const applyLocalFont = useCallback(
     (dataUrls: string[]) => {
@@ -696,9 +776,13 @@ export function useProEditor(options: Options = {}) {
   const templates = useCallback(() => TEMPLATE_CHOICES, []);
 
   const addComponent = useCallback(
-    (type: string) => {
+    (type: string, patch?: {name?: string; binding?: Record<string, any>; box?: Record<string, number>; style?: Record<string, any>}) => {
       const component = createComponent({type, existing: (project.design.components ?? []) as any[]});
       if (!component) return {ok: false};
+      if (patch?.name) component.name = patch.name;
+      if (patch?.binding) component.binding = {...(component.binding ?? {}), ...patch.binding};
+      if (patch?.box) component.box = {...(component.box ?? {}), ...patch.box};
+      if (patch?.style) component.style = {...(component.style ?? {}), ...patch.style};
       const label = ({time: '时间', text: '文字', image: '图片', shape: '形状', date: '日期', battery: '电量', heartRate: '心率', number: '数字', progress: '进度', stateIcon: '状态图标', analog: '指针'} as Record<string, string>)[type] ?? type;
       const result = command(`添加${label}`, [{op: 'add_component', component}]);
       if (result.ok) setSelection(component.id);
@@ -1026,6 +1110,12 @@ export function useProEditor(options: Options = {}) {
     setChartReadout,
     setCrop,
     groupWith,
+    groupSelection,
+    ungroupSelection,
+    setConfigAsset,
+    removeConfigAsset,
+    restoreConfigAsset,
+    setPublishMeta,
     installedOnce,
     markInstalled,
     addComponent,

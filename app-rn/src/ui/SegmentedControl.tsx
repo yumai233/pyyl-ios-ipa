@@ -1,7 +1,6 @@
 import React from 'react';
 import {StyleSheet, View, type StyleProp, type ViewStyle} from 'react-native';
-import {isAndroid} from '../design/platform';
-import {colors, radius, shadow, space} from '../design/tokens';
+import {colors, radius, space} from '../design/tokens';
 import {Pressable} from './Pressable';
 import {Icon, type IconName} from './Icon';
 import {Text} from './Text';
@@ -57,9 +56,8 @@ export function SegmentedControl<T extends string>({
   );
 }
 
-const chrome = isAndroid
-  ? ({borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line} as const)
-  : shadow.card;
+/* 两端同一层表面：1px 描边（不再 iOS 阴影 / Android 描边二选一）。 */
+const chrome = {borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line} as const;
 
 const styles = StyleSheet.create({
   bar: {paddingHorizontal: space.screenPadding, paddingTop: space.m, paddingBottom: space.s},

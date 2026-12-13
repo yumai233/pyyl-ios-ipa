@@ -56,7 +56,7 @@ export function ConfigPanel({editor, zone}: Props) {
         <TextInput
           style={styles.search}
           placeholder="搜索键名或中文名"
-          placeholderTextColor={colors.tertiary}
+          placeholderTextColor={colors.muted2}
           value={query}
           onChangeText={setQuery}
           autoCapitalize="none"

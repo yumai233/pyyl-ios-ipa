@@ -1,4 +1,4 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useState} from 'react';
 import {ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
@@ -73,13 +73,7 @@ export function FavoritesScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700">
-          我的收藏
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title="我的收藏" onBack={() => nav.goBack()} />
 
       {loading ? (
         <View style={styles.grid}>

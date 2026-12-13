@@ -6,7 +6,8 @@ import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-na
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
-import {BackButton} from '../../ui/BackButton';
+import {dur, easing, motionMs} from '../../design/motion';
+import {PageHeader} from '../../ui/PageHeader';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
@@ -201,20 +202,15 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const occupied = (slots || []).filter(id => (id >>> 0) !== 0xffffffff).length;
 
   return (
-    <Animated.View style={[styles.root, {paddingTop: insets.top + 8}]}>
-      <View style={styles.header}>
-        {asTab ? (
-          <View style={styles.backBtn} />
-        ) : (
-          <BackButton
-            onPress={() => (nav.canGoBack() ? nav.goBack() : nav.navigate('Tabs', {screen: 'Profile'}))}
-          />
-        )}
-        <Text variant="headline" weight="700">
-          设备
-        </Text>
-        <View style={styles.backBtn} />
-      </View>
+    <Animated.View style={[styles.root, {paddingTop: insets.top}]}>
+      <PageHeader
+        title="设备"
+        onBack={
+          asTab
+            ? undefined
+            : () => (nav.canGoBack() ? nav.goBack() : nav.navigate('Tabs', {screen: 'Profile'}))
+        }
+      />
 
       <ScrollView contentContainerStyle={{paddingBottom: insets.bottom + 100}} showsVerticalScrollIndicator={false}>
         {/* 连接状态：唯一的大卡，不放账号、不放电量统计。 */}
@@ -414,7 +410,9 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       <Modal transparent visible={menuOpen} animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <View style={styles.menuStage}>
           <Pressable containerStyle={StyleSheet.absoluteFill} onPress={() => setMenuOpen(false)} />
-          <Animated.View entering={FadeInDown.duration(180)} style={styles.menuCard}>
+          <Animated.View
+            entering={FadeInDown.duration(motionMs(dur.normal)).easing(easing.standard)}
+            style={styles.menuCard}>
             <View style={styles.menuActions}>
               <Pressable
                 onPress={() => {

@@ -1,4 +1,4 @@
-import {BackButton} from '../../ui/BackButton';
+import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useState} from 'react';
 import {ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
 import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
@@ -56,13 +56,7 @@ export function GroupDetailScreen() {
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Text variant="headline" weight="700" numberOfLines={1} style={styles.headTitle}>
-          {group?.name || route.params.title || '合集'}
-        </Text>
-        <View style={styles.back} />
-      </View>
+      <PageHeader title={group?.name || route.params.title || '合集'} onBack={() => nav.goBack()} />
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         {group?.description ? (
           <Text variant="caption" color="muted" style={styles.desc}>

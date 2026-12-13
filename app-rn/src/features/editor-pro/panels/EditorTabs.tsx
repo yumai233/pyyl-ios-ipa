@@ -23,15 +23,20 @@ import {buildScene, createBlankProject} from '../../../editor-core';
 import {buildTemplate} from '../../../../../src/watchfaces/editor/EditorTemplates.mjs';
 import {ProCanvas} from '../ProCanvas';
 import {IconGlyph} from '../IconGlyph';
+import {Icon} from '../../../ui/Icon';
+import {ErrorBoundary} from '../../../ui/ErrorBoundary';
 import {FACE_ICONS, getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
+import {iconGroups, recommendationScore, recommendationTokens} from './iconCatalog';
 import {listFonts, previewFontFamily, type FontEntry} from '../../../data/local/fonts';
 import {fetchOfficialIcons, type OfficialIcon} from '../../../data/remote/iconLibrary';
 import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
 import {OfficialFontPicker} from '../../../components/OfficialFontPicker';
+import {OpenFontPicker} from './OpenFontPicker';
 import {corosUserStatus} from '../../../data/remote/corosAccount';
 import {CorosLoginModal} from '../ui/CorosLoginModal';
 import {AccountLoginSheet} from '../../../components/AccountLoginSheet';
 import {InspectorPanel} from './InspectorPanel';
+import {ConfigAssetCards} from './ConfigAssetCards';
 import {tabForComponent} from '../tabForComponent';
 import {auth} from '../../../ble/auth';
 import {openLoginPrompt} from '../../../app/loginPrompt';
@@ -44,6 +49,9 @@ import {
 } from '../../../data/remote/officialTemplates';
 
 export type EditorTabId =
+  /* FX-2237cd（站长 2026-12-13）：「像网页端一样 —— 添加元素是固定的按钮，点元素就调它自己的样式，
+     不要把所有功能卡罗列出来左右横划。」⇒ 未选中元素时的「表盘」总览页（一页一页）。 */
+  | 'home'
   | 'arrange'
   | 'add'
   | 'clock'
@@ -70,6 +78,16 @@ export const EDITOR_TABS: {id: EditorTabId; label: string}[] = [
   {id: 'chart', label: '图表页'},
   {id: 'anim', label: '动画'},
   {id: 'aod', label: '常亮显示'},
+];
+
+/** FX-2237ce：「表盘」总览里**一屏铺开**的是五张轻卡（时钟 / 背景 / 颜色 / 日期 / 实时数据，
+ *  与网页端六张表盘卡同一顺序）。这里只留还在「一页一页」的重卡（要联网 / 要帧序列）。 */
+const HOME_ROWS: {id: EditorTabId; label: string; hint: string}[] = [
+  {id: 'status', label: '手表状态', hint: '显示项与阈值'},
+  {id: 'icons', label: '图标', hint: '内置 / 官方 / 本机'},
+  {id: 'chart', label: '图表页', hint: '图源 / 页数 / 样式'},
+  {id: 'anim', label: '动画', hint: '帧序列与时长'},
+  {id: 'aod', label: '常亮显示', hint: '息屏单独调整'},
 ];
 
 const BG_COLORS = ['#000000', '#0E1A16', '#0B1220', '#141414', '#F4EFE6', '#E9E2D5', '#3A2A1E', '#6B1F1F', '#1F3A5F', '#123B34'];
@@ -170,7 +188,7 @@ function Card({title, hint, children}: {title?: string; hint?: string; children:
   );
 }
 
-export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: EditorTabId; onChangeTab: (id: EditorTabId) => void}) {
+export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds = []}: {editor: ProEditor; tab: EditorTabId; onChangeTab: (id: EditorTabId) => void; onAdd?: () => void; onLayers?: () => void; multiIds?: string[]}) {
   const component = editor.selectedLayer ? editor.findLayer(editor.selectedLayer.id)?.component ?? null : null;
   /* FX-2237ae：点了哪个时间/日期元素，时钟/日期页就改那一个，不再永远改第一个。 */
   const time = component?.type === 'time' ? component : editor.timeComponent();
@@ -183,8 +201,24 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   /* FX-2237af：选中元素所在的页签里直接嵌一份完整 Inspector（与网页端同一套字段）；
      其它页签保持全局设置，不被选中元素的面板挤占。 */
   const selectedTab = component ? tabForComponent(component, {aod: editor.aodMode}) : null;
-  const showInspector = Boolean(component && editor.selectedLayer && tab === selectedTab);
+  /* FX-2237cd：选中元素 ⇒ 只显示「能改它的那一页」（网页端 `has-selection` 会把表盘卡全收起）。
+     没选中 ⇒ 显示 `tab`（默认是「表盘」总览 `home`）。
+     FX-2237ce：`peek` 只用于 Inspector 抬头那颗「换图标」——用户显式点开图标库时才临时离开那一页。 */
+  const [peek, setPeek] = useState<EditorTabId | null>(null);
+  const activeTab: EditorTabId = (peek ?? selectedTab) ?? tab;
+  const showHome = !component && activeTab === 'home';
+  const showInspector = Boolean(component && editor.selectedLayer);
+  /* 「表盘」总览里时钟卡同屏铺开 ⇒ 字体/账号那几条要在 home 也跑。 */
+  const needClock = activeTab === 'clock' || showHome;
+  /* 换了选中对象就退出「换图标」的临时页。 */
+  useEffect(() => {
+    setPeek(null);
+  }, [editor.selection]);
   const [busyPhoto, setBusyPhoto] = useState(false);
+  /* FX-2237cj：开源字体库（与网页同一个弹窗）。 */
+  const [fontPicker, setFontPicker] = useState(false);
+  /* FX-2237cf：已添加列表的搜索（网页 `#feLayerSearch`）。 */
+  const [layerQuery, setLayerQuery] = useState('');
   const nav = useNavigation<any>();
   /* 官方模板：与网页同一个服务端目录（需要登录会员）。 */
   const [officialCatalog, setOfficialCatalog] = useState<OfficialCatalog>('editable');
@@ -203,6 +237,8 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   const [fontKind, setFontKind] = useState<'digits' | 'week' | 'month'>('digits');
   const [animPlaying, setAnimPlaying] = useState(false);
   const [iconSource, setIconSource] = useState<'builtin' | 'official'>('builtin');
+  /* FX-2237cj：与网页同一套「分类 + 计数 + 智能推荐」。 */
+  const [iconCategory, setIconCategory] = useState('');
   const [iconQuery, setIconQuery] = useState('');
   const [officialIcons, setOfficialIcons] = useState<OfficialIcon[]>([]);
   const [iconBusy, setIconBusy] = useState('');
@@ -215,7 +251,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   const [corosBound, setCorosBound] = useState<boolean | null>(null);
 
   useEffect(() => {
-    if (tab !== 'clock') return;
+    if (!needClock) return;
     let alive = true;
     void corosUserStatus().then(status => {
       if (alive) setCorosBound(Boolean(status.loggedIn));
@@ -223,10 +259,10 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
     return () => {
       alive = false;
     };
-  }, [tab, corosOpen]);
+  }, [needClock, corosOpen]);
 
   useEffect(() => {
-    if (tab !== 'clock' || fontLibrary.length) return;
+    if (!needClock || fontLibrary.length) return;
     let alive = true;
     setFontLibraryLoading(true);
     void listFonts()
@@ -239,10 +275,10 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
     return () => {
       alive = false;
     };
-  }, [tab, fontLibrary.length]);
+  }, [needClock, fontLibrary.length]);
 
   useEffect(() => {
-    if (tab !== 'icons' || iconSource !== 'official' || officialIcons.length) return;
+    if (activeTab !== 'icons' || iconSource !== 'official' || officialIcons.length) return;
     let alive = true;
     setIconBusy('official');
     void fetchOfficialIcons({screen: editor.target, limit: 200})
@@ -258,13 +294,34 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
     return () => {
       alive = false;
     };
-  }, [tab, iconSource, officialIcons.length, editor.target]);
+  }, [activeTab, iconSource, officialIcons.length, editor.target]);
 
   const builtinIcons = FACE_ICONS.filter((item: any) => {
     const q = iconQuery.trim().toLowerCase();
     if (!q) return true;
     return `${item.id} ${item.label || ''} ${item.name || ''}`.toLowerCase().includes(q);
   });
+  /* FX-2237cj：分组 + 推荐排序（与网页 builtinIconGroups / recommendationTokens 同一份逻辑）。 */
+  const iconCatalog = React.useMemo(() => iconGroups(), []);
+  const iconAll = React.useMemo(
+    () => iconCatalog.flatMap(group => group.items.map(item => ({...item, __group: group.label}))),
+    [iconCatalog],
+  );
+  const iconTokens = React.useMemo(
+    () => recommendationTokens(component).map(token => token.toLowerCase()),
+    [component],
+  );
+  const iconCounts = React.useMemo(
+    () => [{label: '全部', count: iconAll.length}, ...iconCatalog.map(group => ({label: group.label, count: group.items.length}))],
+    [iconAll.length, iconCatalog],
+  );
+  const iconList = React.useMemo(() => {
+    const needle = iconQuery.trim().toLowerCase();
+    return iconAll
+      .filter(item => (!iconCategory || item.__group === iconCategory))
+      .filter(item => !needle || `${item.id} ${item.label ?? ''} ${item.zh ?? ''} ${item.name ?? ''}`.toLowerCase().includes(needle))
+      .sort((a, b) => recommendationScore(b, iconTokens) - recommendationScore(a, iconTokens));
+  }, [iconAll, iconCategory, iconQuery, iconTokens]);
   const fontCategories = React.useMemo(() => {
     const set = new Set<string>();
     for (const font of fontLibrary) for (const item of font.categories ?? []) set.add(item);
@@ -339,40 +396,70 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
 
   return (
     <View>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tabStrip}>
-        {EDITOR_TABS.map(item => (
-          <Pressable
-            key={item.id}
-            onPress={() => onChangeTab(item.id)}
-            style={[styles.tab, tab === item.id && styles.tabOn]}>
-            <Text variant="caption" weight={tab === item.id ? '800' : '600'} color={tab === item.id ? 'accent' : 'text'}>
-              {item.label}
-            </Text>
-          </Pressable>
-        ))}
-      </ScrollView>
+      {/* FX-2237cd：「添加元素」已经是顶部固定那一颗（`EditorAddBar`），这里不再横排 12 个功能卡。
+          未选中元素 ⇒ 「表盘」总览（一页一页）；选中元素 ⇒ 只有能改它的那一页（见 activeTab）。 */}
+      {!component && activeTab !== 'home' ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="返回表盘"
+          onPress={() => onChangeTab('home')}
+          style={styles.backRow}>
+          <Text variant="caption" weight="800" color="accent">‹ 表盘</Text>
+        </Pressable>
+      ) : null}
+
+      {peek ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="返回当前对象"
+          onPress={() => setPeek(null)}
+          style={styles.backRow}>
+          <Text variant="caption" weight="800" color="accent">‹ 当前对象</Text>
+        </Pressable>
+      ) : null}
 
       {showInspector ? (
-        <Card
-          title={`编辑：${String(component?.name || component?.id || '元素')}`}
-          hint="选中什么就能改什么；字段与网页端 Inspector 同一套。">
-          <InspectorPanel editor={editor} layer={editor.selectedLayer!} embedded />
+        <Card>
+          <InspectorPanel editor={editor} layer={editor.selectedLayer!} embedded onPickIcon={() => setPeek('icons')} />
         </Card>
       ) : null}
 
-      {tab === 'arrange' ? (
-        <Card title="排列" hint="点元素选中，拖动或微调；编组后在「颜色」里给组上色。">
+      {activeTab === 'arrange' ? (
+        <Card title="已添加" hint="点一个就选中；选中后画布上直接拖动。">
+          <TextInput
+            value={layerQuery}
+            onChangeText={setLayerQuery}
+            placeholder="搜索已添加的元素 / 类型"
+            placeholderTextColor={colors.muted2}
+            style={styles.search}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
           <View style={styles.chipRow}>
-            {(editor.project.design.components ?? []).map((item: any) => (
-              <Chip
-                key={item.id}
-                label={item.name || item.id}
-                active={editor.selection === item.id}
-                onPress={() => editor.setSelection(item.id)}
-              />
-            ))}
-            <Chip label="添加元素" icon="＋" active={false} onPress={() => onChangeTab('add')} />
+            <Chip
+              label="成组"
+              onPress={() => editor.groupSelection(Array.from(new Set([...(multiIds ?? []), ...(editor.selection ? [editor.selection] : [])])))}
+            />
+            <Chip label="解组" onPress={() => editor.ungroupSelection()} />
+            <Chip label="元素清单…" onPress={() => onLayers?.()} />
             <Chip label="一键排行" onPress={() => editor.arrangeLiveData()} />
+          </View>
+          <View style={styles.chipRow}>
+            {(editor.project.design.components ?? [])
+              .filter((item: any) => {
+                const query = layerQuery.trim();
+                if (!query) return true;
+                return String(item.name ?? '').includes(query) || String(item.type ?? '').includes(query);
+              })
+              .map((item: any) => (
+                <Chip
+                  key={item.id}
+                  label={item.name || item.id}
+                  active={editor.selection === item.id}
+                  onPress={() => editor.setSelection(item.id)}
+                />
+              ))}
+            <Chip label="添加元素" icon="＋" active={false} onPress={() => (onAdd ? onAdd() : onChangeTab('add'))} />
           </View>
           {component && component.type === 'image' ? (
             <>
@@ -435,40 +522,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
 
-      {tab === 'add' ? (
-        <Card title="添加" hint="所有元素都在这里；位置随后可以在「排列」里拖。">
-          <View style={styles.chipRow}>
-            {[
-              ['time', '时间'],
-              ['analog', '指针'],
-              ['date', '日期'],
-              ['heartRate', '心率'],
-              ['number', '数字'],
-              ['battery', '电量'],
-              ['text', '文字'],
-              ['shape', '形状'],
-              ['image', '图片'],
-            ].map(([type, label]) => (
-              <Chip
-                key={type}
-                label={label}
-                onPress={() => {
-                  if (type !== 'image') {
-                    editor.addComponent(type);
-                    return;
-                  }
-                  void launchImageLibrary({mediaType: 'photo', selectionLimit: 1}, response => {
-                    const uri = response.assets?.[0]?.uri;
-                    if (uri) void editor.addImageFromUri(uri);
-                  });
-                }}
-              />
-            ))}
-          </View>
-        </Card>
-      ) : null}
-
-      {tab === 'clock' ? (
+      {(activeTab === 'clock' || showHome) ? (
         <Card title="时钟" hint="版式、字体、字重、尺寸。">
           <View style={styles.chipRow}>
             {CLOCK_STYLES.filter((item: any) => item.card).map((item: any) => (
@@ -538,41 +592,25 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
             }}
           />
 
-          <Text variant="caption" weight="700" color="muted" style={styles.sub}>网页字体库（与网站同一份）</Text>
-          <TextInput
-            value={fontQuery}
-            onChangeText={setFontQuery}
-            placeholder="搜索字体（中文名 / 英文名）"
-            placeholderTextColor={colors.muted2}
-            style={styles.search}
-            autoCapitalize="none"
-            autoCorrect={false}
+          <View style={styles.fontCurrent}>
+            <Text variant="caption" weight="700" color="muted">
+              当前：{(() => {
+                const id = String((component?.style as any)?.fontId || '');
+                const family = String((component?.style as any)?.fontFamily || '');
+                const hit = fontLibrary.find(font => font.id === id || font.family === family);
+                return hit ? (hit.nameZh || hit.family) : (family || '系统字体');
+              })()}
+            </Text>
+            <Chip label="开源字体库…" onPress={() => setFontPicker(true)} />
+          </View>
+          <OpenFontPicker
+            visible={fontPicker}
+            onClose={() => setFontPicker(false)}
+            onPick={font => {
+              void editor.applyLibraryFont(font);
+              setFontPicker(false);
+            }}
           />
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
-            {fontCategories.map(item => (
-              <Chip key={item} label={item} active={fontCategory === item} onPress={() => setFontCategory(item)} />
-            ))}
-          </ScrollView>
-          {filteredFonts.slice(0, 24).map(font => (
-            <Pressable key={font.id} onPress={() => editor.applyLibraryFont(font)} style={styles.fontRow}>
-              <Text variant="caption" weight="700" style={{fontFamily: previewFontFamily(font.family)}}>{font.nameZh || font.family}</Text>
-              <Text variant="label" color="muted2">
-                {font.family} · {(font.categories ?? []).slice(0, 2).join(" / ")}{font.cjk ? " · 中文" : ""}
-              </Text>
-            </Pressable>
-          ))}
-          {fontLibraryLoading ? (
-            <View style={styles.loadBarBox}>
-              <Text variant="label" color="muted2">正在读取字体库…</Text>
-              <View style={styles.loadBarTrack}>
-                <View style={styles.loadBarFill} />
-              </View>
-            </View>
-          ) : null}
-          {!fontLibraryLoading && !filteredFonts.length ? (
-            <Text variant="label" color="muted2">没有匹配项（需要联网，或换个关键词）。</Text>
-          ) : null}
-
           <Text variant="caption" weight="700" color="muted" style={styles.sub}>字重</Text>
           <WeightSlider
             value={Number(style.fontWeight ?? 400)}
@@ -597,7 +635,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
 
-      {tab === 'background' ? (
+      {(activeTab === 'background' || showHome) ? (
         <Card title="背景" hint="纯色 / 渐变 / 辉光；照片背景会先用于预览。">
           <View style={styles.chipRow}>
             <Chip label="纯色" active={!gradient} onPress={() => editor.setBackground({gradient: null}, '背景纯色')} />
@@ -660,7 +698,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
 
-      {tab === 'colors' ? (
+      {(activeTab === 'colors' || showHome) ? (
         <Card title="颜色" hint="主题色表 + 角色颜色（时间/日期/实时数据）。">
           <Text variant="caption" weight="700" color="muted">颜色主题</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
@@ -696,7 +734,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
 
-      {tab === 'date' ? (
+      {(activeTab === 'date' || showHome) ? (
         <Card title="日期" hint="语言、星期、月份写法；位置在「排列」里改。">
           {!dateComponent ? (
             <Chip label="加一个日期" onPress={() => editor.addComponent('date')} />
@@ -732,7 +770,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
 
-      {tab === 'live' ? (
+      {(activeTab === 'live' || showHome) ? (
         <>
         <Card title="实时数据" hint="最多 10 项，按顺序排：三项在时间下方，其余在上方，超过六项下方再加一行。">
           <Text variant="caption" weight="700" color="muted">健康</Text>
@@ -768,7 +806,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </>
       ) : null}
 
-      {tab === 'status' ? (
+      {activeTab === 'status' ? (
         <>
         <Card title="手表状态" hint="每个位置显示当前状态：蓝牙/飞行、勿扰/睡眠、久坐。">
           <View style={styles.chipRow}>
@@ -798,7 +836,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </>
       ) : null}
 
-      {tab === 'chart' ? (
+      {activeTab === 'chart' ? (
         <Card title="图表页" hint="6 页：气压 / 潮汐 / 太阳 / 月相 / 日数据 / 日活动；月相与 daily-b 缺素材时保留入口并标 BLOCKED。">
           {DESIGN_CHART_PAGES.map((page: any) => {
             const target = (editor.project.design.components ?? []).find((c: any) => c.type === 'number' && c.binding?.chartPage === page.id);
@@ -833,7 +871,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
 
-      {tab === 'anim' ? (
+      {activeTab === 'anim' ? (
         <Card title="动画" hint={`最多 ${MAX_ANIMATION_FRAMES} 帧；MIP 每帧有 64KB 上限。预览在本机，导出仍要编译链。`}>
           <View style={styles.chipRow}>
             <Chip
@@ -873,7 +911,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </Card>
       ) : null}
 
-      {tab === 'icons' ? (
+      {activeTab === 'icons' ? (
         <>
           <Card title="图标" hint="电池图标四种形态；心率/步数等图标颜色在「颜色」里统一改。">
             <Text variant="caption" weight="700" color="muted">电池图标</Text>
@@ -908,9 +946,19 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
               autoCapitalize="none"
               autoCorrect={false}
             />
+            <View style={styles.chipRow}>
+              {iconCounts.map(item => (
+                <Chip
+                  key={item.label}
+                  label={`${item.label} ${item.count}`}
+                  active={(item.label === '全部' ? '' : item.label) === iconCategory}
+                  onPress={() => setIconCategory(item.label === '全部' ? '' : item.label)}
+                />
+              ))}
+            </View>
             {iconSource === 'builtin' ? (
               <View style={styles.iconGrid}>
-                {builtinIcons.map((item: any) => {
+                {iconList.map((item: any) => {
                   const paint = item.paint || getIconPaint(item.id);
                   return (
                     <Pressable
@@ -919,11 +967,11 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
                       style={styles.iconCell}
                     >
                       <IconGlyph paint={paint} size={26} color={colors.text} />
-                      <Text variant="label" color="muted2" numberOfLines={1}>{item.label || item.id}</Text>
+                      <Text variant="label" color="muted2" numberOfLines={1}>{item.zh || item.label || item.id}</Text>
                     </Pressable>
                   );
                 })}
-                {!builtinIcons.length ? <Text variant="label" color="muted2">没有匹配的图标。</Text> : null}
+                {!iconList.length ? <Text variant="label" color="muted2">没有匹配的图标。</Text> : null}
               </View>
             ) : (
               <View style={styles.iconGrid}>
@@ -957,7 +1005,7 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
         </>
       ) : null}
 
-      {tab === 'aod' ? (
+      {activeTab === 'aod' ? (
         <Card title="常亮显示" hint="手腕放下时显示调暗的表盘；最多 4 个实时值。">
           <View style={styles.switchRow}>
             <View style={{flex: 1}}>
@@ -997,6 +1045,34 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
           ) : null}
         </Card>
       ) : null}
+      {showHome ? (
+        <Card title="更多设置" hint="上面五张是这一屏常调的；下面这些点进去是单独一页。">
+          {HOME_ROWS.map(row => (
+            <Pressable
+              key={row.id}
+              accessibilityRole="button"
+              accessibilityLabel={row.label}
+              onPress={() => onChangeTab(row.id)}
+              style={styles.homeRow}>
+              <View style={styles.homeText}>
+                <Text variant="caption" weight="700">{row.label}</Text>
+                <Text variant="label" color="muted2" numberOfLines={1}>{row.hint}</Text>
+              </View>
+              <Text variant="caption" color="muted2">›</Text>
+            </Pressable>
+          ))}
+          <View style={styles.chipRow}>
+            <Chip label="已添加元素" onPress={() => onChangeTab('arrange')} />
+          </View>
+          <Text variant="label" color="muted2" style={styles.fontHint}>
+            加元素点顶部「添加元素」；点画布上的元素就直接改它。
+          </Text>
+        </Card>
+      ) : null}
+
+      {/* FX-2237cg：部件卡（负号 · 全局 / 控件槽），与网页同一份 configAssetOverrides。 */}
+      {showHome ? <ErrorBoundary><ConfigAssetCards editor={editor} /></ErrorBoundary> : null}
+
       <CorosLoginModal visible={corosOpen} onClose={() => setCorosOpen(false)} onBound={afterCorosBound} />
       <AccountLoginSheet
         visible={officialLoginOpen}
@@ -1012,7 +1088,129 @@ export function EditorTabs({editor, tab, onChangeTab}: {editor: ProEditor; tab: 
   );
 }
 
+/* FX-2237cd：顶部固定导轨（网页端 `#feAddBar` 的对应物）——
+   「添加元素」永远在第一颗，不随功能卡横滑；选中元素时显示「当前对象」。 */
+export function EditorAddBar({
+  editor,
+  onAdd,
+  onLayers,
+  onTab,
+  onClear,
+}: {
+  editor: ProEditor;
+  onAdd: () => void;
+  onLayers: () => void;
+  onTab: (id: EditorTabId) => void;
+  onClear?: () => void;
+}) {
+  const selected = editor.selectedLayer;
+  const component = selected ? editor.findLayer(selected.id)?.component : null;
+  const name = String((component as any)?.name ?? (component as any)?.id ?? selected?.id ?? '元素');
+  const count = (editor.project.design.components ?? []).length;
+  return (
+    <View style={styles.addBar}>
+      <Pressable accessibilityRole="button" accessibilityLabel="添加元素" onPress={onAdd} style={styles.addChip}>
+        <Text variant="caption" weight="800" color="onAccent">＋ 添加元素</Text>
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`已添加 ${count} 个元素`}
+        onPress={onLayers}
+        style={styles.railChip}>
+        <Text variant="caption" weight="700" color="muted">已添加 {count}</Text>
+      </Pressable>
+      {selected ? (
+        <View style={[styles.curChip, styles.curChipOn]}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`当前对象：${name}`}
+            onPress={() => onTab(tabForComponent(component, {aod: editor.aodMode}))}
+            style={styles.curChipMain}>
+            <View style={styles.curBadge}>
+              <Text variant="label" weight="800" color="accent">{String(name).slice(0, 1)}</Text>
+            </View>
+            <Text variant="caption" weight="700" color="accent" numberOfLines={1} style={{flex: 1}}>
+              当前对象 · {name}
+            </Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel="取消选中" onPress={onClear} hitSlop={8} style={styles.curClear}>
+            <Icon name="close" size={14} color="accent" />
+          </Pressable>
+        </View>
+      ) : (
+        <View style={styles.curChip}>
+          <Text variant="caption" weight="600" color="muted2" numberOfLines={1}>
+            点画布上的元素，就能改它
+          </Text>
+        </View>
+      )}
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
+  /* FX-2237cd：顶部固定导轨（对应网页 `#feAddBar`）：添加元素 / 已添加 / 当前对象。 */
+  addBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: space.l,
+    paddingTop: 8,
+    paddingBottom: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+    backgroundColor: colors.panel,
+  },
+  addChip: {
+    height: 34,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  railChip: {
+    height: 34,
+    paddingHorizontal: 12,
+    borderRadius: radius.pill,
+    backgroundColor: colors.sand,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  curChip: {
+    flex: 1,
+    minWidth: 0,
+    height: 34,
+    paddingHorizontal: 12,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accentPill,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  /* FX-2237ck：当前对象要一眼看出来（图标 + 名字 + 取消选中）。 */
+  curChipOn: {flexDirection: 'row', gap: 6, borderWidth: 1, borderColor: colors.accent, paddingLeft: 4, paddingRight: 8},
+  curChipMain: {flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6},
+  curBadge: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.panel,
+  },
+  curClear: {width: 24, height: 24, alignItems: 'center', justifyContent: 'center'},
+  /* 「表盘」总览的一行（一页一页）。 */
+  homeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+  },
+  homeText: {flex: 1, minWidth: 0, gap: 1},
+  backRow: {paddingHorizontal: space.l, paddingTop: 10, paddingBottom: 2},
   tabStrip: {gap: 8, paddingHorizontal: space.l, paddingVertical: space.s},
   tab: {paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line},
   tabOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},

@@ -6,6 +6,7 @@
  */
 import React from 'react';
 import {ScrollView, StyleSheet, View} from 'react-native';
+import Slider from '@react-native-community/slider';
 import {space} from '../../../design/tokens';
 import {Text} from '../../../ui/Text';
 import {inspectorGroupsFor, inspectorRows, readPath, type SceneLayer} from '../../../editor-core';
@@ -13,6 +14,8 @@ import type {ProEditor} from '../useProEditor';
 import {ColorField, FieldRow, NumberField, SectionTitle, Segmented, TextField, ToggleField} from '../ui/controls';
 import {Pressable} from '../../../ui/Pressable';
 import {colors, radius} from '../../../design/tokens';
+import {IconGlyph} from '../IconGlyph';
+import {getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 
 const LANGUAGE_LABELS: Record<string, string> = {
   english: '英文',
@@ -43,9 +46,9 @@ const TYPE_LABELS: Record<string, string> = {  time: '时间',
   stateIcon: '状态图标',
 };
 
-type Props = {editor: ProEditor; layer: SceneLayer; embedded?: boolean};
+type Props = {editor: ProEditor; layer: SceneLayer; embedded?: boolean; onPickIcon?: () => void};
 
-export function InspectorPanel({editor, layer, embedded = false}: Props) {
+export function InspectorPanel({editor, layer, embedded = false, onPickIcon}: Props) {
   /* FX-2187：属性面板以前整块崩溃（站长 2026-12-11「这个页面出错了」）。
      根因日志拿不到，所以这里把每一处取值都做**保命处理**：
      组件缺失 / 行表不是数组 / 数值是 NaN / 选项为空，都退化成可读文本，不再抛。 */
@@ -79,14 +82,53 @@ export function InspectorPanel({editor, layer, embedded = false}: Props) {
   };
   const box = component.box && typeof component.box === 'object' ? component.box : {};
   const typeLabel = String(component.type ?? layer.type ?? '组件');
+  /* FX-2237ce（对齐网页 `fe-inspector-ico`）：当前对象的**图标预览 + 点一下换图标**。
+     网页：控件槽 / 勾了「显示图标」的数字类才可点；点了打开同一套图标库。 */
+  const iconGlyph = String((component.style || {}).iconGlyph || '');
+  const iconAssetId = String((component.style || {}).iconAssetId || '');
+  const paint = (() => {
+    try {
+      return iconGlyph ? getIconPaint(iconGlyph) : null;
+    } catch {
+      return null;
+    }
+  })();
+  const iconTyped = ['number', 'heartRate', 'battery', 'progress', 'stateIcon'].includes(typeLabel);
+  const canPick = Boolean(onPickIcon && (paint || iconAssetId || iconTyped));
+  /* FX-2237cj：图标渐变 / 发光（网页「更多效果」= style.iconGradient / glow*）。 */
+  const iconGrad = (component.style || {}).iconGradient as Record<string, any> | undefined;
+  const hasIcon = Boolean(paint || iconAssetId || (component.style || {}).showIcon || iconTyped || typeLabel === 'complication');
+  const textLike = typeLabel === 'text' || typeLabel === 'time' || typeLabel === 'date' || typeLabel === 'number' || typeLabel === 'heartRate';
+  const patchStyle = (patch: Record<string, any>) => editor.setStylePatch(layer.id, patch, '改效果');
 
   const inner = (
     <>
-      <SectionTitle
-        title={TYPE_LABELS[typeLabel] ?? typeLabel}
-        subtitle={`${String(component.id ?? layer.id ?? '')} · ${String(component.name ?? '')}`}
-        count={undefined}
-      />
+      <View style={styles.head}>
+        <Pressable
+          accessibilityRole={canPick ? 'button' : undefined}
+          accessibilityLabel={canPick ? '换图标' : undefined}
+          disabled={!canPick}
+          onPress={canPick ? onPickIcon : undefined}
+          style={[styles.headIcon, canPick && styles.headIconPick]}>
+          {paint ? (
+            <IconGlyph paint={paint} size={22} color={colors.text} />
+          ) : (
+            <Text variant="caption" weight="800" color="muted2">
+              {iconAssetId ? '官' : String(TYPE_LABELS[typeLabel] ?? typeLabel).slice(0, 1)}
+            </Text>
+          )}
+        </Pressable>
+        <View style={styles.headMain}>
+          <Text variant="label" color="muted2">当前对象</Text>
+          <Text variant="caption" weight="800" numberOfLines={1}>{String(component.name || component.id || layer.id || '元素')}</Text>
+          <Text variant="label" color="muted2" numberOfLines={1}>
+            {TYPE_LABELS[typeLabel] ?? typeLabel} · {Math.round(numberOr(box.w))}×{Math.round(numberOr(box.h))}
+          </Text>
+        </View>
+        <View style={styles.headState}>
+          <Text variant="label" weight="700" color="accent">已选中</Text>
+        </View>
+      </View>
       <View style={styles.actions}>
         <Pressable accessibilityRole="button" onPress={editor.centerSelected} style={styles.action}>
           <Text variant="caption" weight="700">居中</Text>
@@ -104,6 +146,76 @@ export function InspectorPanel({editor, layer, embedded = false}: Props) {
           <Text variant="caption" weight="700" color="err">删除</Text>
         </Pressable>
       </View>
+
+      <SectionTitle title="更多效果" subtitle="图标渐变 / 发光（与网页同一份 style）" />
+      {hasIcon ? (
+        <>
+          <FieldRow label="图标渐变" hint="style.iconGradient">
+            <ToggleField
+              value={Boolean(iconGrad?.enabled)}
+              label="开启渐变"
+              onCommit={value =>
+                patchStyle({
+                  iconGradient: {
+                    ...(iconGrad ?? {}),
+                    enabled: value,
+                    from: iconGrad?.from ?? String((component.style || {}).iconColor || (component.style || {}).color || '#ffffff'),
+                    to: iconGrad?.to ?? '#000000',
+                    angle: Number(iconGrad?.angle) || 0,
+                  },
+                })
+              }
+            />
+          </FieldRow>
+          {iconGrad?.enabled ? (
+            <>
+              <FieldRow label="起始色" hint="iconGradient.from">
+                <ColorField value={iconGrad.from} onCommit={value => patchStyle({iconGradient: {...iconGrad, from: value}})} />
+              </FieldRow>
+              <FieldRow label="结束色" hint="iconGradient.to">
+                <ColorField value={iconGrad.to} onCommit={value => patchStyle({iconGradient: {...iconGrad, to: value}})} />
+              </FieldRow>
+              <View style={styles.angleRow}>
+                <Text variant="label" color="muted">角度</Text>
+                <Slider
+                  style={{flex: 1}}
+                  minimumValue={0}
+                  maximumValue={360}
+                  step={1}
+                  value={Number(iconGrad.angle) || 0}
+                  onSlidingComplete={value => patchStyle({iconGradient: {...iconGrad, angle: Math.round(value)}})}
+                  minimumTrackTintColor={colors.accent}
+                  thumbTintColor={colors.accent}
+                />
+                <Text variant="label" color="muted2">{Math.round(Number(iconGrad.angle) || 0)}°</Text>
+              </View>
+            </>
+          ) : null}
+        </>
+      ) : null}
+      {textLike ? (
+        <>
+          <FieldRow label="发光模糊" hint="style.glowBlur">
+            <NumberField
+              value={Math.round(numberOr((component.style || {}).glowBlur))}
+              step={1}
+              unit="px"
+              onCommit={value => patchStyle({glowBlur: Math.max(0, Math.min(20, Math.round(value)))})}
+            />
+          </FieldRow>
+          <FieldRow label="发光强度" hint="style.glowAlpha（0–100）">
+            <NumberField
+              value={Math.round(numberOr((component.style || {}).glowAlpha))}
+              step={5}
+              unit="%"
+              onCommit={value => patchStyle({glowAlpha: Math.max(0, Math.min(100, Math.round(value)))})}
+            />
+          </FieldRow>
+          <FieldRow label="发光颜色" hint="style.glowColor">
+            <ColorField value={String((component.style || {}).glowColor || '#ffffff')} onCommit={value => patchStyle({glowColor: value})} />
+          </FieldRow>
+        </>
+      ) : null}
 
       {component.type === 'text' ? (
         <>
@@ -249,6 +361,26 @@ export function InspectorPanel({editor, layer, embedded = false}: Props) {
 
 const styles = StyleSheet.create({
   content: {paddingHorizontal: space.l},
+  /* FX-2237ce：当前对象抬头（图标预览 / 名称 / 类型·尺寸 / 已选中）。 */
+  head: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10},
+  headIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: radius.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.sand,
+    borderWidth: 1,
+    borderColor: colors.line,
+  },
+  headIconPick: {borderColor: colors.accent},
+  headMain: {flex: 1, minWidth: 0, gap: 1},
+  headState: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accentPill,
+  },
   actions: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: space.s},
   action: {
     paddingHorizontal: 12,
@@ -256,4 +388,5 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: colors.sand,
   },
+  angleRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4},
 });

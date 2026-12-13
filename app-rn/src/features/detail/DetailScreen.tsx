@@ -10,8 +10,9 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming, FadeIn} from 'react-native-reanimated';
+import Animated, {useAnimatedStyle, useSharedValue, withTiming, FadeIn, runOnJS} from 'react-native-reanimated';
 import {easing, motionMs} from '../../design/motion';
+import {clearDetailOrigin, getDetailOrigin} from '../../ui/detailOrigin';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, useFocusEffect, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -27,10 +28,10 @@ import {BackButton} from '../../ui/BackButton';
 import {Chip} from '../../ui/Chip';
 import {Divider} from '../../ui/Divider';
 import {Skeleton} from '../../ui/Skeleton';
+import {Sheet} from '../../ui/Sheet';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
-import {Confetti} from '../onboarding/Confetti';
 import {hapticLight, hapticSuccess} from '../../ui/haptics';
 import {openMarketDesignAsDraft} from '../editor/openAsEditor';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
@@ -38,6 +39,7 @@ import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {accountCall} from '../../web/account/client';
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
+import {mark} from '../../app/breadcrumb';
 import {files} from '../../data/local/files';
 import {kv} from '../../data/local/kv';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
@@ -55,23 +57,59 @@ export function DetailScreen() {
   const route = useRoute<RouteProp<RootStackParamList, 'Detail'>>();
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
-  /* FX-2237bx（站长：「首页进详情页要用视差遮罩，不是整屏左右平移」）：
-     详情页改成**盖在上面的卡片** —— 进入时从下方轻微上浮 + 放大（0.96→1），
-     底下的列表被半透明遮罩压暗；返回时反过来收回。
-     用共享值在 UI 线程做，滚动/动画都不经过 JS 重渲染。 */
-  const appear = useSharedValue(0);
+  /* FX-2237cm：从卡片封面位置长到详情封面（from → to），页面内容只做一次淡入。
+     起点由卡片在按下时量好（ui/detailOrigin.ts），终点是详情页自己的封面矩形。 */
+  const origin = useRef(getDetailOrigin()).current;
   const closing = useRef(false);
+  const [heroRect, setHeroRect] = useState<{x: number; y: number; w: number; h: number} | null>(null);
+  const heroVisible = useSharedValue(origin ? 1 : 0);
+  const heroP = useSharedValue(0);
+  const pageP = useSharedValue(0);
+  const coverRef = useRef<View | null>(null);
+  /* FX-2237cn：measureInWindow 的回调可能晚于卸载，回调里统一看这个开关。 */
+  const mountedRef = useRef(true);
+
+  /* 页面轻淡入（没有来源封面时也至少是淡入，不会硬切）。 */
   useEffect(() => {
-    appear.value = withTiming(1, {duration: motionMs(260), easing: easing.decel});
-  }, [appear]);
-  const scrimStyle = useAnimatedStyle(() => ({opacity: appear.value * 0.55}));
-  const cardStyle = useAnimatedStyle(() => ({
-    transform: [
-      {translateY: (1 - appear.value) * 26},
-      {scale: 0.96 + 0.04 * appear.value},
-    ],
-    opacity: 0.75 + 0.25 * appear.value,
-  }));
+    mark(origin ? 'detail:hero:open' : 'detail:open');
+    pageP.value = withTiming(1, {duration: motionMs(180), easing: easing.decel});
+  }, [origin, pageP]);
+
+  useEffect(() => {
+    if (!origin || !heroRect) return;
+    heroP.value = withTiming(1, {duration: motionMs(300), easing: easing.decel}, finished => {
+      if (finished) runOnJS(() => {
+        heroVisible.value = withTiming(0, {duration: motionMs(120), easing: easing.standard});
+      })();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [heroRect, origin]);
+
+  useEffect(() => () => {
+    mountedRef.current = false;
+    clearDetailOrigin();
+  }, []);
+
+  const pageStyle = useAnimatedStyle(() => ({opacity: pageP.value}));
+  /* FX-2237cn：改为固定尺寸 + transform（不再逐帧改 left/top/width/height），
+     这是共享元素最稳的一种：容器钉在详情封面位置，只做 translate/scale。 */
+  const heroStyle = useAnimatedStyle(() => {
+    if (!origin || !heroRect) return {opacity: 0};
+    const p = heroP.value;
+    const ocx = origin.x + origin.w / 2;
+    const ocy = origin.y + origin.h / 2;
+    const tcx = heroRect.x + heroRect.w / 2;
+    const tcy = heroRect.y + heroRect.h / 2;
+    const scale = (origin.w + (heroRect.w - origin.w) * p) / Math.max(1, heroRect.w);
+    return {
+      opacity: heroVisible.value,
+      transform: [
+        {translateX: (ocx - tcx) * (1 - p)},
+        {translateY: (ocy - tcy) * (1 - p)},
+        {scale},
+      ],
+    };
+  });
   /* 封面尺寸只由宽度决定（详情页头图与骨架共用）。 */
   const coverSize = Math.min(240, Math.round(width * 0.6));
 
@@ -96,7 +134,6 @@ export function DetailScreen() {
   const [loggedIn, setLoggedIn] = useState(auth.isLoggedIn());
   const [liked, setLiked] = useState(false);
   const [likes, setLikes] = useState(0);
-  const [burst, setBurst] = useState(false);
 
   useEffect(() => {
     setLikes(design?.stats?.likes ?? 0);
@@ -109,8 +146,6 @@ export function DetailScreen() {
     /* FX-2237ai：点赞 = 成功触感 + 礼花；取消只轻震。 */
     if (next) {
       hapticSuccess();
-      setBurst(true);
-      setTimeout(() => setBurst(false), 900);
     } else {
       hapticLight();
     }
@@ -142,8 +177,6 @@ export function DetailScreen() {
     const adding = !isFavorite(design.id);
     if (adding) {
       hapticSuccess();
-      setBurst(true);
-      setTimeout(() => setBurst(false), 900);
     } else {
       hapticLight();
     }
@@ -170,15 +203,14 @@ export function DetailScreen() {
     }
   }, [design]);
 
-  const openMore = useCallback(() => {
+  /* FX-2237cm：更多改成自己的面板（不再用系统 Alert 菜单）。 */
+  const [moreOpen, setMoreOpen] = useState(false);
+  const openMore = useCallback(() => setMoreOpen(true), []);
+  const openInBrowser = useCallback(() => {
     if (!design) return;
-    const url = `${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`;
-    Alert.alert(design.name, undefined, [
-      {text: '用这个做底稿', onPress: () => void openMarketDesignAsDraft(nav, design)},
-      {text: '在浏览器打开', onPress: () => void Linking.openURL(url)},
-      {text: '取消', style: 'cancel'},
-    ]);
-  }, [design, nav]);
+    setMoreOpen(false);
+    void Linking.openURL(`${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`);
+  }, [design]);
 
   useFocusEffect(
     useCallback(() => {
@@ -186,22 +218,37 @@ export function DetailScreen() {
     }, []),
   );
 
-  /*
-   * 展开/收回不在这里画：HeroTransitionHost 在导航前/后各放一张封面图，
-   * 详情页只负责「已经到全屏」之后的内容，所以不会闪。
-   */
+  const backTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const backOnce = useRef(false);
+  const finishBack = useCallback(() => {
+    if (backOnce.current) return;
+    backOnce.current = true;
+    if (backTimer.current) {
+      clearTimeout(backTimer.current);
+      backTimer.current = null;
+    }
+    nav.goBack();
+  }, [nav]);
   const closeDetail = useCallback(() => {
     if (closing.current) return;
     closing.current = true;
-    appear.value = withTiming(0, {duration: motionMs(200), easing: easing.standard}, finished => {
-      /* 只允许 runOnJS（FX-2237bf 教训：完成回调在 UI 线程跑，不能调 clearTimeout 这类 JS 函数）。 */
-      if (finished) runOnJS(nav.goBack)();
-    });
-    /* 兜底：动画回调没回来也要退回去（JS 线程定时器）。 */
-    setTimeout(() => {
-      if (closing.current) nav.goBack();
-    }, 320);
-  }, [appear, nav]);
+    mark('detail:close');
+    if (origin && heroRect) {
+      heroVisible.value = 1;
+      heroP.value = withTiming(0, {duration: motionMs(260), easing: easing.decel});
+      pageP.value = withTiming(0, {duration: motionMs(180), easing: easing.standard}, finished => {
+        if (finished) runOnJS(finishBack)();
+      });
+    } else {
+      pageP.value = withTiming(0, {duration: motionMs(160), easing: easing.standard}, finished => {
+        if (finished) runOnJS(finishBack)();
+      });
+    }
+    backTimer.current = setTimeout(finishBack, 420);
+  }, [finishBack, heroP, heroRect, heroVisible, origin, pageP]);
+  useEffect(() => () => {
+    if (backTimer.current) clearTimeout(backTimer.current);
+  }, []);
 
   /* 只在详情处于前台时接管返回：跳到编辑器等子页后必须把返回还给系统。 */
   useFocusEffect(
@@ -325,11 +372,11 @@ export function DetailScreen() {
       ? '需要联网下载一次'
       : installState === 'downloaded'
       ? loggedIn
-        ? '安装到手表（蓝牙）'
-        : '登录后安装（蓝牙）'
+        ? '安装到手表'
+        : '登录后安装'
       : busy
       ? downloadStage || '正在下载…'
-      : '下载并安装（蓝牙）';
+      : '下载并安装';
 
   const primaryDisabled =
     installState === 'no-package' ||
@@ -338,8 +385,7 @@ export function DetailScreen() {
   if (loading) {
     return (
       <View style={styles.overlay}>
-        <Animated.View style={[StyleSheet.absoluteFillObject, styles.scrim, scrimStyle]} />
-        <Animated.View style={[styles.root, styles.card, cardStyle, {paddingTop: insets.top + 8}]}>
+        <Animated.View style={[styles.root, pageStyle, {paddingTop: insets.top + 8}]}>
         <View style={{alignItems: 'center', paddingTop: 56}}>
           <Skeleton width={Math.min(220, Math.round(width * 0.54))} height={Math.min(220, Math.round(width * 0.54))} style={{borderRadius: 110}} />
         </View>
@@ -357,8 +403,7 @@ export function DetailScreen() {
   if (error || !design) {
     return (
       <View style={styles.overlay}>
-        <Animated.View style={[StyleSheet.absoluteFillObject, styles.scrim, scrimStyle]} />
-        <Animated.View style={[styles.root, styles.card, cardStyle, {paddingTop: insets.top + 40}]}>
+        <Animated.View style={[styles.root, pageStyle, {paddingTop: insets.top + 40}]}>
           <View style={[styles.backSlot, {top: insets.top + space.s}]}>
             <BackButton onPress={closeDetail} />
           </View>
@@ -372,19 +417,24 @@ export function DetailScreen() {
 
   return (
     <View style={styles.overlay}>
-      <Animated.View style={[StyleSheet.absoluteFillObject, styles.scrim, scrimStyle]} />
-      <Animated.View style={[styles.root, styles.card, cardStyle]}>
-        {burst ? (
-          <View pointerEvents="none" style={styles.confetti}>
-            <Confetti size={240} />
-          </View>
-        ) : null}
-        <OfflineBanner visible={offline} />
+      <Animated.View style={[styles.root, pageStyle]}>
+                <OfflineBanner visible={offline} />
         <ScrollView
           contentContainerStyle={{paddingBottom: 132 + insets.bottom}}
           showsVerticalScrollIndicator={false}>
           <Animated.View style={[styles.hero, {paddingTop: insets.top + 56}]}>
-            <View style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
+            <View
+              ref={coverRef as any}
+              collapsable={false}
+              onLayout={() => {
+                const node = coverRef.current as any;
+                node?.measureInWindow?.((x: number, y: number, w: number, h: number) => {
+                  if (!mountedRef.current) return;
+                  mark('detail:hero:target');
+                  setHeroRect({x, y, w, h});
+                });
+              }}
+              style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
               <Cover
                 coverUrl={design.coverUrl}
                 palette={design.palette}
@@ -557,7 +607,7 @@ export function DetailScreen() {
           </Text>
         ) : null}
         <Button
-          label="用这个做底稿"
+          label="改编"
           variant="secondary"
           size="small"
           onPress={() => void openMarketDesignAsDraft(nav, design)}
@@ -565,7 +615,33 @@ export function DetailScreen() {
         />
       </View>
 
+        <Sheet visible={moreOpen} onClose={() => setMoreOpen(false)} heightRatio={0.34}>
+          <View style={styles.moreSheet}>
+            <Text variant="headline" weight="700">更多</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel="在浏览器打开" onPress={openInBrowser} style={styles.moreRow}>
+              <Icon name="forward" size={20} color="text" />
+              <Text variant="body" weight="600" style={{flex: 1}}>在浏览器打开</Text>
+              <Icon name="chevronRight" size={16} color="muted2" />
+            </Pressable>
+            <Button label="取消" variant="ghost" full onPress={() => setMoreOpen(false)} />
+          </View>
+        </Sheet>
       </Animated.View>
+      {origin && heroRect ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.heroFlight,
+            heroRect ? {left: heroRect.x, top: heroRect.y, width: heroRect.w, height: heroRect.h, borderRadius: heroRect.w / 2} : null,
+            heroStyle,
+          ]}>
+          {origin.coverUrl ? (
+            <Image source={{uri: origin.coverUrl}} style={StyleSheet.absoluteFill} resizeMode="cover" fadeDuration={0} />
+          ) : (
+            <View style={[StyleSheet.absoluteFill, {backgroundColor: origin.palette?.[0] ?? colors.sand}]} />
+          )}
+        </Animated.View>
+      ) : null}
     </View>
   );
 }
@@ -574,6 +650,7 @@ const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg, overflow: 'hidden'},
   /* FX-2237bx：视差遮罩 —— 底下留一层透明 + 遮罩，详情页本身是「盖上去的卡片」。 */
   overlay: {flex: 1, backgroundColor: 'transparent'},
+  heroFlight: {position: 'absolute', zIndex: 9999, overflow: 'hidden', backgroundColor: colors.bg},
   scrim: {backgroundColor: '#000000'},
   card: {
     borderTopLeftRadius: 22,
@@ -586,7 +663,6 @@ const styles = StyleSheet.create({
     shadowOffset: {width: 0, height: 8},
     elevation: 16,
   },
-  confetti: {...StyleSheet.absoluteFillObject, zIndex: 30},
   centered: {justifyContent: 'center'},
   actions: {
     flexDirection: 'row',
@@ -597,6 +673,16 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
+  },
+  /* FX-2237cm：自定义「更多」抽屉。 */
+  moreSheet: {paddingHorizontal: space.l, paddingBottom: space.l, gap: space.s},
+  moreRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.m,
+    paddingVertical: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
   },
   actionItem: {alignItems: 'center', gap: 6, minWidth: 64, minHeight: 44, justifyContent: 'center'},
   hero: {alignItems: 'center', backgroundColor: colors.bg, paddingBottom: space.l},
@@ -664,3 +750,4 @@ const styles = StyleSheet.create({
   hint: {marginTop: space.xs},
   secondary: {marginTop: space.s, height: 40},
 });
+

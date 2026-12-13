@@ -41,10 +41,24 @@ type Props = {
   renderUri?: string | null;
   /** 常亮预览亮度 0.25–1（只影响预览）。 */
   aodDim?: number;
+  /** FX-2237ca：拖动时用「整图里裁下这一层」来跟手，保证和松手后的像素一致（所见即所得）。 */
+  dragSpriteUri?: string | null;
   /** FX-2237at：多选时把每一个选中层都画虚线框（拖动仍只作用于 selectedId）。 */
   selectedIds?: string[];
   /** FX-2237bm：网格（与网页端的「网格」开关同一件事）。 */
   grid?: boolean;
+  /** FX-2237cf（对齐网页「辅助线」）：网格间距（scene 单位，默认 8px）。 */
+  gridSize?: number;
+  /** 标尺：每 25 一格、每 100 标数字（网页「标尺」）。 */
+  ruler?: boolean;
+  /** 吸附开关（网页「吸附」）。 */
+  snap?: boolean;
+  /** 安全区：圆屏边缘提醒圈的内缩比例（0–0.2）；null = 不画。 */
+  safeInset?: number | null;
+  /** 用户拖出来的参考线（scene 坐标）。 */
+  guideLines?: {v: number[]; h: number[]};
+  /** FX-2237cg：拖动参考线时上报新位置（网页「拖出竖线/横线」可在画布上按住拖）。 */
+  onGuideChange?: (kind: 'v' | 'h', index: number, value: number) => void;
 };
 
 const MASTER = 800;
@@ -334,11 +348,11 @@ function layerNode(layer: SceneLayer, scale: number) {
   );
 }
 
-export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, settleDrag, previewFrameUri, renderUri, grid = false}: Props) {
+export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, settleDrag, previewFrameUri, renderUri, grid = false, gridSize = 8, ruler = false, snap = true, safeInset = null, guideLines, onGuideChange, dragSpriteUri = null}: Props) {
   const [drag, setDrag] = useState<{dx: number; dy: number; guides: {v: number[]; h: number[]}} | null>(null);
   const tapRef = useRef<{id: string; at: number} | null>(null);
   const longTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const dragRef = useRef({started: false, dx: 0, dy: 0, pinch: 0, zoom});
+  const dragRef = useRef<{started: boolean; dx: number; dy: number; pinch: number; zoom: number; guide?: {kind: 'v' | 'h'; index: number} | null}>({started: false, dx: 0, dy: 0, pinch: 0, zoom});
   const selected = scene.layers.find(layer => layer.id === selectedId) ?? null;
   /* FX-2237at：多选时每个选中层都画虚线框（拖动只动 selectedId 那一层）。 */
   const extraSelected = (selectedIds ?? [])
@@ -346,17 +360,70 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
     .map(id => scene.layers.find(layer => layer.id === id))
     .filter(Boolean) as SceneLayer[];
   const dragOffset = drag ?? settleDrag;
-  /* FX-2237bm：八等分网格（与网页的网格开关同一件事）。 */
+  /* FX-2237bm：网格（间距可调，默认 8px，与网页的「网格间距」一致）。 */
   const gridInner = (() => {
     if (!grid) return null;
-    const step = scene.target / 8;
+    const step = Math.max(2, Number(gridSize) || 8);
     const lines = [];
-    for (let i = 1; i < 8; i++) {
-      lines.push(<Line key={`gv${i}`} x1={i * step} y1={0} x2={i * step} y2={scene.target} stroke="rgba(255,255,255,0.18)" strokeWidth={1} />);
-      lines.push(<Line key={`gh${i}`} x1={0} y1={i * step} x2={scene.target} y2={i * step} stroke="rgba(255,255,255,0.18)" strokeWidth={1} />);
+    let i = 0;
+    for (let at = step; at < scene.target; at += step) {
+      i += 1;
+      lines.push(<Line key={`gv${i}`} x1={at} y1={0} x2={at} y2={scene.target} stroke="rgba(255,255,255,0.14)" strokeWidth={1} />);
+      lines.push(<Line key={`gh${i}`} x1={0} y1={at} x2={scene.target} y2={at} stroke="rgba(255,255,255,0.14)" strokeWidth={1} />);
     }
     return lines;
   })();
+  /* FX-2237cf：标尺 —— 每 25 一格、每 100 标数字（网页「标尺」同一口径）。 */
+  const rulerInner = (() => {
+    if (!ruler) return null;
+    const out = [];
+    for (let at = 25; at < scene.target; at += 25) {
+      const major = at % 100 === 0;
+      out.push(<Line key={`rv${at}`} x1={at} y1={0} x2={at} y2={scene.target} stroke={major ? 'rgba(120,200,255,0.35)' : 'rgba(120,200,255,0.16)'} strokeWidth={major ? 1.4 : 1} />);
+      out.push(<Line key={`rh${at}`} x1={0} y1={at} x2={scene.target} y2={at} stroke={major ? 'rgba(120,200,255,0.35)' : 'rgba(120,200,255,0.16)'} strokeWidth={major ? 1.4 : 1} />);
+    }
+    for (let at = 100; at < scene.target; at += 100) {
+      out.push(<SvgText key={`rt${at}`} x={6} y={at - 4} fill="rgba(120,200,255,0.75)" fontSize={16}>{String(at)}</SvgText>);
+      out.push(<SvgText key={`rt2${at}`} x={at + 4} y={16} fill="rgba(120,200,255,0.75)" fontSize={16}>{String(at)}</SvgText>);
+    }
+    return out;
+  })();
+  /* FX-2237cf：安全区（圆屏边缘提醒圈，内缩比例来自「辅助线」）。 */
+  const safeInner = safeInset === null || safeInset === undefined
+    ? null
+    : (
+      <Circle
+        cx={scene.target / 2}
+        cy={scene.target / 2}
+        r={(scene.target / 2) * (1 - Math.max(0, Math.min(0.2, safeInset)))}
+        fill="none"
+        stroke="rgba(255,150,60,0.6)"
+        strokeWidth={2}
+        strokeDasharray="10 8"
+      />
+    );
+  /* FX-2237cf：用户参考线。 */
+  const guideInner = (() => {
+    if (!guideLines) return null;
+    return (
+      <G>
+        {(guideLines.v || []).map((x, index) => (
+          <Line key={`uv${index}`} x1={x} y1={0} x2={x} y2={scene.target} stroke="rgba(255,120,60,0.75)" strokeWidth={1.5} />
+        ))}
+        {(guideLines.h || []).map((y, index) => (
+          <Line key={`uh${index}`} x1={0} y1={y} x2={scene.target} y2={y} stroke="rgba(255,120,60,0.75)" strokeWidth={1.5} />
+        ))}
+      </G>
+    );
+  })();
+  const overlayInner = (
+    <>
+      {gridInner}
+      {rulerInner}
+      {safeInner}
+      {guideInner}
+    </>
+  );
   const bg = scene.background ?? {color: "#000000", opacity: 1, gradient: null, imageUri: null};
   const gradient = bg.gradient && bg.gradient.enabled !== false ? bg.gradient : null;
   const faceFrom = gradient ? String(gradient.from || bg.color) : String(bg.color);
@@ -371,9 +438,29 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
         onMoveShouldSetPanResponder: () => true,
         onPanResponderGrant: event => {
           const touch = event.nativeEvent;
-          const hit = hitTest(scene, touch.locationX / scale, touch.locationY / scale);
+          const sceneX = touch.locationX / scale;
+          const sceneY = touch.locationY / scale;
+          /* FX-2237cg：先看是不是按在参考线上（网页可以按住拖）。 */
+          if (guideLines && onGuideChange) {
+            const tolerance = Math.max(6, 14 / scale);
+            let found: {kind: 'v' | 'h'; index: number} | null = null;
+            let best = tolerance;
+            (guideLines.v || []).forEach((x, index) => {
+              const distance = Math.abs(sceneX - x);
+              if (distance <= best) { best = distance; found = {kind: 'v', index}; }
+            });
+            (guideLines.h || []).forEach((y, index) => {
+              const distance = Math.abs(sceneY - y);
+              if (distance <= best) { best = distance; found = {kind: 'h', index}; }
+            });
+            if (found) {
+              dragRef.current = {started: false, dx: 0, dy: 0, pinch: 0, zoom, guide: found};
+              return;
+            }
+          }
+          const hit = hitTest(scene, sceneX, sceneY);
           onSelect(hit?.id ?? null);
-          dragRef.current = {started: Boolean(hit), dx: 0, dy: 0, pinch: 0, zoom};
+          dragRef.current = {started: Boolean(hit), dx: 0, dy: 0, pinch: 0, zoom, guide: null};
           if (hit?.id) {
             onDragStart?.(hit.id);
             const now = Date.now();
@@ -392,6 +479,13 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           }
         },
         onPanResponderMove: (event, gesture) => {
+          /* FX-2237cg：拖动参考线（不写设计稿，只改辅助线）。 */
+          if (dragRef.current.guide && onGuideChange) {
+            const touch = event.nativeEvent;
+            const value = Math.max(0, Math.min(scene.target, dragRef.current.guide.kind === 'v' ? touch.locationX / scale : touch.locationY / scale));
+            onGuideChange(dragRef.current.guide.kind, dragRef.current.guide.index, Math.round(value));
+            return;
+          }
           const touches = event.nativeEvent.touches;
           if (touches.length >= 2) {
             const [a, b] = touches;
@@ -407,13 +501,20 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
             longTimer.current = null;
           }
           // 画布像素 → scene 坐标（ParityScene 的目标坐标），再交给唯一吸附实现
-          const snapped = snapDrag(scene, selected, gesture.dx / scale, gesture.dy / scale);
+          const raw = {dx: gesture.dx / scale, dy: gesture.dy / scale};
+          const snapped = snap
+            ? snapDrag(scene, selected, raw.dx, raw.dy)
+            : {...raw, guides: {v: [] as number[], h: [] as number[]}};
           dragRef.current.dx = snapped.dx;
           dragRef.current.dy = snapped.dy;
           setDrag({dx: snapped.dx, dy: snapped.dy, guides: snapped.guides});
           onDragMove?.(snapped.dx, snapped.dy);
         },
         onPanResponderRelease: () => {
+          if (dragRef.current.guide) {
+            dragRef.current = {started: false, dx: 0, dy: 0, pinch: 0, zoom, guide: null};
+            return;
+          }
           if (longTimer.current) {
             clearTimeout(longTimer.current);
             longTimer.current = null;
@@ -426,6 +527,10 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           setDrag(null);
         },
         onPanResponderTerminate: () => {
+          if (dragRef.current.guide) {
+            dragRef.current = {started: false, dx: 0, dy: 0, pinch: 0, zoom, guide: null};
+            return;
+          }
           if (longTimer.current) {
             clearTimeout(longTimer.current);
             longTimer.current = null;
@@ -435,7 +540,7 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           setDrag(null);
         },
       }),
-    [scene, scale, zoom, selected, onSelect, onDragEnd, onZoom, onDragStart, onDragMove, onDragCancel],
+    [scene, scale, zoom, selected, onSelect, onDragEnd, onZoom, onDragStart, onDragMove, onDragCancel, guideLines, onGuideChange],
   );
 
   return (
@@ -505,7 +610,7 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           );
         })}
         <G transform={`scale(${scale / 1})`}>
-          {gridInner}
+          {overlayInner}
           {scene.layers
             .slice()
             .sort((a, b) => a.order - b.order)
@@ -557,9 +662,13 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
               target 空间（466）了，于是拖动时选中层被画成 0.58 倍、还往左上角跑。
               现在用和主画布同一套 `scale`（size/target × zoom），拖动位移也在同一空间里。 */}
           <G transform={`scale(${scale})`}>
-            {gridInner}
-            {/* FX-2237o：拖动时选中层由画布跟手画（上层会把静态渲染里的这一层先拿掉）。 */}
-            {dragOffset && selected ? (
+            {overlayInner}
+            {/* FX-2237ca（站长 2026-12-13）：「手指放上去字体就变了，为什么不是所见即所得？」
+                以前拖动时用矢量重画选中层（`layerNode`）——它和引擎渲染的字体不是同一套。
+                现在改成：从**上一张整图**里把这一层的像素裁下来平移（`dragSpriteUri`），
+                底图是不含这一层的渲染图 ⇒ 拖动过程与松手后的像素完全一致。
+                只有拿不到整图时才退回矢量重画。 */}
+            {dragOffset && selected && !dragSpriteUri ? (
               <G transform={`translate(${dragOffset.dx}, ${dragOffset.dy})`}>
                 {layerIcon(selected, scene.target / 800)}
                 {layerNode(selected, scene.target / 800)}
@@ -599,6 +708,40 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           </G>
         </Svg>
       ) : null}
+      {/* FX-2237ca：拖动时把选中层的**像素**裁出来平移（和松手后的引擎图逐像素一致）。
+          裁剪框比元素盒子各放 8%（阴影/发光不会被切掉）。 */}
+      {dragSpriteUri && dragOffset && selected ? (() => {
+        const pad = 0.08;
+        const box = selected.box;
+        const px = box.w * pad;
+        const py = box.h * pad;
+        return (
+          <View
+            pointerEvents="none"
+            style={{
+              position: 'absolute',
+              left: (box.x - px) * scale,
+              top: (box.y - py) * scale,
+              width: Math.max(1, (box.w + px * 2) * scale),
+              height: Math.max(1, (box.h + py * 2) * scale),
+              overflow: 'hidden',
+              transform: [{translateX: dragOffset.dx * scale}, {translateY: dragOffset.dy * scale}],
+            }}>
+            <Image
+              source={{uri: dragSpriteUri}}
+              fadeDuration={0}
+              resizeMode="stretch"
+              style={{
+                position: 'absolute',
+                left: -(box.x - px) * scale,
+                top: -(box.y - py) * scale,
+                width: size,
+                height: size,
+              }}
+            />
+          </View>
+        );
+      })() : null}
     </View>
   );
 }

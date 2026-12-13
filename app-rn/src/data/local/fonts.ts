@@ -25,6 +25,12 @@ export type FontEntry = {
   bytes: number;
   cjk: boolean;
   categories: string[];
+  /** 中文覆盖说明（网页卡片上那一行）。 */
+  coverage?: string;
+  /** 许可（例如 OFL-1.1）。 */
+  license?: string;
+  /** 字重（400 / 100 900 可变）。 */
+  weight?: string;
 };
 
 const API = 'https://pyyl.club/api/editor/font-library';
@@ -59,6 +65,9 @@ function normalize(raw: Record<string, unknown>): FontEntry | null {
     bytes: Number(raw.bytes) || 0,
     cjk: raw.cjk === true || raw.coverage === '简体中文广覆盖',
     categories: Array.isArray(raw.categories) ? raw.categories.map(String) : [],
+    coverage: String(raw.coverage ?? ''),
+    license: String(raw.license ?? ''),
+    weight: String(raw.weight ?? ''),
   };
 }
 
@@ -74,6 +83,74 @@ export async function listFonts(): Promise<FontEntry[]> {
     cache = FALLBACK_FONTS;
   }
   return cache;
+}
+
+export type FontManifest = {
+  total: number;
+  categories: {id: string; count: number}[];
+};
+
+/** FX-2237cj：与网页「开源字体库」同一份目录清单（分类 + 计数）。 */
+export async function fetchFontManifest(): Promise<FontManifest> {
+  try {
+    const res = await fetch(`${API}?for=editor&manifest=1`, {headers: {Accept: 'application/json'}});
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = (await res.json()) as {total?: number; categories?: {id?: string; count?: number}[]};
+    const categories = Array.isArray(body.categories)
+      ? body.categories.map(item => ({id: String(item.id ?? ''), count: Number(item.count) || 0})).filter(item => item.id)
+      : [];
+    return {total: Number(body.total) || 0, categories};
+  } catch {
+    /* 兜底：用本机兜底清单算分类。 */
+    const cats = new Map<string, number>();
+    for (const font of FALLBACK_FONTS) for (const cat of font.categories) cats.set(cat, (cats.get(cat) || 0) + 1);
+    return {
+      total: FALLBACK_FONTS.length,
+      categories: [...cats.entries()].map(([id, count]) => ({id, count})),
+    };
+  }
+}
+
+export type FontPage = {total: number; families: FontEntry[]; hasMore: boolean};
+
+/** 服务端分页（q / category / coverage / offset / limit），与网页同一条接口。 */
+export async function listFontPage(
+  params: {q?: string; category?: string; coverage?: string; offset?: number; limit?: number} = {},
+): Promise<FontPage> {
+  const {q = '', category = '', coverage = '', offset = 0, limit = 24} = params;
+  const query = [
+    'for=editor',
+    `limit=${encodeURIComponent(String(limit))}`,
+    `offset=${encodeURIComponent(String(offset))}`,
+    q ? `q=${encodeURIComponent(q)}` : '',
+    category ? `category=${encodeURIComponent(category)}` : '',
+    coverage ? `coverage=${encodeURIComponent(coverage)}` : '',
+  ].filter(Boolean).join('&');
+  try {
+    const res = await fetch(`${API}?${query}`, {headers: {Accept: 'application/json'}});
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = (await res.json()) as {
+      total?: number;
+      hasMore?: boolean;
+      families?: Record<string, unknown>[];
+    };
+    const families = (body.families ?? []).map(normalize).filter((f): f is FontEntry => Boolean(f));
+    return {
+      total: Number(body.total) || families.length,
+      families,
+      hasMore: body.hasMore === true || offset + families.length < (Number(body.total) || 0),
+    };
+  } catch {
+    /* 断网：本机兜底清单按同样的条件过滤（至少能选那 10 款）。 */
+    const needle = q.trim().toLowerCase();
+    let list = FALLBACK_FONTS;
+    if (category) list = list.filter(font => font.categories.includes(category));
+    if (coverage === 'cjk') list = list.filter(font => font.cjk);
+    else if (coverage === 'non-cjk') list = list.filter(font => !font.cjk);
+    if (needle) list = list.filter(font => `${font.id} ${font.family} ${font.nameZh}`.toLowerCase().includes(needle));
+    const sliced = list.slice(offset, offset + limit);
+    return {total: list.length, families: sliced, hasMore: offset + sliced.length < list.length};
+  }
 }
 
 export function fontUrl(file: string): string {

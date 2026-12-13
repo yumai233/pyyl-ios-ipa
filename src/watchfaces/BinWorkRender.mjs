@@ -17,6 +17,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
+import crypto from "node:crypto";
 import { binTargets, compileZipToBin, planTargets } from "./BinCompiler.mjs";
 import { buildTargetZip } from "./TargetZipBuilder.mjs";
 import { listZipEntries, readZipEntryBytes, writeZipDeflate } from "../backup/ZipReader.mjs";
@@ -89,7 +90,11 @@ export function planModels({ packBytes, project = null }) {
   const layouts = (plan?.layouts || []).map((x) => String(x).replace(/\/$/, ""));
   const targets = binTargets();
   const layoutOf = (t) => `watchface_${t.resolution}`;
-  const sourceLayout = layouts.find((x) => x !== "watchface_800x800") || layouts[0] || "";
+  /* C-LINK 的工程包以 800×800 为作者坐标系（CREATOR_CANVAS_SIZE=800），
+     跨机型转换从 800 主稿向下缩放；只有“恢复出来的官方原生包”才从原生尺寸导出。
+     以前这里优先取非 800 的布局，会把 800 主稿降成 390 再放大 —— 与 C-LINK 不一致。 */
+  const hasMaster = layouts.includes("watchface_800x800");
+  const sourceLayout = hasMaster ? "watchface_800x800" : (layouts[0] || "");
   const sourceRes = resolutionOf(sourceLayout);
   const sourceSide = Number((/^(\d+)/.exec(sourceRes) || [])[1]) || 0;
 
@@ -107,7 +112,7 @@ export function planModels({ packBytes, project = null }) {
     const has = layouts.includes(layoutOf(t));
     const side = Number((/^(\d+)/.exec(String(t.resolution || "")) || [])[1]) || 0;
     const ratio = sourceSide && side ? side / sourceSide : 0;
-    const mode = has ? "direct" : ratio > 0 && ratio <= MAX_UPSCALE ? "convert" : "unsupported";
+    const mode = has ? "direct" : hasMaster || (ratio > 0 && ratio <= MAX_UPSCALE) ? "convert" : "unsupported";
     return {
       targetId: t.model,
       label: t.label,
@@ -330,9 +335,20 @@ export async function ensureTargetBin({ binWorks, key, targetId } = {}) {
     if (!compiled.ok) return compiled;
 
     const bin = compiled.bins[0];
-    const put = await binWorks.putTarget(rec.key, { targetId: bin.targetId, label: bin.label, bytes: bin.bytes });
-    if (!put.ok) return put;
-    return binWorks.artifact(rec.key, bin.targetId);
+    /* ZIP-only：BIN 是缓存，不落盘；每次下载现编译，源 ZIP 是唯一真源。 */
+    const sha256 = crypto.createHash("sha256").update(bin.bytes).digest("hex");
+    return {
+      ok: true,
+      bytes: bin.bytes,
+      target: {
+        targetId: bin.targetId,
+        label: bin.label,
+        magic: target.magic,
+        sha256,
+        bytes: bin.bytes.length,
+      },
+      work: rec,
+    };
   })().finally(() => inFlight.delete(jobKey));
   inFlight.set(jobKey, job);
   return job;
