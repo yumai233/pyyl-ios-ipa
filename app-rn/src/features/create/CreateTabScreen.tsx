@@ -941,32 +941,50 @@ export function CreateTabScreen({
             <Button
               label="官方模板（挑一款现成的改）"
               full
-              onPress={() => { setImportPickOpen(false); void openGallery('editable'); }}
+              onPress={() => {
+                setImportPickOpen(false);
+                /* FX-2237av：先关抽屉再开下一个（同一个 Modal 里连续切换会卡死在转场）。 */
+                afterClose(() => void openGallery('editable'));
+              }}
             />
             <Button
               label="官方表盘（把成品改成自己的）"
               variant="secondary"
               full
-              onPress={() => { setImportPickOpen(false); void openGallery('official'); }}
+              onPress={() => {
+                setImportPickOpen(false);
+                afterClose(() => void openGallery('official'));
+              }}
             />
             <Button
               label="外部链接（分享链接 / 作品 key）"
               variant="secondary"
               full
-              onPress={() => { setImportPickOpen(false); setImportLinkOpen(true); }}
+              onPress={() => {
+                setImportPickOpen(false);
+                afterClose(() => setImportLinkOpen(true));
+              }}
             />
             <Button
               label={importBusy ? '正在导入…' : '外部草稿（.corosface 文件）'}
               variant="secondary"
               full
               disabled={importBusy}
-              onPress={() => void importBundleNow()}
+              onPress={() => {
+                setImportPickOpen(false);
+                /* FX-2237av：系统文件选择必须等抽屉完全卸载后再拉 ——
+                   在 Modal 还没退场时打开 picker，安卓会卡死在「回不来的原生界面」。 */
+                setTimeout(() => void importBundleNow(), 550);
+              }}
             />
             <Button
               label="外部 ZIP（测试版专用）"
               variant="secondary"
               full
-              onPress={() => { setImportPickOpen(false); setImportZipOpen(true); }}
+              onPress={() => {
+                setImportPickOpen(false);
+                afterClose(() => setImportZipOpen(true));
+              }}
             />
             <Button label="取消" variant="ghost" full onPress={() => setImportPickOpen(false)} />
           </View>

@@ -22,6 +22,7 @@ const KIND_LABEL: Record<CrashEntry['kind'], string> = {
   error: '未捕获异常',
   promise: '未处理的 Promise',
   render: '界面渲染异常',
+  stall: '界面卡死',
 };
 
 export function CrashNotice() {
@@ -64,10 +65,10 @@ export function CrashNotice() {
     <Sheet visible={open} onClose={() => setOpen(false)} heightRatio={0.62}>
       <View style={[styles.body, {paddingBottom: insets.bottom + space.l}]}>
         <Text variant="headline" weight="800">
-          上次闪退了
+          {entry?.kind === 'stall' ? '上次卡住了' : '上次闪退了'}
         </Text>
         <Text variant="caption" color="muted" style={styles.hint}>
-          下面是上一次运行时记录到的错误（只在本机，不会上传）。发给站长就能定位。
+          下面是上一次运行时记录到的{entry?.kind === 'stall' ? '卡死' : '错误'}（只在本机，不会上传）。发给站长就能定位。
         </Text>
         {entry ? (
           <ScrollView style={styles.log} showsVerticalScrollIndicator={false}>

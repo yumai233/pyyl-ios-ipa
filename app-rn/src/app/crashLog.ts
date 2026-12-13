@@ -20,7 +20,7 @@ const MAX = 20;
 
 export type CrashEntry = {
   at: string;
-  kind: 'error' | 'promise' | 'render';
+  kind: 'error' | 'promise' | 'render' | 'stall';
   message: string;
   stack?: string;
   /** 崩溃前最后停留的页面（breadcrumb），没有就不写。 */
@@ -124,6 +124,33 @@ export function installCrashLog(): void {
   }
 
   void primeCrashRoute();
+}
+
+/**
+ * FX-2237av：卡死看门狗。
+ *
+ * 站长 2026-12-13：「点从外部导入整个编辑器卡死，也没有抓到日志」——
+ * 卡死不是崩溃，`ErrorUtils` 根本不会触发，所以之前什么都拿不到。
+ * 这里用一条 500ms 的心跳：JS 线程被同步任务占住时心跳会迟到，
+ * 恢复后就能算出「卡了多久」，连同最后页面一起记进同一份日志。
+ */
+export function installStallWatchdog(): void {
+  let last = Date.now();
+  try {
+    setInterval(() => {
+      const now = Date.now();
+      const gap = now - last;
+      last = now;
+      if (gap >= 3000) {
+        recordCrash('stall', {
+          message: `界面卡住约 ${Math.round(gap / 1000)} 秒（JS 线程被占住）`,
+          stack: '',
+        });
+      }
+    }, 500);
+  } catch {
+    /* 定时器都起不来就放弃（不影响主流程） */
+  }
 }
 
 export async function readCrashLog(): Promise<CrashEntry[]> {

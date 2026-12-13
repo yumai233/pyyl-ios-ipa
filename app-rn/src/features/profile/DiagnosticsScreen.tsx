@@ -17,6 +17,7 @@ const KIND_LABEL: Record<CrashEntry['kind'], string> = {
   error: 'JS 异常',
   promise: '未处理的 Promise',
   render: '渲染异常',
+  stall: '界面卡死',
 };
 
 /**
