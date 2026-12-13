@@ -27,6 +27,7 @@ import {EngageScreen} from '../../features/engage/EngageScreen';
 import {DetailScreen} from '../../features/detail/DetailScreen';
 import {AuthorScreen} from '../../features/author/AuthorScreen';
 import {EditorProScreen} from '../../features/editor-pro/EditorProScreen';
+import {LoginPromptHost} from '../LoginPromptHost';
 import {WizardScreen} from '../../features/editor/WizardScreen';
 import {DeviceScreen} from '../../features/device/DeviceScreen';
 import {InstallScreen} from '../../features/install/InstallScreen';
@@ -426,6 +427,9 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       <Stack.Screen name="Settings">{() => <SettingsScreen version={appVersion} />}</Stack.Screen>
       <Stack.Screen name="Diagnostics" component={DiagnosticsScreen} />
       </Stack.Navigator>
+      {/* FX-2237an：登录卡片必须挂在 NavigationContainer **里面**（它自己要用 useNavigation 去注册/找回密码）。
+          以前挂在 App 根部，iOS 上一弹就崩「Couldn't find a navigation object」。 */}
+      <LoginPromptHost />
       </View>
     </ErrorBoundary>
   );
