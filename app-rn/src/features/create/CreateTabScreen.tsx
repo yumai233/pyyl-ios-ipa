@@ -157,10 +157,18 @@ export function CreateTabScreen({
   const afterClose = useCallback((fn: () => void) => {
     setTimeout(fn, 240);
   }, []);
-  /* FX-2237aq：从「创作」浮层进编辑器前先关掉浮层 —— 否则它一直挂在编辑器后面，
-     手机返回键会被它截走（看起来像「返回直接退出软件」）。 */
+  /* FX-2237aq / FX-2237au：从「创作」浮层进编辑器前先关掉浮层 —— 否则它一直挂在编辑器后面，
+     手机返回键会被它截走（看起来像「返回直接退出软件」）。
+     FX-2237au：改成**延后**关（等转场开始后再卸载），避免在 push 的同一帧把整页拆掉（iOS 会崩）。 */
   const leaveOverlay = useCallback(() => {
-    if (embedded) onClose?.();
+    if (!embedded) return;
+    setTimeout(() => {
+      try {
+        onClose?.();
+      } catch {
+        /* 忽略 */
+      }
+    }, 420);
   }, [embedded, onClose]);
   const [galleryOpen, setGalleryOpen] = useState(false);
   /* FX-2237q：导入完成后先问「完整 / 简易编辑器」，不再直接跳完整编辑器。 */

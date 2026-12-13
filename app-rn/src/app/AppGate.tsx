@@ -6,6 +6,7 @@ import {Text} from '../ui/Text';
 import {Button} from '../ui/Button';
 import {kv} from '../data/local/kv';
 import {RootNavigator} from './navigation/RootNavigator';
+import {setCrashRoute} from './crashLog';
 import {OnboardingScreen} from '../features/onboarding/OnboardingScreen';
 import {watchConnection} from '../ble/connection';
 import {auth} from '../ble/auth';
@@ -177,7 +178,16 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
   }
 
   return (
-    <NavigationContainer theme={navTheme}>
+    <NavigationContainer
+      theme={navTheme}
+      /* FX-2237au：把「当前页面」记下来当崩溃面包屑（只写本机）。 */
+      onStateChange={state => {
+        try {
+          setCrashRoute(String(state?.routes?.[state.index]?.name ?? ''));
+        } catch {
+          /* 忽略 */
+        }
+      }}>
       <RootNavigator appVersion={appVersion} />
     </NavigationContainer>
   );

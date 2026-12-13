@@ -1,0 +1,113 @@
+/**
+ * CrashNotice —— 「上次闪退」提示（FX-2237au）
+ *
+ * 站长 2026-12-13：
+ *   「iOS 这边都没办法记录日志，我没办法分析。如果上一次闪退，
+ *    我希望下一次进去它能够有一个上次闪退的日志分析。」
+ *
+ * 做法：`crashLog.ts` 在全局错误处理器里把错误落盘（致命错误会晚 350ms 再崩，给写盘留时间）；
+ * 下次启动时这里读「上次启动之后」的崩溃条目，直接弹出来给人看 / 分享。
+ * 只读本机，不联网。
+ */
+import React, {useEffect, useState} from 'react';
+import {ScrollView, Share, StyleSheet, View} from 'react-native';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import {colors, radius, space} from '../design/tokens';
+import {Text} from '../ui/Text';
+import {Button} from '../ui/Button';
+import {Sheet} from '../ui/Sheet';
+import {markAppStart, readLastCrashSinceStart, type CrashEntry} from './crashLog';
+
+const KIND_LABEL: Record<CrashEntry['kind'], string> = {
+  error: '未捕获异常',
+  promise: '未处理的 Promise',
+  render: '界面渲染异常',
+};
+
+export function CrashNotice() {
+  const insets = useSafeAreaInsets();
+  const [entry, setEntry] = useState<CrashEntry | null>(null);
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      const found = await readLastCrashSinceStart();
+      /* 先标记本次启动：同一条崩溃只提示一次。 */
+      await markAppStart();
+      if (!alive) return;
+      if (found) {
+        setEntry(found);
+        setOpen(true);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const share = () => {
+    if (!entry) return;
+    const text = [
+      `时间：${entry.at}`,
+      `类型：${KIND_LABEL[entry.kind] ?? entry.kind}`,
+      entry.route ? `最后页面：${entry.route}` : '',
+      `错误：${entry.message}`,
+      entry.stack ? `\n${entry.stack}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    void Share.share({message: text}).catch(() => {});
+  };
+
+  return (
+    <Sheet visible={open} onClose={() => setOpen(false)} heightRatio={0.62}>
+      <View style={[styles.body, {paddingBottom: insets.bottom + space.l}]}>
+        <Text variant="headline" weight="800">
+          上次闪退了
+        </Text>
+        <Text variant="caption" color="muted" style={styles.hint}>
+          下面是上一次运行时记录到的错误（只在本机，不会上传）。发给站长就能定位。
+        </Text>
+        {entry ? (
+          <ScrollView style={styles.log} showsVerticalScrollIndicator={false}>
+            <Text variant="label" color="muted2">
+              {entry.at}
+              {entry.route ? ` · 最后页面 ${entry.route}` : ''}
+            </Text>
+            <Text variant="caption" weight="700" color="err" style={styles.kind}>
+              {KIND_LABEL[entry.kind] ?? entry.kind}
+            </Text>
+            <Text variant="caption" style={styles.message} selectable>
+              {entry.message}
+            </Text>
+            {entry.stack ? (
+              <Text variant="label" color="muted2" style={styles.stack} selectable>
+                {entry.stack}
+              </Text>
+            ) : null}
+          </ScrollView>
+        ) : null}
+        <View style={styles.actions}>
+          <Button label="分享这段日志" full onPress={share} />
+          <Button label="知道了" variant="secondary" full onPress={() => setOpen(false)} />
+        </View>
+      </View>
+    </Sheet>
+  );
+}
+
+const styles = StyleSheet.create({
+  body: {paddingHorizontal: space.l, paddingTop: space.m, gap: space.s},
+  hint: {lineHeight: 19},
+  log: {
+    maxHeight: 260,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    padding: space.m,
+  },
+  kind: {marginTop: 6},
+  message: {marginTop: 4, lineHeight: 19},
+  stack: {marginTop: 8, lineHeight: 16},
+  actions: {gap: space.s, paddingTop: space.s},
+});

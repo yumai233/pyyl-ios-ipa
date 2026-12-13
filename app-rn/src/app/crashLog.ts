@@ -3,9 +3,9 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 /**
  * 崩溃 / 未处理异常留痕（只写本机，不联网）。
  *
- * 为什么要有：iOS 上「点扫描就闪退」「点登录就闪退」在 release 包里没有任何红屏，
+ * 为什么要有：iOS 上「点扫描就闪退」「点登录就闪退」「进编辑器就闪退」在 release 包里没有任何红屏，
  * 用户只能说"闪退了"，我们拿不到任何上下文。这里把 JS 层的最后几条错误落盘，
- * 设置页可以直接看、复制，配合系统 `.ips` 一起定位。
+ * 下一次启动时直接弹「上次闪退」给人看/复制，配合系统 `.ips` 一起定位。
  *
  * 边界（如实）：
  *   · 只能抓 **JS 层**错误与未处理的 Promise；原生段崩溃（SIGSEGV / jetsam）抓不到，
@@ -14,6 +14,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
  */
 
 const KEY = 'diag:errors';
+const ROUTE_KEY = 'diag:lastRoute';
+const START_KEY = 'diag:lastStart';
 const MAX = 20;
 
 export type CrashEntry = {
@@ -21,9 +23,14 @@ export type CrashEntry = {
   kind: 'error' | 'promise' | 'render';
   message: string;
   stack?: string;
+  /** 崩溃前最后停留的页面（breadcrumb），没有就不写。 */
+  route?: string;
 };
 
 let installed = false;
+let lastRoute = '';
+/** 内存缓冲：即使写盘还没落完，进程被杀之前也先在内存里有一份。 */
+const buffer: CrashEntry[] = [];
 
 async function append(entry: CrashEntry): Promise<void> {
   try {
@@ -38,12 +45,38 @@ async function append(entry: CrashEntry): Promise<void> {
 
 export function recordCrash(kind: CrashEntry['kind'], error: unknown): void {
   const e = error as {message?: unknown; stack?: unknown} | null;
-  void append({
+  const entry: CrashEntry = {
     at: new Date().toISOString(),
     kind,
     message: String((e && e.message) || e || '未知错误').slice(0, 600),
     stack: String((e && e.stack) || '').slice(0, 4000),
-  });
+    ...(lastRoute ? {route: lastRoute} : null),
+  };
+  buffer.unshift(entry);
+  if (buffer.length > MAX) buffer.length = MAX;
+  void append(entry);
+}
+
+/** 当前页面（breadcrumb）：由导航容器在每次切页时写一次。 */
+export function setCrashRoute(name: string): void {
+  const next = String(name || '');
+  if (!next || next === lastRoute) return;
+  lastRoute = next;
+  try {
+    void AsyncStorage.setItem(ROUTE_KEY, next).catch(() => {});
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 启动时调用：读回上次的页面名，让崩溃条目带上 route。 */
+export async function primeCrashRoute(): Promise<void> {
+  try {
+    const saved = await AsyncStorage.getItem(ROUTE_KEY);
+    if (saved && !lastRoute) lastRoute = String(saved);
+  } catch {
+    /* 忽略 */
+  }
 }
 
 /** 在 index.js 里、AppRegistry 之前调用一次。 */
@@ -67,6 +100,14 @@ export function installCrashLog(): void {
     const prev = g.ErrorUtils?.getGlobalHandler?.();
     g.ErrorUtils?.setGlobalHandler?.((e, fatal) => {
       recordCrash('error', e);
+      /* FX-2237au：致命错误默认会让进程立刻死，AsyncStorage 的异步写根本来不及。
+         这里**晚 350ms** 再交给原处理器，给写盘留出时间；期间界面已经不动了。 */
+      if (fatal) {
+        setTimeout(() => {
+          if (typeof prev === 'function') prev(e, fatal);
+        }, 350);
+        return;
+      }
       if (typeof prev === 'function') prev(e, fatal);
     });
   } catch {
@@ -81,21 +122,58 @@ export function installCrashLog(): void {
   } catch {
     /* 非 Hermes：忽略 */
   }
+
+  void primeCrashRoute();
 }
 
 export async function readCrashLog(): Promise<CrashEntry[]> {
   try {
     const raw = await AsyncStorage.getItem(KEY);
     const list = raw ? (JSON.parse(raw) as CrashEntry[]) : [];
-    return Array.isArray(list) ? list : [];
+    const stored = Array.isArray(list) ? list : [];
+    /* 内存里还没落盘的也带上（同一次启动内就能看到）。 */
+    const seen = new Set(stored.map(item => `${item.at}|${item.message}`));
+    return [...buffer.filter(item => !seen.has(`${item.at}|${item.message}`)), ...stored];
   } catch {
-    return [];
+    return [...buffer];
   }
 }
 
 export async function clearCrashLog(): Promise<void> {
+  buffer.length = 0;
   try {
     await AsyncStorage.removeItem(KEY);
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/**
+ * FX-2237au：「上一次启动之后有没有崩过」。
+ * 启动时先写当前时间；下次启动读到的崩溃条目如果晚于这个时间，就说明上次是崩着退出的。
+ */
+export async function readLastCrashSinceStart(): Promise<CrashEntry | null> {
+  try {
+    const [rawList, rawStart] = await Promise.all([
+      AsyncStorage.getItem(KEY),
+      AsyncStorage.getItem(START_KEY),
+    ]);
+    const list: CrashEntry[] = rawList ? (JSON.parse(rawList) as CrashEntry[]) : [];
+    const start = rawStart ? String(rawStart) : '';
+    const candidates = [...buffer, ...(Array.isArray(list) ? list : [])];
+    const newest = candidates
+      .filter(item => item && item.at && (!start || String(item.at) > start))
+      .sort((a, b) => String(b.at).localeCompare(String(a.at)))[0];
+    return newest ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 标记「这次启动正常开始了」（在展示上次崩溃之前调用，避免同一条反复弹）。 */
+export async function markAppStart(): Promise<void> {
+  try {
+    await AsyncStorage.setItem(START_KEY, new Date().toISOString());
   } catch {
     /* 忽略 */
   }
