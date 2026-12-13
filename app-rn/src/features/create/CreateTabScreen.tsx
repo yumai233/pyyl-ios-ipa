@@ -173,6 +173,8 @@ export function CreateTabScreen({
     coverUri?: string;
   } | null>(null);
   const [galleryModelId, setGalleryModelId] = useState('');
+  /* FX-2237as：机型选择收进按钮，点开才展开。 */
+  const [galleryModelOpen, setGalleryModelOpen] = useState(false);
   const [importPickOpen, setImportPickOpen] = useState(false);
   const [importLinkOpen, setImportLinkOpen] = useState(false);
   const [importZipOpen, setImportZipOpen] = useState(false);
@@ -1026,23 +1028,46 @@ export function CreateTabScreen({
             </View>
             <Button label="关闭" variant="ghost" size="small" onPress={() => setGalleryOpen(false)} />
           </View>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.modelRow}>
-            {WATCH_TARGETS.map(t => {
-              return (
-                <Pressable
-                  key={t.id}
-                  onPress={() => { setGalleryModelId(t.id); void openGallery(catalog, t.id); }}
-                  style={[styles.modelChip, activeModelId === t.id && styles.modelChipOn]}>
-                  <Text variant="label" weight={activeModelId === t.id ? '700' : '600'} color={activeModelId === t.id ? 'accent' : 'muted'}>
-                    {t.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
+          {/* FX-2237as（站长 2026-12-13）：机型不再平铺左右横滑，收进一个按钮，点开再选。 */}
+          <Pressable
+            onPress={() => setGalleryModelOpen(open => !open)}
+            scaleTo={0.98}
+            accessibilityLabel={`切换机型，当前 ${targetLabel}`}
+            style={styles.modelCurrent}>
+            <View style={styles.modelCurrentMain}>
+              <Icon name="dial" size={16} color="muted" />
+              <Text variant="caption" weight="700" numberOfLines={1} style={styles.modelCurrentLabel}>
+                {targetLabel}
+              </Text>
+            </View>
+            <View style={styles.modelCurrentMeta}>
+              <Text variant="label" color="muted2">
+                {galleryModelOpen ? '收起' : '换机型'}
+              </Text>
+              <Icon name={galleryModelOpen ? 'chevronUp' : 'chevronDown'} size={14} color="muted2" />
+            </View>
+          </Pressable>
+          {galleryModelOpen ? (
+            <View style={styles.modelWrap}>
+              {WATCH_TARGETS.map(t => {
+                const on = activeModelId === t.id;
+                return (
+                  <Pressable
+                    key={t.id}
+                    onPress={() => {
+                      setGalleryModelId(t.id);
+                      setGalleryModelOpen(false);
+                      void openGallery(catalog, t.id);
+                    }}
+                    style={[styles.modelChip, on && styles.modelChipOn]}>
+                    <Text variant="label" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
+                      {t.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
           {galleryLoading ? (
             /* 扫光骨架：一行 3 个，和真实卡片同尺寸（卡片宽已含 6px 内边距）。 */
             <ScrollView style={styles.galleryList} showsVerticalScrollIndicator={false} contentContainerStyle={styles.galleryScroll}>
@@ -1373,6 +1398,24 @@ const styles = StyleSheet.create({
   },
   importRingLabel: {marginTop: 8},
   galleryName: {marginTop: 4, textAlign: 'center'},
+  /* FX-2237as：机型收进一个按钮；点开是换行的胶囊列表（不再左右横滑）。 */
+  modelCurrent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space.s,
+    marginTop: space.s,
+    paddingHorizontal: space.m,
+    paddingVertical: 9,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  modelCurrentMain: {flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0},
+  modelCurrentLabel: {flex: 1, minWidth: 0},
+  modelCurrentMeta: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  modelWrap: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, paddingTop: space.s},
   modelRow: {paddingTop: space.s, gap: space.s, paddingRight: space.l},
   modelChip: {
     paddingHorizontal: space.m,
