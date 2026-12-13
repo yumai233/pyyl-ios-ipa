@@ -136,11 +136,28 @@ export function installCrashLog(): void {
  */
 export function installStallWatchdog(): void {
   let last = Date.now();
+  /* FX-2237az：进后台时定时器会停，回来一次就报「卡住 2945 秒」（站长看到的假记录）。
+     只在 AppState === active 时统计，切回前台时重置计时。 */
+  let active = true;
+  try {
+    const AppStateModule = require('react-native') as {AppState?: {currentState?: string; addEventListener?: (t: string, cb: (s: string) => void) => unknown}};
+    const appState = AppStateModule?.AppState;
+    if (appState) {
+      active = appState.currentState !== 'background';
+      appState.addEventListener?.('change', next => {
+        active = next === 'active';
+        last = Date.now();
+      });
+    }
+  } catch {
+    /* 拿不到 AppState 就退化成一直统计 */
+  }
   try {
     setInterval(() => {
       const now = Date.now();
       const gap = now - last;
       last = now;
+      if (!active) return;
       if (gap >= 3000) {
         recordCrash('stall', {
           message: `界面卡住约 ${Math.round(gap / 1000)} 秒（JS 线程被占住）`,

@@ -18,6 +18,7 @@ import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
 import {Avatar} from '../../ui/Avatar';
+import {BackButton} from '../../ui/BackButton';
 import {Button} from '../../ui/Button';
 import {Skeleton} from '../../ui/Skeleton';
 import {Divider} from '../../ui/Divider';
@@ -108,9 +109,7 @@ export function AuthorScreen() {
   return (
     <View style={[styles.root, {paddingTop: insets.top}]} onLayout={e => setWidth(e.nativeEvent.layout.width)}>
       <View style={styles.header}>
-        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.headBtn}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Text variant="headline" weight="700" style={styles.headTitle} numberOfLines={1}>
           作者主页
         </Text>

@@ -7,6 +7,7 @@
  *   · 装完不要再显示 100%：打一个动态的勾，写「已安装 + 表盘名字」，
  *     下面一句「去手表上看看吧」。
  */
+import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActivityIndicator, Alert, Image, ScrollView, StyleSheet, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -176,13 +177,7 @@ export function InstallScreen() {
     return (
       <View style={[styles.root, {paddingTop: insets.top + space.s}]}>
         <View style={styles.simpleHead}>
-          <Pressable
-            onPress={() => (stage === 'done' ? nav.goBack() : undefined)}
-            scaleTo={0.9}
-            accessibilityLabel={stage === 'done' ? '返回' : '安装中'}
-            style={styles.backBtn}>
-            {stage === 'done' ? <Icon name="back" size={20} color="text" /> : <View style={{width: 20}} />}
-          </Pressable>
+          {stage === 'done' ? <BackButton onPress={() => nav.goBack()} /> : <View style={{width: 40}} />}
           <Text variant="secondary" weight="700">
             {stage === 'done' ? '安装完成' : '正在发送'}
           </Text>
@@ -225,9 +220,7 @@ export function InstallScreen() {
   return (
     <View style={[styles.root, {paddingTop: insets.top + space.s}]}>
       <View style={styles.simpleHead}>
-        <Pressable onPress={() => nav.goBack()} scaleTo={0.9} accessibilityLabel="返回" style={styles.backBtn}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Text variant="secondary" weight="700" numberOfLines={1} style={styles.headTitle}>
           {title}
         </Text>

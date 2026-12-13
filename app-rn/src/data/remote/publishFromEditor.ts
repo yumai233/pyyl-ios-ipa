@@ -75,6 +75,16 @@ export async function buildPackageFromEditor(
     if (!id || !source) continue;
     const bytes = await bytesOf(String(source));
     if (bytes && bytes.length) extras.push({id: String(id), ext: 'png', bytes});
+    /* FX-2237bv：控件槽的官方图标也一起进包（id 与 designFromEditor 约定一致）。 */
+    const icons = layer?.slotIcons ?? {};
+    for (const [metric, spec] of Object.entries(icons as Record<string, {image?: string}>)) {
+      const url = spec?.image;
+      if (!url) continue;
+      const iconBytes = await bytesOf(String(url));
+      if (iconBytes && iconBytes.length) {
+        extras.push({id: `sloticons:${String(layer.id ?? '')}:${metric}`, ext: 'png', bytes: iconBytes});
+      }
+    }
   }
 
   /* FX-2237：官方字模帧是编辑器内存里的 PNG（没有进 layers/entries）。

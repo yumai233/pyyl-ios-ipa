@@ -1,4 +1,4 @@
-import React from 'react';
+import React, {useState} from 'react';
 import {StyleSheet, View, Image, type TextStyle} from 'react-native';
 import Svg, {Circle, ClipPath, Defs, G, Image as SvgImage, LinearGradient, Path, RadialGradient, Rect, Stop, Text as SvgText} from 'react-native-svg';
 import {colors, radius} from '../../../design/tokens';
@@ -8,7 +8,7 @@ import {Text} from '../../../ui/Text';
 import {Icon, type IconName} from '../../../ui/Icon';
 import {CANVAS_SIZE} from '../../../design/tokens';
 import {previewFontFamily} from '../../../data/local/fonts';
-import {glyphLayout} from '../../../data/remote/officialFonts';
+import {glyphLayout, glyphPunctWidth} from '../../../data/remote/officialFonts';
 
 type Props = {
   design: EditorDesign;
@@ -288,8 +288,12 @@ function LayerView({
   values?: Record<string, number>;
 }) {
   if (!layer.visible) return null;
-  const left = layer.x * size;
-  const top = layer.y * size;
+  /* FX-2237bn：模型里 x/y 是**元素中心**（网页渲染器与发布都按中心），
+     以前这里直接当左上角用 ⇒ 元素整体偏右下半个身位、与网页对不上。
+     现在按实测尺寸居中（onLayout 量一次；量到之前先按 0 偏置，只影响第一帧）。 */
+  const [box, setBox] = useState({w: 0, h: 0});
+  const left = layer.x * size - box.w / 2;
+  const top = layer.y * size - box.h / 2;
   /* FX-2208：网页的斜体是**连续角度**（tan 叠加到 skew），不是 italic 关键字；
      这里同一公式，倾斜滑杆才会真的歪。 */
   const skewDeg = (() => {
@@ -303,6 +307,10 @@ function LayerView({
     <View
       pointerEvents={onSelect ? 'auto' : 'none'}
       onTouchEnd={onSelect ? () => onSelect(layer.id) : undefined}
+      onLayout={onSelect ? e => {
+        const {width, height} = e.nativeEvent.layout;
+        if (Math.abs(width - box.w) > 0.5 || Math.abs(height - box.h) > 0.5) setBox({w: width, h: height});
+      } : undefined}
       style={[
         styles.layer,
         {
@@ -319,7 +327,14 @@ function LayerView({
       ]}>
       <LayerVisual layer={layer} size={size} scale={scale} dim={dim} time={time} values={values} />
       {layer.kind === 'slot' && layer.slotShowIcon !== false ? (
-        <SlotIcon layer={layer} size={size} scale={scale} dim={dim} />
+        <SlotIcon
+          layer={layer}
+          size={size}
+          scale={scale}
+          dim={dim}
+          centerX={((layer.w ?? 0.3) * size) / 2}
+          centerY={((layer.h ?? 0.12) * size) / 2}
+        />
       ) : null}
     </View>
   );
@@ -333,15 +348,16 @@ function LayerView({
  *  · 都没有 ⇒ 用该指标的默认字形。
  * 图标按源包绝对坐标定位（相对本图层中心），不会再塞到文字行里把读数挤偏。
  */
-export function SlotIcon({layer, size, scale, dim}: {layer: Layer; size: number; scale: number; dim: number}) {
+export function SlotIcon({layer, size, scale, dim, centerX = 0, centerY = 0}: {layer: Layer; size: number; scale: number; dim: number; centerX?: number; centerY?: number}) {
   const metric = layer.slotPreview || 'steps';
   const spec = layer.slotIcons?.[metric];
   const px = Math.max(8, Number(spec?.size) || layer.fontSize * scale * 0.95);
   const iconSize = Math.max(8, px * (layer.iconScale ?? 1));
-  /* spec.x / spec.y 是 466 画布坐标（bridge 里已按 466/800 换算）；换成「相对图层中心」的偏移。 */
+  /* spec.x / spec.y 是 466 画布坐标（bridge 里已按 466/800 换算）；换成「相对图层中心」的偏移。
+     FX-2237bn：图层现在按中心锚定（父容器左上角 = 中心 - 半个盒子），所以再加回 centerX/centerY。 */
   const hasAt = Number.isFinite(Number(spec?.x)) && Number.isFinite(Number(spec?.y));
-  const left = hasAt ? Number(spec!.x) * scale - layer.x * size : -iconSize - 2;
-  const top = hasAt ? Number(spec!.y) * scale - layer.y * size : -iconSize / 2;
+  const left = hasAt ? Number(spec!.x) * scale - layer.x * size + centerX : -iconSize - 2;
+  const top = hasAt ? Number(spec!.y) * scale - layer.y * size + centerY : -iconSize / 2;
   const offsetX = (layer.iconOffsetX ?? 0) * scale;
   const offsetY = (layer.iconOffsetY ?? 0) * scale;
   const opacity = layer.opacity * dim;
@@ -485,40 +501,30 @@ export function LayerVisual({
      现在用画布同一份 `content`（时间/步数/电量都算好了）；数字走帧，冒号/逗号/百分号/斜杠用文字。 */
   const glyphFrames = layer.officialFont && Array.isArray(layer.officialFont.frames) ? layer.officialFont.frames : null;
   const glyphText = String(content ?? '');
-  const punctWidth = (char: string, height: number) => {
-    if (char === ':') return height * 0.34;
-    if (char === '.' || char === ',') return height * 0.22;
-    if (char === '/') return height * 0.30;
-    if (char === '%') return height * 0.55;
-    if (char === '-' || char === '+') return height * 0.26;
-    if (/\s/.test(char)) return height * 0.22;
-    return height * 0.30;
-  };
-  if (glyphFrames && glyphFrames.length && /[0-9]/.test(glyphText) && /^[0-9:.,/%+\-\s]+$/.test(glyphText)) {
+  if (glyphFrames && glyphFrames.length && /[0-9]/.test(glyphText)) {
     const height = Math.max(6, Number(layer.fontSize || 40) * scale);
     const boxes = glyphLayout(glyphText, glyphFrames, height);
-    const total = Math.max(1, boxes.reduce((sum, box, index) => sum + (box ? box.w : punctWidth(glyphText[index], height)), 0));
-    /* FX-2237aa：以前这里直接返回一个 `<G>`，没有 `<Svg>` 视口、还拿归一化坐标当 px 用
-       ⇒ 官方字模被画成 1px 左右（“奇小无比”），位置也跑到左上角。
-       现在按整段字形的宽高开一个真实的 Svg（单位=屏幕 px），并用负边距把它锚回元素中心。 */
-    const startX = layer.align === 'left' ? 0 : layer.align === 'right' ? -total : -total / 2;
+    const total = Math.max(1, boxes.reduce((sum, box, index) => sum + (box ? box.w : glyphPunctWidth(glyphText[index], height)), 0));
+    /* FX-2237bk（站长：「应用字模之后位置偏移、把手也对不上」）：
+       以前这里用 `marginLeft/marginTop` 把整块字形「拽回」元素中心，但元素本身的盒子没动 ⇒
+       画出来的字跑出边框。现在整块字形就是一个 total×height 的盒子，和文字块一样锚在左上角，
+       边框 = 字形块，位置不再跳。 */
     let cursor = 0;
     return (
       <Svg
         width={total}
         height={height}
-        style={{marginLeft: startX, marginTop: -height / 2}}
         opacity={layer.opacity}>
         {boxes.map((box, index) => {
           const char = glyphText[index];
           const at = cursor;
-          cursor += box ? box.w : punctWidth(char, height);
+          cursor += box ? box.w : glyphPunctWidth(char, height);
           if (!box) {
             if (/\s/.test(char)) return null;
             return (
               <SvgText
                 key={`g${index}`}
-                x={at + punctWidth(char, height) / 2}
+                x={at + glyphPunctWidth(char, height) / 2}
                 y={height * 0.68}
                 fill={layer.color}
                 fontSize={height * (char === '%' ? 0.62 : 0.82)}

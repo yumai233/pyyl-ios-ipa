@@ -59,11 +59,42 @@ function collectFonts(project: EditorProject, design: Record<string, any>) {
   return Object.keys(fonts).length ? fonts : undefined;
 }
 
+/**
+ * FX-2237bo：估算一次渲染要发给引擎的素材体积（KB）。
+ *
+ * 用途只有一个：万一「导入的官方模板画布空白」，诊断页能看出是不是 payload 太大
+ * （WebView 的 postMessage 有大小上限，超了就静默失败）。
+ */
+export function payloadKb(payload: RenderDesignPayload): number {
+  let chars = 0;
+  const add = (value: unknown) => {
+    if (typeof value === 'string') {
+      chars += value.length;
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) add(item);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      for (const item of Object.values(value as Record<string, unknown>)) add(item);
+    }
+  };
+  add(payload.assets);
+  add(payload.fonts);
+  add(payload.officialFonts);
+  add(payload.iconFrames);
+  add(payload.batteryFrames);
+  add(payload.passthrough);
+  return Math.round(chars / 1024);
+}
+
 export function buildRenderPayload(
   project: EditorProject,
   screen: number,
   mode: 'bright' | 'aod' = 'bright',
-): RenderDesignPayload {
+  sample?: {at?: string; values?: Record<string, number>},
+): RenderDesignPayload & {warnings?: string[]} {
   const resolved = resolveImportSourceAssets({
     design: project.design as Record<string, any>,
     entries: withDataUrls(project),
@@ -74,6 +105,15 @@ export function buildRenderPayload(
 
   const assets: Record<string, string[]> = {};
   for (const [key, value] of resolved.assets) assets[key] = value.frames;
+  /* FX-2237bv：只把**设计里真的引用到**的素材发给引擎。
+     导入包动辄上百张 PNG，整包 postMessage 会超限/超时，画布就只剩背景（看起来像空白）。 */
+  const designText = JSON.stringify(design);
+  const referenced = (key: string) => designText.includes(`"${key}"`) || designText.includes(`/${key}"`) || designText.includes(key);
+  const slim: Record<string, string[]> = {};
+  for (const [key, frames] of Object.entries(assets)) {
+    if (referenced(key)) slim[key] = frames;
+  }
+  const assetsOut = Object.keys(slim).length ? slim : assets;
   const batteryFrames: Record<string, string[]> = {};
   for (const [key, value] of resolved.batteryFrames) batteryFrames[key] = value;
 
@@ -81,15 +121,24 @@ export function buildRenderPayload(
     design,
     screen,
     mode,
-    sourceScreen: Number(design?.importMeta?.sourceConfig?.screen) || screen,
+    /* FX-2237bw（站长：「拖动时时间变了、松手又回来」）：
+       引擎图与矢量叠加层必须用**同一份样例**（同一个时间/读数），否则拖动时显示的是另一个时间。
+       `sourceScreen` 只影响「原生像素 → 母版」的换算，导入包本来就带自己的 sourceConfig，
+       没带的（自绘稿）固定按 466 算，避免因为放大输出而改变字号。 */
+    sourceScreen: Number(design?.importMeta?.sourceConfig?.screen) || 466,
     master: {width: 800, height: 800},
-    assets,
+    assets: assetsOut,
     fonts: collectFonts(project, design),
     batteryFrames: Object.keys(batteryFrames).length ? batteryFrames : undefined,
     officialFonts: Object.keys(resolved.officialFonts).length ? resolved.officialFonts : undefined,
     iconFrames: Object.keys(resolved.iconFrames).length ? resolved.iconFrames : undefined,
     passthrough: resolved.passthrough.length ? resolved.passthrough : undefined,
-    values: previewValues(),
+    values: sample?.values ?? previewValues(),
+    ...(sample?.at ? {at: String(sample.at)} : null),
+    /* FX-2237bo：把素材解析的告警带出来（导入稿「画布空白」时，这一条直接说明缺了什么）。 */
+    ...(Array.isArray((resolved as {warnings?: string[]}).warnings) && (resolved as {warnings?: string[]}).warnings!.length
+      ? {warnings: (resolved as {warnings: string[]}).warnings}
+      : null),
   };
 }
 

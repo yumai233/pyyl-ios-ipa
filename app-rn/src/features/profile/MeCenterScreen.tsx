@@ -1,3 +1,4 @@
+import {BackButton} from '../../ui/BackButton';
 import React, {useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useNavigation} from '@react-navigation/native';
@@ -49,9 +50,7 @@ export function MeCenterScreen() {
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
-        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Text variant="headline" weight="700">
           账号资料
         </Text>

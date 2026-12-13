@@ -1,4 +1,4 @@
-import React, {useEffect} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef} from 'react';
 import {StyleSheet, View} from 'react-native';
 import Animated, {
   runOnJS,
@@ -23,10 +23,19 @@ type Props = {
   transparentBase?: boolean;
   onSelect: (id: string | null) => void;
   onChange: (id: string, patch: Patch) => void;
+  /** FX-2237bu：只画这一层（引擎渲染做底图时，叠加层只负责被选中的那一层）。 */
+  onlyLayerId?: string | null;
 };
 
 /** 编辑器画布：拖动直接映射（无 withTiming 迟滞），松手弹簧，双指缩放 0.5~3，旋转吸附 15°。 */
-export function EditorCanvas({design, size, selectedId, handles = true, transparentBase = false, onSelect, onChange}: Props) {
+export function EditorCanvas({design, size, selectedId, handles = true, transparentBase = false, onSelect, onChange, onlyLayerId = null}: Props) {
+  /* FX-2237bj：把回调换成稳定引用 —— 这样「只有被改的那一层」会重渲染，
+     其余层连手势对象都不重建（之前改一个字号，30 层全跑一遍）。 */
+  const cb = useRef({onSelect, onChange});
+  cb.current = {onSelect, onChange};
+  const stableSelect = useCallback((id: string | null) => cb.current.onSelect(id), []);
+  const stableChange = useCallback((id: string, patch: Patch) => cb.current.onChange(id, patch), []);
+
   return (
     <View style={{width: size, height: size}}>
       <View
@@ -38,25 +47,26 @@ export function EditorCanvas({design, size, selectedId, handles = true, transpar
         ]}
       />
       <Pressable
-        onPress={() => onSelect(null)}
+        onPress={() => stableSelect(null)}
         accessibilityLabel="取消选择"
         style={StyleSheet.absoluteFillObject}
       />
       {design.layers
         .slice()
+        .filter(layer => !onlyLayerId || layer.id === onlyLayerId)
         .sort((a, b) => {
           const rank = (l: Layer) =>
             l.imageLayer === 'background' || l.kind === 'bgImage' ? 0 : l.imageLayer === 'foreground' ? 2 : 1;
           return rank(a) - rank(b);
         })
         .map(layer => (
-        <DraggableLayer
+        <MemoLayer
           key={layer.id}
           layer={layer}
           size={size}
           selected={handles && selectedId === layer.id}
-          onSelect={onSelect}
-          onChange={onChange}
+          onSelect={stableSelect}
+          onChange={stableChange}
         />
       ))}
     </View>
@@ -93,6 +103,9 @@ function DraggableLayer({
   const liveW = useSharedValue(1);
   const liveH = useSharedValue(1);
   const liveFont = useSharedValue(1);
+  /* FX-2237bn：模型里 x/y 是元素中心；这里按实测尺寸居中（与网页渲染器一致）。 */
+  const boxW = useSharedValue(0);
+  const boxH = useSharedValue(0);
   const boxLayer = layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape';
 
   useEffect(() => {
@@ -208,8 +221,8 @@ function DraggableLayer({
 
   const anim = useAnimatedStyle(() => ({
     position: 'absolute',
-    left: x.value,
-    top: y.value,
+    left: x.value - boxW.value / 2,
+    top: y.value - boxH.value / 2,
     transform: [
       {scale: scale.value * (dragging.value ? 1.02 : 1)},
       {rotate: `${rotation.value}deg`},
@@ -225,6 +238,23 @@ function DraggableLayer({
 
   if (!layer.visible) return null;
 
+  /* FX-2237bj：只重画「这一层」—— 以前改一个元素的字号，整块画布上每一层都要重新构建 SVG。
+     层的对象身份在 patch 里只有被改的那一层会变（其余保持引用），所以这里记忆化能真正生效。 */
+  const visual = useMemo(() => <LayerVisual layer={layer} size={size} scale={size / 466} />, [layer, size]);
+  const slotIcon = useMemo(
+    () => (layer.kind === 'slot' && layer.slotShowIcon !== false ? (
+      <SlotIcon
+        layer={layer}
+        size={size}
+        scale={size / 466}
+        dim={1}
+        centerX={((layer.w ?? 0.3) * size) / 2}
+        centerY={((layer.h ?? 0.12) * size) / 2}
+      />
+    ) : null),
+    [layer, size],
+  );
+
   return (
     <GestureDetector gesture={gesture}>
       <Animated.View
@@ -233,11 +263,16 @@ function DraggableLayer({
           anim,
           dragging.value && styles.dragging,
           selected && styles.selected,
-        ]}>
-        <LayerVisual layer={layer} size={size} scale={size / 466} />
-        {layer.kind === 'slot' && layer.slotShowIcon !== false ? (
-          <SlotIcon layer={layer} size={size} scale={size / 466} dim={1} />
-        ) : null}
+        ]}
+        onLayout={e => {
+          const {width, height} = e.nativeEvent.layout;
+          if (Math.abs(width - boxW.value) > 0.5 || Math.abs(height - boxH.value) > 0.5) {
+            boxW.value = width;
+            boxH.value = height;
+          }
+        }}>
+        {visual}
+        {slotIcon}
         {selected ? (
           <>
             <GestureDetector gesture={gTL}>
@@ -258,6 +293,14 @@ function DraggableLayer({
     </GestureDetector>
   );
 }
+
+/**
+ * FX-2237bj：只有「这一层真的变了」才重渲染。
+ * 回调用上面那两个稳定引用传进来，所以比较器可以放心忽略它们。
+ */
+const MemoLayer = React.memo(DraggableLayer, (a, b) => (
+  a.layer === b.layer && a.size === b.size && a.selected === b.selected
+));
 
 const styles = StyleSheet.create({
   base: {backgroundColor: colors.panel2, overflow: 'hidden'},

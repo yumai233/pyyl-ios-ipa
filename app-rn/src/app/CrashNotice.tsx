@@ -12,7 +12,7 @@
 import React, {useEffect, useState} from 'react';
 import {ScrollView, Share, StyleSheet, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
-import {colors, radius, space} from '../design/tokens';
+import {colors, radius, shadow, space} from '../design/tokens';
 import {Text} from '../ui/Text';
 import {Button} from '../ui/Button';
 import {Pressable} from '../ui/Pressable';
@@ -68,16 +68,16 @@ export function CrashNotice() {
   return (
     <>
       {show && entry && !open ? (
-        <View style={[styles.banner, {top: insets.top + 6}]}>
+        <View style={[styles.banner, {bottom: insets.bottom + 92}]}>
           <Pressable
             onPress={() => setOpen(true)}
             accessibilityLabel="查看上次闪退的日志"
             scaleTo={0.98}
             style={styles.bannerMain}>
-            <Text variant="caption" weight="700" color="err">
+            <Text variant="caption" weight="800" color="err">
               {entry.kind === 'stall' ? '上次卡住了' : '上次闪退了'}
             </Text>
-            <Text variant="label" color="muted2" numberOfLines={1} style={styles.bannerHint}>
+            <Text variant="label" color="text" numberOfLines={1} style={styles.bannerHint}>
               {entry.route ? `最后页面 ${entry.route} · ` : ''}点这里看日志
             </Text>
           </Pressable>
@@ -135,11 +135,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: space.s,
     paddingHorizontal: space.m,
-    paddingVertical: 8,
+    paddingVertical: 10,
     borderRadius: radius.md,
-    backgroundColor: colors.accentSoft,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line2,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    ...shadow.card,
   },
   bannerMain: {flex: 1, minWidth: 0},
   bannerHint: {marginTop: 2},

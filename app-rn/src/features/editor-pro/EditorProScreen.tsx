@@ -11,30 +11,31 @@
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, BackHandler, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
-import Animated from 'react-native-reanimated';
 import {useNavigation, useRoute} from '@react-navigation/native';
+import Animated, {runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
+import {BackButton} from '../../ui/BackButton';
 import {renderDesignPreview} from '../../engine/bridge';
-import {buildRenderPayload} from './renderPayload';
+import {buildRenderPayload, payloadKb} from './renderPayload';
 import {Text} from '../../ui/Text';
 import {Sheet} from '../../ui/Sheet';
 import {Button} from '../../ui/Button';
 import {ProCanvas} from './ProCanvas';
+import {CanvasStage} from '../editor/canvas/CanvasStage';
 import {useProEditor, findLayer} from './useProEditor';
 import {tabForComponent} from './tabForComponent';
 import {mark} from '../../app/breadcrumb';
 import {EditorTabs, EDITOR_TABS, type EditorTabId} from './panels/EditorTabs';
-import {ConfigPanel} from './panels/ConfigPanel';
 import {InspectorPanel} from './panels/InspectorPanel';
 import {ErrorBoundary} from '../../ui/ErrorBoundary';
 import {LayersPanel} from './panels/LayersPanel';
 import {AutomationPanel, ImportPanel, InstallPublishPanel} from './panels/ExtrasPanels';
-import {PANEL_ORDER, ZONE_TITLES, buildScene} from '../../editor-core';
+import {buildScene} from '../../editor-core';
 
-type SheetId = 'more' | 'layers' | 'inspector' | 'import' | 'install' | 'automation' | `config:${string}`;
+type SheetId = 'more' | 'layers' | 'inspector' | 'import' | 'install' | 'automation';
 
 const MORE_ROWS: {id: SheetId; label: string; icon: 'layers' | 'sliders' | 'cloud' | 'download' | 'bluetooth' | 'settings' | 'device'}[] = [
   {id: 'layers', label: '图层', icon: 'layers'},
@@ -53,6 +54,16 @@ export function EditorProScreen() {
   const [tab, setTab] = useState<EditorTabId>('arrange');
   const [sheet, setSheet] = useState<SheetId | null>(null);
   const [zoom, setZoom] = useState(1);
+  /* FX-2237bm：网格开关（与网页端同一件事）。 */
+  const [grid, setGrid] = useState(false);
+  /* FX-2237br（站长：「网页上预览会随上下拖动缩放，两边按钮也随之只留常用的，为什么 App 没有」）：
+     和网页对齐的做法 —— 但**不能**在滚动里 setState（那正是之前「滚一下就闪」的原因）。
+     现在滚动位移只在 UI 线程写进共享值，预览尺寸/缩放/次要按钮的淡出全在 UI 线程算，
+     JS 线程一帧都不参与；只有「次要按钮能不能点」在跨阈值时切一次（不涉及布局）。 */
+  const collapse = useSharedValue(0);
+  const collapsedFlag = useSharedValue(0);
+  const [collapsed, setCollapsed] = useState(false);
+  const minPreviewScale = 0.55;
   const [addOpen, setAddOpen] = useState(false);
   /* FX-2237at：多选（与网页端左侧「多选」同一件事）——点画布累加/取消，批量隐藏/锁定/删除。 */
   const [multiMode, setMultiMode] = useState(false);
@@ -75,10 +86,18 @@ export function EditorProScreen() {
   /* FX-2237ay：面包屑 —— 崩了也能知道走到哪一步（诊断页可见）。 */
   useEffect(() => {
     mark('editorpro:mount');
+    /* FX-2237bd：第一帧上屏后另一条 —— 有它却没 project-ok/render-ok 说明是「挂上去之后」崩的。 */
+    const ready = setTimeout(() => mark('editorpro:ui:ready'), 0);
+    return () => clearTimeout(ready);
   }, []);
   useEffect(() => {
     if (!editor.loading) mark('editorpro:project-ok');
   }, [editor.loading]);
+  /* 首帧之后 800ms 还在，就说明画布真的挂住了（崩在这一步之前就只会留 project-ok）。 */
+  useEffect(() => {
+    const timer = setTimeout(() => mark('editorpro:render-ok'), 800);
+    return () => clearTimeout(timer);
+  }, []);
 
   /* FX-2237aq：手机返回键先关弹层，再回上一层；绝不直接退出软件。 */
   useEffect(() => {
@@ -103,33 +122,24 @@ export function EditorProScreen() {
   /* FX-2237p：预览自动适应可用高度（不再手动拖分隔条）。
      网页端 Link 的画布会跟着可用区域自己缩放；这里同样按「屏高 - 安全区」的 46% 取，
      宽度再留 32px，横竖屏/键盘变化都会自动重算。 */
+  /* 预览尺寸要**同时容下左右两条动作轨**（各 52px + 间距），否则右侧「亮屏/安装/保存」会被裁掉。 */
+  const RAIL_W = 52;
   const previewSize = useMemo(
     () => Math.max(
-      200,
+      180,
       Math.min(
-        Math.round(width - 32),
+        Math.round(width - 32 - RAIL_W * 2 - 12),
         Math.round(Math.max(320, height - insets.top - insets.bottom) * 0.46),
-        420,
+        380,
       ),
     ),
     [width, height, insets.top, insets.bottom],
   );
 
-  /* FX-2237at（站长 2026-12-13）：「预览缩放太卡、特别容易闪动，一直在算上下滑动」——
-     以前按 scrollY 逐帧插值（16ms 一次 + 每帧改宽高），滚动时一直在重算。
-     现在只做**两档**：滚过 120 收起、回到 60 以内展开；只在跨阈值时切一次。
-     FX-2237aw：不再用 worklet（`useAnimatedStyle`）—— iOS 上 worklet 里抛错会跨 JSI 直接 abort，
-     这里改成普通 style（React 重渲染一次），彻底避开这条崩溃路径。 */
-  const MIN_PREVIEW = 120;
-  const [compact, setCompact] = useState(false);
-  const previewBox = compact ? Math.min(previewSize, MIN_PREVIEW) : previewSize;
-  const circleStyle = {width: previewBox, height: previewBox};
-  const scaleStyle = {transform: [{scale: previewBox / previewSize}]};
-  const onScroll = (e: {nativeEvent: {contentOffset: {y: number}}}) => {
-    const y = e.nativeEvent.contentOffset.y;
-    if (!compact && y > 120) setCompact(true);
-    else if (compact && y < 60) setCompact(false);
-  };
+  /* FX-2237bh（站长：「上下滑编辑器，上面预览极其卡顿、一直在闪」）：
+     以前滚动跨阈值就把预览缩一档（改宽高 + transform）——每次都重新布局 + 重绘整块 SVG，
+     而且高度一跳会让内容跟着跳，看起来就是滚一下闪一下。
+     现在**预览尺寸固定**、滚动完全不 setState：只滚下面的面板，预览原地不动。 */
 
   /* FX-2237n：与网页 `feWatchBack` 同一套「下一页」——先翻图表页，没有多页时才切控件槽指标。
      预览只改本地 view（不改设计稿）；画布和引擎渲染都吃这份 previewDesign。 */
@@ -274,6 +284,8 @@ export function EditorProScreen() {
     [editor.target, editor.aodMode, editor.version],
   );
   const renderDragBase = useCallback(async (id: string) => {
+    /* FX-2237az：引擎渲染整体关闭时，拖动底图也直接跳过（ProCanvas 自绘即可）。 */
+    if (!ENGINE_PREVIEW) return null;
     const baseDesign = {
       ...(previewDesign as Record<string, any>),
       components: ((previewDesign as Record<string, any>).components ?? []).filter(
@@ -282,7 +294,7 @@ export function EditorProScreen() {
     };
     const baseProject = {...previewProject, design: baseDesign};
     const result = await renderDesignPreview(
-      buildRenderPayload(baseProject, editor.target, editor.aodMode ? 'aod' : 'bright'),
+      buildRenderPayload(baseProject, editor.target * 2, editor.aodMode ? 'aod' : 'bright', editor.sample),
     );
     dragCache.current = {id, key: dragBaseKey, uri: result.dataUrl};
     return result.dataUrl;
@@ -350,10 +362,17 @@ export function EditorProScreen() {
   }, [editor.selection, editor.project.design.components, controlPages, currentControlPage]);
 
   const renderSeq = useRef(0);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /* FX-2237bi（站长：「要跟 clink 一致的手感和体验」）：
+     画布改回**引擎渲染** —— 隐藏 WebView 里跑网页同源 DesignRender，出一张 PNG 给 RN 显示。
+     这样每次改动只是一次「换图片」，而不是在 RN 侧重建几百个 SVG 节点；像素也跟网页/CLINK 一致。
+     失败/超时会自动退回 ProCanvas 自绘（下面的 catch 分支），不会出现空画布。 */
+  const ENGINE_PREVIEW = true;
   /* FX-2236：同一份设计（含目标机型 / 亮屏息屏）不重复渲染 —— 撤销栈变化、
      面板开关这类「version 变了但画面没变」的情况直接复用上一张图。 */
   const lastRenderKey = useRef('');
   useEffect(() => {
+    if (!ENGINE_PREVIEW) return () => {};
     let alive = true;
     const seq = ++renderSeq.current;
     /* FX-2237ay：以前这里是 `JSON.stringify(previewDesign)` —— 导入稿的背景/字体帧有几十 MB，
@@ -365,36 +384,54 @@ export function EditorProScreen() {
       editor.version,
       currentControlPage,
       currentChartPage,
-      editor.selection ?? '',
     ].join('|');
     if (renderKey === lastRenderKey.current) return () => { alive = false; };
-    /* 140ms 防抖：拖动/连续改属性时只在停手后出一次图（原来 90ms 会排队）。 */
+    /* 120ms 防抖：拖动/连续改属性时只在停手后出一次图。 */
     const timer = setTimeout(() => {
-      try {
-        /* FX-2237l：画布**只走 DesignRender**。
-           以前「还没编辑过」的工程走 CorosLink Studio 渲染器，但那套渲染器读的是源包
-           config.txt（官方成品表盘恢复出来的包 config 常常是空的 / 只有海报），
-           结果初始画布只画出封面底图，而一拖动就切到 DesignRender —— 于是出现
-           「进去什么都没有，拖一下才全出来，选中框还和元素对不上」。
-           现在初始与编辑后都是同一套像素，画布 = 可点选的 scene。 */
-        void renderDesignPreview(
-          buildRenderPayload(previewProject, editor.target, editor.aodMode ? 'aod' : 'bright'),
-        )
-          .then(result => {
-            if (alive && seq === renderSeq.current) {
-              lastRenderKey.current = renderKey;
-              setRenderUri(result.dataUrl);
-              if (settleRef.current) {
-                settleRef.current = false;
-                dragIdRef.current = '';
-                setSettleDrag(null);
-                setDragBaseUri(null);
+      /* 引擎舱（隐藏 WebView）启动比 RN 慢一拍：前几次可能还没就绪 —— 失败就退避重试几次，
+         期间画布继续用 ProCanvas 自绘，不出现空白。 */
+      const attempt = (n: number) => {
+        try {
+          const payload = buildRenderPayload(previewProject, editor.target * 2, editor.aodMode ? 'aod' : 'bright', editor.sample);
+          /* FX-2237bo：把「这次要发多大素材」和「渲染成没成」记进面包屑 ——
+             导入的官方模板画布空白时，一眼能看出是 payload 过大还是渲染本身失败。 */
+          mark(`pro:payload:${payloadKb(payload)}k`);
+          if (payload.warnings?.length) {
+            mark(`pro:warn:${payload.warnings.slice(0, 3).join(' | ').slice(0, 160)}`);
+          }
+          /* FX-2237bo：导入稿的字模帧没解析出来时，引擎只能画出背景与系统字（看起来像「整块空白」），
+             这时候宁可**不换底图**，继续用自绘画布（自绘会按样例文本把数字画出来）。 */
+          const needsOfficialFonts = (previewDesign.components ?? []).some(
+            (c: any) => c?.style?.officialFont && (c.style.officialFont.sourceDir || c.style.officialFont.id),
+          );
+          const hasOfficialFonts = Boolean(payload.officialFonts && Object.keys(payload.officialFonts).length);
+          if (needsOfficialFonts && !hasOfficialFonts) {
+            mark('pro:render:skip-no-fonts');
+            setRenderUri(null);
+            return;
+          }
+          void renderDesignPreview(payload)
+            .then(result => {
+              if (alive && seq === renderSeq.current) {
+                lastRenderKey.current = renderKey;
+                setRenderUri(result.dataUrl);
+                mark('pro:render:ok');
+                if (settleRef.current) {
+                  settleRef.current = false;
+                  dragIdRef.current = '';
+                  setSettleDrag(null);
+                  setDragBaseUri(null);
+                }
               }
-            }
-          })
-          .catch(() => {
-            /* 引擎渲染失败时退回 ProCanvas 自绘（不把画布变空白）。 */
-            if (alive && seq === renderSeq.current) {
+            })
+            .catch(error => {
+              if (!alive || seq !== renderSeq.current) return;
+              mark(`pro:render:fail:${String((error as Error)?.message ?? error).slice(0, 80)}`);
+              if (n < 4) {
+                retryTimer.current = setTimeout(() => attempt(n + 1), 500 * (n + 1));
+                return;
+              }
+              /* 重试仍失败：退回 ProCanvas 自绘（不把画布变空白）。 */
               setRenderUri(null);
               if (settleRef.current) {
                 settleRef.current = false;
@@ -402,22 +439,50 @@ export function EditorProScreen() {
                 setSettleDrag(null);
                 setDragBaseUri(null);
               }
-            }
-          });
-      } catch {
-        if (alive && seq === renderSeq.current) setRenderUri(null);
-      }
-    }, 140);
+            });
+        } catch {
+          if (alive && seq === renderSeq.current) setRenderUri(null);
+        }
+      };
+      attempt(0);
+    }, 120);
     return () => {
       alive = false;
       clearTimeout(timer);
+      if (retryTimer.current) {
+        clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
     };
   }, [editor.version, editor.target, previewProject, previewDesign, editor.aodMode]);
 
+  /* 滚动 → 收起进度（UI 线程）。24px 起、120px 收满。 */
+  const onEditorScroll = useAnimatedScrollHandler(event => {
+    const y = event.contentOffset.y;
+    const p = Math.min(1, Math.max(0, (y - 24) / 96));
+    collapse.value = p;
+    const want = p > 0.5 ? 1 : 0;
+    if (want !== collapsedFlag.value) {
+      collapsedFlag.value = want;
+      runOnJS(setCollapsed)(want === 1);
+    }
+  });
+  /* 预览：外框真的变小（给下面的面板让出高度），内容同步缩放。 */
+  const previewBoxStyle = useAnimatedStyle(() => {
+    const side = previewSize * (1 - (1 - minPreviewScale) * collapse.value);
+    return {width: side, height: side};
+  });
+  const previewInnerStyle = useAnimatedStyle(() => ({
+    transform: [{scale: 1 - (1 - minPreviewScale) * collapse.value}],
+  }));
+  /* 次要按钮：跟着收起进度淡出，收起后不可点。 */
+  const secondaryStyle = useAnimatedStyle(() => ({
+    opacity: 1 - Math.min(1, collapse.value * 2.2),
+  }));
+
   const sheetTitle = useMemo(() => {
     if (!sheet) return '';
-    if (sheet.startsWith('config:')) return ZONE_TITLES[sheet.slice('config:'.length)] ?? '配置';
-    const titles: Record<string, string> = {more: '更多', layers: '图层', inspector: '属性', import: '导入', install: '安装 / 发布', automation: '自动化', target: '机型'};
+    const titles: Record<string, string> = {more: '更多', layers: '图层', inspector: '属性', import: '导入', install: '安装 / 发布', automation: '自动化'};
     return titles[sheet] ?? '';
   }, [sheet]);
 
@@ -425,16 +490,12 @@ export function EditorProScreen() {
     <View style={[styles.root, {paddingTop: insets.top}]}>
       {/* 顶栏 */}
       <View style={styles.header}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="返回"
+        <BackButton
           onPress={() => {
             if (route.params?.fromCreate) navigation.navigate('Tabs', {screen: 'Create'});
             else navigation.goBack();
           }}
-          style={styles.headerBtn}>
-          <Icon name="back" size={22} color="text" />
-        </Pressable>
+        />
         <View style={styles.title}>
           <Text variant="body" weight="800" numberOfLines={1}>{editor.project.name}</Text>
           <Text variant="label" color="muted2">编辑画布 {editor.target}×{editor.target} · 发布时选机型</Text>
@@ -471,22 +532,25 @@ export function EditorProScreen() {
               <Icon name="redo" size={18} color="text" />
               <Text variant="label" color="muted" style={styles.railLabel}>重做</Text>
             </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="多选"
-              accessibilityState={{selected: multiMode}}
-              onPress={() => {
-                setMultiMode(v => !v);
-                setMultiIds([]);
-              }}
-              style={[styles.railBtn, multiMode && styles.railBtnOn]}>
-              <Icon name="layers" size={18} color={multiMode ? 'accent' : 'text'} />
-              <Text variant="label" color={multiMode ? 'accent' : 'muted'} style={styles.railLabel}>多选</Text>
-            </Pressable>
+            <Animated.View style={[{alignItems: 'center'}, secondaryStyle]} pointerEvents={collapsed ? 'none' : 'auto'}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="多选"
+                accessibilityState={{selected: multiMode}}
+                onPress={() => {
+                  setMultiMode(v => !v);
+                  setMultiIds([]);
+                }}
+                style={[styles.railBtn, multiMode && styles.railBtnOn]}>
+                <Icon name="layers" size={18} color={multiMode ? 'accent' : 'text'} />
+                <Text variant="label" color={multiMode ? 'accent' : 'muted'} style={styles.railLabel}>多选</Text>
+              </Pressable>
+            </Animated.View>
           </View>
 
-          <Animated.View style={[styles.previewCircle, circleStyle]}>
-            <Animated.View style={[styles.previewScale, {width: previewSize, height: previewSize}, scaleStyle]}>
+          <Animated.View style={[styles.previewCircle, previewBoxStyle]}>
+            <Animated.View style={[styles.previewScale, {width: previewSize, height: previewSize}, previewInnerStyle]}>
+              <CanvasStage size={previewSize}>
               <ProCanvas
                 scene={previewScene}
                 size={previewSize}
@@ -494,6 +558,7 @@ export function EditorProScreen() {
                 selectedIds={multiMode ? multiIds : undefined}
                 zoom={zoom}
                 aodDim={editor.aodDim}
+                grid={grid}
                 onSelect={id => {
                   if (multiMode) {
                     if (!id) return;
@@ -518,24 +583,25 @@ export function EditorProScreen() {
                 previewFrameUri={previewFrameUri}
                 renderUri={dragBaseUri && (dragging || settleDrag) ? dragBaseUri : renderUri}
               />
+              </CanvasStage>
               {pageTarget ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="下一页"
                   onPress={stepPage}
-                  scaleTo={0.92}
-                  style={styles.watchNext}>
-                  <Icon name="chevronRight" size={18} color="onAccent" />
+                  scaleTo={0.94}
+                  style={styles.watchKey}>
+                  {/* FX-2237bo（站长）：「右下角那个键不要圆形，像 link 一样贴在表盘上凸出来，像一个拟真按键」 */}
+                  <View style={styles.watchKeyCap}>
+                    <Icon name="chevronRight" size={13} color="muted2" />
+                  </View>
                 </Pressable>
               ) : null}
             </Animated.View>
           </Animated.View>
 
-          {/* 收起后只保留左边一轨（撤销 / 重做 / 多选）——与站长口径一致。 */}
-          {compact ? (
-            <View style={styles.rail} />
-          ) : (
-            <View style={styles.rail}>
+          {/* 右侧动作轨：收起时淡出（与网页「只留常用按钮」一致） */}
+          <Animated.View style={[styles.rail, secondaryStyle]} pointerEvents={collapsed ? 'none' : 'auto'}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="亮屏 / 息屏预览"
@@ -565,8 +631,30 @@ export function EditorProScreen() {
                 <Icon name="check" size={18} color="text" />
                 <Text variant="label" color="muted" style={styles.railLabel}>保存</Text>
               </Pressable>
-            </View>
-          )}
+              {/* FX-2237by：网格 / 缩放**并进右侧动作轨**（原来在预览下方另起一排，
+                  而且「亮屏」在两边重复）——现在一列排完，预览下方只留页签条。 */}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="网格"
+                accessibilityState={{selected: grid}}
+                onPress={() => setGrid(v => !v)}
+                style={[styles.railBtn, grid && styles.railBtnOn]}>
+                <Icon name="layers" size={18} color={grid ? 'accent' : 'text'} />
+                <Text variant="label" color={grid ? 'accent' : 'muted'} style={styles.railLabel}>网格</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="缩放"
+                onPress={() => setZoom(z => {
+                  const steps = [0.75, 1, 1.25, 1.5, 2];
+                  const at = steps.findIndex(step => step > z + 0.001);
+                  return steps[at < 0 ? 0 : at];
+                })}
+                style={styles.railBtn}>
+                <Text variant="label" weight="700" color="muted">{Math.round(zoom * 100)}%</Text>
+                <Text variant="label" color="muted2" style={styles.railLabel}>缩放</Text>
+              </Pressable>
+          </Animated.View>
         </View>
 
         {multiMode ? (
@@ -618,29 +706,16 @@ export function EditorProScreen() {
           </View>
         ) : null}
 
-        <View style={styles.previewRow}>
-          <Pressable onPress={() => setTab('arrange')} style={[styles.arrangeChip, tab === 'arrange' && styles.arrangeChipOn]}>
-            <Icon name="sliders" size={15} color={tab === 'arrange' ? 'accent' : 'text'} />
-            <Text variant="caption" weight="700" color={tab === 'arrange' ? 'accent' : 'text'}>排列</Text>
-          </Pressable>
-          <View style={styles.machineChip}>
-            <Text variant="caption" weight="600" color="muted">画布 {editor.target} × {editor.target}</Text>
-          </View>
-          <Pressable
-            onPress={() => editor.setAodMode(!editor.aodMode)}
-            accessibilityLabel="亮屏 / 息屏预览"
-            style={[styles.brightBtn, editor.aodMode && styles.brightBtnOn]}>
-            <Icon name={editor.aodMode ? 'eyeOff' : 'eye'} size={17} color={editor.aodMode ? 'accent' : 'text'} />
-          </Pressable>
-        </View>
       </View>
 
+      {/* FX-2237br：滚动回调回到「UI 线程」——和网页一样，滚动时预览缩放、次要按钮淡出，
+          但**不 setState**（之前「滚一下就闪」是 JS 线程每帧重渲染导致的）。 */}
       <Animated.ScrollView
         style={styles.scroll}
         contentContainerStyle={{paddingBottom: 40 + insets.bottom}}
         showsVerticalScrollIndicator={false}
-        onScroll={onScroll}
-        scrollEventThrottle={64}
+        onScroll={onEditorScroll}
+        scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled">
         {/* 页签 + 内容 */}
         <EditorTabs editor={editor} tab={tab} onChangeTab={setTab} />
@@ -685,20 +760,10 @@ export function EditorProScreen() {
         </View>
         {sheet === 'more' ? (
           <ScrollView contentContainerStyle={styles.moreList}>
-            <Text variant="label" color="muted2" style={styles.moreHint}>
-              下面是全部原始键；改动会直接写进设计。
-            </Text>
             {MORE_ROWS.map(row => (
               <Pressable key={row.id} onPress={() => setSheet(row.id)} style={styles.moreRow}>
                 <Icon name={row.icon} size={20} color="text" />
                 <Text variant="body" weight="600" style={{flex: 1}}>{row.label}</Text>
-                <Icon name="chevronRight" size={16} color="muted2" />
-              </Pressable>
-            ))}
-            {PANEL_ORDER.filter(zone => zone !== 'misc').map(zone => (
-              <Pressable key={zone} onPress={() => setSheet(`config:${zone}`)} style={styles.moreRow}>
-                <Icon name="settings" size={18} color="muted" />
-                <Text variant="secondary" style={{flex: 1}}>{ZONE_TITLES[zone]}（原始键）</Text>
                 <Icon name="chevronRight" size={16} color="muted2" />
               </Pressable>
             ))}
@@ -714,8 +779,7 @@ export function EditorProScreen() {
         {sheet === 'import' ? <ImportPanel editor={editor} /> : null}
         {sheet === 'install' ? <InstallPublishPanel editor={editor} onClose={() => setSheet(null)} /> : null}
         {sheet === 'automation' ? <AutomationPanel editor={editor} /> : null}
-        {sheet?.startsWith('config:') ? <ConfigPanel editor={editor} zone={sheet.slice('config:'.length)} /> : null}
-      </Sheet>
+              </Sheet>
 
       {editor.toast ? (
         <View style={[styles.toast, {bottom: insets.bottom + 84}]}>
@@ -723,10 +787,7 @@ export function EditorProScreen() {
         </View>
       ) : null}
 
-      {/* 页签里“添加元素”的快捷入口（悬浮） */}
-      <Pressable accessibilityLabel="添加元素" onPress={() => setAddOpen(true)} style={[styles.fab, {bottom: insets.bottom + 24}]}>
-        <Icon name="plus" size={22} color="onAccent" />
-      </Pressable>
+      {/* FX-2237bl：悬浮「＋」以前压在下方面板文字上；添加入口就在页签条里，这里去掉。 */}
     </View>
   );
 }
@@ -761,30 +822,36 @@ const styles = StyleSheet.create({
   multiActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
   previewCircle: {alignItems: 'center', justifyContent: 'center'},
   previewScale: {alignItems: 'center', justifyContent: 'center'},
-  watchNext: {
+  /* FX-2237bo：表盘右下角的「下一页」做成**贴在表壳上、向外凸出的实体按键**（不是悬浮圆）。
+     底座深灰 + 顶面浅灰高光 + 投影，压在表圈边上。 */
+  watchKey: {
     position: 'absolute',
-    right: 2,
-    bottom: 10,
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    right: -13,
+    bottom: 92,
+    width: 58,
+    height: 28,
+    borderRadius: 6,
+    backgroundColor: '#23262B',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.22)',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.accent,
-    borderWidth: 2,
-    borderColor: 'rgba(255,255,255,0.92)',
     shadowColor: '#000000',
-    shadowOpacity: 0.28,
+    shadowOpacity: 0.45,
     shadowRadius: 6,
-    shadowOffset: {width: 0, height: 2},
-    elevation: 4,
+    shadowOffset: {width: 0, height: 3},
+    elevation: 8,
   },
-  previewRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 8},
-  arrangeChip: {flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line},
-  arrangeChipOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
-  machineChip: {paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, backgroundColor: colors.sand},
-  brightBtn: {width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line},
-  brightBtnOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
+  watchKeyCap: {
+    width: 44,
+    height: 16,
+    borderRadius: 4,
+    backgroundColor: '#3A3F46',
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   sheetHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.l, paddingBottom: 4},
   addGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, paddingHorizontal: space.l, paddingBottom: 40},
   addCell: {width: '30%', minWidth: 96, paddingVertical: space.m, alignItems: 'center', borderRadius: radius.lg, backgroundColor: colors.sand},

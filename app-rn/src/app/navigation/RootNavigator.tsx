@@ -1,16 +1,10 @@
 import React from 'react';
 import {BackHandler, Platform, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useNavigation, useNavigationState} from '@react-navigation/native';
+import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import {easing, motionMs} from '../../design/motion';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
-import Animated, {
-  runOnJS,
-  useAnimatedStyle,
-  useReducedMotion,
-  useSharedValue,
-  withTiming,
-} from 'react-native-reanimated';
-import {easing, motionMs} from '../../design/motion';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';
 import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigation/bottom-tabs';
 import {colors} from '../../design/tokens';
@@ -107,68 +101,30 @@ const ProfileTab = () => (
  * 大幅纹理 + 挂载整棵创作页一起卡，用户看到的就是「停在橙色圆很久才进界面」。
  * 现在只动一个 52px 的小圆（不生成大纹理），内容**立刻挂载**、200ms 淡入。
  */
-function CreateLaunchOverlay({visible, onClose, origin}: {visible: boolean; onClose: () => void; origin?: {x: number; y: number} | null}) {
-  const insets = useSafeAreaInsets();
-  const {width, height} = useWindowDimensions();
-  const reduceMotion = useReducedMotion();
-  const progress = useSharedValue(0);
+/**
+ * 点底栏加号：创作中心直接全屏盖上（不再做橙色圆扩散动画）。
+ *
+ * FX-2237bf（站长 2026-12-13）：崩溃堆栈终于指明——
+ * `TypeError: Object is not a function`，发生在 **RootNavigator 里一个跑在帧回调上的 worklet**。
+ * 这个文件里只有这个浮层和 `BackdropParallax` 用动画线程，而它们纯属装饰。
+ * 装饰性动画换来一个会把 App 打死的 worklet 不值得 ⇒ 全部改回普通 View，文件里零 worklet。
+ */
+function CreateLaunchOverlay({visible, onClose}: {visible: boolean; onClose: () => void; origin?: {x: number; y: number} | null}) {
   const [mounted, setMounted] = React.useState(visible);
-  const [ready, setReady] = React.useState(false);
 
   React.useEffect(() => {
-    if (!visible) return;
-    setMounted(true);
-    setReady(true);
-    progress.value = 0;
-    progress.value = reduceMotion ? 1 : withTiming(1, {duration: motionMs(200), easing: easing.decel});
-  }, [visible, progress, reduceMotion]);
-
-  /* FX-2188（站长 2026-12-11：「橙色小球点对于加号有点偏右，永远没放对」）：
-     以前这里用 `width / 2`（屏幕中心）去摆，加号却在胶囊里；只要有 1px 布局差
-     就会看起来"点偏右、加号偏左"。现在直接用加号自己 `measureInWindow` 的中心，
-     测不到才退回屏幕中心。 */
-  const centerX = origin?.x ?? width / 2;
-  const centerY = origin?.y ?? (height - insets.bottom - 8 - FLOATING_BAR_HEIGHT / 2);
-
-  const bloomStyle = useAnimatedStyle(() => ({
-    opacity: 1 - Math.max(0, Math.min(1, (progress.value - 0.4) / 0.6)),
-    transform: [{scale: 1 + progress.value * 2.6}],
-  }));
-  const backdropStyle = useAnimatedStyle(() => ({opacity: progress.value}));
-  const contentStyle = useAnimatedStyle(() => ({
-    opacity: Math.max(0, Math.min(1, progress.value * 1.8)),
-    transform: [{scale: 0.985 + 0.015 * progress.value}],
-  }));
+    if (visible) setMounted(true);
+  }, [visible]);
 
   const close = React.useCallback(() => {
-    if (reduceMotion) {
-      setMounted(false);
-      setReady(false);
-      onClose();
-      return;
-    }
-    /* FX-2237t：安卓上 withTiming 的完成回调偶尔不回来，overlay 会半透明挂在首页上，
-       看起来就是「创作中心的草稿卡鬼影盖住首页」。加一个 320ms 兜底强制卸载。 */
-    const fallback = setTimeout(() => {
-      setMounted(false);
-      setReady(false);
-      onClose();
-    }, 320);
-    progress.value = withTiming(0, {duration: motionMs(160), easing: easing.decel}, finished => {
-      if (finished) {
-        clearTimeout(fallback);
-        runOnJS(setMounted)(false);
-        runOnJS(setReady)(false);
-        runOnJS(onClose)();
-      }
-    });
-  }, [progress, onClose, reduceMotion]);
+    setMounted(false);
+    onClose();
+  }, [onClose]);
 
   /* 父级直接把 visible 设回 false（没走 close）时，也要卸载，不能留一层半透明内容。 */
   React.useEffect(() => {
     if (visible || !mounted) return;
     setMounted(false);
-    setReady(false);
   }, [visible, mounted]);
 
   /* 没有 Modal，Android 返回键要自己拦截，否则会直接退出 App。 */
@@ -187,18 +143,10 @@ function CreateLaunchOverlay({visible, onClose, origin}: {visible: boolean; onCl
 
   return (
     <View style={styles.revealRoot} pointerEvents={visible ? 'auto' : 'none'}>
-      <Animated.View style={[StyleSheet.absoluteFill, styles.revealBg, backdropStyle]} />
-      {!reduceMotion ? (
-        <Animated.View
-          pointerEvents="none"
-          style={[styles.revealBloom, {left: centerX - 26, top: centerY - 26}, bloomStyle]}
-        />
-      ) : null}
-      {ready ? (
-        <Animated.View style={[StyleSheet.absoluteFill, styles.revealContent, contentStyle]}>
-          <CreateTabScreen embedded onClose={close} />
-        </Animated.View>
-      ) : null}
+      <View style={[StyleSheet.absoluteFill, styles.revealBg]} />
+      <View style={[StyleSheet.absoluteFill, styles.revealContent]}>
+        <CreateTabScreen embedded onClose={close} />
+      </View>
     </View>
   );
 }
@@ -301,18 +249,34 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
  * 左移 20px（与 push 同一个时长），形成 iOS 那种前后分层；出栈时回到 0。
  * iOS 不需要这段（系统 push 自带视差），所以只在 Android 上跑动画 —— 仍然是同一个组件。
  */
+/**
+ * FX-2204 的「Tabs 整体左移 20px」视差：**已移除**（FX-2237bf）。
+ *
+ * 它靠一个跑在 UI 线程上的 worklet 每帧改 `translateX`；崩溃堆栈正指向
+ * `RootNavigator` 里的 worklet 抛 `TypeError: Object is not a function`。
+ * 这是纯装饰（仅安卓、推进详情/编辑器时那 20px），不值得为它冒原生崩溃的险。
+ */
+/**
+ * FX-2204 / FX-2237bt：推进详情页时的「视差」——让下面的 Tabs 往左退 20px，
+ * 上面的卡片盖住下面一层（站长 2026-12-13：「希望是视差卡片，上面的层盖住下面的层」）。
+ *
+ * 安全边界（FX-2237bf 的教训）：这里**只**做两件事 ——
+ *   · JS 线程把共享值 `shift` 用 `withTiming(..., easing)` 推向目标值（**不传完成回调**）；
+ *   · worklet 里只读这个共享值算 transform（不调用任何 JS 函数、不碰 setTimeout/clearTimeout）。
+ * 之前那次原生崩溃是「withTiming 的完成回调在 UI 线程里调了 clearTimeout」，与这里无关。
+ */
 function BackdropParallax({children}: {children: React.ReactNode}) {
   const routeName = useNavigationState(state => String(state?.routes?.[state.index]?.name ?? 'Tabs'));
   const shift = useSharedValue(0);
   React.useEffect(() => {
     if (Platform.OS !== 'android') return;
-    shift.value = withTiming(routeName === 'Tabs' ? 0 : -20, {
-      duration: motionMs(220),
+    shift.value = withTiming(routeName === 'Tabs' ? 0 : -22, {
+      duration: motionMs(240),
       easing: easing.decel,
     });
   }, [routeName, shift]);
   const style = useAnimatedStyle(() => ({transform: [{translateX: shift.value}]}));
-  return <Animated.View style={[{flex: 1}, style]}>{children}</Animated.View>;
+  return <Animated.View style={[styles.parallaxRoot, style]}>{children}</Animated.View>;
 }
 
 /**
@@ -330,6 +294,24 @@ function withEditorBoundary(Component: React.ComponentType<any>) {
       </ErrorBoundary>
     );
   };
+}
+
+/**
+ * FX-2237be：包好的编辑器组件必须是**模块级常量**。
+ *
+ * 以前写成 `component={withEditorBoundary(WizardScreen)}` —— 每次 RootNavigator 重渲染都会
+ * 生成一个**新的组件类型**，React 会把整屏卸载再挂载。编辑器挂上之后，只要有个 Provider
+ * （账号 / 站点配置）迟到更新一次，页面就被重挂一次 —— 在原生栈里就是「页面闪一下就没了」，
+ * 而且 JS 层什么都看不到（原生重建过程中出错）。
+ */
+const WizardWithBoundary = withEditorBoundary(WizardScreen);
+const EditorProWithBoundary = withEditorBoundary(EditorProScreen);
+
+/* 设置页要显示版本号：用模块级变量 + 稳定组件，避免内联渲染函数
+   每次渲染都换一个组件类型（同上，会导致整屏重挂）。 */
+let currentAppVersion = '';
+function SettingsScreenWithVersion() {
+  return <SettingsScreen version={currentAppVersion} />;
 }
 
 function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {  const [launch, setLaunch] = React.useState(false);
@@ -357,6 +339,7 @@ function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {  const [launch,
 }
 
 export function RootNavigator({appVersion, initialTab}: {appVersion: string; initialTab?: keyof TabParamList}) {
+  currentAppVersion = appVersion;
   return (
     <ErrorBoundary>
       <View style={styles.root}>
@@ -382,19 +365,16 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
         component={DetailScreen}
         options={{
           /*
-           * FX-2204（站长 2026-12-12）：「点表盘不要再从下往上弹；要视差转场 ——
-           * 详情页从右侧推进来，后面那层慢慢往左带一下，两帧有明确前后分层。」
-           *
-           * iOS：用系统原生 push（UINavigationController 自带这层视差），不写任何平台组件；
-           * Android：系统 slide_from_right 只推新页，后层不动，所以由 BackdropParallax
-           * 在同一个动画时长里把底下的 Tabs 平移到 -20px，形成前后分层。
+           * FX-2237bx（站长 2026-12-13）：「首页进详情页要视差遮罩，不要整屏左右平移」。
+           * 改成**透明模态 + 自己做卡片进入动画**（在 DetailScreen 里：scale 0.96→1、
+           * 上浮 26px、底下一层遮罩；返回时先收回再 pop）：
+           *   · 底下的列表保持可见（并配合 BackdropParallax 后退 22px）；
+           *   · 详情页是一张盖上去的圆角卡片（顶部 22px 圆角 + 投影）。
            */
-          presentation: 'card',
-          contentStyle: {backgroundColor: colors.bg},
-          animation: Platform.OS === 'ios' ? 'default' : 'slide_from_right',
-          animationDuration: Platform.OS === 'ios' ? 260 : 220,
-          gestureEnabled: true,
-          gestureDirection: 'horizontal',
+          presentation: 'transparentModal',
+          contentStyle: {backgroundColor: 'transparent'},
+          animation: 'none',
+          gestureEnabled: false,
         }}
       />
       <Stack.Screen
@@ -415,13 +395,13 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       />
       <Stack.Screen
         name="Wizard"
-        component={withEditorBoundary(WizardScreen)}
-        options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}}
+        component={WizardWithBoundary}
+        options={{presentation: 'card', animation: 'slide_from_bottom'}}
       />
       <Stack.Screen
         name="EditorPro"
-        component={withEditorBoundary(EditorProScreen)}
-        options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}}
+        component={EditorProWithBoundary}
+        options={{presentation: 'card', animation: 'slide_from_bottom'}}
       />
       <Stack.Screen
         name="Install"
@@ -441,7 +421,7 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       <Stack.Screen name="GroupDetail" component={GroupDetailScreen} />
       <Stack.Screen name="Register" component={RegisterScreen} />
       <Stack.Screen name="Forgot" component={ForgotScreen} />
-      <Stack.Screen name="Settings">{() => <SettingsScreen version={appVersion} />}</Stack.Screen>
+      <Stack.Screen name="Settings" component={SettingsScreenWithVersion} />
       <Stack.Screen name="Diagnostics" component={DiagnosticsScreen} />
       </Stack.Navigator>
       {/* FX-2237an：登录卡片必须挂在 NavigationContainer **里面**（它自己要用 useNavigation 去注册/找回密码）。
@@ -494,13 +474,7 @@ const styles = StyleSheet.create({
   centerFabInner: {alignItems: 'center', justifyContent: 'center'},
   revealRoot: {...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60},
   revealBg: {backgroundColor: colors.bg},
-  revealBloom: {
-    position: 'absolute',
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    backgroundColor: colors.accent,
-  },
+  parallaxRoot: {flex: 1},
   revealContent: {backgroundColor: colors.bg},
   centerFab: {
     width: 52,

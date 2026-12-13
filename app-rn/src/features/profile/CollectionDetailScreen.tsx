@@ -1,3 +1,4 @@
+import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useState} from 'react';
 import {ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
 import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
@@ -66,9 +67,7 @@ export function CollectionDetailScreen() {
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
-        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Text variant="headline" weight="700" numberOfLines={1} style={styles.headTitle}>
           {meta?.title || route.params.title || '合集'}
         </Text>

@@ -1,3 +1,4 @@
+import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useState} from 'react';
 import {Alert, Image, Modal, ScrollView, StyleSheet, Switch, View, Share} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
@@ -85,9 +86,7 @@ export function SettingsScreen({version}: {version: string}) {
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
-        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Text variant="headline" weight="700">
           设置
         </Text>

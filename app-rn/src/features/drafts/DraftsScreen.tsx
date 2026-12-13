@@ -1,3 +1,4 @@
+import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useMemo, useState} from 'react';
 import {Alert, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
@@ -227,9 +228,7 @@ export function DraftsScreen() {
   return (
     <View style={styles.root}>
       <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
-        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.circle}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Text variant="headline" weight="700" style={styles.title}>
           我的表盘
         </Text>

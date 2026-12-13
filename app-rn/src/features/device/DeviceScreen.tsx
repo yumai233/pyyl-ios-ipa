@@ -6,6 +6,7 @@ import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-na
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
+import {BackButton} from '../../ui/BackButton';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
@@ -205,13 +206,9 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         {asTab ? (
           <View style={styles.backBtn} />
         ) : (
-          <Pressable
+          <BackButton
             onPress={() => (nav.canGoBack() ? nav.goBack() : nav.navigate('Tabs', {screen: 'Profile'}))}
-            accessibilityLabel="返回"
-            scaleTo={0.9}
-            style={styles.backBtn}>
-            <Icon name="back" size={20} color="text" />
-          </Pressable>
+          />
         )}
         <Text variant="headline" weight="700">
           设备

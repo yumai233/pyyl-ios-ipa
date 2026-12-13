@@ -26,7 +26,8 @@ import {
   type Scene,
 } from '../../editor-core';
 import RNFS from 'react-native-fs';
-import {getDraft, saveDraft} from '../../data/local/drafts';
+import {mark} from '../../app/breadcrumb';
+import {getDraft, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
 import {decodeBase64} from '../../data/local/base64';
 import {registerFont} from '../../engine/bridge';
 import {loadFontBytesWithProgress, loadNativeFont} from '../../data/local/fonts';
@@ -37,7 +38,7 @@ import {takePendingProProject} from '../../data/local/pendingProProject';
 import {buildClockStyleCommands, buildSplitTimeCommands} from '../../../../src/watchfaces/editor/EditorClock.mjs';
 import {TEMPLATE_CHOICES, buildTemplate} from '../../../../src/watchfaces/editor/EditorTemplates.mjs';
 import {arrangeDataValues} from '../../../../src/watchfaces/editor/EditorLayout.mjs';
-import {framesFromDataUrls, readOfficialFontFrames, type GlyphFrame} from '../../data/remote/officialFonts';
+import {framesFromDataUrls, glyphBlockSize, readOfficialFontFrames, type GlyphFrame} from '../../data/remote/officialFonts';
 import type {Draft} from '../../domain/types';
 
 export type ProPanelId =
@@ -152,11 +153,17 @@ export function useProEditor(options: Options = {}) {
         const pendingProject = takePendingProProject(options.designId as string);
         if (pendingProject) {
           if (!alive) return;
+          mark('editorpro:load:pending');
           replaceProject(pendingProject);
+          mark('editorpro:project-set');
           return;
         }
+        mark('editorpro:load:start');
         const stored = await loadStoredProject(options.designId as string);
+        mark(`editorpro:load:stored:${stored ? 'yes' : 'no'}`);
         const draft = await getDraft(options.designId as string);
+        const tooBig = takeDraftTooBig();
+        mark('editorpro:load:draft');
         if (!alive) return;
         if (stored) {
           const next = createProject({entries: stored.entries, design: stored.design, manifest: stored.manifest, name: stored.name});
@@ -170,6 +177,10 @@ export function useProEditor(options: Options = {}) {
           replaceProject(next);
         } else if (draft && Array.isArray((draft.design as any)?.components)) {
           replaceProject(createProject({design: draft.design as any, name: draft.name, entries: []}));
+        } else if (tooBig) {
+          /* FX-2237bc：旧版把整份设计塞成一条几十 MB 的记录，读它就是让进程崩。
+             这里退成空白稿并说明原因（不再闪退）。 */
+          say('这份草稿是旧版存法、太大读不出来，请重新导入一次');
         }
       } finally {
         if (alive) setLoading(false);
@@ -178,7 +189,7 @@ export function useProEditor(options: Options = {}) {
     return () => {
       alive = false;
     };
-  }, [options.designId, replaceProject]);
+  }, [options.designId, replaceProject, say]);
 
   const scene: Scene = useMemo(
     () =>
@@ -514,7 +525,7 @@ export function useProEditor(options: Options = {}) {
         setOfficialFontId(font.id);
         setOfficialFontKind(String(font.kind || frames.kind || ""));
         setOfficialFontName(font.name || frames.name);
-        return setStylePatch(
+        const applied = setStylePatch(
           target.id,
           {
             style: {
@@ -526,8 +537,39 @@ export function useProEditor(options: Options = {}) {
           },
           `官方字模：${font.name || font.id}`,
         );
+        /* FX-2237bk（站长：「应用字模之后位置偏移、把手对不上」）：
+           字模是按「帧宽 × 字号」现算的，组件盒子还是原来的宽度 ⇒ 选中框和字对不上。
+           这里按同一套逐字宽度把盒子改成字形块大小（中心不动）。 */
+        try {
+          const scale = scene.target / 800 || 1;
+          const text = String(
+            (target as any).text
+            ?? (target.type === 'time' ? '10:24' : target.type === 'date' ? '12/31' : '8888'),
+          );
+          const height = Math.max(8, Number(target.style?.fontSize ?? 40));
+          const block = glyphBlockSize(text, frames.frames, height);
+          const box = (target as any).box ?? {x: 0, y: 0, w: 800, h: 200};
+          void scale;
+          command('字模尺寸', [
+            {
+              op: 'update_component',
+              id: target.id,
+              patch: {
+                box: {
+                  x: Math.round(box.x + box.w / 2 - block.w / 2),
+                  y: Math.round(box.y + box.h / 2 - block.h / 2),
+                  w: Math.round(block.w),
+                  h: Math.round(block.h),
+                },
+              },
+            },
+          ]);
+        } catch {
+          /* 尺寸算不出来就保持原盒子（不影响字体本人应用） */
+        }
+        return applied;
       },
-    [timeComponent, setStylePatch, say],
+    [timeComponent, setStylePatch, say, command, scene.target],
   );
 
   const clearOfficialFont = useCallback(() => {

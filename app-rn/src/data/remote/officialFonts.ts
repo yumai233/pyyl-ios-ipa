@@ -10,7 +10,7 @@
 import {accountCall} from '../../web/account/client';
 import {framesFromDataUrls, type GlyphFrame} from './officialFontsCore';
 
-export {framesFromDataUrls, glyphLayout, pngSizeOf, dataUrlToBytes, type GlyphFrame, type GlyphBox} from './officialFontsCore';
+export {framesFromDataUrls, glyphLayout, glyphBlockSize, glyphPunctWidth, pngSizeOf, dataUrlToBytes, type GlyphFrame, type GlyphBox} from './officialFontsCore';
 
 export type OfficialFontItem = {
   id: string;

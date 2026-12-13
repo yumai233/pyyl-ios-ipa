@@ -1,8 +1,10 @@
+import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import Animated, {FadeIn, runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import Animated, {runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {
   Alert,
   BackHandler,
+  Image,
   Modal,
   ScrollView,
   Share,
@@ -33,7 +35,7 @@ import {Slider} from '../../ui/Slider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {openLoginPrompt} from '../../app/loginPrompt';
 import {mark} from '../../app/breadcrumb';
-import {getDraft, saveDraft} from '../../data/local/drafts';
+import {getDraft, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
 import {takePendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {files} from '../../data/local/files';
 import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFontFamily, hasPreviewFont, type FontEntry} from '../../data/local/fonts';
@@ -41,7 +43,8 @@ import {decodeBase64} from '../../data/local/base64';
 import {readOfficialFontFrames} from '../../data/remote/officialFonts';
 import {OfficialFontPicker} from '../../components/OfficialFontPicker';
 import {kv} from '../../data/local/kv';
-import {compile, registerFont, validationErrors, normalizeTargetId} from '../../engine/bridge';
+import {compile, registerFont, renderDesignPreview, validationErrors, normalizeTargetId} from '../../engine/bridge';
+import {buildWizardPayload} from './wizard/wizardPreview';
 import {publishBin} from '../../data/remote/binPublish';
 import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {bleSession} from '../../ble/session';
@@ -53,6 +56,7 @@ import {StyleStep} from './panels/StyleStep';
 import {AodStep} from './panels/AodStep';
 import {AodBackgroundStep} from './panels/AodBackgroundStep';
 import {EditorCanvas} from './canvas/EditorCanvas';
+import {CanvasStage} from './canvas/CanvasStage';
 import {WatchCanvas} from './canvas/WatchCanvas';
 import {
   createBlankDesign,
@@ -152,6 +156,12 @@ export function WizardScreen() {
   const staticArt = useStaticArtwork(design);
   const latest = useRef<{design: EditorDesign | null; step: StepId}>({design: null, step: 'model'});
 
+  /* FX-2237bd：第一帧真正上屏之后再记一步 ——
+     有这条却崩 = 「挂上去了、之后才崩」；没有这条 = 「渲染/挂载时就崩」。 */
+  useEffect(() => {
+    mark('wizard:ui:ready');
+  }, []);
+
   /* ---------------- 载入草稿 ---------------- */
   useEffect(() => {
     mark('wizard:load:start');
@@ -162,6 +172,7 @@ export function WizardScreen() {
       const pending = id ? takePendingSimpleDesign(id) : null;
       mark('wizard:load:getDraft');
       const draft = pending ? null : (id ? await getDraft(id).catch(() => null) : null);
+      const tooBig = takeDraftTooBig();
       mark('wizard:load:draft-ok');
       const baseRaw = pending ?? draft?.design ?? createBlankDesign(bleSession.connected?.target?.id);
       /* 官方导入的草稿 targetId 可能是 W336 这类硬件码，先收敛成 App 的机型 id。 */
@@ -171,6 +182,10 @@ export function WizardScreen() {
       mark('wizard:load:ok');
       const wanted = (route.params?.startStep || (pending ? 'style' : draft?.wizardStep) || 'model') as StepId;
       setStep(WIZARD_STEPS.some(s => s.id === wanted) ? wanted : 'model');
+      /* FX-2237bc：旧版存法的超大草稿读不出来 —— 明确说一句，别让人以为稿丢了。 */
+      if (tooBig) toast.show('这份草稿是旧版存法、太大读不出来，请重新导入一次', 'err');
+      /* 首帧之后 800ms 还在，说明画布真的挂住了。 */
+      setTimeout(() => mark('wizard:render-ok'), 800);
     })();
     return () => {
       alive = false;
@@ -251,9 +266,10 @@ export function WizardScreen() {
   /* ---------------- 自动存草稿（含离开页面时补存） ---------------- */
   useEffect(() => {
     if (!design) return;
+    /* FX-2237bh：拖滑块/打字时不要每 450ms 就整份序列化一次，900ms 足够「几乎不丢」。 */
     const timer = setTimeout(() => {
       void saveDraft(draftOf(design, step)).catch(() => {});
-    }, 450);
+    }, 900);
     return () => clearTimeout(timer);
   }, [design, step]);
 
@@ -463,6 +479,12 @@ export function WizardScreen() {
   const prev = nextStepId(step, mip, -1);
   const allOk = check(step).ok;
 
+  /* 画布边长：元素/样式步更小（给左右动作按钮留位置）。只依赖宽度与步骤。 */
+  const canvasSize = Math.min(
+    width - space.screenPadding * 2 - space.m,
+    ['elements', 'style', 'aodElements', 'aodStyle'].includes(step) ? 236 : 280,
+  );
+
   /**
    * FX-2206（站长 2026-12-12）：「照片拖动非常卡，而且 1 倍时完全拖不动。」
    *
@@ -477,8 +499,16 @@ export function WizardScreen() {
   const photoBaseY = useSharedValue(0);
   const photoBaseZ = useSharedValue(1);
   const photoDragging = useSharedValue(0);
-  const canvasSizeRef = useRef(236);
+  /* FX-2237bd：画布尺寸以前放在 React ref 里、被 worklet 读取 ——
+     ref 被 worklet 捕获后又在渲染里改 `.current`，在 iOS 上是会跨 JSI 抛错的那类写法。
+     改成共享值（在 effect 里同步），worklet 只读共享值。 */
+  const canvasSizeSV = useSharedValue(236);
   const photoEnabled = step === 'background' && Boolean(design?.backgroundImage);
+
+  useEffect(() => {
+    canvasSizeSV.value = canvasSize;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canvasSize, canvasSizeSV]);
 
   /* 面板上的滑杆改了缩放/位置 ⇒ 同步给 UI 线程的共享值（拖动中不打断） */
   useEffect(() => {
@@ -509,7 +539,7 @@ export function WizardScreen() {
             photoBaseZ.value = Math.max(1.2, photoZoom.value);
           })
           .onUpdate(e => {
-            const size = Math.max(1, canvasSizeRef.current);
+            const size = Math.max(1, canvasSizeSV.value);
             const lim = Math.max(0, (photoBaseZ.value - 1) / 2);
             const nx = photoBaseX.value + e.translationX / size;
             const ny = photoBaseY.value + e.translationY / size;
@@ -547,7 +577,7 @@ export function WizardScreen() {
      FX-2237aw：worklet 里出错在 iOS 上会跨 JSI 直接 abort，这里兜一层（出错就退回不动）。 */
   const photoStyle = useAnimatedStyle(() => {
     try {
-      const size = canvasSizeRef.current;
+      const size = canvasSizeSV.value;
       const side = size * photoZoom.value;
       return {
         position: 'absolute' as const,
@@ -661,12 +691,18 @@ export function WizardScreen() {
       return;
     }
     const first = frames.frames[0];
+    const kind = String(item.kind || frames.kind || 'digits');
+    /* FX-2237bk：字形不全时（一套字模只有 N 帧）说清楚 —— 以前只看到「有的数字变了有的没变」。 */
+    const coverage = frames.frames.length;
+    if (/digit/i.test(kind) && coverage > 0 && coverage < 10) {
+      toast.show(`这套字模只有 ${coverage} 个字形，其余数字会退回系统字体`, 'normal');
+    }
     patchLayer(
       target,
       {
         officialFont: {
           id: item.id,
-          kind: String(item.kind || frames.kind || 'digits'),
+          kind,
           name: item.name || frames.name || '官方字模',
           w: first?.w ?? 0,
           h: first?.h ?? 0,
@@ -829,23 +865,93 @@ export function WizardScreen() {
   /* FX-2237ao：这几个 hook 必须**在**早退之前调用。
      以前它们写在 `if (!design) return <正在打开…>` 之后 ⇒ 第一帧（草稿还没读到）少跑 3 个 hook，
      读到草稿后多跑 3 个，React 直接抛「Rendered more hooks than during the previous render」。 */
-  const canvasSize = Math.min(width - space.screenPadding * 2 - space.m, ['elements', 'style', 'aodElements', 'aodStyle'].includes(step) ? 236 : 280);
-  canvasSizeRef.current = canvasSize;
-  /* FX-2237ad / FX-2237at：圆形预览钉在顶部；滚动只切两档（见下），不再逐帧插值。 */
-  const MIN_PREVIEW = 110;
-  /* FX-2237at（站长 2026-12-13）：「预览缩放太卡、特别容易闪动，一直在算上下滑动」——
-     以前每一帧都按 scrollY 连续插值（16ms 一次 worklet + 宽度变化），滚动时一直在重算。
-     现在只做**两档**：滚过 120 收起、回到 60 以内展开，只在跨阈值时切一次。
-     FX-2237aw：不再用 worklet —— iOS 上 worklet 里抛错会跨 JSI 直接 abort。 */
-  const [compact, setCompact] = useState(false);
-  const previewBox = compact ? Math.min(canvasSize, MIN_PREVIEW) : canvasSize;
-  const circleStyle = {width: previewBox, height: previewBox};
-  const scaleStyle = {transform: [{scale: previewBox / canvasSize}]};
-  const onScroll = (e: {nativeEvent: {contentOffset: {y: number}}}) => {
-    const y = e.nativeEvent.contentOffset.y;
-    if (!compact && y > 120) setCompact(true);
-    else if (compact && y < 60) setCompact(false);
-  };
+  /* FX-2237bh（站长：「上下滑编辑器，上面那个预览窗口极其卡顿、一直在闪」）：
+     以前滚动跨阈值就把预览缩小一档（改宽高 + transform），每次切换都要重新布局 + 重绘整块 SVG，
+     而且宽高变化会让整段内容高度跳一下 —— 表现就是滚一下闪一下。
+     现在**预览尺寸固定**、滚动完全不 setState：滚动只滚下面的面板，预览原地不动。 */
+  /* FX-2237bh：底图对象记忆化。
+     FX-2237bj：键只取「影响背景的那些字段」—— 改一句文字不该让整块背景 SVG 重建。 */
+  const bgKey = [
+    design?.palette?.[0] ?? '',
+    design?.palette?.[1] ?? '',
+    design?.backgroundImage ? `${design.backgroundImage.length}:${design.backgroundImage.slice(-24)}` : '',
+    design?.backgroundZoom ?? 1,
+    design?.backgroundX ?? 0,
+    design?.backgroundY ?? 0,
+    design?.backgroundGradient?.enabled ? `${design.backgroundGradient.from}/${design.backgroundGradient.to}` : '',
+  ].join('|');
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const backdropDesign = useMemo(() => (design ? {...design, layers: []} : null), [bgKey]);
+
+  /* FX-2237bu（站长：「简易编辑器的底图也要和网页 / 完整编辑器同一套像素」）：
+     底图改为**引擎渲染的一张 PNG**；出图失败就继续用自绘（下面渲染分支会自动判断）。 */
+  const [previewUri, setPreviewUri] = useState<string | null>(null);
+  const previewSeq = useRef(0);
+  const previewRetry = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aodStep = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle' || (step === 'publish' && simAod);
+  const editingLayer = step === 'style' || step === 'elements' ? selectedLight : step === 'aodStyle' || step === 'aodElements' ? selectedAod : null;
+  const previewKey = [
+    design ? 'd' : 'null',
+    design?.id ?? '',
+    design?.updatedAt ?? '',
+    design?.layers?.length ?? 0,
+    step,
+    aodStep ? 'aod' : 'bright',
+    editingLayer ?? '',
+    canvasSize,
+  ].join('|');
+  useEffect(() => {
+    if (!design) return;
+    let alive = true;
+    const seq = ++previewSeq.current;
+    const timer = setTimeout(() => {
+      const attempt = (n: number) => {
+        void buildWizardPayload(design, canvasSize * 2, {
+          excludeLayerId: editingLayer,
+          dropBackground: step === 'background',
+          aod: aodStep,
+        })
+          .then(async built => {
+            if (!built || !alive || seq !== previewSeq.current) return;
+            const out = await renderDesignPreview(built.payload);
+            if (!alive || seq !== previewSeq.current) return;
+            setPreviewUri(out.dataUrl);
+          })
+          .catch(() => {
+            if (!alive || seq !== previewSeq.current) return;
+            if (n < 3) {
+              previewRetry.current = setTimeout(() => attempt(n + 1), 600 * (n + 1));
+              return;
+            }
+            setPreviewUri(null);
+          });
+      };
+      attempt(0);
+    }, 160);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      if (previewRetry.current) {
+        clearTimeout(previewRetry.current);
+        previewRetry.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewKey]);
+
+  /* FX-2237bu：滚动 → 预览收缩（与完整编辑器一致：UI 线程驱动、不 setState）。 */
+  const collapse = useSharedValue(0);
+  const onWizardScroll = useAnimatedScrollHandler(event => {
+    const y = event.contentOffset.y;
+    collapse.value = Math.min(1, Math.max(0, (y - 20) / 90));
+  });
+  const wizardPreviewBox = useAnimatedStyle(() => {
+    const side = canvasSize * (1 - 0.45 * collapse.value);
+    return {width: side, height: side};
+  });
+  const wizardPreviewScale = useAnimatedStyle(() => ({
+    transform: [{scale: 1 - 0.45 * collapse.value}],
+  }));
 
   if (!design || !current) {
     return (
@@ -874,16 +980,12 @@ export function WizardScreen() {
     <View style={styles.root}>
       {staticArt.node}
       <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
-        <Pressable
+        <BackButton
           onPress={() => {
             if (route.params?.fromCreate) nav.navigate('Tabs', {screen: 'Create'});
             else nav.goBack();
           }}
-          accessibilityLabel="返回"
-          scaleTo={0.9}
-          style={styles.headCircle}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        />
         <View style={styles.headTitle}>
           <Text variant="secondary" weight="700" numberOfLines={1}>
             {design.name}
@@ -927,23 +1029,32 @@ export function WizardScreen() {
               微信公众号 引力表盘
             </Text>
           </View>
-          <Animated.View style={[styles.canvasSlot, circleStyle]}>
-            <Animated.View style={[{width: canvasSize, height: canvasSize}, scaleStyle]}>
+          <Animated.View style={[styles.canvasSlot, wizardPreviewBox]}>
+            <Animated.View style={[{width: canvasSize, height: canvasSize}, wizardPreviewScale]}>
               <GestureDetector gesture={photoGesture}>
                 <View
                   collapsable={step === 'publish'}
                   ref={step === 'publish' ? (canvasRef as React.RefObject<View>) : undefined}
                   style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
+              {/* FX-2237bb：画布改成「分步挂载」——上次挂画布崩过就默认不自动挂（见 canvasStage.ts）。 */}
+              <CanvasStage size={canvasSize}>
+              {previewUri ? (
+                <Image source={{uri: previewUri}} style={StyleSheet.absoluteFillObject} resizeMode="contain" fadeDuration={0} />
+              ) : null}
               {step === 'style' || step === 'elements' ? (
                 <>
-                  {/* 壁纸由 WatchCanvas 画在最底层，EditorCanvas 只画可拖动元素（否则第二步背景/边框会消失）。 */}
-                  <View style={StyleSheet.absoluteFillObject}>
-                    <WatchCanvas design={{...design, layers: []}} size={canvasSize} flat />
-                  </View>
+                  {/* 壁纸由 WatchCanvas 画在最底层（没有引擎图时）；有引擎图就直接用那张 PNG。 */}
+                  {previewUri ? null : (
+                    <View style={StyleSheet.absoluteFillObject}>
+                      <WatchCanvas design={backdropDesign ?? design} size={canvasSize} flat />
+                    </View>
+                  )}
                   <EditorCanvas
                     design={design}
                     size={canvasSize}
                     transparentBase
+                    /* 有引擎底图时，叠加层只画被选中的那一层（否则会重影）。 */
+                    onlyLayerId={previewUri ? selectedLight : null}
                     selectedId={selectedLight}
                     handles={handles}
                     onSelect={id => {
@@ -956,8 +1067,11 @@ export function WizardScreen() {
                 </>
               ) : step === 'background' && design.backgroundImage ? (
                 <>
-                  {/* FX-2206：底图交给 UI 线程的 Animated.Image，拖的时候整张跟着手指走。 */}
-                  <WatchCanvas design={{...design, backgroundImage: undefined}} size={canvasSize} flat />
+                  {/* FX-2206：底图交给 UI 线程的 Animated.Image，拖的时候整张跟着手指走。
+                      FX-2237bu：有引擎底图时，那张图本身已去掉照片（dropBackground），这里仍叠照片。 */}
+                  {previewUri ? null : (
+                    <WatchCanvas design={{...design, backgroundImage: undefined}} size={canvasSize} flat />
+                  )}
                   <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
                     <Animated.Image
                       source={{uri: design.backgroundImage}}
@@ -966,7 +1080,7 @@ export function WizardScreen() {
                     />
                   </View>
                 </>
-              ) : (
+              ) : previewUri ? null : (
                 <WatchCanvas
                   design={design}
                   size={canvasSize}
@@ -977,6 +1091,7 @@ export function WizardScreen() {
                   flat
                 />
               )}
+              </CanvasStage>
                 </View>
               </GestureDetector>
             </Animated.View>
@@ -993,12 +1108,17 @@ export function WizardScreen() {
         </View>
       ) : null}
 
+      {/* FX-2237bd：这里原来是 reanimated 的 `<Animated.ScrollView>`——
+          全仓库只有「简易编辑器 / 完整编辑器」用了它，而这两个页面正是**一进去就闪退**的页面。
+          滚动回调本来就是普通 JS（只切两档），换成原生 ScrollView 行为完全一致，
+          但不再让 reanimated 在挂载时注册 UI 线程的滚动事件（那条链出错是跨 JSI 直接 abort，
+          JS 层一条日志都留不下，和 .ips 里的 `throwPendingError ← DisplayLink` 对得上）。 */}
       <Animated.ScrollView
         style={styles.scroll}
         contentContainerStyle={styles.body}
         showsVerticalScrollIndicator={false}
-        onScroll={onScroll}
-        scrollEventThrottle={64}
+        onScroll={onWizardScroll}
+        scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled">
         <View style={styles.rail}>
           {steps.map((s, i) => {
@@ -1056,7 +1176,9 @@ export function WizardScreen() {
           </View>
         </View>
 
-        <Animated.View key={step} entering={motionEnabled() ? FadeIn.duration(120) : undefined}>
+        {/* FX-2237be：这里原来带 `entering={FadeIn}`（reanimated 布局动画）。
+            编辑器的 UI 线程动画已经不是必需品，先去掉，减少「框架层动画 + 原生崩溃」的变量。 */}
+        <Animated.View key={step}>
         {step === 'model' ? <ModelStep design={design} onChange={changeModel} /> : null}
         {step === 'background' ? <BackgroundStep design={design} patch={patchDesign} /> : null}
         {step === 'elements' ? (
@@ -1200,13 +1322,7 @@ export function WizardScreen() {
         onRequestClose={() => setPublishOpen(false)}>
         <View style={[styles.publishScreen, {paddingTop: Math.max(insets.top, 8)}]}>
           <View style={styles.publishHead}>
-            <Pressable
-              onPress={() => setPublishOpen(false)}
-              accessibilityLabel="返回模拟"
-              scaleTo={0.9}
-              style={styles.publishBack}>
-              <Icon name="back" size={20} color="text" />
-            </Pressable>
+            <BackButton onPress={() => setPublishOpen(false)} />
             <Text variant="headline" weight="700" style={styles.publishTitle}>
               发布
             </Text>

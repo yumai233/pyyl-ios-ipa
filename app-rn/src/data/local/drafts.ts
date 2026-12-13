@@ -1,4 +1,6 @@
 import {kv} from './kv';
+import {materializeDesignAssets} from './materialize';
+import {mark} from '../../app/breadcrumb';
 import type {Draft} from '../../domain/types';
 
 /**
@@ -17,14 +19,27 @@ import type {Draft} from '../../domain/types';
  */
 
 const LEGACY_KEY = 'drafts';
+const LEGACY_SKIP_KEY = 'drafts:legacy:skip';
 const INDEX_KEY = 'drafts:index';
 const draftKey = (id: string) => `draft:${id}`;
+/**
+ * FX-2237bc：单份草稿的读取上限（16M 字符）。
+ * 旧版把整份设计（含官方字模帧 / 背景 base64）塞成一条记录，几十 MB 的串交给 Hermes
+ * 做 `JSON.parse` 会直接 OOM abort（进程被杀、JS 层零日志）—— 宁可说「这份太大，
+ * 请重新导入一次」，也绝不把进程读崩。
+ */
+const DRAFT_MAX_CHARS = 16_000_000;
+
+/** 上一次 getDraft 是不是因为「太大」被拒（编辑器用来说人话，而不是开成空白）。 */
+let tooBigId = '';
 
 type DraftMeta = Pick<Draft, 'id' | 'name' | 'targetId' | 'updatedAt' | 'editorMode' | 'wizardStep'> & {
   /** 元素数量（列表直接显示，不必读整份设计）。 */
   elements?: number;
   /** 封面（官方导入时保存的本地文件 / 小图）。 */
   coverUri?: string;
+  /** FX-2237bc：这份是旧版存法且太大，读不出来（列表里提示重新导入）。 */
+  tooBig?: boolean;
 };
 
 let migrated = false;
@@ -62,20 +77,39 @@ async function migrateLegacy(): Promise<void> {
   if (migrated) return;
   migrated = true;
   try {
-    const legacy = await kv.get<Draft[]>(LEGACY_KEY);
+    /* FX-2237bc：先看长度，**超过上限绝不 parse**（旧的整表经常几十 MB，
+       `JSON.parse` 会把 Hermes 读崩）。跳过一次之后记住，不再每次进页面都试。 */
+    if (await kv.get<number | string>(LEGACY_SKIP_KEY)) return;
+    const raw = await kv.raw(LEGACY_KEY);
+    if (!raw) return;
+    if (raw.length > DRAFT_MAX_CHARS) {
+      await kv.set(LEGACY_SKIP_KEY, raw.length);
+      return;
+    }
+    const legacy = ((): Draft[] | null => {
+      try {
+        return JSON.parse(raw) as Draft[];
+      } catch {
+        return null;
+      }
+    })();
     if (!Array.isArray(legacy) || !legacy.length) return;
     const index: DraftMeta[] = [];
     for (const draft of legacy) {
       if (!draft || typeof draft.id !== 'string') continue;
-      await kv.set(draftKey(draft.id), draft);
-      index.push(metaOf(draft));
+      /* 单份也可能超限：那种存进去也读不回来，跳过并在索引里标出来。 */
+      const light = await materializeDesignAssets(draft.design).catch(() => draft.design);
+      const next = {...draft, design: light};
+      const ok = await kv.setBounded(draftKey(draft.id), next, DRAFT_MAX_CHARS);
+      index.push({...metaOf(next), ...(ok ? null : {tooBig: true})});
     }
     await writeIndex(index.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)));
     /* 迁移成功后删掉旧整表（失败也无所谓，下次会再迁一次）。 */
     await kv.remove(LEGACY_KEY);
   } catch {
-    /* 读不出来（例如老整表已经超过安卓单条上限）：不再重试，避免每次进页面都卡一次。
+    /* 读不出来（例如老整表已经超过安卓单条上限）：记一笔，之后不再试。
        旧的 `drafts` 键保持原样，不删。 */
+    await kv.set(LEGACY_SKIP_KEY, 'error').catch(() => {});
   }
 }
 
@@ -83,7 +117,9 @@ export async function readDrafts(): Promise<Draft[]> {
   await migrateLegacy();
   const index = await readIndex();
   if (!index.length) return [];
-  const rows = await Promise.all(index.map(item => kv.get<Draft>(draftKey(item.id)).catch(() => null)));
+  const rows = await Promise.all(
+    index.map(item => kv.getBounded<Draft>(draftKey(item.id), DRAFT_MAX_CHARS).then(read => read.value).catch(() => null)),
+  );
   return rows.filter((item): item is Draft => Boolean(item && item.id));
 }
 
@@ -96,9 +132,18 @@ export async function listDrafts(): Promise<DraftMeta[]> {
 
 export async function saveDraft(draft: Draft): Promise<Draft[]> {
   await migrateLegacy();
-  await kv.set(draftKey(draft.id), draft);
-  const index = (await readIndex()).filter(item => item.id !== draft.id);
-  index.unshift(metaOf(draft));
+  /* FX-2237bc：入库前先把大图落成本机文件，草稿行永远只有几 KB 路径。
+     写不进去（超大）就退化成「只写索引」，至少列表还在。 */
+  let light: Draft = draft;
+  try {
+    const materialized = await materializeDesignAssets(draft.design);
+    light = {...draft, design: materialized};
+  } catch {
+    light = draft;
+  }
+  const ok = await kv.setBounded(draftKey(light.id), light, DRAFT_MAX_CHARS);
+  const index = (await readIndex()).filter(item => item.id !== light.id);
+  index.unshift({...metaOf(light), ...(ok ? null : {tooBig: true})});
   await writeIndex(index.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)));
   return [];
 }
@@ -126,8 +171,37 @@ export async function renameDraft(id: string, name: string): Promise<Draft[]> {
 
 export async function getDraft(id: string): Promise<Draft | null> {
   await migrateLegacy();
-  const one = await kv.get<Draft>(draftKey(id)).catch(() => null);
-  return one && one.id ? one : null;
+  tooBigId = '';
+  const read = await kv.getBounded<Draft>(draftKey(id), DRAFT_MAX_CHARS);
+  if (read.tooBig) {
+    /* FX-2237bc：旧版把整份设计塞成一条几十 MB 的记录 —— 不 parse（会让 Hermes OOM），
+       让编辑器明确告诉用户「这份太大，请重新导入」。 */
+    tooBigId = id;
+    mark(`draft:too-big:${Math.round(read.size / 1024)}k`);
+    return null;
+  }
+  const one = read.value;
+  if (!one || !one.id) return null;
+  /* FX-2237ba：老草稿里可能还塞着几十 MB 的 base64（背景 / 字模帧 / 槽图标）。
+     读出来先落成本机文件，再交给编辑器 —— 否则一进编辑器就 OOM 闪退。 */
+  try {
+    const light = await materializeDesignAssets(one.design);
+    if (light !== one.design) {
+      const next = {...one, design: light};
+      void saveDraft(next).catch(() => {});
+      return next;
+    }
+  } catch {
+    /* 落盘失败就按原样打开（至少不阻止进入编辑器） */
+  }
+  return one;
+}
+
+/** 上一次 getDraft 是否因为「太大」被拒；取一次就清掉（编辑器用来出人话提示）。 */
+export function takeDraftTooBig(): boolean {
+  const hit = Boolean(tooBigId);
+  tooBigId = '';
+  return hit;
 }
 
 export type {DraftMeta};

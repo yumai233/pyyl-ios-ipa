@@ -1,3 +1,4 @@
+import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   FlatList,
@@ -110,9 +111,7 @@ export function MarketScreen() {
     <Animated.View entering={ZoomIn.duration(260)} style={[styles.root, {paddingTop: insets.top}]}>
       <OfflineBanner visible={offline} />
       <View style={styles.topbar}>
-        <Pressable onPress={() => nav.goBack()} scaleTo={0.9} style={styles.back} accessibilityLabel="返回">
-          <Icon name="back" size={22} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Pressable
           onPress={() => {
             const next = emptyMode === 'off' ? 'none' : emptyMode === 'none' ? 'search' : emptyMode === 'search' ? 'offline' : 'off';

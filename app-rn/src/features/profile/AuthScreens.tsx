@@ -5,6 +5,7 @@ import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
+import {BackButton} from '../../ui/BackButton';
 import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
 import {Button} from '../../ui/Button';
@@ -56,9 +57,7 @@ export function RegisterScreen() {
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
-        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Text variant="headline" weight="700">
           注册账号
         </Text>
@@ -104,9 +103,7 @@ export function ForgotScreen() {
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.header}>
-        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Text variant="headline" weight="700">
           找回密码
         </Text>

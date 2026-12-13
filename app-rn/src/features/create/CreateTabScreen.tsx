@@ -28,6 +28,7 @@ import {editorDesignFromPackage, parseDesignPackage} from '../../engine/bridge';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
 import {isFullDesign, openDraftInEditor, openMarketDesignAsDraft} from '../editor/openAsEditor';
 import {mark} from '../../app/breadcrumb';
+import {materializeDesignAssets} from '../../data/local/materialize';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {entriesFromSourceFiles, dataUrlBytes} from '../../data/remote/officialEntries';
 import {bleSession} from '../../ble/session';
@@ -422,7 +423,10 @@ export function CreateTabScreen({
         const savedCover = coverFile ? await persistCover(coverFile, id) : '';
         const withCover = savedCover ? {...withAod, coverUri: savedCover} : withAod;
         const name = item.name || '官方表盘';
-        const project = createProject({entries, design: withCover, name});
+        /* FX-2237ba：背景 / 字模帧 / 槽图标这些大图先落成本机文件，
+           设计里只留 file:// 路径 —— 否则几十 MB base64 在 JS 堆里，进编辑器就 OOM 闪退。 */
+        const lightDesign = await materializeDesignAssets(withCover as Record<string, any>);
+        const project = createProject({entries, design: lightDesign as any, name});
         /* FX-2237p：先把工程交给编辑器内存，落盘失败也不能退回默认预设。
            落盘放后台，别让进入画布等 AsyncStorage。 */
         setPendingProProject(id, project);
@@ -436,7 +440,7 @@ export function CreateTabScreen({
           id,
           targetId,
           name,
-          design: withCover,
+          design: lightDesign,
           sourceFiles: Array.isArray(res.body.sourceFiles) ? res.body.sourceFiles as any[] : [],
           coverUri: savedCover || undefined,
         }));
@@ -475,38 +479,42 @@ export function CreateTabScreen({
     const choice = editorChoice;
     if (!choice) return;
     setEditorChoice(null);
-    /* FX-2237u：真的进简易编辑器（Wizard）：把完整 design 转成 layers，
-       同时把官方字模帧/背景图一起带过去。 */
-    const simple = editorDesignFromPackage({}, choice.design, choice.targetId, choice.sourceFiles);
-    simple.id = choice.id;
-    simple.name = choice.name;
-    if (choice.coverUri) simple.coverUri = choice.coverUri;
-    /* 一个元素都还原不出来时，别把用户丢进一张空白简易稿：直接进完整编辑器并说明原因。 */
-    if (!simple.layers?.length) {
-      toast.show('这款官方表盘的元素没法在简易编辑器里还原，已改用完整编辑器打开。', 'normal');
+    void (async () => {
+      /* FX-2237u：真的进简易编辑器（Wizard）：把完整 design 转成 layers，
+         同时把官方字模帧/背景图一起带过去。 */
+      const converted = editorDesignFromPackage({}, choice.design, choice.targetId, choice.sourceFiles);
+      /* FX-2237ba：转出来的字模帧还是 data URI —— 落成本机文件，避免几十 MB 在 JS 堆里。 */
+      const simple = await materializeDesignAssets(converted);
+      simple.id = choice.id;
+      simple.name = choice.name;
+      if (choice.coverUri) simple.coverUri = choice.coverUri;
+      /* 一个元素都还原不出来时，别把用户丢进一张空白简易稿：直接进完整编辑器并说明原因。 */
+      if (!simple.layers?.length) {
+        toast.show('这款官方表盘的元素没法在简易编辑器里还原，已改用完整编辑器打开。', 'normal');
+        afterClose(() => {
+          leaveOverlay();
+          nav.navigate('EditorPro', {
+            designId: choice.id,
+            targetId: choice.targetId,
+            fromCreate: true,
+          });
+        });
+        return;
+      }
+      setPendingSimpleDesign(choice.id, simple);
+      void saveDraft({
+        id: choice.id,
+        name: choice.name,
+        targetId: choice.targetId,
+        updatedAt: new Date().toISOString(),
+        design: simple,
+        editorMode: 'wizard',
+      }).catch(() => {});
       afterClose(() => {
         leaveOverlay();
-        nav.navigate('EditorPro', {
-          designId: choice.id,
-          targetId: choice.targetId,
-          fromCreate: true,
-        });
+        nav.navigate('Wizard', {designId: choice.id, fromCreate: true});
       });
-      return;
-    }
-    setPendingSimpleDesign(choice.id, simple);
-    void saveDraft({
-      id: choice.id,
-      name: choice.name,
-      targetId: choice.targetId,
-      updatedAt: new Date().toISOString(),
-      design: simple,
-      editorMode: 'wizard',
-    }).catch(() => {});
-    afterClose(() => {
-      leaveOverlay();
-      nav.navigate('Wizard', {designId: choice.id, fromCreate: true});
-    });
+    })();
   }, [afterClose, editorChoice, leaveOverlay, nav, toast]);
 
   /* 「外部链接」= 作品 key：草稿就继续草稿，市场作品就生成一份底稿，两条都只进简易 / 完整两个编辑器。 */

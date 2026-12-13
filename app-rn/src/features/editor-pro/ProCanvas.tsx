@@ -11,7 +11,7 @@ import {Image, PanResponder, StyleSheet, View} from 'react-native';
 import Svg, {Circle, Defs, Ellipse, G, ClipPath, Image as SvgImage, Line, LinearGradient, Path, RadialGradient, Rect, Stop, Text as SvgText} from 'react-native-svg';
 import {getIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {snapMove} from '../../../../src/watchfaces/editor/EditorSnap.mjs';
-import {glyphLayout} from '../../data/remote/officialFonts';
+import {glyphLayout, glyphPunctWidth} from '../../data/remote/officialFonts';
 import {hitTest, type Scene, type SceneLayer} from '../../editor-core';
 import {colors} from '../../design/tokens';
 
@@ -43,6 +43,8 @@ type Props = {
   aodDim?: number;
   /** FX-2237at：多选时把每一个选中层都画虚线框（拖动仍只作用于 selectedId）。 */
   selectedIds?: string[];
+  /** FX-2237bm：网格（与网页端的「网格」开关同一件事）。 */
+  grid?: boolean;
 };
 
 const MASTER = 800;
@@ -229,7 +231,21 @@ function layerNode(layer: SceneLayer, scale: number) {
       </G>
     );
   }
-  const text = String(layer.text ?? '');
+  /* FX-2237bo：场景里的 `text` 只对「文字层」有值；时间/日期/数字这类是**由渲染器按样例算的**，
+     所以自绘画布上它们以前会整块空白（导入的官方模板尤其明显：只有背景和一个名字）。
+     这里按类型给一个样例文本，保证自绘也不会「什么都没有」。 */
+  const sampleText = (() => {
+    const type = String(layer.type ?? '');
+    if (type === 'time') return layer.binding?.showSeconds ? '10:24:36' : '10:24';
+    if (type === 'date') return '12/31';
+    if (type === 'heartRate') return '82';
+    if (type === 'battery') return '82%';
+    if (type === 'number') return '8420';
+    if (type === 'progress') return '60%';
+    if (type === 'text') return '';
+    return '';
+  })();
+  const text = String(layer.text ?? '') || sampleText;
   if (!text) return null;
 
   /* 官方字模：按帧渲染（数字 0-9 用图，冒号仍用文字），与网页的「字模」一致 */
@@ -250,11 +266,12 @@ function layerNode(layer: SceneLayer, scale: number) {
     );
   }
 
-  if (layer.glyphFrames && layer.glyphFrames.length && /^[0-9:]+$/.test(text)) {
+  if (layer.glyphFrames && layer.glyphFrames.length && /[0-9]/.test(text)) {
     const glyphHeight = Math.max(6, Number(layer.style?.fontSize ?? 40) * scale);
     const boxes = glyphLayout(text, layer.glyphFrames, glyphHeight);
-    const colonWidth = glyphHeight * 0.34;
-    const total = boxes.reduce((sum, box) => sum + (box ? box.w : colonWidth), 0);
+    /* FX-2237bk：非数字（冒号 / 汉字「月日」/ 星期）也要能画出来 —— 以前只认冒号，日期里的汉字会被丢掉。 */
+    const punct = (char: string) => glyphPunctWidth(char ?? '', glyphHeight);
+    const total = boxes.reduce((sum, box, index) => sum + (box ? box.w : punct(text[index])), 0);
     const anchorX =
       layer.style?.align === 'left' ? layer.box.x : layer.style?.align === 'right' ? layer.box.x + layer.box.w : layer.box.x + layer.box.w / 2;
     let cursor = anchorX - total / 2;
@@ -265,14 +282,21 @@ function layerNode(layer: SceneLayer, scale: number) {
       <G opacity={Math.max(0, Math.min(1, layer.opacity))}>
         {boxes.map((box, index) => {
           const at = cursor;
-          cursor += box ? box.w : colonWidth;
+          const char = text[index];
+          cursor += box ? box.w : punct(char);
           if (!box) {
-            const char = text[index];
-            return char === ':' ? (
-              <SvgText key={`g${index}`} x={at + colonWidth / 2} y={top + glyphHeight * 0.68} fill={layer.color ?? '#ffffff'} fontSize={glyphHeight * 0.9} textAnchor="middle">
-                :
+            if (/\s/.test(char ?? '')) return null;
+            return (
+              <SvgText
+                key={`g${index}`}
+                x={at + punct(char) / 2}
+                y={top + glyphHeight * 0.7}
+                fill={layer.color ?? '#ffffff'}
+                fontSize={glyphHeight * (char === '%' ? 0.62 : 0.86)}
+                textAnchor="middle">
+                {char}
               </SvgText>
-            ) : null;
+            );
           }
           return (
             <SvgImage
@@ -310,7 +334,7 @@ function layerNode(layer: SceneLayer, scale: number) {
   );
 }
 
-export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, settleDrag, previewFrameUri, renderUri}: Props) {
+export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, settleDrag, previewFrameUri, renderUri, grid = false}: Props) {
   const [drag, setDrag] = useState<{dx: number; dy: number; guides: {v: number[]; h: number[]}} | null>(null);
   const tapRef = useRef<{id: string; at: number} | null>(null);
   const longTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -322,6 +346,17 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
     .map(id => scene.layers.find(layer => layer.id === id))
     .filter(Boolean) as SceneLayer[];
   const dragOffset = drag ?? settleDrag;
+  /* FX-2237bm：八等分网格（与网页的网格开关同一件事）。 */
+  const gridInner = (() => {
+    if (!grid) return null;
+    const step = scene.target / 8;
+    const lines = [];
+    for (let i = 1; i < 8; i++) {
+      lines.push(<Line key={`gv${i}`} x1={i * step} y1={0} x2={i * step} y2={scene.target} stroke="rgba(255,255,255,0.18)" strokeWidth={1} />);
+      lines.push(<Line key={`gh${i}`} x1={0} y1={i * step} x2={scene.target} y2={i * step} stroke="rgba(255,255,255,0.18)" strokeWidth={1} />);
+    }
+    return lines;
+  })();
   const bg = scene.background ?? {color: "#000000", opacity: 1, gradient: null, imageUri: null};
   const gradient = bg.gradient && bg.gradient.enabled !== false ? bg.gradient : null;
   const faceFrom = gradient ? String(gradient.from || bg.color) : String(bg.color);
@@ -410,7 +445,8 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
         fadeDuration={0}
         source={{uri: renderUri}} style={StyleSheet.absoluteFillObject} resizeMode="contain" />
       ) : null}
-      <Svg width={size} height={size} opacity={renderUri ? 0 : 1}>
+      {renderUri ? null : (
+      <Svg width={size} height={size}>
         <Defs>
           <LinearGradient id="faceBg" x1="0" y1="0" x2="1" y2="1">
             <Stop offset="0" stopColor={faceFrom} />
@@ -469,6 +505,7 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           );
         })}
         <G transform={`scale(${scale / 1})`}>
+          {gridInner}
           {scene.layers
             .slice()
             .sort((a, b) => a.order - b.order)
@@ -513,16 +550,19 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           ))}
         </G>
       </Svg>
+      )}
       {renderUri ? (
         <Svg width={size} height={size} style={StyleSheet.absoluteFillObject} pointerEvents="none">
-          <G transform={`scale(${scale / 1})`}>
+          {/* FX-2237bl：这里以前用 `scene.target / 800` 当缩放 —— 但 scene 的 box/fontSize 已经在
+              target 空间（466）了，于是拖动时选中层被画成 0.58 倍、还往左上角跑。
+              现在用和主画布同一套 `scale`（size/target × zoom），拖动位移也在同一空间里。 */}
+          <G transform={`scale(${scale})`}>
+            {gridInner}
             {/* FX-2237o：拖动时选中层由画布跟手画（上层会把静态渲染里的这一层先拿掉）。 */}
             {dragOffset && selected ? (
-              <G transform={`translate(${dragOffset!.dx}, ${dragOffset!.dy})`}>
-                <G transform={`scale(${scene.target / 800})`}>
-                  {layerIcon(selected, scene.target / 800)}
-                  {layerNode(selected, scene.target / 800)}
-                </G>
+              <G transform={`translate(${dragOffset.dx}, ${dragOffset.dy})`}>
+                {layerIcon(selected, scene.target / 800)}
+                {layerNode(selected, scene.target / 800)}
               </G>
             ) : null}
             {extraSelected.map(layer => (

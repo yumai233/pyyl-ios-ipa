@@ -480,12 +480,56 @@ export function editorDesignFromPackage(
     if (key) pngSizeCache.set(key, size);
     return size;
   };
-  /* R01 设计包母版是 800；简单编辑器画布是 466。x/y/w/h 归一化，几何 px 统一乘 466/800。 */
-  const master = 800;
-  const geomScale = 466 / 800;
+  /**
+   * FX-2237bp（站长：「导入官方模板到简易编辑器会错位，整个表盘跟实际尺寸不符合」）：
+   *
+   * 设计包的坐标母版**不一定**是 800：官方生成器给的是源机型分辨率（390 / 466 / …），
+   * 我们的导入器（ImportCorosPackage）会把它换算到 800，但服务端/其它来源不一定做过这一步。
+   * 以前这里**写死 800**：遇到 466 母版的包，所有坐标与字号都乘了 466/800 ⇒ 整张表盘缩成 0.58 倍、
+   * 还整体往左上偏。
+   *
+   * 现在按「几何落在画布里」的越界程度给候选母版打分，自动选最合理的那个（800 优先）。
+   */
+  const sourceScreen = Number((design.importMeta as Record<string, any> | undefined)?.sourceConfig?.screen) || 0;
+  const candidateMasters = Array.from(new Set([800, sourceScreen, 466, 390].filter(v => Number.isFinite(v) && v >= 200)));
+  const geometryPenalty = (candidate: number): number => {
+    const k = 1 / candidate;
+    let penalty = 0;
+    let used = 0;
+    for (const c of components) {
+      const b = (c.box as Record<string, unknown>) ?? {};
+      const w = Number(b.w ?? 0);
+      const h = Number(b.h ?? 0);
+      const x = (Number(b.x ?? 0) + w / 2) * k;
+      const y = (Number(b.y ?? 0) + h / 2) * k;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      used += 1;
+      /* 中心越界 / 宽度超过整块表盘，都算「母版选错了」。 */
+      if (x < -0.03 || x > 1.03) penalty += Math.min(1, Math.abs(x - 0.5));
+      if (y < -0.03 || y > 1.03) penalty += Math.min(1, Math.abs(y - 0.5));
+      if (w * k > 1.03) penalty += Math.min(1, w * k - 1);
+    }
+    return used ? penalty / Math.sqrt(used) : Number.POSITIVE_INFINITY;
+  };
+  let master = 800;
+  let bestPenalty = geometryPenalty(800);
+  for (const candidate of candidateMasters) {
+    if (candidate === 800) continue;
+    const penalty = geometryPenalty(candidate);
+    /* 只有明显更好（< 0.75×）才换，避免 800 母版被噪声挤掉。 */
+    if (penalty + 0.0001 < bestPenalty * 0.75) {
+      bestPenalty = penalty;
+      master = candidate;
+    }
+  }
+  const geomScale = 466 / master;
   const background = (design.background as Record<string, unknown>) ?? {};
   const bgColor = typeof background.color === 'string' ? background.color : '#FBF8F2';
   const layers: Layer[] = [];
+  /* FX-2237bv（站长：「analog 指针在简易编辑器里没建模」）：
+     指针这类我们还没建模的组件**原样带着走**（`rawComponents`），
+     引擎渲染与发布都还能画出来，只是暂时不能在简易编辑器里拖/改。 */
+  const rawComponents: Record<string, any>[] = [];
   for (let i = 0; i < components.length; i++) {
     const c = components[i];
     const type = String(c.type ?? '');
@@ -531,7 +575,11 @@ export function editorDesignFromPackage(
     else if (type === 'text') kind = 'text';
     else if (type === 'shape') kind = 'shape';
     else if (type === 'image') kind = 'image';
-    if (!kind) continue;
+    if (!kind) {
+      /* 指针（analog）这类暂未建模的组件：原样保留，别在简易编辑器里凭空消失。 */
+      if (type === 'analog') rawComponents.push(JSON.parse(JSON.stringify(c)));
+      continue;
+    }
     const w = Number(box.w ?? 200) / master;
     const h = Number(box.h ?? 80) / master;
     const x = (Number(box.x ?? 0) + Number(box.w ?? 200) / 2) / master;
@@ -659,6 +707,7 @@ export function editorDesignFromPackage(
       ? {backgroundImage: background.dataUri}
       : null),
     aod: {mode: 'follow', backgroundColor: '#000000', layers: []},
+    ...(rawComponents.length ? {rawComponents} : null),
     updatedAt: new Date().toISOString(),
   };
 }

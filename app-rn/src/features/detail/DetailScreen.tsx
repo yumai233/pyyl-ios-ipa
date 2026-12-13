@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   BackHandler,
@@ -7,15 +7,15 @@ import {
   ScrollView,
   Share,
   StyleSheet,
-  TextInput,
   View,
   useWindowDimensions,
 } from 'react-native';
-import Animated, {FadeIn} from 'react-native-reanimated';
+import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming, FadeIn} from 'react-native-reanimated';
+import {easing, motionMs} from '../../design/motion';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, useFocusEffect, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {colors, radius, shadow, space} from '../../design/tokens';
+import {colors, radius, space} from '../../design/tokens';
 import type {Design} from '../../domain/types';
 import {Cover} from '../../ui/Cover';
 import {Text} from '../../ui/Text';
@@ -23,6 +23,7 @@ import {Pressable} from '../../ui/Pressable';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Avatar} from '../../ui/Avatar';
+import {BackButton} from '../../ui/BackButton';
 import {Chip} from '../../ui/Chip';
 import {Divider} from '../../ui/Divider';
 import {Skeleton} from '../../ui/Skeleton';
@@ -31,7 +32,6 @@ import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
 import {Confetti} from '../onboarding/Confetti';
 import {hapticLight, hapticSuccess} from '../../ui/haptics';
-import {openLoginPrompt} from '../../app/loginPrompt';
 import {openMarketDesignAsDraft} from '../editor/openAsEditor';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
@@ -55,15 +55,29 @@ export function DetailScreen() {
   const route = useRoute<RouteProp<RootStackParamList, 'Detail'>>();
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
+  /* FX-2237bx（站长：「首页进详情页要用视差遮罩，不是整屏左右平移」）：
+     详情页改成**盖在上面的卡片** —— 进入时从下方轻微上浮 + 放大（0.96→1），
+     底下的列表被半透明遮罩压暗；返回时反过来收回。
+     用共享值在 UI 线程做，滚动/动画都不经过 JS 重渲染。 */
+  const appear = useSharedValue(0);
+  const closing = useRef(false);
+  useEffect(() => {
+    appear.value = withTiming(1, {duration: motionMs(260), easing: easing.decel});
+  }, [appear]);
+  const scrimStyle = useAnimatedStyle(() => ({opacity: appear.value * 0.55}));
+  const cardStyle = useAnimatedStyle(() => ({
+    transform: [
+      {translateY: (1 - appear.value) * 26},
+      {scale: 0.96 + 0.04 * appear.value},
+    ],
+    opacity: 0.75 + 0.25 * appear.value,
+  }));
   /* 封面尺寸只由宽度决定（详情页头图与骨架共用）。 */
   const coverSize = Math.min(240, Math.round(width * 0.6));
 
   const {repo, offline, isExample} = useDataSource();
   const {isFavorite, toggle} = useFavorites();
   const account = useAccount();
-  const [comments, setComments] = useState<{id: string; author: string; content: string; reply?: string}[]>([]);
-  const [commentText, setCommentText] = useState('');
-  const [sending, setSending] = useState(false);
   const toast = useToast();
 
   const [design, setDesign] = useState<Design | null>(null);
@@ -177,8 +191,17 @@ export function DetailScreen() {
    * 详情页只负责「已经到全屏」之后的内容，所以不会闪。
    */
   const closeDetail = useCallback(() => {
-    nav.goBack();
-  }, [nav]);
+    if (closing.current) return;
+    closing.current = true;
+    appear.value = withTiming(0, {duration: motionMs(200), easing: easing.standard}, finished => {
+      /* 只允许 runOnJS（FX-2237bf 教训：完成回调在 UI 线程跑，不能调 clearTimeout 这类 JS 函数）。 */
+      if (finished) runOnJS(nav.goBack)();
+    });
+    /* 兜底：动画回调没回来也要退回去（JS 线程定时器）。 */
+    setTimeout(() => {
+      if (closing.current) nav.goBack();
+    }, 320);
+  }, [appear, nav]);
 
   /* 只在详情处于前台时接管返回：跳到编辑器等子页后必须把返回还给系统。 */
   useFocusEffect(
@@ -218,49 +241,8 @@ export function DetailScreen() {
     void watchConnection.connectSilently();
   }, []);
 
-  const loadComments = useCallback(async (key: string) => {
-    try {
-      const res = await fetch(`${API_BASE}/api/public/feedback?design=${encodeURIComponent(key)}`, {
-        headers: {accept: 'application/json', 'X-App-Client': 'pyyl-app'},
-      });
-      const json = (await res.json().catch(() => ({}))) as {items?: Record<string, unknown>[]};
-      const items = Array.isArray(json.items) ? json.items : [];
-      setComments(
-        items.slice(0, 50).map(it => ({
-          id: String(it.id ?? ''),
-          author: String(it.author ?? '跑友'),
-          content: String(it.content ?? ''),
-          reply: it.reply ? String(it.reply) : undefined,
-        })),
-      );
-    } catch {
-      setComments([]);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (design?.key) void loadComments(design.key);
-  }, [design?.key, loadComments]);
-
-  const submitComment = async () => {
-    const key = design?.key;
-    const content = commentText.trim();
-    if (!key || content.length < 2) return;
-    setSending(true);
-    try {
-      const res = await accountCall('POST', '/api/public/feedback', {designKey: key, content});
-      if (res.status !== 201 && res.status !== 200) {
-        throw new Error(String(res.body?.message || res.body?.error || '发送失败'));
-      }
-      setCommentText('');
-      toast.show('评论已提交（审核后展示）', 'ok');
-      void loadComments(key);
-    } catch (e) {
-      toast.show(e instanceof Error ? e.message : '发送失败', 'err');
-    } finally {
-      setSending(false);
-    }
-  };
+  /* FX-2237bs（站长）：「表盘详情页不应该有评论，会大大增加审核压力」——
+     评论列表与发表入口、以及它们的状态/请求整个移除（服务端接口保留，网页端如需再开）。 */
 
   const installState: InstallState = useMemo(() => {
     if (forcedState !== 'auto') return forcedState;
@@ -355,7 +337,9 @@ export function DetailScreen() {
 
   if (loading) {
     return (
-      <View style={[styles.root, {paddingTop: insets.top + 8}]}>
+      <View style={styles.overlay}>
+        <Animated.View style={[StyleSheet.absoluteFillObject, styles.scrim, scrimStyle]} />
+        <Animated.View style={[styles.root, styles.card, cardStyle, {paddingTop: insets.top + 8}]}>
         <View style={{alignItems: 'center', paddingTop: 56}}>
           <Skeleton width={Math.min(220, Math.round(width * 0.54))} height={Math.min(220, Math.round(width * 0.54))} style={{borderRadius: 110}} />
         </View>
@@ -365,17 +349,21 @@ export function DetailScreen() {
           <Skeleton width={'100%'} height={14} style={{marginTop: space.xl}} />
           <Skeleton width={'90%'} height={14} style={{marginTop: space.s}} />
         </View>
+        </Animated.View>
       </View>
     );
   }
 
   if (error || !design) {
     return (
-      <View style={[styles.root, {paddingTop: insets.top + 40}]}>
-        <Pressable onPress={closeDetail} style={styles.floatingBack} accessibilityLabel="返回">
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
-        <ErrorState reason={error ?? '没有找到这款表盘'} onRetry={() => void load()} />
+      <View style={styles.overlay}>
+        <Animated.View style={[StyleSheet.absoluteFillObject, styles.scrim, scrimStyle]} />
+        <Animated.View style={[styles.root, styles.card, cardStyle, {paddingTop: insets.top + 40}]}>
+          <View style={[styles.backSlot, {top: insets.top + space.s}]}>
+            <BackButton onPress={closeDetail} />
+          </View>
+          <ErrorState reason={error ?? '没有找到这款表盘'} onRetry={() => void load()} />
+        </Animated.View>
       </View>
     );
   }
@@ -383,7 +371,9 @@ export function DetailScreen() {
   const favorited = isFavorite(design.id);
 
   return (
-      <Animated.View style={styles.root}>
+    <View style={styles.overlay}>
+      <Animated.View style={[StyleSheet.absoluteFillObject, styles.scrim, scrimStyle]} />
+      <Animated.View style={[styles.root, styles.card, cardStyle]}>
         {burst ? (
           <View pointerEvents="none" style={styles.confetti}>
             <Confetti size={240} />
@@ -453,8 +443,8 @@ export function DetailScreen() {
                 onPress={open}
                 scaleTo={0.98}
                 accessibilityLabel={`查看作者 ${design.author ?? ''} 的主页`}
-                style={[styles.authorRow, styles.centered, slug ? styles.authorRowLink : null]}>
-                <Avatar name={design.author} size={22} uri={design.authors?.[0]?.avatarUrl} />
+                style={[styles.authorRow, styles.centered]}>
+                <Avatar name={design.author} size={20} uri={design.authors?.[0]?.avatarUrl} />
                 <Text variant="caption" color={slug ? 'accent' : 'muted'} weight={slug ? '600' : undefined} style={styles.authorName}>
                   {design.author ?? '未署名'}
                 </Text>
@@ -468,7 +458,7 @@ export function DetailScreen() {
                     </Text>
                   </>
                 ) : null}
-                {slug ? <Icon name="chevronRight" size={14} color="accent" /> : null}
+                {slug ? <Icon name="chevronRight" size={13} color="muted2" /> : null}
               </Pressable>
             );
           })()}
@@ -519,55 +509,6 @@ export function DetailScreen() {
           ) : null}
 
           <Divider style={styles.divider} />
-          <Text variant="secondary" weight="600">
-            评论 {comments.length ? `(${comments.length})` : ''}
-          </Text>
-          {comments.length ? (
-            comments.slice(0, 12).map(c => (
-              <View key={c.id} style={styles.comment}>
-                <Text variant="caption" weight="600">
-                  {c.author}
-                </Text>
-                <Text variant="caption" color="muted" style={styles.commentBody}>
-                  {c.content}
-                </Text>
-                {c.reply ? (
-                  <Text variant="label" color="accent" style={styles.commentReply}>
-                    回复：{c.reply}
-                  </Text>
-                ) : null}
-              </View>
-            ))
-          ) : (
-            <Text variant="label" color="muted2" style={styles.commentBody}>
-              还没有评论
-            </Text>
-          )}
-
-          {account.user ? (
-            <View style={styles.commentForm}>
-              <TextInput
-                value={commentText}
-                onChangeText={setCommentText}
-                placeholder="说点什么（审核后展示）"
-                placeholderTextColor={colors.muted2}
-                multiline
-                style={styles.commentInput}
-              />
-              <Button
-                label={sending ? '发送中…' : '发表评论'}
-                size="small"
-                disabled={commentText.trim().length < 2 || sending}
-                onPress={() => void submitComment()}
-              />
-            </View>
-          ) : (
-            <Pressable onPress={() => openLoginPrompt('登录引力号后可以评论')} scaleTo={0.98}>
-              <Text variant="label" color="accent" style={styles.commentBody}>
-                登录引力号后可以评论
-              </Text>
-            </Pressable>
-          )}
 
           {isExample ? (
             <Animated.View entering={FadeIn} style={styles.exampleBox}>
@@ -581,13 +522,9 @@ export function DetailScreen() {
       </ScrollView>
 
 
-      <Pressable
-        onPress={closeDetail}
-        accessibilityLabel="返回"
-        scaleTo={0.92}
-        style={[styles.floatingBack, {top: insets.top + space.s}]}>
-        <Icon name="back" size={20} color="text" />
-      </Pressable>
+      <View style={[styles.backSlot, {top: insets.top + space.s}]}>
+        <BackButton onPress={closeDetail} />
+      </View>
       <View style={[styles.bottomBar, {paddingBottom: insets.bottom + space.m}]}>
         <Button
           label={primaryLabel}
@@ -629,11 +566,26 @@ export function DetailScreen() {
       </View>
 
       </Animated.View>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg, overflow: 'hidden'},
+  /* FX-2237bx：视差遮罩 —— 底下留一层透明 + 遮罩，详情页本身是「盖上去的卡片」。 */
+  overlay: {flex: 1, backgroundColor: 'transparent'},
+  scrim: {backgroundColor: '#000000'},
+  card: {
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    marginTop: 10,
+    overflow: 'hidden',
+    shadowColor: '#000000',
+    shadowOpacity: 0.22,
+    shadowRadius: 18,
+    shadowOffset: {width: 0, height: 8},
+    elevation: 16,
+  },
   confetti: {...StyleSheet.absoluteFillObject, zIndex: 30},
   centered: {justifyContent: 'center'},
   actions: {
@@ -671,7 +623,6 @@ const styles = StyleSheet.create({
   forced: {marginTop: space.xs},
   name: {fontSize: 24, lineHeight: 30, flexShrink: 1, minWidth: 0, textAlign: 'center'},
   authorRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.s},
-  authorRowLink: {backgroundColor: colors.accentSoft, borderRadius: radius.pill, paddingHorizontal: 10, paddingVertical: 3},
   authorName: {marginLeft: space.s},
   verified: {
     width: 14,
@@ -697,38 +648,8 @@ const styles = StyleSheet.create({
     padding: space.m,
     marginTop: space.m,
   },
-  comment: {
-    marginTop: space.m,
-    paddingTop: space.m,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-  },
-  commentBody: {marginTop: space.xs},
-  commentReply: {marginTop: space.xs},
-  commentForm: {marginTop: space.m, gap: space.s},
-  commentInput: {
-    minHeight: 72,
-    borderRadius: radius.md,
-    backgroundColor: colors.panel2,
-    paddingHorizontal: space.m,
-    paddingVertical: space.s,
-    color: colors.text,
-    borderWidth: 1,
-    borderColor: colors.line2,
-    textAlignVertical: 'top',
-  },
   exampleText: {marginLeft: space.s, flex: 1},
-  floatingBack: {
-    position: 'absolute',
-    left: space.l,
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: colors.panel,
-    alignItems: 'center',
-    justifyContent: 'center',
-    ...shadow.sm,
-  },
+  backSlot: {position: 'absolute', left: space.l, zIndex: 20},
   bottomBar: {
     position: 'absolute',
     left: 0,

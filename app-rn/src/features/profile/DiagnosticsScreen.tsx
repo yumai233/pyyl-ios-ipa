@@ -1,5 +1,6 @@
+import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, ScrollView, StyleSheet, View} from 'react-native';
+import {Alert, ScrollView, Share, StyleSheet, View} from 'react-native';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
@@ -11,6 +12,7 @@ import {EmptyState} from '../../ui/EmptyState';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {clearCrashLog, readCrashLog, type CrashEntry} from '../../app/crashLog';
 import {readCrumbs} from '../../app/breadcrumb';
+import {exitInfoTitle, readExitInfo, readJavaCrashFile, clearJavaCrashFile, type ExitInfo} from '../../data/local/exitInfo';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -31,14 +33,18 @@ export function DiagnosticsScreen() {
   const nav = useNavigation<Nav>();
   const [list, setList] = useState<CrashEntry[]>([]);
   const [crumbs, setCrumbs] = useState<string[]>([]);
+  const [exits, setExits] = useState<ExitInfo[]>([]);
+  const [javaCrash, setJavaCrash] = useState('');
   const [loading, setLoading] = useState(true);
 
   const reload = useCallback(() => {
     setLoading(true);
-    void Promise.all([readCrashLog(), readCrumbs()])
-      .then(([entries, steps]) => {
+    void Promise.all([readCrashLog(), readCrumbs(), readExitInfo(), readJavaCrashFile()])
+      .then(([entries, steps, systemExits, javaText]) => {
         setList(entries);
         setCrumbs(steps);
+        setExits(systemExits);
+        setJavaCrash(javaText);
       })
       .finally(() => setLoading(false));
   }, []);
@@ -61,9 +67,7 @@ export function DiagnosticsScreen() {
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <View style={styles.topbar}>
-        <Pressable onPress={() => nav.goBack()} accessibilityLabel="返回" scaleTo={0.9} style={styles.back}>
-          <Icon name="back" size={20} color="text" />
-        </Pressable>
+        <BackButton onPress={() => nav.goBack()} />
         <Text variant="headline" weight="700">
           诊断日志
         </Text>
@@ -89,6 +93,59 @@ export function DiagnosticsScreen() {
                 {line}
               </Text>
             ))}
+          </View>
+        ) : null}
+
+        {exits.length ? (
+          <View style={styles.card}>
+            <Text variant="label" weight="700" color="accent">
+              系统记录的退出原因（Android）
+            </Text>
+            {exits.map((row, i) => (
+              <View key={`exit-${row.at}-${i}`} style={styles.exitRow}>
+                <Text variant="label" color="muted2" style={styles.crumb} selectable>
+                  {exitInfoTitle(row)}
+                  {row.description ? `\n${row.description}` : ''}
+                </Text>
+                {row.trace ? (
+                  <>
+                    <Text variant="label" color="muted2" style={styles.stack} selectable numberOfLines={6}>
+                      {row.trace.split('\n').slice(0, 6).join('\n')}
+                    </Text>
+                    <Pressable
+                      onPress={() => void Share.share({message: `${exitInfoTitle(row)}\n\n${row.trace}`}).catch(() => {})}
+                      style={styles.shareBtn}>
+                      <Text variant="label" weight="700" color="accent">
+                        分享这条堆栈
+                      </Text>
+                    </Pressable>
+                  </>
+                ) : null}
+              </View>
+            ))}
+          </View>
+        ) : null}
+
+        {javaCrash ? (
+          <View style={styles.card}>
+            <Text variant="label" weight="700" color="accent">
+              原生崩溃堆栈（Java）
+            </Text>
+            <Text variant="label" color="muted2" style={styles.stack} selectable numberOfLines={14}>
+              {javaCrash}
+            </Text>
+            <Pressable
+              onPress={() => void Share.share({message: javaCrash}).catch(() => {})}
+              style={styles.shareBtn}>
+              <Text variant="label" weight="700" color="accent">
+                分享完整堆栈
+              </Text>
+            </Pressable>
+            <Pressable onPress={() => void clearJavaCrashFile().then(reload)} style={styles.shareBtn}>
+              <Text variant="label" color="muted2">
+                清掉这份堆栈
+              </Text>
+            </Pressable>
           </View>
         ) : null}
 
@@ -147,5 +204,7 @@ const styles = StyleSheet.create({
   msg: {lineHeight: 20},
   crumb: {marginTop: 2, lineHeight: 15},
   stack: {lineHeight: 15},
+  exitRow: {gap: 4},
+  shareBtn: {alignSelf: 'flex-start', paddingVertical: 4, paddingRight: 8},
   actions: {marginTop: space.s},
 });

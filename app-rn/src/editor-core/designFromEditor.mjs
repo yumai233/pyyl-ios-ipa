@@ -127,6 +127,26 @@ function componentOfLayer(layer, index) {
     binding.controlMetrics = Array.isArray(layer.slotMetrics) ? layer.slotMetrics.map(String) : ['steps', 'heartRate', 'calories'];
     binding.controlPreview = String(layer.slotPreview || 'steps');
     binding.showIcon = layer.slotShowIcon !== false;
+    /* FX-2237bv：导入稿的控件槽官方图标要能跟着走（预览 + 发布）。
+       约定：图标素材 id = `sloticons:<层 id>:<指标>`，发布时把字节写到这个 id 下。 */
+    if (layer.slotIcons && typeof layer.slotIcons === 'object') {
+      const icons = {};
+      for (const [metric, spec] of Object.entries(layer.slotIcons)) {
+        if (!spec || typeof spec !== 'object') continue;
+        const entry = {
+          ...(typeof spec.icon === 'string' && spec.icon ? {iconGlyph: spec.icon} : null),
+          ...(typeof spec.color === 'string' && spec.color ? {color: spec.color} : null),
+          ...(typeof spec.image === 'string' && spec.image
+            ? {iconAssetId: `sloticons:${String(layer.id || index)}:${metric}`}
+            : null),
+          ...(Number.isFinite(Number(spec.x)) && Number.isFinite(Number(spec.y)) && Number(spec.size) > 0
+            ? {iconAt: {x: Number(spec.x), y: Number(spec.y), size: Number(spec.size)}}
+            : null),
+        };
+        if (Object.keys(entry).length) icons[metric] = entry;
+      }
+      if (Object.keys(icons).length) style.controlIcons = icons;
+    }
     /* FX-2237am：导入稿的逐项矩形 / 图标原样写回（Link 的 control_<metric>_{rect,icon,icon_pos}）。
        盒子没被挪动才写回；挪过就按新盒子重算，避免「拖了却弹回原处」。 */
     const src = layer.slotSource;
@@ -199,6 +219,13 @@ export function designJsonFromEditor(design, options = {}) {
     background,
     components,
   };
+  /* FX-2237bv：未建模组件（指针等）原样带回网页 design（预览与发布都还能画）。 */
+  const rawComponents = Array.isArray(design.rawComponents) ? design.rawComponents : [];
+  if (rawComponents.length) {
+    const ids = new Set(components.map((c) => String(c.id || '')));
+    const extra = rawComponents.filter((c) => c && c.id && !ids.has(String(c.id)));
+    if (extra.length) out.components = [...extra, ...components];
+  }
 
   if (design.aod && design.aod.mode === 'custom' && Array.isArray(design.aod.layers)) {
     const known = new Set(components.map((c) => c.id));
