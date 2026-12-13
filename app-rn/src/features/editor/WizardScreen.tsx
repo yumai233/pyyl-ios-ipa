@@ -538,17 +538,22 @@ export function WizardScreen() {
     [commitPhoto, photoEnabled, photoBaseX, photoBaseY, photoBaseZ, photoDragging, photoX, photoY, photoZoom],
   );
 
-  /* 拖动中的照片：整张贴到圆形画布里，跟手的是它，不是整块 SVG。 */
+  /* 拖动中的照片：整张贴到圆形画布里，跟手的是它，不是整块 SVG。
+     FX-2237aw：worklet 里出错在 iOS 上会跨 JSI 直接 abort，这里兜一层（出错就退回不动）。 */
   const photoStyle = useAnimatedStyle(() => {
-    const size = canvasSizeRef.current;
-    const side = size * photoZoom.value;
-    return {
-      position: 'absolute' as const,
-      width: side,
-      height: side,
-      left: (size - side) / 2 + photoX.value * size,
-      top: (size - side) / 2 + photoY.value * size,
-    };
+    try {
+      const size = canvasSizeRef.current;
+      const side = size * photoZoom.value;
+      return {
+        position: 'absolute' as const,
+        width: side,
+        height: side,
+        left: (size - side) / 2 + photoX.value * size,
+        top: (size - side) / 2 + photoY.value * size,
+      };
+    } catch {
+      return {};
+    }
   });
 
   /* ---------------- 编译 / 导出 / 安装 / 发布 ---------------- */
@@ -825,14 +830,12 @@ export function WizardScreen() {
   const MIN_PREVIEW = 110;
   /* FX-2237at（站长 2026-12-13）：「预览缩放太卡、特别容易闪动，一直在算上下滑动」——
      以前每一帧都按 scrollY 连续插值（16ms 一次 worklet + 宽度变化），滚动时一直在重算。
-     现在只做**两档**：滚过 120 收起、回到 60 以内展开，只在跨阈值时切一次 + 一次 180ms 动画。 */
+     现在只做**两档**：滚过 120 收起、回到 60 以内展开，只在跨阈值时切一次。
+     FX-2237aw：不再用 worklet —— iOS 上 worklet 里抛错会跨 JSI 直接 abort。 */
   const [compact, setCompact] = useState(false);
-  const previewW = useSharedValue(canvasSize);
-  useEffect(() => {
-    previewW.value = withTiming(compact ? MIN_PREVIEW : canvasSize, {duration: motionMs(180)});
-  }, [compact, canvasSize, previewW]);
-  const circleStyle = useAnimatedStyle(() => ({width: previewW.value, height: previewW.value}));
-  const scaleStyle = useAnimatedStyle(() => ({transform: [{scale: previewW.value / canvasSize}]}));
+  const previewBox = compact ? Math.min(canvasSize, MIN_PREVIEW) : canvasSize;
+  const circleStyle = {width: previewBox, height: previewBox};
+  const scaleStyle = {transform: [{scale: previewBox / canvasSize}]};
   const onScroll = (e: {nativeEvent: {contentOffset: {y: number}}}) => {
     const y = e.nativeEvent.contentOffset.y;
     if (!compact && y > 120) setCompact(true);

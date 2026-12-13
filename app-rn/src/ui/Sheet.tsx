@@ -81,11 +81,21 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
       }
     });
 
-  const animStyle = useAnimatedStyle(() => ({
-    transform: [{translateY: translateY.value}],
-    opacity: opacity.value,
-  }));
-  const backdropStyle = useAnimatedStyle(() => ({opacity: backdrop.value}));
+  /* FX-2237aw：worklet 抛错会跨 JSI abort —— 兜住（出错就保持原位）。 */
+  const animStyle = useAnimatedStyle(() => {
+    try {
+      return {transform: [{translateY: translateY.value}], opacity: opacity.value};
+    } catch {
+      return {};
+    }
+  });
+  const backdropStyle = useAnimatedStyle(() => {
+    try {
+      return {opacity: backdrop.value};
+    } catch {
+      return {};
+    }
+  });
 
   if (!visible && !mounted) return null;
 

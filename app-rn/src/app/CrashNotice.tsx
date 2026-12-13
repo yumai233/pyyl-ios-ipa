@@ -15,6 +15,7 @@ import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../design/tokens';
 import {Text} from '../ui/Text';
 import {Button} from '../ui/Button';
+import {Pressable} from '../ui/Pressable';
 import {Sheet} from '../ui/Sheet';
 import {markAppStart, readLastCrashSinceStart, type CrashEntry} from './crashLog';
 
@@ -28,6 +29,7 @@ const KIND_LABEL: Record<CrashEntry['kind'], string> = {
 export function CrashNotice() {
   const insets = useSafeAreaInsets();
   const [entry, setEntry] = useState<CrashEntry | null>(null);
+  const [show, setShow] = useState(false);
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
@@ -36,11 +38,13 @@ export function CrashNotice() {
       const found = await readLastCrashSinceStart();
       /* 先标记本次启动：同一条崩溃只提示一次。 */
       await markAppStart();
-      if (!alive) return;
-      if (found) {
-        setEntry(found);
-        setOpen(true);
-      }
+      if (!alive || !found) return;
+      setEntry(found);
+      /* FX-2237aw：**不再启动就弹 Modal** —— 启动阶段开 Modal 在 iOS 上很容易把首帧打崩。
+         改成延迟 900ms 显示一条可关闭的横幅，用户点了才打开详情。 */
+      setTimeout(() => {
+        if (alive) setShow(true);
+      }, 900);
     })();
     return () => {
       alive = false;
@@ -62,43 +66,84 @@ export function CrashNotice() {
   };
 
   return (
-    <Sheet visible={open} onClose={() => setOpen(false)} heightRatio={0.62}>
-      <View style={[styles.body, {paddingBottom: insets.bottom + space.l}]}>
-        <Text variant="headline" weight="800">
-          {entry?.kind === 'stall' ? '上次卡住了' : '上次闪退了'}
-        </Text>
-        <Text variant="caption" color="muted" style={styles.hint}>
-          下面是上一次运行时记录到的{entry?.kind === 'stall' ? '卡死' : '错误'}（只在本机，不会上传）。发给站长就能定位。
-        </Text>
-        {entry ? (
-          <ScrollView style={styles.log} showsVerticalScrollIndicator={false}>
-            <Text variant="label" color="muted2">
-              {entry.at}
-              {entry.route ? ` · 最后页面 ${entry.route}` : ''}
+    <>
+      {show && entry && !open ? (
+        <View style={[styles.banner, {top: insets.top + 6}]}>
+          <Pressable
+            onPress={() => setOpen(true)}
+            accessibilityLabel="查看上次闪退的日志"
+            scaleTo={0.98}
+            style={styles.bannerMain}>
+            <Text variant="caption" weight="700" color="err">
+              {entry.kind === 'stall' ? '上次卡住了' : '上次闪退了'}
             </Text>
-            <Text variant="caption" weight="700" color="err" style={styles.kind}>
-              {KIND_LABEL[entry.kind] ?? entry.kind}
+            <Text variant="label" color="muted2" numberOfLines={1} style={styles.bannerHint}>
+              {entry.route ? `最后页面 ${entry.route} · ` : ''}点这里看日志
             </Text>
-            <Text variant="caption" style={styles.message} selectable>
-              {entry.message}
-            </Text>
-            {entry.stack ? (
-              <Text variant="label" color="muted2" style={styles.stack} selectable>
-                {entry.stack}
-              </Text>
-            ) : null}
-          </ScrollView>
-        ) : null}
-        <View style={styles.actions}>
-          <Button label="分享这段日志" full onPress={share} />
-          <Button label="知道了" variant="secondary" full onPress={() => setOpen(false)} />
+          </Pressable>
+          <Pressable onPress={() => setShow(false)} accessibilityLabel="关闭提示" scaleTo={0.9} style={styles.bannerClose}>
+            <Text variant="label" color="muted2">关闭</Text>
+          </Pressable>
         </View>
-      </View>
-    </Sheet>
+      ) : null}
+
+      <Sheet visible={open} onClose={() => setOpen(false)} heightRatio={0.62}>
+        <View style={[styles.body, {paddingBottom: insets.bottom + space.l}]}>
+          <Text variant="headline" weight="800">
+            {entry?.kind === 'stall' ? '上次卡住了' : '上次闪退了'}
+          </Text>
+          <Text variant="caption" color="muted" style={styles.hint}>
+            下面是上一次运行时记录到的{entry?.kind === 'stall' ? '卡死' : '错误'}（只在本机，不会上传）。发给站长就能定位。
+          </Text>
+          {entry ? (
+            <ScrollView style={styles.log} showsVerticalScrollIndicator={false}>
+              <Text variant="label" color="muted2">
+                {entry.at}
+                {entry.route ? ` · 最后页面 ${entry.route}` : ''}
+              </Text>
+              <Text variant="caption" weight="700" color="err" style={styles.kind}>
+                {KIND_LABEL[entry.kind] ?? entry.kind}
+              </Text>
+              <Text variant="caption" style={styles.message} selectable>
+                {entry.message}
+              </Text>
+              {entry.stack ? (
+                <Text variant="label" color="muted2" style={styles.stack} selectable>
+                  {entry.stack}
+                </Text>
+              ) : null}
+            </ScrollView>
+          ) : null}
+          <View style={styles.actions}>
+            <Button label="分享这段日志" full onPress={share} />
+            <Button label="知道了" variant="secondary" full onPress={() => setOpen(false)} />
+          </View>
+        </View>
+      </Sheet>
+    </>
   );
 }
 
 const styles = StyleSheet.create({
+  /* 启动横幅：不用 Modal / 不用 worklet（启动阶段最稳）。 */
+  banner: {
+    position: 'absolute',
+    left: space.m,
+    right: space.m,
+    zIndex: 50,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.s,
+    paddingHorizontal: space.m,
+    paddingVertical: 8,
+    borderRadius: radius.md,
+    backgroundColor: colors.accentSoft,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line2,
+  },
+  bannerMain: {flex: 1, minWidth: 0},
+  bannerHint: {marginTop: 2},
+  bannerClose: {paddingHorizontal: 6, paddingVertical: 2},
   body: {paddingHorizontal: space.l, paddingTop: space.m, gap: space.s},
   hint: {lineHeight: 19},
   log: {

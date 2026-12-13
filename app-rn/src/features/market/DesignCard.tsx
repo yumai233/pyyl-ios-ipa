@@ -47,7 +47,13 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
   React.useEffect(() => {
     favP.value = withTiming(favorite ? 1 : 0, {duration: motionMs(dur.detail)});
   }, [favorite, favP]);
-  const likeStyle = useAnimatedStyle(() => ({transform: [{scale: 0.92 + 0.08 * favP.value}]}));
+  const likeStyle = useAnimatedStyle(() => {
+    try {
+      return {transform: [{scale: 0.92 + 0.08 * favP.value}]};
+    } catch {
+      return {};
+    }
+  });
   const [burst, setBurst] = React.useState(false);
   const pressFavorite = React.useCallback(() => {
     if (favorite) {

@@ -29,7 +29,13 @@ export function Pressable({style, containerStyle, ripple, scaleTo, children, ...
   void scaleTo;
   const scale = useSharedValue(1);
   const useRipple = Platform.OS === 'android' && ripple === true;
-  const animatedStyle = useAnimatedStyle(() => ({transform: [{scale: scale.value}]}));
+  const animatedStyle = useAnimatedStyle(() => {
+    try {
+      return {transform: [{scale: scale.value}]};
+    } catch {
+      return {};
+    }
+  });
 
   return (
     <RNPressable

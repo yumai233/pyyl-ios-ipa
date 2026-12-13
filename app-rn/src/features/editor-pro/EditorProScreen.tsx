@@ -11,11 +11,10 @@
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, BackHandler, ScrollView, StyleSheet, useWindowDimensions, View} from 'react-native';
-import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import Animated from 'react-native-reanimated';
 import {useNavigation, useRoute} from '@react-navigation/native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
-import {motionMs} from '../../design/motion';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {renderDesignPreview} from '../../engine/bridge';
@@ -109,16 +108,14 @@ export function EditorProScreen() {
 
   /* FX-2237at（站长 2026-12-13）：「预览缩放太卡、特别容易闪动，一直在算上下滑动」——
      以前按 scrollY 逐帧插值（16ms 一次 + 每帧改宽高），滚动时一直在重算。
-     现在只做**两档**：滚过 120 收起、回到 60 以内展开；只在跨阈值时切一次 + 一次 180ms 动画。
-     预览本身永远钉在顶部（不参与滚动），收起后左右两轨只留撤销 / 重做 / 多选。 */
+     现在只做**两档**：滚过 120 收起、回到 60 以内展开；只在跨阈值时切一次。
+     FX-2237aw：不再用 worklet（`useAnimatedStyle`）—— iOS 上 worklet 里抛错会跨 JSI 直接 abort，
+     这里改成普通 style（React 重渲染一次），彻底避开这条崩溃路径。 */
   const MIN_PREVIEW = 120;
   const [compact, setCompact] = useState(false);
-  const previewW = useSharedValue(previewSize);
-  useEffect(() => {
-    previewW.value = withTiming(compact ? Math.min(previewSize, MIN_PREVIEW) : previewSize, {duration: motionMs(180)});
-  }, [compact, previewSize, previewW]);
-  const circleStyle = useAnimatedStyle(() => ({width: previewW.value, height: previewW.value}));
-  const scaleStyle = useAnimatedStyle(() => ({transform: [{scale: previewW.value / previewSize}]}));
+  const previewBox = compact ? Math.min(previewSize, MIN_PREVIEW) : previewSize;
+  const circleStyle = {width: previewBox, height: previewBox};
+  const scaleStyle = {transform: [{scale: previewBox / previewSize}]};
   const onScroll = (e: {nativeEvent: {contentOffset: {y: number}}}) => {
     const y = e.nativeEvent.contentOffset.y;
     if (!compact && y > 120) setCompact(true);

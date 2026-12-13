@@ -49,7 +49,13 @@ export function Cover({
     fade.value = 0;
   }, [coverUrl, fade]);
 
-  const fadeStyle = useAnimatedStyle(() => ({opacity: fade.value}));
+  const fadeStyle = useAnimatedStyle(() => {
+    try {
+      return {opacity: fade.value};
+    } catch {
+      return {};
+    }
+  });
 
   if (coverUrl && !failed) {
     return (

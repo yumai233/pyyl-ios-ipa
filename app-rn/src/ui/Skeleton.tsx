@@ -32,12 +32,21 @@ export function Skeleton({width = '100%', height = 14, style, borderRadius = rad
 
   /* 从 -带宽 走到 宽度+带宽：首尾都在块外，循环时看不到跳回。 */
   const band = Math.max(48, Math.round(w * 0.42));
-  const sweepA = useAnimatedStyle(() => ({
-    transform: [{translateX: -band + band * 0.225 + progress.value * (w + band)}],
-  }));
-  const sweepB = useAnimatedStyle(() => ({
-    transform: [{translateX: -band * 1.5 + progress.value * (w + band)}],
-  }));
+  /* FX-2237aw：worklet 里抛错在 iOS 上会跨 JSI 直接 abort —— 一律兜住，出错就静止。 */
+  const sweepA = useAnimatedStyle(() => {
+    try {
+      return {transform: [{translateX: -band + band * 0.225 + progress.value * (w + band)}]};
+    } catch {
+      return {};
+    }
+  });
+  const sweepB = useAnimatedStyle(() => {
+    try {
+      return {transform: [{translateX: -band * 1.5 + progress.value * (w + band)}]};
+    } catch {
+      return {};
+    }
+  });
 
   return (
     <View
