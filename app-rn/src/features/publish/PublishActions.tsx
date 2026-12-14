@@ -14,6 +14,7 @@ import {launchImageLibrary} from 'react-native-image-picker';
 import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
+import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {
   PUBLISH_FAMILIES,
@@ -60,6 +61,8 @@ export type PublishActionsProps = {
   connectedModel?: PublishModel | null;
   /** 取消（整屏发布页底部动作条）。 */
   onClose?: () => void;
+  /** 安装完成后「去我的表盘」（可选）。 */
+  onOpenMyFaces?: () => void;
 };
 
 export function PublishActions({
@@ -86,6 +89,7 @@ export function PublishActions({
   fill = false,
   connectedModel = null,
   onClose,
+  onOpenMyFaces,
 }: PublishActionsProps) {
   const [model, setModel] = useState<PublishModel>(initialModel ?? DEFAULT_PUBLISH_MODEL);
   const [modelOpen, setModelOpen] = useState(true);
@@ -100,7 +104,6 @@ export function PublishActions({
   const [name, setName] = useState(defaultName);
   const [author, setAuthor] = useState(defaultAuthor);
   const [description, setDescription] = useState(defaultDescription);
-  const [communitySkipped, setCommunitySkipped] = useState(false);
   const meta = useMemo<PublishMeta>(() => ({name: name.trim(), description: description.trim(), author: author.trim(), coverDataUrl: cover}), [name, description, author, cover]);
   const compiling = busy === 'compile';
   const installing = busy === 'install';
@@ -116,10 +119,10 @@ export function PublishActions({
         scrollEnabled={fill}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}>
-      {/* FX-2237bz（站长 2026-12-13）：「发布要一页一页排，跟网页端一致」——
-          拆成三步：① 封面 ② 选择机型 ③ 确认发布。 */}
+      {/* FX-2237bz（站长 2026-12-13）：「安装要一页一页排，跟网页端一致」——
+          拆成三步：① 封面 ② 选择机型 ③ 确认安装。 */}
       <View style={styles.steps}>
-        {['封面', '选择机型', '确认发布'].map((label, index) => {
+        {['封面', '选择机型', '确认安装'].map((label, index) => {
           const at = index + 1;
           const done = step > at;
           const active = step === at;
@@ -139,42 +142,47 @@ export function PublishActions({
           );
         })}
         <Text variant="label" color="muted2" style={styles.stepLabel}>
-          {step === 1 ? '封面' : step === 2 ? '选择机型' : '确认发布'}
+          {step === 1 ? '封面' : step === 2 ? '选择机型' : '确认安装'}
         </Text>
       </View>
 
       {step === 1 ? (
-        <>
-          <View style={styles.coverCard}>
+        <View style={styles.card}>
+          <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
+            封面
+          </Text>
+          <View style={styles.coverCircle}>
             {cover ? (
               <Image source={{uri: cover}} style={styles.coverImg} resizeMode="cover" />
             ) : (
-              <View style={styles.coverImg}>
-                <Text variant="label" color="muted2">默认封面</Text>
+              <View style={styles.coverEmpty}>
+                <Icon name="dial" size={34} color="muted2" />
               </View>
             )}
-            <View style={styles.coverSide}>
-              <Button
-                label="选择封面并裁切"
-                variant="secondary"
-                onPress={() => {
-                  void launchImageLibrary({mediaType: 'photo', selectionLimit: 1}, response => {
-                    const uri = response.assets?.[0]?.uri;
-                    if (uri) setCropUri(uri);
-                  });
-                }}
-              />
-              <Text variant="label" color="muted2">
-                选完图会按方形居中裁切（圆形表盘只保留中间那一块），不会直接套用原图。
-              </Text>
-            </View>
           </View>
-        </>
+          <Button
+            label="选择封面并裁切"
+            variant="secondary"
+            full
+            onPress={() => {
+              void launchImageLibrary({mediaType: 'photo', selectionLimit: 1}, response => {
+                const uri = response.assets?.[0]?.uri;
+                if (uri) setCropUri(uri);
+              });
+            }}
+          />
+          <Text variant="label" color="muted2" align="center">
+            选完图会按方形居中裁切（圆形表盘只保留中间那一块），不会直接套用原图。
+          </Text>
+        </View>
       ) : null}
 
           {step === 2 ? (
-        <>
-          <Text variant="caption" color="muted" style={styles.headHint}>
+        <View style={styles.card}>
+          <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
+            选择机型
+          </Text>
+          <Text variant="caption" color="muted" align="center" style={styles.headHint}>
             {(connectedModel || initialModel) ? `默认按已连接的机型「${(connectedModel || initialModel)?.label}」发布；同一分辨率的机型通用。` : '同一分辨率的机型通用。'}
           </Text>
           {manualModel ? (
@@ -341,140 +349,113 @@ export function PublishActions({
               </View>
             </View>
           ) : null}
-        </>
+        </View>
       ) : null}
 
       {step === 3 ? (
         <>
-          <View style={styles.finalCard}>
-            <Text variant="label" color="muted2">本次发布机型</Text>
-            <Text variant="headline" weight="800">{model.label}</Text>
-            <Text variant="label" color="err" weight="700">机型不对就装不上 —— 发布前再核对一遍</Text>
+          <View style={styles.card}>
+            <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
+              安装到哪种机型
+            </Text>
+            <View style={[styles.coverCircle, styles.modelCover]}>
+              {cover ? (
+                <Image source={{uri: cover}} style={styles.coverImg} resizeMode="cover" />
+              ) : (
+                <View style={styles.coverEmpty}>
+                  <Icon name="dial" size={28} color="muted2" />
+                </View>
+              )}
+            </View>
+            <Text variant="headline" weight="700" align="center">{model.label}</Text>
+            <Text variant="label" color="muted2" align="center">{model.resolution}px · 同一分辨率机型通用</Text>
+            <Pressable onPress={() => setStep(2)} accessibilityLabel="换机型" style={styles.linkBtn}>
+              <Text variant="label" weight="700" color="accent">换机型</Text>
+            </Pressable>
+            <Text variant="label" color="err" weight="700" align="center">机型不对就装不上，安装前再核对一遍</Text>
           </View>
 
-          <View style={styles.uploadRow}>
-            <View style={styles.checkBoxOff} />
-            <Text variant="caption" weight="700" color="muted2">上传到网页（维护中，已关闭）</Text>
+          <View style={styles.card}>
+            <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
+              表盘信息
+            </Text>
+            <Text variant="caption" weight="700" color="muted" align="center">表盘名称（必填）</Text>
+            <TextInput
+              value={name}
+              onChangeText={setName}
+              placeholder="手动输入表盘名称"
+              placeholderTextColor={colors.muted2}
+              style={styles.input}
+            />
+            <Pressable onPress={() => setMoreOpen(v => !v)} style={styles.moreToggle}>
+              <Text variant="label" weight="700" color="accent">
+                {moreOpen ? '收起更多信息' : '更多信息（描述 / 作者，可选）'}
+              </Text>
+            </Pressable>
+            {moreOpen ? (
+              <>
+                <TextInput
+                  value={description}
+                  onChangeText={setDescription}
+                  placeholder="描述（可选）"
+                  placeholderTextColor={colors.muted2}
+                  style={styles.input}
+                />
+                <TextInput
+                  value={author}
+                  onChangeText={setAuthor}
+                  placeholder="作者名（可选）"
+                  placeholderTextColor={colors.muted2}
+                  style={[styles.input, styles.gapSmall]}
+                />
+              </>
+            ) : null}
           </View>
-          <Text variant="label" color="muted2" style={styles.gapSmall}>
-            网站 Bug 修复中，投稿功能已关闭；你仍可自行导出 / 安装，仅自己使用。
-          </Text>
 
-          <Text variant="caption" weight="700" color="muted" style={styles.gapSmall}>表盘名称（必填）</Text>
-          <TextInput
-            value={name}
-            onChangeText={setName}
-            placeholder="手动输入表盘名称"
-            placeholderTextColor={colors.muted2}
-            style={styles.input}
-          />
-
-          <Pressable onPress={() => setMoreOpen(v => !v)} style={styles.moreToggle}>
-            <Text variant="label" weight="700" color="accent">
-              {moreOpen ? '收起更多信息' : '更多信息（描述 / 作者，可选）'}
+          <View style={styles.card}>
+            <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
+              安装
             </Text>
-          </Pressable>
-          {moreOpen ? (
-            <>
-              <TextInput
-                value={description}
-                onChangeText={setDescription}
-                placeholder="描述（可选）"
-                placeholderTextColor={colors.muted2}
-                style={styles.input}
-              />
-              <TextInput
-                value={author}
-                onChangeText={setAuthor}
-                placeholder="作者名（可选）"
-                placeholderTextColor={colors.muted2}
-                style={[styles.input, styles.gapSmall]}
-              />
-            </>
-          ) : null}
-          {!canPublish ? (
-            <Text variant="caption" color="warn" style={styles.gapSmall}>
-              发布权属：当前不可发布（登录引力号或检查作品权属后再试）
+            <Text variant="caption" color="muted" align="center" style={styles.installHint}>
+              点安装会先自动编译，然后进入蓝牙安装向导：
+              没连接手表会先让你连接；已连接就直接选槽位。
             </Text>
-          ) : null}
-        </>
-      ) : null}
-
-      {step === 3 ? (
-        <>
-          <View style={styles.notice}>
-            <Text variant="caption" color="muted">将按「{model.label} · {model.resolution}px」发布；同一分辨率的机型通用。</Text>
-          </View>
-          {errors.length ? (
-            <Text variant="caption" color="err" style={styles.gapSmall}>
-              {errors.join('；')}
+            <Text variant="label" color="muted2" align="center">
+              自己用：安装到手表 · 上传到社区：安装后到「我的表盘 → ⋯」再决定
             </Text>
-          ) : null}
-
-          {/* FX-2237cc（站长 2026-12-13）：「最后一步发布跟编译是同一个按钮，点了就自动编译，
-              别再让用户先点编译、再点发布。」 */}
-          <View style={styles.row}>
+            {errors.length ? (
+              <Text variant="caption" color="err" align="center">
+                {errors.join('；')}
+              </Text>
+            ) : null}
             <Button
-              label={installed ? '重新安装到手表' : '确认发布'}
+              label={installed ? '重新安装到手表' : '安装到手表'}
+              full
               onPress={() => onInstall(model)}
               loading={installing || compiling}
               disabled={!name.trim() || compiling || installing || publishing}
             />
+            {compiled ? (
+              <Text variant="label" color="muted2" align="center">
+                {compiled.label}
+                {compiled.detail ? ` · ${compiled.detail}` : ''}
+              </Text>
+            ) : null}
+            {installed ? (
+              <>
+                <Text variant="caption" color="ok" weight="700" align="center">
+                  已安装 · 已存到创作中心 / 我的表盘（未上架只在本机，卸载或换机无法找回）
+                </Text>
+                {onOpenMyFaces ? (
+                  <Button label="去我的表盘" variant="ghost" full onPress={onOpenMyFaces} />
+                ) : null}
+              </>
+            ) : (
+              <Text variant="label" color="muted2" align="center">
+                安装完成后自动保存到「我的表盘」，不会自动公开。
+              </Text>
+            )}
           </View>
-
-          {compiled ? (
-            <>
-              <View style={styles.notice}>
-                <Text variant="caption" color="muted">{compiled.label}</Text>
-                {compiled.detail ? <Text variant="label" color="muted2">{compiled.detail}</Text> : null}
-              </View>
-
-              {/* 装成功之后才问要不要上传到社区（与 C-LINK 一致：先自己用，再决定要不要公开）。 */}
-              {installed ? (
-                <>
-                  <View style={styles.notice}>
-                    <Text variant="caption" color="ok" weight="700">已装到手表 · 已存到创作中心 / 我的表盘（未上架只在本机，卸载或换机无法找回）</Text>
-                  </View>
-                  <View style={styles.ask}>
-                    <Text variant="caption" weight="700">要上传到社区吗？</Text>
-                    <Text variant="label" color="muted2">
-                      上传后会出现在社区；不上传就只留在「我的表盘」，以后在「我的表盘 → ⋯」也能再传。
-                    </Text>
-                    <View style={styles.row}>
-                      {communitySkipped ? (
-                        <>
-                          <Text variant="label" color="muted" style={styles.savedHint}>
-                            已存到「我的表盘」，只有你自己能看到。
-                          </Text>
-                          <Button label="再上传到社区" variant="ghost" onPress={() => setCommunitySkipped(false)} />
-                        </>
-                      ) : (
-                        <>
-                          <Button
-                            label={publishLabel}
-                            onPress={() => onPublish(model, meta)}
-                            loading={publishing}
-                            disabled={!canPublish || compiling || installing || publishing}
-                          />
-                          <Button label="只自己用" variant="ghost" onPress={() => setCommunitySkipped(true)} />
-                        </>
-                      )}
-                    </View>
-                  </View>
-                </>
-              ) : null}
-              {!canPublish ? (
-                <View style={styles.row}>
-                  <Button label="去登录后发布" variant="ghost" onPress={onLogin} />
-                </View>
-              ) : null}
-              {publishedUrl ? (
-                <View style={styles.row}>
-                  <Button label="分享作品链接" variant="ghost" onPress={() => onShare?.(publishedUrl)} />
-                </View>
-              ) : null}
-            </>
-          ) : null}
         </>
       ) : null}
 
@@ -515,11 +496,24 @@ export function PublishActions({
 }
 
 const styles = StyleSheet.create({
-  root: {paddingHorizontal: space.l, paddingTop: space.s},
+  root: {paddingHorizontal: space.l, paddingTop: space.s, width: '100%', maxWidth: 460, alignSelf: 'center'},
   /* FX-2237ck：整屏模式（内容滚动 + 底部动作条固定）。 */
   rootFill: {flex: 1, paddingTop: space.s},
   fillScroll: {flex: 1},
   fillContent: {paddingBottom: 12},
+  /* 每一步一张卡：内容居中、同一圆角/描边/内边距（安装页三张卡共用）。 */
+  card: {
+    width: '100%',
+    alignItems: 'center',
+    gap: space.s,
+    padding: space.l,
+    marginTop: space.m,
+    borderRadius: radius.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    backgroundColor: colors.panel,
+  },
+  cardTitle: {marginBottom: 2},
   navSticky: {
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: colors.line,
@@ -538,7 +532,7 @@ const styles = StyleSheet.create({
     borderColor: colors.err,
   },
   /* FX-2237bz：三步指示条（与向导同一套「一页一页」的节奏）。 */
-  steps: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingBottom: space.s},
+  steps: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingBottom: space.s},
   stepDot: {
     width: 26,
     height: 26,
@@ -553,16 +547,25 @@ const styles = StyleSheet.create({
   stepLineOn: {backgroundColor: colors.accent},
   stepLabel: {marginLeft: 6},
   navRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: space.s, paddingTop: space.m},
-  head: {paddingBottom: space.s},
   headHint: {paddingTop: 2},
-  /* FX-2237cf：封面（网页 .fe-pub-cover） */
-  coverCard: {flexDirection: 'row', gap: space.m, padding: space.m, borderRadius: radius.lg, backgroundColor: colors.sand, alignItems: 'center'},
-  coverImg: {width: 96, height: 96, borderRadius: 48, backgroundColor: colors.panel2, alignItems: 'center', justifyContent: 'center', overflow: 'hidden'},
-  coverSide: {flex: 1, minWidth: 0, gap: 8},
+  /* FX-2237cf：封面（网页 .fe-pub-cover）—— 安装页统一居中圆形。 */
+  coverCircle: {
+    width: 140,
+    height: 140,
+    borderRadius: 70,
+    overflow: 'hidden',
+    backgroundColor: colors.panel2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  coverImg: {width: '100%', height: '100%'},
+  coverEmpty: {alignItems: 'center', justifyContent: 'center'},
+  modelCover: {width: 96, height: 96, borderRadius: 48},
+  linkBtn: {paddingVertical: 4},
+  installHint: {lineHeight: 20, maxWidth: 320},
   /* 确认页：机型必须显眼（网页 FX-1992）。 */
-  finalCard: {gap: 4, padding: space.m, borderRadius: radius.lg, borderWidth: 1.5, borderColor: colors.accent, backgroundColor: colors.accentSoft},
-  uploadRow: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 12},
-  checkBoxOff: {width: 22, height: 22, borderRadius: 6, borderWidth: 1.5, borderColor: colors.line, backgroundColor: colors.panel2},
   moreToggle: {paddingVertical: 10},
   advanced: {gap: 6, paddingVertical: 6},
   advancedWarn: {lineHeight: 18},
@@ -599,8 +602,8 @@ const styles = StyleSheet.create({
     backgroundColor: colors.sand,
   },
   modelChipOn: {backgroundColor: colors.accentPill},
-  label: {paddingTop: 8},
   input: {
+    width: '100%',
     marginTop: 4,
     borderRadius: radius.md,
     backgroundColor: colors.panel2,
@@ -608,16 +611,9 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     color: colors.text,
     fontSize: 14,
+    textAlign: 'center',
   },
   gapSmall: {marginTop: 6},
   row: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: space.s},
   notice: {padding: space.s, borderRadius: radius.md, backgroundColor: colors.panel2, marginVertical: 4},
-  ask: {
-    padding: space.m,
-    borderRadius: radius.md,
-    backgroundColor: colors.accentSoft,
-    marginVertical: 6,
-    gap: 4,
-  },
-  savedHint: {alignSelf: 'center'},
 });

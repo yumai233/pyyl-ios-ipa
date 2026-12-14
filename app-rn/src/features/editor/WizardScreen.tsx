@@ -806,6 +806,7 @@ export function WizardScreen() {
       await persistDraft(false);
       /* FX-2197：安装屏要拿这张封面当「表盘背景」；画布还在，顺手截一张。 */
       const cover = await captureCover();
+      setPublishOpen(false);
       nav.navigate('Install', {
         designId: design.id,
         name: design.name,
@@ -1292,7 +1293,7 @@ export function WizardScreen() {
         <View style={styles.footGrow} />
         {step === 'publish' ? (
           <Button
-            label="发布"
+            label="安装"
             size="small"
             onPress={() => {
               const verdict = check(step);
@@ -1330,7 +1331,7 @@ export function WizardScreen() {
           <View style={styles.publishHead}>
             <BackButton onPress={() => setPublishOpen(false)} />
             <Text variant="headline" weight="700" style={styles.publishTitle}>
-              发布
+              安装
             </Text>
             <View style={styles.publishBack} />
           </View>
@@ -1376,6 +1377,10 @@ export function WizardScreen() {
                 void publishAll(meta);
               }}
               onShare={url => void Share.share({message: url, url})}
+              onOpenMyFaces={() => {
+                setPublishOpen(false);
+                nav.navigate('Drafts');
+              }}
             />
           </ScrollView>
         </View>

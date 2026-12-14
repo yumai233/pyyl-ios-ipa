@@ -328,11 +328,6 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
 
   return (
     <View style={{flex: 1}}>
-      {rights.ok === false ? (
-        <View style={styles.row}>
-          <Notice tone="warn" text={`发布权属：${rights.reason ?? '不可发布'}`} />
-        </View>
-      ) : null}
       <PublishActions
         fill
         onClose={onClose}
@@ -352,6 +347,10 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
         onInstall={model => void compileAndInstall(model)}
         onPublish={(model, meta) => void publish(model, meta)}
         onShare={url => void Share.share({message: url, url})}
+        onOpenMyFaces={() => {
+          onClose?.();
+          setTimeout(() => nav.navigate('Drafts'), 260);
+        }}
         defaultName={editor.project.name}
         publishMeta={(editor.project.design as Record<string, any>).publishMeta ?? {}}
         onPublishMetaChange={patch => editor.setPublishMeta(patch)}

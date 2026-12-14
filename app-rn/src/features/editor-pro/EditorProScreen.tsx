@@ -626,11 +626,11 @@ export function EditorProScreen() {
         </Pressable>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="发布"
+          accessibilityLabel="安装到手表"
           onPress={() => setSheet('install')}
           style={styles.publishBtn}>
-          <Icon name="cloud" size={16} color="onAccent" />
-          <Text variant="label" weight="700" color="onAccent">发布</Text>
+          <Icon name="download" size={16} color="onAccent" />
+          <Text variant="label" weight="700" color="onAccent">安装</Text>
         </Pressable>
       </View>
 
@@ -970,13 +970,13 @@ export function EditorProScreen() {
         </View>
       </Sheet>
 
-      {/* 更多 / 图层 / 属性 / 发布 / 导入 / 装机 / 自动化 / 机型 / 配置 */}
-      {/* 发布：整屏页（不再是底部半屏弹窗；底部动作条固定） */}
+      {/* 更多 / 图层 / 属性 / 安装 / 导入 / 装机 / 自动化 / 机型 / 配置 */}
+      {/* 安装：整屏页（不再是底部半屏弹窗；底部动作条固定） */}
       <Modal visible={sheet === 'install'} animationType="slide" onRequestClose={() => setSheet(null)}>
         <View style={[styles.publishPage, {paddingTop: insets.top}]}>
           <View style={styles.publishHead}>
-            <Text variant="body" weight="800" style={{flex: 1}}>发布表盘</Text>
-            <Pressable accessibilityRole="button" accessibilityLabel="关闭发布" onPress={() => setSheet(null)} style={styles.headerBtn}>
+            <Text variant="body" weight="800" style={{flex: 1}}>安装表盘</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel="关闭安装" onPress={() => setSheet(null)} style={styles.headerBtn}>
               <Icon name="close" size={20} color="text" />
             </Pressable>
           </View>
@@ -1074,8 +1074,8 @@ export function EditorProScreen() {
               <Icon name="chevronRight" size={16} color="muted2" />
             </Pressable>
             <Pressable accessibilityRole="button" onPress={() => setSheet('install')} style={styles.moreRow}>
-              <Icon name="cloud" size={20} color="text" />
-              <Text variant="body" weight="600" style={{flex: 1}}>编译 / 安装 / 发布</Text>
+              <Icon name="download" size={20} color="text" />
+              <Text variant="body" weight="600" style={{flex: 1}}>安装到手表</Text>
               <Icon name="chevronRight" size={16} color="muted2" />
             </Pressable>
             <Pressable accessibilityRole="button" onPress={() => { void editor.save().then(ok => ok && editor.say('已保存到我的表盘')); }} style={styles.moreRow}>
