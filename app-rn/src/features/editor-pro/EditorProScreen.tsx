@@ -301,6 +301,10 @@ export function EditorProScreen() {
   const [dragBaseUri, setDragBaseUri] = useState<string | null>(null);
   /* FX-2237ca：拖动时用「上一张整图」裁出选中层来跟手（与松手后的像素一致）。 */
   const [dragSpriteUri, setDragSpriteUri] = useState<string | null>(null);
+  /* 2026-12-14（站长）：拖动只该带着**元素本身**走。以前裁的是整张渲染图的一块矩形，
+     连背景/邻居一起被拖走（看起来就是「框住的那块也在动」）。这里额外渲一张
+     「只有这个元素、背景透明」的图，拖动时只裁它。 */
+  const dragLayerCache = useRef<{id: string; key: string; uri: string} | null>(null);
   const [settleDrag, setSettleDrag] = useState<{dx: number; dy: number} | null>(null);
   const dragIdRef = useRef('');
   const dragSeq = useRef(0);
@@ -310,8 +314,7 @@ export function EditorProScreen() {
   const dragBaseKey = useMemo(
     () => [editor.target, editor.aodMode ? 'aod' : 'bright', editor.version].join('|'),
     [editor.target, editor.aodMode, editor.version],
-  );
-  const renderDragBase = useCallback(async (id: string) => {
+  );  const renderDragBase = useCallback(async (id: string) => {
     /* FX-2237az：引擎渲染整体关闭时，拖动底图也直接跳过（ProCanvas 自绘即可）。 */
     if (!ENGINE_PREVIEW) return null;
     const baseDesign = {
@@ -327,35 +330,67 @@ export function EditorProScreen() {
     dragCache.current = {id, key: dragBaseKey, uri: result.dataUrl};
     return result.dataUrl;
   }, [previewDesign, previewProject, editor.target, editor.aodMode, dragBaseKey]);
-  /* 选中后静置 320ms 先备一张「没有选中层」的底图；真正拖起来就不用等引擎。 */
+  /* 2026-12-14：只渲染选中元素自己（透明背景）——拖动时跟手的是它，不会把框里那块背景一起拖走。 */
+  const renderDragLayer = useCallback(async (id: string) => {
+    if (!ENGINE_PREVIEW) return null;
+    const layerDesign = {
+      ...(previewDesign as Record<string, any>),
+      /* 引擎只认 6 位 hex；这个非法值会让它明确「不画背景」并留 warning，正好得到透明像素。 */
+      background: {color: '#00000000', opacity: 0, imageId: null, gradient: null},
+      components: ((previewDesign as Record<string, any>).components ?? []).filter(
+        (c: any) => String(c?.id ?? '') === id,
+      ),
+    };
+    const project = {...previewProject, design: layerDesign};
+    const result = await renderDesignPreview(
+      buildRenderPayload(project, editor.target * 2, editor.aodMode ? 'aod' : 'bright', editor.sample),
+    );
+    dragLayerCache.current = {id, key: dragBaseKey, uri: result.dataUrl};
+    return result.dataUrl;
+  }, [previewDesign, previewProject, editor.target, editor.aodMode, dragBaseKey]);
+  /* 选中后静置 320ms 先备两张图：①没有选中层的底图；②只有选中层、透明底的贴图。
+     真正拖起来就不用等引擎。 */
   useEffect(() => {
     if (!editor.selection || dragging) return;
-    if (dragCache.current?.id === editor.selection && dragCache.current.key === dragBaseKey) return;
+    const id = String(editor.selection);
+    const baseReady = dragCache.current?.id === id && dragCache.current.key === dragBaseKey;
+    const layerReady = dragLayerCache.current?.id === id && dragLayerCache.current.key === dragBaseKey;
+    if (baseReady && layerReady) return;
     const timer = setTimeout(() => {
-      void renderDragBase(editor.selection as string).catch(() => {});
+      if (!baseReady) void renderDragBase(id).catch(() => {});
+      if (!layerReady) void renderDragLayer(id).catch(() => {});
     }, 320);
     return () => clearTimeout(timer);
-  }, [editor.selection, dragging, dragBaseKey, renderDragBase]);
+  }, [editor.selection, dragging, dragBaseKey, renderDragBase, renderDragLayer]);
   const startDrag = useCallback((id: string) => {
     setDragging(true);
     settleRef.current = false;
     setSettleDrag(null);
     dragIdRef.current = id;
-    /* 拿当前这张整图当「选中层的像素来源」——拖动过程就与松手后的画面完全一致。 */
-    setDragSpriteUri(renderUri);
+    /* 拖动过程只带着**这个元素**（透明底贴图），不再搬整张图的一块矩形。 */
+    const layer = dragLayerCache.current;
+    setDragSpriteUri(layer && layer.id === id && layer.key === dragBaseKey ? layer.uri : null);
     const cached = dragCache.current;
+    const seq = ++dragSeq.current;
     if (cached && cached.id === id && cached.key === dragBaseKey) {
       setDragBaseUri(cached.uri);
-      return;
+    } else {
+      setDragBaseUri(null);
+      void renderDragBase(id)
+        .then(uri => {
+          if (seq === dragSeq.current && dragIdRef.current === id) setDragBaseUri(uri);
+        })
+        .catch(() => {});
     }
-    setDragBaseUri(null);
-    const seq = ++dragSeq.current;
-    void renderDragBase(id)
-      .then(uri => {
-        if (seq === dragSeq.current && dragIdRef.current === id) setDragBaseUri(uri);
-      })
-      .catch(() => {});
-  }, [dragBaseKey, renderDragBase]);
+    /* 透明底贴图没备好就现渲一张；没回来之前 ProCanvas 用矢量画，不会出现「整块矩形」。 */
+    if (!(layer && layer.id === id && layer.key === dragBaseKey)) {
+      void renderDragLayer(id)
+        .then(uri => {
+          if (seq === dragSeq.current && dragIdRef.current === id && uri) setDragSpriteUri(uri);
+        })
+        .catch(() => {});
+    }
+  }, [dragBaseKey, renderDragBase, renderDragLayer]);
   const cancelDrag = useCallback(() => {
     dragIdRef.current = '';
     settleRef.current = false;

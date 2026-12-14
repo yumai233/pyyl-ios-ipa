@@ -6,8 +6,9 @@
  *   · 手势只产出「画布坐标的位移」，落模型由 `useProEditor` 发内核命令；
  *   · 吸附用 `EditorSnap.snapMove()`（唯一实现），本文件不写第二套阈值。
  */
-import React, {useMemo, useRef, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {Image, PanResponder, StyleSheet, View} from 'react-native';
+import Animated, {useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import Svg, {Circle, Defs, Ellipse, G, ClipPath, Image as SvgImage, Line, LinearGradient, Path, RadialGradient, Rect, Stop, Text as SvgText} from 'react-native-svg';
 import {getIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {snapMove} from '../../../../src/watchfaces/editor/EditorSnap.mjs';
@@ -349,7 +350,13 @@ function layerNode(layer: SceneLayer, scale: number) {
 }
 
 export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, settleDrag, previewFrameUri, renderUri, grid = false, gridSize = 8, ruler = false, snap = true, safeInset = null, guideLines, onGuideChange, dragSpriteUri = null}: Props) {
-  const [drag, setDrag] = useState<{dx: number; dy: number; guides: {v: number[]; h: number[]}} | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [dragGuides, setDragGuides] = useState<{v: number[]; h: number[]} | null>(null);
+  /* 拿不到「透明底元素贴图」时的兜底位移（正常不会用到，见 dragSpriteUri）。 */
+  const [fallbackDrag, setFallbackDrag] = useState<{dx: number; dy: number} | null>(null);
+  const dragX = useSharedValue(0);
+  const dragY = useSharedValue(0);
+  const guidesKeyRef = useRef('');
   const tapRef = useRef<{id: string; at: number} | null>(null);
   const longTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragRef = useRef<{started: boolean; dx: number; dy: number; pinch: number; zoom: number; guide?: {kind: 'v' | 'h'; index: number} | null}>({started: false, dx: 0, dy: 0, pinch: 0, zoom});
@@ -359,7 +366,14 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
     .filter(id => id !== selectedId)
     .map(id => scene.layers.find(layer => layer.id === id))
     .filter(Boolean) as SceneLayer[];
-  const dragOffset = drag ?? settleDrag;
+  /* 2026-12-14（站长「很卡顿」）：拖动位移不再每帧 setState —— 直接写 Reanimated
+     的 shared value（UI 线程平移贴图和虚线框），React 只在开始/结束各渲一次。 */
+  useEffect(() => {
+    if (!settleDrag) {
+      dragX.value = 0;
+      dragY.value = 0;
+    }
+  }, [settleDrag, dragX, dragY]);
   /* FX-2237bm：网格（间距可调，默认 8px，与网页的「网格间距」一致）。 */
   const gridInner = (() => {
     if (!grid) return null;
@@ -430,6 +444,9 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
   const faceTo = gradient ? String(gradient.to || bg.color) : String(bg.color);
   const radial = Boolean(gradient && gradient.kind === 'radial');
   const scale = (size / scene.target) * zoom;
+  const dragMoveStyle = useAnimatedStyle(() => ({
+    transform: [{translateX: dragX.value * scale}, {translateY: dragY.value * scale}],
+  }));
 
   const responder = useMemo(
     () =>
@@ -461,7 +478,11 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           const hit = hitTest(scene, sceneX, sceneY);
           onSelect(hit?.id ?? null);
           dragRef.current = {started: Boolean(hit), dx: 0, dy: 0, pinch: 0, zoom, guide: null};
+          dragX.value = 0;
+          dragY.value = 0;
+          setFallbackDrag(null);
           if (hit?.id) {
+            setDragActive(true);
             onDragStart?.(hit.id);
             const now = Date.now();
             const last = tapRef.current;
@@ -507,7 +528,16 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
             : {...raw, guides: {v: [] as number[], h: [] as number[]}};
           dragRef.current.dx = snapped.dx;
           dragRef.current.dy = snapped.dy;
-          setDrag({dx: snapped.dx, dy: snapped.dy, guides: snapped.guides});
+          /* UI 线程直接平移（不 setState）——这是「拖起来像 Link 一样跟手」的关键。 */
+          dragX.value = snapped.dx;
+          dragY.value = snapped.dy;
+          const key = `${snapped.guides.v.join(',')}|${snapped.guides.h.join(',')}`;
+          if (key !== guidesKeyRef.current) {
+            guidesKeyRef.current = key;
+            setDragGuides(snapped.guides);
+          }
+          /* 透明底元素贴图还没回来时，退回旧的「整图重画」兜底（会 setState，但只在极短的这一小段）。 */
+          if (!dragSpriteUri) setFallbackDrag({dx: snapped.dx, dy: snapped.dy});
           onDragMove?.(snapped.dx, snapped.dy);
         },
         onPanResponderRelease: () => {
@@ -522,9 +552,16 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           const moved = dragRef.current.started
             && (Math.abs(dragRef.current.dx) > 0.4 || Math.abs(dragRef.current.dy) > 0.4);
           if (moved) onDragEnd(dragRef.current.dx, dragRef.current.dy);
-          else onDragCancel?.();
+          else {
+            onDragCancel?.();
+            dragX.value = 0;
+            dragY.value = 0;
+          }
           dragRef.current = {started: false, dx: 0, dy: 0, pinch: 0, zoom};
-          setDrag(null);
+          setDragActive(false);
+          setDragGuides(null);
+          guidesKeyRef.current = '';
+          setFallbackDrag(null);
         },
         onPanResponderTerminate: () => {
           if (dragRef.current.guide) {
@@ -536,11 +573,16 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
             longTimer.current = null;
           }
           onDragCancel?.();
+          dragX.value = 0;
+          dragY.value = 0;
           dragRef.current = {started: false, dx: 0, dy: 0, pinch: 0, zoom};
-          setDrag(null);
+          setDragActive(false);
+          setDragGuides(null);
+          guidesKeyRef.current = '';
+          setFallbackDrag(null);
         },
       }),
-    [scene, scale, zoom, selected, onSelect, onDragEnd, onZoom, onDragStart, onDragMove, onDragCancel, guideLines, onGuideChange],
+    [scene, scale, zoom, selected, onSelect, onDragEnd, onZoom, onDragStart, onDragMove, onDragCancel, guideLines, onGuideChange, dragSpriteUri],
   );
 
   return (
@@ -637,20 +679,21 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           ))}
           {selected ? (
             <Rect
-              x={selected.box.x + (dragOffset?.dx || 0)}
-              y={selected.box.y + (dragOffset?.dy || 0)}
+              x={selected.box.x}
+              y={selected.box.y}
               width={selected.box.w}
               height={selected.box.h}
               fill="none"
               stroke={colors.accent}
               strokeWidth={2}
               strokeDasharray="6 4"
+              opacity={dragActive || settleDrag ? 0 : 1}
             />
           ) : null}
-          {drag?.guides.v.map((line, index) => (
+          {(dragGuides?.v || []).map((line, index) => (
             <Line key={`v${index}`} x1={line} y1={0} x2={line} y2={scene.target} stroke={colors.accent} strokeWidth={1} />
           ))}
-          {drag?.guides.h.map((line, index) => (
+          {(dragGuides?.h || []).map((line, index) => (
             <Line key={`h${index}`} x1={0} y1={line} x2={scene.target} y2={line} stroke={colors.accent} strokeWidth={1} />
           ))}
         </G>
@@ -668,8 +711,8 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
                 现在改成：从**上一张整图**里把这一层的像素裁下来平移（`dragSpriteUri`），
                 底图是不含这一层的渲染图 ⇒ 拖动过程与松手后的像素完全一致。
                 只有拿不到整图时才退回矢量重画。 */}
-            {dragOffset && selected && !dragSpriteUri ? (
-              <G transform={`translate(${dragOffset.dx}, ${dragOffset.dy})`}>
+            {fallbackDrag && selected && !dragSpriteUri ? (
+              <G transform={`translate(${fallbackDrag.dx}, ${fallbackDrag.dy})`}>
                 {layerIcon(selected, scene.target / 800)}
                 {layerNode(selected, scene.target / 800)}
               </G>
@@ -689,44 +732,49 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
             ))}
             {selected ? (
               <Rect
-                x={selected.box.x + (dragOffset?.dx || 0)}
-                y={selected.box.y + (dragOffset?.dy || 0)}
+                x={selected.box.x}
+                y={selected.box.y}
                 width={selected.box.w}
                 height={selected.box.h}
                 fill="none"
                 stroke={colors.accent}
                 strokeWidth={2}
                 strokeDasharray="6 4"
+                opacity={dragActive || settleDrag ? 0 : 1}
               />
             ) : null}
-            {drag?.guides.v.map((line, index) => (
+            {(dragGuides?.v || []).map((line, index) => (
               <Line key={`rv${index}`} x1={line} y1={0} x2={line} y2={scene.target} stroke={colors.accent} strokeWidth={1} />
             ))}
-            {drag?.guides.h.map((line, index) => (
+            {(dragGuides?.h || []).map((line, index) => (
               <Line key={`rh${index}`} x1={0} y1={line} x2={scene.target} y2={line} stroke={colors.accent} strokeWidth={1} />
             ))}
           </G>
         </Svg>
       ) : null}
-      {/* FX-2237ca：拖动时把选中层的**像素**裁出来平移（和松手后的引擎图逐像素一致）。
-          裁剪框比元素盒子各放 8%（阴影/发光不会被切掉）。 */}
-      {dragSpriteUri && dragOffset && selected ? (() => {
+      {/* 2026-12-14（站长）：
+          ① 拖动只带着**元素本身**（透明底贴图，`dragSpriteUri`），不会把框里那块背景一起搬走；
+          ② 位移走 Reanimated（UI 线程），React 不再每帧重渲染整个画布 ⇒ 跟手不卡；
+          ③ 虚线框也用同一层 Animated View 跟手，松手后由模型里的新位置接管。 */}
+      {(dragActive || settleDrag) && selected && dragSpriteUri ? (() => {
         const pad = 0.08;
         const box = selected.box;
         const px = box.w * pad;
         const py = box.h * pad;
         return (
-          <View
+          <Animated.View
             pointerEvents="none"
-            style={{
-              position: 'absolute',
-              left: (box.x - px) * scale,
-              top: (box.y - py) * scale,
-              width: Math.max(1, (box.w + px * 2) * scale),
-              height: Math.max(1, (box.h + py * 2) * scale),
-              overflow: 'hidden',
-              transform: [{translateX: dragOffset.dx * scale}, {translateY: dragOffset.dy * scale}],
-            }}>
+            style={[
+              {
+                position: 'absolute',
+                left: (box.x - px) * scale,
+                top: (box.y - py) * scale,
+                width: Math.max(1, (box.w + px * 2) * scale),
+                height: Math.max(1, (box.h + py * 2) * scale),
+                overflow: 'hidden',
+              },
+              dragMoveStyle,
+            ]}>
             <Image
               source={{uri: dragSpriteUri}}
               fadeDuration={0}
@@ -739,9 +787,27 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
                 height: size,
               }}
             />
-          </View>
+          </Animated.View>
         );
       })() : null}
+      {(dragActive || settleDrag) && selected ? (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            {
+              position: 'absolute',
+              left: selected.box.x * scale,
+              top: selected.box.y * scale,
+              width: Math.max(1, selected.box.w * scale),
+              height: Math.max(1, selected.box.h * scale),
+              borderWidth: 2,
+              borderColor: colors.accent,
+              borderStyle: 'dashed',
+            },
+            dragMoveStyle,
+          ]}
+        />
+      ) : null}
     </View>
   );
 }
