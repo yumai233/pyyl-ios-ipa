@@ -82,7 +82,7 @@ export function ConfigPanel({editor, zone}: Props) {
           setConfigForSelectedZone(path, field.key, next === '' ? null : next);
         };
         return (
-          <FieldRow key={field.key} label={field.label} hint={field.key}>
+          <FieldRow key={field.key} label={field.label}>
             {control === 'rect' ? (
               <RectField value={value} onCommit={commit} />
             ) : control === 'point' ? (

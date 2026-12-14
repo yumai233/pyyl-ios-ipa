@@ -1,7 +1,7 @@
 import React, {useEffect} from 'react';
 import {Modal, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
-import {Gesture, GestureDetector} from 'react-native-gesture-handler';
+import {Gesture, GestureDetector, GestureHandlerRootView} from 'react-native-gesture-handler';
 import {colors, radius, space} from '../design/tokens';
 import {shape} from '../design/platform';
 import {distance, dur, easing, motionEnabled, motionMs} from '../design/motion';
@@ -81,9 +81,15 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, sheetHeight]);
 
-  /* FX-2237cl：抓顶部横条往上/下拉（半屏 ↔ 全屏）；拉过 18% 就关。 */
+  /* FX-2237cl（2026-12-14 修）：抓顶部横条往上/下拉（半屏 ↔ 全屏）；点一下横条也能切换。
+     ⚠ 真因：`Modal` 在 Android/iOS 上会把内容挂到**另一套原生视图树**，App 根部那个
+     `GestureHandlerRootView` 管不到这里 —— 不在 Modal 内再包一层，横条手势根本不会触发，
+     表现就是「怎么拉都没反应」（按钮能用，因为它走的是 Pressable 而不是 gesture-handler）。 */
   const expandPan = Gesture.Pan()
     .enabled(expandable)
+    .activeOffsetY([-6, 6])
+    .failOffsetX([-24, 24])
+    .shouldCancelWhenOutside(false)
     .onBegin(() => {
       dragStart.value = expandHeight.value;
     })
@@ -105,6 +111,20 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
         easing: easing.spring,
       });
     });
+
+  /* 轻点横条 = 半屏 / 全屏切换（拖不动的人也能用；比只靠拖更不容易「看起来没反应」）。 */
+  const grabTap = Gesture.Tap()
+    .enabled(expandable)
+    .maxDuration(320)
+    .maxDistance(14)
+    .onEnd((_e, success) => {
+      if (!success) return;
+      const mid = (sheetHeight + fullHeight) / 2;
+      const to = expandHeight.value > mid ? sheetHeight : fullHeight;
+      expandHeight.value = withTiming(to, {duration: motionMs(dur.detail), easing: easing.spring});
+    });
+
+  const grabGesture = Gesture.Race(expandPan, grabTap);
 
   const pan = Gesture.Pan()
     .enabled(panEnabled && !expandable)
@@ -139,34 +159,44 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
 
   return (
     <Modal visible transparent animationType="none" onRequestClose={onClose} statusBarTranslucent>
-      {/* FX-2237ap：退场动画期间（或回调没回来时）也不许再吃触摸 —— 全屏 Modal 留在屏上
-          会让整页「什么都点不了」，这是本仓库反复踩过的坑（FX-2179）。 */}
-      <View style={styles.root} pointerEvents={visible ? 'auto' : 'none'}>
-        <Animated.View style={[styles.backdrop, backdropStyle]}>
-          <RNPressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭面板" />
-        </Animated.View>
-        <GestureDetector gesture={pan}>
-          <Animated.View style={[styles.sheet, animStyle]}>
-            {grabber ? (
-              expandable ? (
-                <GestureDetector gesture={expandPan}>
-                  <View style={styles.grabberWrap} accessibilityLabel="上拉全屏 / 下拉收起">
-                    <View style={styles.grabber} />
-                  </View>
-                </GestureDetector>
-              ) : (
-                <View style={styles.grabber} />
-              )
-            ) : null}
-            {textChildren(children)}
+      {/* FX-2237cl（2026-12-14 修）：Modal 的内容不在 App 根视图树里，必须在这里再包一层
+          GestureHandlerRootView，否则抽屉里的任何 gesture-handler 手势都不会触发。 */}
+      <GestureHandlerRootView style={styles.modalRoot}>
+        {/* FX-2237ap：退场动画期间（或回调没回来时）也不许再吃触摸 —— 全屏 Modal 留在屏上
+            会让整页「什么都点不了」，这是本仓库反复踩过的坑（FX-2179）。 */}
+        <View style={styles.root} pointerEvents={visible ? 'auto' : 'none'}>
+          <Animated.View style={[styles.backdrop, backdropStyle]}>
+            <RNPressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭面板" />
           </Animated.View>
-        </GestureDetector>
-      </View>
+          <GestureDetector gesture={pan}>
+            <Animated.View style={[styles.sheet, animStyle]}>
+              {grabber ? (
+                expandable ? (
+                  <GestureDetector gesture={grabGesture}>
+                    <View
+                      style={styles.grabberWrap}
+                      hitSlop={{top: 10, bottom: 10, left: 48, right: 48}}
+                      accessibilityRole="button"
+                      accessibilityLabel="上拉全屏，下拉收起"
+                      accessibilityHint="向上拖横条可全屏，点一下也能切换">
+                      <View style={styles.grabber} />
+                    </View>
+                  </GestureDetector>
+                ) : (
+                  <View style={styles.grabber} />
+                )
+              ) : null}
+              {textChildren(children)}
+            </Animated.View>
+          </GestureDetector>
+        </View>
+      </GestureHandlerRootView>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
+  modalRoot: {flex: 1},
   root: {flex: 1, justifyContent: 'flex-end'},
   backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: colors.overlay},
   sheet: {

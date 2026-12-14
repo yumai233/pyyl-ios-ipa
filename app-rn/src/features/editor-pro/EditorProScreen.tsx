@@ -32,18 +32,14 @@ import {useProEditor, findLayer} from './useProEditor';
 import {tabForComponent} from './tabForComponent';
 import {mark} from '../../app/breadcrumb';
 import {EditorTabs, EditorAddBar, type EditorTabId} from './panels/EditorTabs';
-import {LayersPanel} from './panels/LayersPanel';
 import {FeedbackSheet} from './panels/FeedbackSheet';
 import {InstallPublishPanel} from './panels/ExtrasPanels';
 import {buildScene} from '../../editor-core';
 
-type SheetId = 'more' | 'elements' | 'import' | 'install' | 'automation' | 'guides' | 'preview' | 'face';
+type SheetId = 'more' | 'import' | 'install' | 'automation' | 'guides' | 'preview' | 'face';
 
-const MORE_ROWS: {id: SheetId; label: string; icon: 'layers' | 'sliders' | 'cloud' | 'download' | 'bluetooth' | 'settings' | 'device'}[] = [
-  /* FX-2237ck（站长 2026-12-14）：COROS 固件没有上/中/下层序，所以这里不叫「图层」，
-     叫「元素」；导入在创作中心已有入口、装机/发布在右上角「发布」、自动化整块不要。 */
-  {id: 'elements', label: '元素', icon: 'layers'},
-];
+/* 2026-12-14（站长）：元素清单不再是悬浮窗，也不是「更多」里的一行 —— 顶部「已添加」直接展开下面的清单卡。 */
+const MORE_ROWS: {id: SheetId; label: string; icon: 'layers' | 'sliders' | 'cloud' | 'download' | 'bluetooth' | 'settings' | 'device'}[] = [];
 
 export function EditorProScreen() {
   const navigation = useNavigation<any>();
@@ -532,7 +528,7 @@ export function EditorProScreen() {
 
   const sheetTitle = useMemo(() => {
     if (!sheet) return '';
-    const titles: Record<string, string> = {more: '更多', elements: '元素', guides: '辅助线', preview: '预览与检查', face: '表盘设置'};
+    const titles: Record<string, string> = {more: '更多', guides: '辅助线', preview: '预览与检查', face: '表盘设置'};
     return titles[sheet] ?? '';
   }, [sheet]);
 
@@ -896,7 +892,11 @@ export function EditorProScreen() {
       <EditorAddBar
         editor={editor}
         onAdd={() => setAddOpen(true)}
-        onLayers={() => setSheet('elements')}
+        onLayers={() => {
+          /* 2026-12-14（站长）：已添加不再开悬浮窗，直接切到下面那张清单卡。 */
+          editor.setSelection(null);
+          setTab('arrange');
+        }}
         onTab={setTab}
         onClear={() => editor.setSelection(null)}
       />
@@ -911,7 +911,7 @@ export function EditorProScreen() {
         scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled">
         {/* 页签 + 内容 */}
-        <EditorTabs editor={editor} tab={tab} onChangeTab={setTab} onAdd={() => setAddOpen(true)} onLayers={() => setSheet('elements')} multiIds={multiMode ? multiIds : []} />
+        <EditorTabs editor={editor} tab={tab} onChangeTab={setTab} onAdd={() => setAddOpen(true)} onLayers={() => { editor.setSelection(null); setTab('arrange'); }} multiIds={multiMode ? multiIds : []} />
       </Animated.ScrollView>
 
       {/* 反馈 Bug（与网页同一个收件箱） */}
@@ -1124,7 +1124,7 @@ export function EditorProScreen() {
             ))}
           </ScrollView>
         ) : null}
-        {sheet === 'elements' ? <LayersPanel editor={editor} /> : null}
+
         
 
         

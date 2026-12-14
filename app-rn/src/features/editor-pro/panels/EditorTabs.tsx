@@ -36,6 +36,7 @@ import {corosUserStatus} from '../../../data/remote/corosAccount';
 import {CorosLoginModal} from '../ui/CorosLoginModal';
 import {AccountLoginSheet} from '../../../components/AccountLoginSheet';
 import {InspectorPanel} from './InspectorPanel';
+import {ElementsPanel} from './LayersPanel';
 import {ConfigAssetCards} from './ConfigAssetCards';
 import {tabForComponent} from '../tabForComponent';
 import {auth} from '../../../ble/auth';
@@ -208,6 +209,9 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
   const activeTab: EditorTabId = (peek ?? selectedTab) ?? tab;
   const showHome = !component && activeTab === 'home';
   const showInspector = Boolean(component && editor.selectedLayer);
+  /* 2026-12-14（站长）：选中元素时只显示**它自己的**属性；全局设置（配色 / 常亮 / 背景）
+     和列表页不要挤在下面。需要字体/图标时用 `peek` 临时打开对应页（「‹ 当前对象」返回）。 */
+  const tabAllowed = (id: EditorTabId) => !showInspector || peek === id;
   /* 「表盘」总览里时钟卡同屏铺开 ⇒ 字体/账号那几条要在 home 也跑。 */
   const needClock = activeTab === 'clock' || showHome;
   /* 换了选中对象就退出「换图标」的临时页。 */
@@ -217,8 +221,6 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
   const [busyPhoto, setBusyPhoto] = useState(false);
   /* FX-2237cj：开源字体库（与网页同一个弹窗）。 */
   const [fontPicker, setFontPicker] = useState(false);
-  /* FX-2237cf：已添加列表的搜索（网页 `#feLayerSearch`）。 */
-  const [layerQuery, setLayerQuery] = useState('');
   const nav = useNavigation<any>();
   /* 官方模板：与网页同一个服务端目录（需要登录会员）。 */
   const [officialCatalog, setOfficialCatalog] = useState<OfficialCatalog>('editable');
@@ -420,109 +422,35 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
 
       {showInspector ? (
         <Card>
-          <InspectorPanel editor={editor} layer={editor.selectedLayer!} embedded onPickIcon={() => setPeek('icons')} />
+          <InspectorPanel
+            editor={editor}
+            layer={editor.selectedLayer!}
+            embedded
+            onPickIcon={() => setPeek('icons')}
+            onPickFont={() => setPeek('clock')}
+            onOpenFaceSettings={() => {
+              editor.setSelection(null);
+              onChangeTab('home');
+            }}
+          />
         </Card>
       ) : null}
 
       {activeTab === 'arrange' ? (
-        <Card title="已添加" hint="点一个就选中；选中后画布上直接拖动。">
-          <TextInput
-            value={layerQuery}
-            onChangeText={setLayerQuery}
-            placeholder="搜索已添加的元素 / 类型"
-            placeholderTextColor={colors.muted2}
-            style={styles.search}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
+        <Card title="已添加">
+          <ElementsPanel editor={editor} embedded />
           <View style={styles.chipRow}>
             <Chip
               label="成组"
               onPress={() => editor.groupSelection(Array.from(new Set([...(multiIds ?? []), ...(editor.selection ? [editor.selection] : [])])))}
             />
             <Chip label="解组" onPress={() => editor.ungroupSelection()} />
-            <Chip label="元素清单…" onPress={() => onLayers?.()} />
             <Chip label="一键排行" onPress={() => editor.arrangeLiveData()} />
           </View>
-          <View style={styles.chipRow}>
-            {(editor.project.design.components ?? [])
-              .filter((item: any) => {
-                const query = layerQuery.trim();
-                if (!query) return true;
-                return String(item.name ?? '').includes(query) || String(item.type ?? '').includes(query);
-              })
-              .map((item: any) => (
-                <Chip
-                  key={item.id}
-                  label={item.name || item.id}
-                  active={editor.selection === item.id}
-                  onPress={() => editor.setSelection(item.id)}
-                />
-              ))}
-            <Chip label="添加元素" icon="＋" active={false} onPress={() => (onAdd ? onAdd() : onChangeTab('add'))} />
-          </View>
-          {component && component.type === 'image' ? (
-            <>
-              <Text variant="caption" weight="700" color="muted" style={styles.sub}>裁剪（0–100%）</Text>
-              {([['x', '左'], ['y', '上'], ['w', '宽'], ['h', '高']] as const).map(([axis, label]) => {
-                const crop = (component.style?.crop ?? {x: 0, y: 0, w: 1, h: 1}) as Record<string, number>;
-                return (
-                  <View key={axis} style={styles.cropRow}>
-                    <Text variant="label" color="muted2" style={styles.cropLabel}>{label}</Text>
-                    <Slider
-                      style={{flex: 1}}
-                      minimumValue={0}
-                      maximumValue={axis === 'w' || axis === 'h' ? 1 : 0.9}
-                      step={0.01}
-                      value={Number(crop[axis] ?? (axis === 'w' || axis === 'h' ? 1 : 0))}
-                      onSlidingComplete={value => {
-                        const next = {...crop, [axis]: value};
-                        if (next.w <= 0) next.w = 0.05;
-                        if (next.h <= 0) next.h = 0.05;
-                        void editor.setCrop(component.id, next as any);
-                      }}
-                      minimumTrackTintColor={colors.accent}
-                      thumbTintColor={colors.accent}
-                    />
-                  </View>
-                );
-              })}
-              <Text variant="label" color="muted2">从照片自动取色需要本机解码（未接）；可先用「颜色」页的色板。</Text>
-            </>
-          ) : null}
-
-          {component ? (
-            <>
-              <View style={styles.switchRow}>
-                <Text variant="caption" weight="700">在表盘上显示</Text>
-                <Switch value={component.visible !== false} onValueChange={() => editor.toggleVisible(component.id)} />
-              </View>
-              <View style={styles.switchRow}>
-                <Text variant="caption" weight="700">锁定位置</Text>
-                <Switch value={Boolean(component.locked)} onValueChange={() => editor.toggleLock(component.id)} />
-              </View>
-              <View style={styles.padRow}>
-                <View style={styles.pad}>
-                  <Pressable onPress={() => editor.moveSelectedBy(0, -1, '上移')} style={styles.padBtn}><Text weight="800">↑</Text></Pressable>
-                  <View style={styles.padMid}>
-                    <Pressable onPress={() => editor.moveSelectedBy(-1, 0, '左移')} style={styles.padBtn}><Text weight="800">←</Text></Pressable>
-                    <Pressable onPress={editor.centerSelected} style={styles.centerBtn}><Text variant="caption" weight="800">居中</Text></Pressable>
-                    <Pressable onPress={() => editor.moveSelectedBy(1, 0, '右移')} style={styles.padBtn}><Text weight="800">→</Text></Pressable>
-                  </View>
-                  <Pressable onPress={() => editor.moveSelectedBy(0, 1, '下移')} style={styles.padBtn}><Text weight="800">↓</Text></Pressable>
-                </View>
-                <Text variant="label" color="muted2">
-                  {Math.round(component.box?.x ?? 0)}, {Math.round(component.box?.y ?? 0)}
-                </Text>
-              </View>
-            </>
-          ) : (
-            <Text variant="label" color="muted2">点上面的元素，或点表盘上的部件。</Text>
-          )}
         </Card>
       ) : null}
 
-      {(activeTab === 'clock' || showHome) ? (
+      {(activeTab === 'clock' || showHome) && tabAllowed('clock') ? (
         <Card title="时钟" hint="版式、字体、字重、尺寸。">
           <View style={styles.chipRow}>
             {CLOCK_STYLES.filter((item: any) => item.card).map((item: any) => (
@@ -540,7 +468,7 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
             ))}
           </View>
           <Text variant="caption" color="muted2" style={styles.fontHint}>
-            字体只保留三类：官方字模 / 网页字体库（开源）/ 上传本机 TTF。旧的内置预设已去掉（那几套在手机上不可用）。
+            官方字模 / 开源字体 / 本机字体，三选一。
           </Text>
           <Text variant="caption" weight="700" color="muted" style={styles.sub}>官方字模</Text>
           <View style={styles.chipRow}>
@@ -698,7 +626,7 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
         </Card>
       ) : null}
 
-      {(activeTab === 'colors' || showHome) ? (
+      {(activeTab === 'colors' || showHome) && tabAllowed('colors') ? (
         <Card title="颜色" hint="主题色表 + 角色颜色（时间/日期/实时数据）。">
           <Text variant="caption" weight="700" color="muted">颜色主题</Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.strip}>
@@ -734,7 +662,7 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
         </Card>
       ) : null}
 
-      {(activeTab === 'date' || showHome) ? (
+      {(activeTab === 'date' || showHome) && tabAllowed('date') ? (
         <Card title="日期" hint="语言、星期、月份写法；位置在「排列」里改。">
           {!dateComponent ? (
             <Chip label="加一个日期" onPress={() => editor.addComponent('date')} />
@@ -911,7 +839,7 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
         </Card>
       ) : null}
 
-      {activeTab === 'icons' ? (
+      {activeTab === 'icons' && tabAllowed('icons') ? (
         <>
           <Card title="图标" hint="电池图标四种形态；心率/步数等图标颜色在「颜色」里统一改。">
             <Text variant="caption" weight="700" color="muted">电池图标</Text>
@@ -1005,13 +933,10 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
         </>
       ) : null}
 
-      {activeTab === 'aod' ? (
-        <Card title="常亮显示" hint="手腕放下时显示调暗的表盘；最多 4 个实时值。">
+      {activeTab === 'aod' && tabAllowed('aod') ? (
+        <Card title="常亮显示" hint="手腕放下时显示；最多 4 个实时值。">
           <View style={styles.switchRow}>
-            <View style={{flex: 1}}>
-              <Text variant="caption" weight="700">常亮显示</Text>
-              <Text variant="label" color="muted2">预览切到息屏；关闭后只看亮屏。</Text>
-            </View>
+            <Text variant="caption" weight="700">开启常亮预览</Text>
             <Switch value={editor.aodMode} onValueChange={value => editor.setAodMode(value)} />
           </View>
           <Text variant="caption" weight="700" color="muted" style={styles.sub}>预览亮度</Text>
@@ -1028,7 +953,7 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
           {time ? (
             <>
               <View style={styles.switchRow}>
-                <Text variant="caption" weight="700">秒</Text>
+                <Text variant="caption" weight="700">显示秒</Text>
                 <Switch
                   value={Boolean(time.binding?.showSeconds)}
                   onValueChange={value => editor.setBindingValue(time.id, 'showSeconds', value)}

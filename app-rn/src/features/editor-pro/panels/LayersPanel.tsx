@@ -1,12 +1,9 @@
 /**
- * LayersPanel.tsx —— 「元素」清单（原来的「图层」）
+ * LayersPanel.tsx —— 「已添加」元素清单（不是弹窗，嵌在下方菜单卡里）
  *
- * 站长 2026-12-14：
- *   「图层这个功能非常糟糕，根本看不出来哪个图层在哪里；而且它并不是真正的层 ——
- *    高驰设备不允许上/中/下，所以你要换个说法，仔细优化图层那个界面。」
- *
- * ⇒ 改名「元素」；没有层序（固件不支持），只做：搜索 / 重命名 / 显示 / 锁定 / 选中高亮；
- *   每行给出「类型 · 尺寸」，点一下就在画布上选中它。
+ * 只做：搜索 / 重命名 / 显示 / 锁定 / 选中高亮；每行给出「类型 · 尺寸」，
+ * 点一下就在画布上选中它（选中后上方就是它的属性面板）。
+ * 2026-12-14（站长）：点开不能解释任何多余文字，也不许开悬浮窗。
  */
 import React, {useMemo, useState} from 'react';
 import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
@@ -30,9 +27,8 @@ const TYPE_LABEL: Record<string, string> = {
   stateIcon: '状态图标',
 };
 
-export function ElementsPanel({editor}: {editor: ProEditor}) {
+export function ElementsPanel({editor, embedded = false}: {editor: ProEditor; embedded?: boolean}) {
   const [query, setQuery] = useState('');
-  /* FX-2237ck：不再按 order 排「上/下」—— 固件没有层序，这里按清单顺序即可。 */
   const layers = useMemo(() => {
     const needle = query.trim();
     return editor.scene.layers.filter(layer => {
@@ -42,18 +38,8 @@ export function ElementsPanel({editor}: {editor: ProEditor}) {
     });
   }, [editor.scene.layers, editor.selection, editor.version, query]);
 
-  return (
-    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-      <View style={styles.head}>
-        <View style={{flex: 1}}>
-          <Text variant="secondary" weight="800">元素</Text>
-          <Text variant="label" color="muted2" style={styles.hint}>
-            COROS 固件不支持上 / 中 / 下层序，所以这里没有「层」的概念；点一行就在画布上选中它，点画布也能反过来选中这里。
-          </Text>
-        </View>
-        <Text variant="label" weight="700" color="muted">{layers.length} 个</Text>
-      </View>
-
+  const body = (
+    <>
       <View style={styles.searchRow}>
         <Icon name="search" size={16} color="muted2" />
         <TextInput
@@ -117,10 +103,16 @@ export function ElementsPanel({editor}: {editor: ProEditor}) {
 
       {!layers.length ? (
         <Text variant="label" color="muted2" style={styles.empty}>
-          {query ? '没有匹配的元素。' : '还没有元素：点顶部「添加元素」。'}
+          {query ? '没有匹配的元素。' : '还没有元素。'}
         </Text>
       ) : null}
-      <View style={{height: 80}} />
+    </>
+  );
+
+  if (embedded) return <View style={styles.embedded}>{body}</View>;
+  return (
+    <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      {body}
     </ScrollView>
   );
 }
@@ -130,8 +122,7 @@ export const LayersPanel = ElementsPanel;
 
 const styles = StyleSheet.create({
   content: {paddingHorizontal: space.l},
-  head: {flexDirection: 'row', alignItems: 'flex-start', gap: space.s, paddingBottom: 8},
-  hint: {lineHeight: 18, marginTop: 2},
+  embedded: {paddingTop: 2},
   searchRow: {
     flexDirection: 'row',
     alignItems: 'center',

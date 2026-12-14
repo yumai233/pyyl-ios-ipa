@@ -29,22 +29,24 @@ export function formatRect(rect: {x: number; y: number; w: number; h: number}): 
   return `{${Math.round(rect.x)},${Math.round(rect.y)},${Math.round(rect.w)},${Math.round(rect.h)}}`;
 }
 
-type RowProps = {label: string; hint?: string; children: React.ReactNode};
+type RowProps = {label: string; stacked?: boolean; children: React.ReactNode};
 
-export function FieldRow({label, hint, children}: RowProps) {
+/**
+ * 一行一个字段：标签在左、控件在右（`stacked` 时标签在上、控件整行铺开）。
+ * 2026-12-14（站长反馈）：以前标签下面再占一行放控件、还挂着 `style.xxx` 这种英文路径，
+ * 又长又难懂 —— 这里只留中文标签，控件紧跟其后。
+ */
+export function FieldRow({label, stacked = false, children}: RowProps) {
   return (
-    <View style={styles.row}>
-      <View style={styles.rowHead}>
-        <Text variant="secondary" weight="600" numberOfLines={1} style={styles.rowLabel}>
-          {label}
-        </Text>
-        {hint ? (
-          <Text variant="caption" color="muted2" numberOfLines={1} style={styles.rowHint}>
-            {hint}
-          </Text>
-        ) : null}
-      </View>
-      <View style={styles.rowBody}>{textChildren(children)}</View>
+    <View style={[styles.row, stacked && styles.rowStacked]}>
+      <Text
+        variant="secondary"
+        weight="600"
+        numberOfLines={1}
+        style={[styles.rowLabel, stacked ? styles.rowLabelStacked : null]}>
+        {label}
+      </Text>
+      <View style={[styles.rowBody, stacked && styles.rowBodyStacked]}>{textChildren(children)}</View>
     </View>
   );
 }
@@ -55,20 +57,22 @@ export function TextField({value, onCommit, placeholder, keyboard = 'default'}: 
   const [draft, setDraft] = useState(String(value ?? ''));
   useEffect(() => setDraft(String(value ?? '')), [value]);
   return (
-    <TextInput
-      style={styles.input}
-      value={draft}
-      placeholder={placeholder}
-      placeholderTextColor={colors.muted2}
-      keyboardType={keyboard === 'numeric' ? 'numbers-and-punctuation' : 'default'}
-      autoCapitalize="none"
-      autoCorrect={false}
-      onChangeText={setDraft}
-      onEndEditing={() => {
-        if (draft !== String(value ?? '')) onCommit(draft);
-      }}
-      accessibilityLabel={placeholder}
-    />
+    <View style={styles.inputWrap}>
+      <TextInput
+        style={styles.input}
+        value={draft}
+        placeholder={placeholder}
+        placeholderTextColor={colors.muted2}
+        keyboardType={keyboard === 'numeric' ? 'numbers-and-punctuation' : 'default'}
+        autoCapitalize="none"
+        autoCorrect={false}
+        onChangeText={setDraft}
+        onEndEditing={() => {
+          if (draft !== String(value ?? '')) onCommit(draft);
+        }}
+        accessibilityLabel={placeholder}
+      />
+    </View>
   );
 }
 
@@ -149,7 +153,9 @@ export function ColorField({value, onCommit}: {value: string | undefined; onComm
   return (
     <View style={styles.groupRow}>
       <View style={[styles.swatch, {backgroundColor: valid ? text : colors.sand}]} />
-      <TextField value={text} onCommit={onCommit} placeholder="#RRGGBB" />
+      <View style={styles.grow}>
+        <TextField value={text} onCommit={onCommit} placeholder="#RRGGBB" />
+      </View>
     </View>
   );
 }
@@ -222,33 +228,40 @@ export function SectionTitle({title, subtitle, count}: {title: string; subtitle?
 
 const styles = StyleSheet.create({
   row: {
-    paddingVertical: space.s,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.s,
+    minHeight: 44,
+    paddingVertical: 3,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.line,
   },
-  rowHead: {flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: space.s},
-  rowLabel: {flexShrink: 1},
-  rowHint: {flexShrink: 0, maxWidth: '45%'},
-  rowBody: {marginTop: 6},
+  rowStacked: {flexDirection: 'column', alignItems: 'stretch', paddingVertical: 6},
+  rowLabel: {width: 84, flexShrink: 0},
+  rowLabelStacked: {width: 'auto'},
+  rowBody: {flex: 1, alignItems: 'flex-end'},
+  rowBodyStacked: {alignItems: 'stretch', marginTop: 6},
+  inputWrap: {flexGrow: 1, flexShrink: 1, minWidth: 0},
   input: {
-    minHeight: 38,
+    minHeight: 36,
     borderRadius: shape.field,
     borderWidth: 1,
     borderColor: colors.line,
     paddingHorizontal: space.s,
-    paddingVertical: 6,
+    paddingVertical: 5,
     color: colors.text,
     backgroundColor: colors.panel,
     fontSize: 14,
   },
-  inputTiny: {minWidth: 56, flexGrow: 1, textAlign: 'center'},
+  inputTiny: {minWidth: 54, flexGrow: 1, textAlign: 'center'},
   groupRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  grow: {flex: 1, minWidth: 0},
   cell: {flex: 1},
-  numberRow: {flexDirection: 'row', alignItems: 'center', gap: space.m},
-  numberValue: {minWidth: 72, textAlign: 'center'},
+  numberRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 6},
+  numberValue: {minWidth: 54, textAlign: 'center'},
   stepButton: {
-    width: 38,
-    height: 38,
+    width: 32,
+    height: 32,
     borderRadius: radius.pill,
     borderWidth: 1,
     borderColor: colors.line,
@@ -256,15 +269,15 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: colors.panel,
   },
-  swatch: {width: 30, height: 30, borderRadius: 8, borderWidth: 1, borderColor: colors.line},
+  swatch: {width: 28, height: 28, borderRadius: 8, borderWidth: 1, borderColor: colors.line},
   segmented: {flexDirection: 'row', gap: 6, flexWrap: 'wrap'},
   segment: {
     paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingVertical: 5,
     borderRadius: radius.pill,
     backgroundColor: colors.sand,
   },
   segmentActive: {backgroundColor: colors.accentPill},
-  section: {paddingTop: space.m, paddingBottom: space.s},
+  section: {paddingTop: 12, paddingBottom: 2},
   sectionHead: {flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between'},
 });

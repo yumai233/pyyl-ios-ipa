@@ -12,6 +12,7 @@ import {Icon, type IconName} from '../../ui/Icon';
 import {BlurView} from '@react-native-community/blur';
 import {Pressable} from '../../ui/Pressable';
 import {Text, textChildren} from '../../ui/Text';
+import {TopProgressiveBlur} from '../../ui/TopProgressiveBlur';
 import type {RootStackParamList, TabParamList} from './types';
 import {HomeScreen} from '../../features/market/HomeScreen';
 import {MarketScreen} from '../../features/market/MarketScreen';
@@ -167,7 +168,12 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
   /* FX-2237i：iOS 底部安全区比安卓大，再叠 +8 会把胶囊推得太高；这里只保留一部分安全区。 */
   const ios = Platform.OS === 'ios';
   const barBottom = ios ? Math.max(insets.bottom - 16, 8) : insets.bottom + 8;
-  const fabBottom = ios ? Math.max(insets.bottom - 28, 4) : 13;
+  /* 2026-12-14（站长 3.42.163）：iPhone 上加号与四个 tab 明显错位 —— 圆钮的底边必须跟着胶囊走。
+     胶囊中心 = barBottom + FLOATING_BAR_HEIGHT / 2；圆钮 52 高 ⇒ 底边 = 中心 - 26 = barBottom + 5。
+     以前 iOS 用 `insets.bottom - 28` 当圆钮底边，比胶囊中心低了十几像素，这就是偏移的来源。 */
+  const fabBottom = barBottom + (FLOATING_BAR_HEIGHT - 52) / 2;
+  /* iPhone 选中态要一层弥散光；Android 保持实色（FX-2191：安卓阴影/模糊会糊成白块）。 */
+  const glow = ios;
   const tabs = state.routes.filter(route => !TAB_META[route.name as keyof TabParamList].studio);
   const currentKey = state.routes[state.index]?.key;
 
@@ -188,7 +194,8 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
         style={styles.barItemInner}>
         {textChildren(
           <>
-            <View style={[styles.barIconRing, focused && styles.barIconRingOn]}>
+            <View style={[styles.barIconRing, focused && styles.barIconRingOn, focused && glow && styles.barIconRingGlow]}>
+              {focused && glow ? <View pointerEvents="none" style={styles.barGlowIos} /> : null}
               <Icon name={meta.icon} size={21} color={focused ? 'accent' : 'muted'} filled={focused} />
             </View>
             <Text
@@ -220,8 +227,8 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
           <BlurView
             pointerEvents="none"
             style={StyleSheet.absoluteFill}
-            blurType="thinMaterialLight"
-            blurAmount={22}
+            blurType="chromeMaterialLight"
+            blurAmount={18}
             reducedTransparencyFallbackColor="rgba(255,255,255,0.9)"
           />
         ) : null}
@@ -229,7 +236,7 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
         <View style={styles.barGap} />
         {tabs.slice(2).map(renderTab)}
       </View>
-      <View pointerEvents="box-none" style={[styles.barFabSlot, ios && {bottom: fabBottom}]}>
+      <View pointerEvents="box-none" style={[styles.barFabSlot, {bottom: fabBottom}]}>
         {textChildren(
           <Pressable
             onPress={onOpenCreate}
@@ -381,6 +388,8 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       <Stack.Screen name="Settings" component={SettingsScreenWithVersion} />
       <Stack.Screen name="Diagnostics" component={DiagnosticsScreen} />
       </Stack.Navigator>
+      {/* 2026-12-14（站长）：整个界面最上面一层「渐进式模糊」（iOS；安卓不渲染）。 */}
+      <TopProgressiveBlur />
       {/* FX-2237an：登录卡片必须挂在 NavigationContainer **里面**（它自己要用 useNavigation 去注册/找回密码）。
           以前挂在 App 根部，iOS 上一弹就崩「Couldn't find a navigation object」。 */}
       <LoginPromptHost />
@@ -407,15 +416,33 @@ const styles = StyleSheet.create({
     shadowOpacity: 0,
     elevation: 0,
   },
-  /* iOS：系统材质模糊（与 Android 实色胶底是**有平台原因**的材质差异）。 */
-  barPillIos: {backgroundColor: 'rgba(255,255,255,0.42)'},
+  /* iOS：系统材质模糊（与 Android 实色胶底是**有平台原因**的材质差异）。
+     2026-12-14：换成系统 tab bar 同族的 `chromeMaterialLight`，并把底色压到几乎透明，
+     让「原生的那种模糊」真正露出来（以前 thinMaterial + 0.42 白底，看起来像一块灰玻璃）。 */
+  barPillIos: {backgroundColor: 'rgba(255,255,255,0.16)'},
   barItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
-  barItemInner: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: nav.padTop},
+  /* 2026-12-14：图标与文字整体上移 3px（以前 paddingTop 4 把它们压得偏低，加号看着更歪）。 */
+  barItemInner: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 0, paddingBottom: 6},
   barIconRing: {
     width: nav.pillW, height: nav.pillH, borderRadius: nav.pillRadius,
     alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent',
   },
   barIconRingOn: {backgroundColor: colors.accentSoft},
+  /* iPhone 选中态：弥散光（iOS 的 shadow 天然是柔和光晕）。 */
+  barIconRingGlow: {
+    backgroundColor: 'rgba(255,106,46,0.16)',
+    shadowColor: '#FF5A1F',
+    shadowOpacity: 0.55,
+    shadowRadius: 10,
+    shadowOffset: {width: 0, height: 0},
+  },
+  barGlowIos: {
+    position: 'absolute',
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    backgroundColor: 'rgba(255,106,46,0.10)',
+  },
   barLabel: {fontSize: nav.label, lineHeight: 13, marginTop: 1, alignSelf: 'stretch', textAlign: 'center'},
   barGap: {width: 66},
   barFabSlot: {
