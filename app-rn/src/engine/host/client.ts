@@ -46,12 +46,12 @@ export function markEngineReady(ready: boolean): void {
   }
 }
 
-/** FX-2237h：引擎页是异步加载的；早到的渲染/编译请求等它就绪，而不是直接失败。 */
+/** FX-2237h：引擎页是异步加载的；早到的渲染/编译请求等它就绪，而不是直接失败。
+ *  2026-12-14：引擎舱改为按需挂载 —— 这里也负责在第一次请求时把它拉起来。 */
+import {requestEngineHost} from './mount';
+
 export function waitForEngineReady(timeoutMs = 8000): Promise<void> {
   if (hostReady && inject) return Promise.resolve();
-  if (!inject && !hostReady) {
-    return Promise.reject(new Error('引擎舱还没挂上：请重启 App（EngineHost 未注册）'));
-  }
   return new Promise((resolve, reject) => {
     const done = () => {
       clearTimeout(timer);
@@ -107,10 +107,10 @@ export function callEngine(
   payload: Record<string, unknown>,
   timeoutMs = 60000,
 ): Promise<Record<string, unknown>> {
-  if (!inject && !hostReady) {
-    return Promise.reject(new Error('引擎舱还没挂上：请重启 App（EngineHost 未注册）'));
-  }
-  return waitForEngineReady(8000).then(() => {
+  /* 第一次请求才挂隐藏引擎舱；首页/详情不再创建 WebView。
+     首次挂载要走 https 加载 engine.html，给它最多 30s（慢网），而不是旧常驻模式下的 8s。 */
+  requestEngineHost();
+  return waitForEngineReady(Math.min(timeoutMs, 30000)).then(() => {
     const send = inject;
     if (!send) throw new Error('引擎舱还没挂上：请重启 App（EngineHost 未注册）');
     const id = nextId();

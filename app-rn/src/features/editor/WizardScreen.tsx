@@ -12,7 +12,6 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import {captureRef} from 'react-native-view-shot';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import RNFS from 'react-native-fs';
@@ -153,9 +152,9 @@ export function WizardScreen() {
   /* FX-2237：壁纸明暗（自动配色）与「上一次的壁纸签名」，换壁纸时重算。 */
   const [wallpaperTone, setWallpaperTone] = useState<WallpaperTone>('dark');
 
-  const canvasRef = useRef<View | null>(null);
-  const staticArt = useStaticArtwork(design);
   const latest = useRef<{design: EditorDesign | null; step: StepId}>({design: null, step: 'model'});
+  /* 静态层烘焙：只有引擎预览图拿不到时才兜底截图（正常路径不再走原生截图）。 */
+  const staticArt = useStaticArtwork(design);
 
   /* FX-2237bd：第一帧真正上屏之后再记一步 ——
      有这条却崩 = 「挂上去了、之后才崩」；没有这条 = 「渲染/挂载时就崩」。 */
@@ -821,12 +820,13 @@ export function WizardScreen() {
   };
 
   const captureCover = async (): Promise<string | undefined> => {
-    if (!canvasRef.current) return undefined;
-    try {
-      return await captureRef(canvasRef, {format: 'png', quality: 1, result: 'base64'});
-    } catch {
-      return undefined;
+    /* 2026-12-14：优先用编辑器同一引擎渲染出的 PNG（previewUri），不再默认走原生截图；
+       只有引擎预览还没出图时，才退回静态层烘焙截图。 */
+    if (previewUri) {
+      const comma = previewUri.indexOf(',');
+      return comma >= 0 ? previewUri.slice(comma + 1) : previewUri;
     }
+    return staticArt.capture();
   };
 
   const publishAll = async (meta: {name: string; author: string; description: string}) => {
@@ -1040,7 +1040,6 @@ export function WizardScreen() {
               <GestureDetector gesture={photoGesture}>
                 <View
                   collapsable={step === 'publish'}
-                  ref={step === 'publish' ? (canvasRef as React.RefObject<View>) : undefined}
                   style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
               {/* FX-2237bb：画布改成「分步挂载」——上次挂画布崩过就默认不自动挂（见 canvasStage.ts）。 */}
               <CanvasStage size={canvasSize}>

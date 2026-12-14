@@ -1,27 +1,30 @@
-import React, {useCallback, useRef} from 'react';
-import {Platform, StyleSheet, View} from 'react-native';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {StyleSheet, View} from 'react-native';
 import {WebView} from 'react-native-webview';
 import {handleEngineMessage, markEngineReady, registerEngineInject} from './client';
-import {ENGINE_HTML} from './engine-inline.generated';
+import {subscribeEngineHost} from './mount';
 
 /**
- * 隐藏引擎舱：1×1、不可点、常驻在 App 根部。
+ * 隐藏引擎舱：1×1、不可点，**按需挂载**。
  * 只做编译 BIN / 登录 COROS / 挑战签名；不渲染任何 UI。
  *
- * Android：读 file:///android_asset/engine/engine.html（快，不占 JS 堆）。
- * iOS：WKWebView 读不到 android_asset，用脚本生成的 ENGINE_HTML（bundle 已内联）。
+ * 2026-12-14：以前常驻在 App 根部，首页也要付一个远程 WebView 的启动开销；
+ * 现在只有 callEngine 第一次被调用时才挂（编辑器预览 / 编译 / 登录）。
+ * 页面仍由 https 公开地址加载（crypto.subtle 需要安全上下文）。
  */
 export function EngineHost() {
   const ref = useRef<WebView | null>(null);
+  const [on, setOn] = useState(false);
+
+  useEffect(() => subscribeEngineHost(() => setOn(true)), []);
 
   const onMessage = useCallback((event: {nativeEvent: {data: string}}) => {
     handleEngineMessage(event.nativeEvent.data);
   }, []);
 
-  /* FX-2231：登录要用 crypto.subtle，它只在安全上下文可用。
-   file:// / loadHTMLString 在真机上都拿不到 subtle（截图报错就是它）⇒
-   引擎页改由 **https 公开地址**加载（页面本身仍是同一份 JS，不含凭据）。 */
-const source = {uri: 'https://pyyl.club/download/engine.html'};
+  if (!on) return null;
+
+  const source = {uri: 'https://pyyl.club/download/engine.html'};
 
   return (
     <View style={styles.host} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
