@@ -136,6 +136,8 @@ export function normalizeDesign(raw: unknown): Design | null {
   const packageBytes = num(pick(raw, ['packageBytes', 'package_bytes']));
   const binTargetsRaw = pick(raw, ['binTargets', 'targetIds']);
   const binTargets = Array.isArray(binTargetsRaw) ? binTargetsRaw.map(x => String(x)).filter(Boolean) : undefined;
+  const rawMode = str(pick(raw, ['installMode', 'install_mode']));
+  const installMode = rawMode === 'zip' || rawMode === 'legacy-bin' || rawMode === 'none' ? rawMode : undefined;
 
   return {
     id,
@@ -168,6 +170,7 @@ export function normalizeDesign(raw: unknown): Design | null {
     hasPackage: packageBytes !== undefined ? packageBytes > 0 : bool(pick(raw, ['hasPackage'])),
     packageBytes,
     packageSha256: str(pick(raw, ['packageSha256', 'sha256'])),
+    installMode,
   };
 }
 

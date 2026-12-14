@@ -46,6 +46,8 @@ export type Design = {
   hasPackage?: boolean;
   packageBytes?: number;
   packageSha256?: string;
+  /** 服务端安装口径：zip / legacy-bin / none。none ⇒ App 显示「等待适配」。 */
+  installMode?: 'zip' | 'legacy-bin' | 'none';
   /** 新后台的 BIN 表盘：按机型提供成品 BIN，不走设计包。 */
   binTargets?: string[];
 };

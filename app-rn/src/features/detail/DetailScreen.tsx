@@ -372,8 +372,14 @@ export function DetailScreen() {
     }
   };
 
+  /* 服务端安装口径：none = 后台既没有 ZIP 也没有可渲染 BIN/工程源 ⇒ App 显示「等待适配」。
+     zip / legacy-bin 都算已适配（ZIP 本机编译，legacy-bin 服务器按机型出 BIN）。 */
+  const waitingForAdapter = design?.installMode === 'none';
+
   const primaryLabel =
-    installState === 'no-package'
+    waitingForAdapter
+      ? '等待适配'
+      : installState === 'no-package'
       ? '这款暂不支持直接安装'
       : installState === 'offline'
       ? '需要联网下载一次'
@@ -386,6 +392,7 @@ export function DetailScreen() {
       : '下载并安装';
 
   const primaryDisabled =
+    waitingForAdapter ||
     installState === 'no-package' ||
     installState === 'offline';
 
@@ -586,7 +593,7 @@ export function DetailScreen() {
         <Button
           label={primaryLabel}
           onPress={() => {
-            if (busy) return;
+            if (busy || waitingForAdapter) return;
             if (installState === 'not-downloaded') {
               void doDownload().then(ok => {
                 if (ok) nav.navigate('Install', {designId: design.id, name: design.name, coverUrl: design.coverUrl});
@@ -600,7 +607,11 @@ export function DetailScreen() {
           progress={busy ? (downloadProgress ?? null) : undefined}
           full
         />
-        {installState === 'offline' ? (
+        {waitingForAdapter ? (
+          <Text variant="label" color="warn" align="center" style={styles.hint}>
+            后台还没有补上这款的安装包（ZIP/BIN）；补上后这里会显示「安装」。
+          </Text>
+        ) : installState === 'offline' ? (
           <Text variant="label" color="muted2" align="center" style={styles.hint}>
             需要联网下载一次
           </Text>

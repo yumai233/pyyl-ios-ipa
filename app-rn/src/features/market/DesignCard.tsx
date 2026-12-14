@@ -93,6 +93,13 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
           </Text>
         </View>
       ) : null}
+      {design.installMode === 'none' ? (
+        <View pointerEvents="none" style={styles.waitBadge}>
+          <Text variant="label" weight="700" color="onAccent">
+            等待适配
+          </Text>
+        </View>
+      ) : null}
 
       
       <View ref={thumbRef as any} collapsable={false} style={[styles.thumb, {width: coverW, height: coverH}]}>
@@ -157,6 +164,19 @@ const styles = StyleSheet.create({
     zIndex: 2,
     minWidth: 24,
     height: 24,
+    borderRadius: radius.pill,
+    paddingHorizontal: 8,
+    backgroundColor: colors.cocoa,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  /* 后台还没有 ZIP/BIN 的作品：卡片上直接说「等待适配」，点进去详情也禁用安装。 */
+  waitBadge: {
+    position: 'absolute',
+    top: 10,
+    right: 10,
+    zIndex: 2,
+    height: 22,
     borderRadius: radius.pill,
     paddingHorizontal: 8,
     backgroundColor: colors.cocoa,
