@@ -514,18 +514,19 @@ export function EditorProScreen() {
   /* FX-2237ci（站长 2026-12-14）：「缩小之后下方内容也得跟上去」「缩小只保留亮屏息屏（左）+
      撤销重做（右）」「要连贯的动画」。
      ⇒ 收起时：左轨只剩亮屏/息屏；右轨换成撤销/重做；其余按钮的高度和透明度一起收，
-        这样整块预览区真的变矮，下面内容跟着上移（不再留一大段空白）。 */
-  const railFade = () => Math.min(1, collapse.value * 2.2);
+        这样整块预览区真的变矮，下面内容跟着上移（不再留一大段空白）。
+     ⚠ 收起系数必须在 worklet 里**就地算**：以前写成组件里的 `railFade()` 普通函数再在
+        useAnimatedStyle 里调用 —— UI 线程调非 worklet 函数会直接 abort（iOS/Android 都崩）。 */
   const leftExtraStyle = useAnimatedStyle(() => {
-    const v = railFade();
+    const v = Math.min(1, collapse.value * 2.2);
     return {opacity: 1 - v, height: (1 - v) * 148, overflow: 'hidden'};
   });
   const lookGroupStyle = useAnimatedStyle(() => {
-    const v = railFade();
+    const v = Math.min(1, collapse.value * 2.2);
     return {opacity: 1 - v, height: (1 - v) * 252, overflow: 'hidden'};
   });
   const compactGroupStyle = useAnimatedStyle(() => {
-    const v = railFade();
+    const v = Math.min(1, collapse.value * 2.2);
     return {opacity: v, height: v * 96, overflow: 'hidden'};
   });
 

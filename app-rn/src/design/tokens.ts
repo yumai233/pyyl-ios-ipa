@@ -42,6 +42,8 @@ export const colors = {
   ripple: 'rgba(138,100,80,0.16)',
   /** 全站浮层遮罩唯一色（Sheet / 模态）。 */
   overlay: 'rgba(26,26,26,0.28)',
+  /** 图片上的轻遮罩（下载环 / 载入态），保证文字在任何封面上都读得清。 */
+  veil: 'rgba(255,248,239,0.88)',
 } as const;
 
 export type ColorName = keyof typeof colors;

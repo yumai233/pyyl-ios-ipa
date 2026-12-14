@@ -4,6 +4,7 @@ import {
   BackHandler,
   Image,
   Linking,
+  Platform,
   ScrollView,
   Share,
   StyleSheet,
@@ -60,9 +61,12 @@ export function DetailScreen() {
   /* FX-2237cm：从卡片封面位置长到详情封面（from → to），页面内容只做一次淡入。
      起点由卡片在按下时量好（ui/detailOrigin.ts），终点是详情页自己的封面矩形。 */
   const origin = useRef(getDetailOrigin()).current;
+  /* iOS 稳定优先：共享元素飞行（worklet + measureInWindow + 透明模态）在 iOS 上曾整页 abort。
+     iOS 只做页面淡入/淡出，不挂飞行图层；Android 保留「卡片封面 → 详情封面」。 */
+  const heroFlight = Boolean(origin) && Platform.OS !== 'ios';
   const closing = useRef(false);
   const [heroRect, setHeroRect] = useState<{x: number; y: number; w: number; h: number} | null>(null);
-  const heroVisible = useSharedValue(origin ? 1 : 0);
+  const heroVisible = useSharedValue(heroFlight ? 1 : 0);
   const heroP = useSharedValue(0);
   const pageP = useSharedValue(0);
   const coverRef = useRef<View | null>(null);
@@ -76,14 +80,12 @@ export function DetailScreen() {
   }, [origin, pageP]);
 
   useEffect(() => {
-    if (!origin || !heroRect) return;
+    if (!heroFlight || !heroRect || !origin) return;
     heroP.value = withTiming(1, {duration: motionMs(300), easing: easing.decel}, finished => {
-      if (finished) runOnJS(() => {
-        heroVisible.value = withTiming(0, {duration: motionMs(120), easing: easing.standard});
-      })();
+      if (finished) runOnJS(hideHero)();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [heroRect, origin]);
+  }, [heroRect, heroFlight]);
 
   useEffect(() => () => {
     mountedRef.current = false;
@@ -91,10 +93,15 @@ export function DetailScreen() {
   }, []);
 
   const pageStyle = useAnimatedStyle(() => ({opacity: pageP.value}));
+  /* FX-2237cn：动画完成回调只能 `runOnJS(真正的 JS 函数)`；
+     以前在 worklet 里内联 `runOnJS(() => {...})()`，iOS 上会直接 abort。 */
+  const hideHero = useCallback(() => {
+    heroVisible.value = withTiming(0, {duration: motionMs(120), easing: easing.standard});
+  }, [heroVisible]);
   /* FX-2237cn：改为固定尺寸 + transform（不再逐帧改 left/top/width/height），
      这是共享元素最稳的一种：容器钉在详情封面位置，只做 translate/scale。 */
   const heroStyle = useAnimatedStyle(() => {
-    if (!origin || !heroRect) return {opacity: 0};
+    if (!heroFlight || !heroRect || !origin) return {opacity: 0};
     const p = heroP.value;
     const ocx = origin.x + origin.w / 2;
     const ocy = origin.y + origin.h / 2;
@@ -233,7 +240,7 @@ export function DetailScreen() {
     if (closing.current) return;
     closing.current = true;
     mark('detail:close');
-    if (origin && heroRect) {
+    if (heroFlight && heroRect) {
       heroVisible.value = 1;
       heroP.value = withTiming(0, {duration: motionMs(260), easing: easing.decel});
       pageP.value = withTiming(0, {duration: motionMs(180), easing: easing.standard}, finished => {
@@ -245,7 +252,7 @@ export function DetailScreen() {
       });
     }
     backTimer.current = setTimeout(finishBack, 420);
-  }, [finishBack, heroP, heroRect, heroVisible, origin, pageP]);
+  }, [finishBack, heroP, heroRect, heroVisible, heroFlight, pageP]);
   useEffect(() => () => {
     if (backTimer.current) clearTimeout(backTimer.current);
   }, []);
@@ -627,7 +634,7 @@ export function DetailScreen() {
           </View>
         </Sheet>
       </Animated.View>
-      {origin && heroRect ? (
+      {heroFlight && origin && heroRect ? (
         <Animated.View
           pointerEvents="none"
           style={[

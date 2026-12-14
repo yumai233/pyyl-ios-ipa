@@ -170,6 +170,7 @@ export function CreateTabScreen({
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginHint, setLoginHint] = useState('请登录引力号后使用');
   const [importingKey, setImportingKey] = useState('');
+  const [importingStage, setImportingStage] = useState<'download' | 'prepare'>('download');
   const galleryReq = useRef(0);
   const activeModelId = galleryModelId || bleSession.connected?.target?.id || 'pace-4';
   const targetLabel = targetById(activeModelId)?.label || 'PACE 4';
@@ -335,6 +336,7 @@ export function CreateTabScreen({
   const importItem = useCallback(
     async (item: GalleryItem) => {
       setImportingKey(item.key);
+      setImportingStage('download');
       try {
         const model = targetLabel;
         const res = await accountCall(
@@ -424,6 +426,8 @@ export function CreateTabScreen({
         const savedCover = coverFile ? await persistCover(coverFile, id) : '';
         const withCover = savedCover ? {...withAod, coverUri: savedCover} : withAod;
         const name = item.name || '官方表盘';
+        /* 服务端下载 + 解析已完成；下面是把大图落成本机文件。阶段文本给用户真实反馈。 */
+        setImportingStage('prepare');
         /* FX-2237ba：背景 / 字模帧 / 槽图标这些大图先落成本机文件，
            设计里只留 file:// 路径 —— 否则几十 MB base64 在 JS 堆里，进编辑器就 OOM 闪退。 */
         const lightDesign = await materializeDesignAssets(withCover as Record<string, any>);
@@ -1172,7 +1176,7 @@ export function CreateTabScreen({
                       <View style={styles.galleryImportMask}>
                         <ImportRing />
                         <Text variant="label" color="accent" style={styles.importRingLabel}>
-                          正在下载…
+                          {importingStage === 'prepare' ? '正在解析…' : '正在下载…'}
                         </Text>
                       </View>
                     ) : null}
@@ -1455,19 +1459,20 @@ const styles = StyleSheet.create({
   },
   galleryImportMask: {
     ...StyleSheet.absoluteFillObject,
-    alignItems: 'flex-end',
-    justifyContent: 'flex-end',
+    alignItems: 'center',
+    justifyContent: 'center',
     padding: 6,
     borderRadius: radius.sm,
+    backgroundColor: colors.veil,
   },
   importRing: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
     borderWidth: 3,
-    borderColor: 'rgba(255,255,255,0.28)',
+    borderColor: colors.line2,
     borderTopColor: colors.accent,
-    borderRightColor: 'rgba(255,255,255,0.65)',
+    borderRightColor: colors.accent,
   },
   importRingLabel: {marginTop: 8},
   galleryName: {marginTop: 4, textAlign: 'center'},
