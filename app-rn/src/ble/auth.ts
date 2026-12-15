@@ -188,13 +188,17 @@ export const auth = {
 
   /** SystemBind 用：17 字节 profile（ble-account.buildBindProfile）。 */
   async profile(deviceName: string): Promise<Uint8Array> {
-    if (!session) throw new Error('还没有登录 COROS 账号');
+    /* 2026-12-15：session 还空着（重启后 restore 还没跑完 / 刚连上表就调用）不代表没登录 ——
+       先用本机固化凭据恢复一次，真的没有才报 COROS_LOGIN_REQUIRED。 */
+    if (!session) await this.restore().catch(() => false);
+    if (!session) throw new Error('COROS_LOGIN_REQUIRED');
     return bindProfile(deviceName);
   },
 
   /** 手表挑战签名：返回可直接写回控制通道的完整 payload 字节。 */
   async signBytes(base: Uint8Array, challenge: Uint8Array): Promise<Uint8Array> {
-    if (!session) throw new Error('还没有登录 COROS 账号');
+    if (!session) await this.restore().catch(() => false);
+    if (!session) throw new Error('COROS_LOGIN_REQUIRED');
     const res = await callEngine(
       'sign',
       {base: encodeBase64(base), challenge: encodeBase64(challenge)},

@@ -8,7 +8,7 @@
  * 收藏 / 最近使用只存本机（kv），不占服务器。
  */
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {ActivityIndicator, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {Sheet} from '../../../ui/Sheet';
 import {Text} from '../../../ui/Text';
 import {Pressable} from '../../../ui/Pressable';
@@ -166,9 +166,6 @@ export function OpenFontPicker({
       <View style={styles.head}>
         <View style={{flex: 1}}>
           <Text variant="headline" weight="800">开源字体库</Text>
-          <Text variant="label" color="muted2">
-            全部随站点离线提供；卡片上的字形由预览子集即时渲染，完整字体只在你「使用」时才下载。
-          </Text>
         </View>
       </View>
 
@@ -176,7 +173,7 @@ export function OpenFontPicker({
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="搜索字体名称 / 中文名 / 风格"
+          placeholder="搜索字体名称 / 中文名"
           placeholderTextColor={colors.muted2}
           style={styles.search}
           autoCapitalize="none"
@@ -185,37 +182,31 @@ export function OpenFontPicker({
       </View>
       <View style={styles.filterRow}>
         {[
-          ['', '全部覆盖'],
-          ['cjk', '含中文'],
-          ['non-cjk', '不含中文'],
-        ].map(([id, label]) => (
-          <Pressable
-            key={label}
-            onPress={() => { setFavMode(false); setRecentMode(false); setCoverage(id); }}
-            style={[styles.chip, coverage === id && styles.chipOn]}>
-            <Text variant="label" weight="700" color={coverage === id ? 'accent' : 'text'}>{label}</Text>
-          </Pressable>
-        ))}
-      </View>
-
-      <View style={styles.filterRow}>
-        {catItems.map(item => (
-          <Pressable
-            key={item.id || 'all'}
-            onPress={() => { setFavMode(false); setRecentMode(false); setCategory(item.id); }}
-            style={[styles.chip, category === item.id && !favMode && !recentMode && styles.chipOn]}>
-            <Text variant="label" weight="700" color={category === item.id && !favMode && !recentMode ? 'accent' : 'text'}>
-              {item.label} {item.count}
-            </Text>
-          </Pressable>
-        ))}
-        <Pressable onPress={() => setMode('fav')} style={[styles.chip, favMode && styles.chipFav]}>
-          <Icon name="star" size={12} color={favMode ? 'accent' : 'muted'} filled={favMode} />
-          <Text variant="label" weight="700" color={favMode ? 'accent' : 'muted'}>收藏 {favs.length || ''}</Text>
-        </Pressable>
-        <Pressable onPress={() => setMode('recent')} style={[styles.chip, recentMode && styles.chipFav]}>
-          <Text variant="label" weight="700" color={recentMode ? 'accent' : 'muted'}>最近使用</Text>
-        </Pressable>
+          ['all', '全部'],
+          ['fav', '收藏'],
+          ['recent', '最近使用'],
+        ].map(([id, label]) => {
+          const on = id === 'fav' ? favMode : id === 'recent' ? recentMode : !favMode && !recentMode;
+          return (
+            <Pressable
+              key={id}
+              onPress={() => {
+                if (id === 'all') {
+                  setFavMode(false);
+                  setRecentMode(false);
+                  setCoverage('');
+                  setCategory('');
+                } else {
+                  setMode(id as 'fav' | 'recent');
+                }
+              }}
+              style={[styles.chip, on && styles.chipOn]}>
+              <Text variant="label" weight="700" color={on ? 'accent' : 'text'}>
+                {label}{id === 'fav' && favs.length ? ` ${favs.length}` : ''}
+              </Text>
+            </Pressable>
+          );
+        })}
       </View>
 
       <Text variant="label" color="muted2" style={styles.sum}>
@@ -249,25 +240,28 @@ export function OpenFontPicker({
                 {[font.coverage, font.weight, sizeLabel(font.bytes), font.license].filter(Boolean).join(' · ')}
               </Text>
               <View style={styles.actions}>
-                <Button
-                  label={previewId === font.id ? '收起' : '预览'}
-                  variant="secondary"
-                  size="small"
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="预览字体"
                   onPress={() => {
                     setPreviewId(previewId === font.id ? '' : font.id);
                     setPreviewFont(previewId === font.id ? null : font);
                     onPreview?.(font);
                   }}
-                />
-                <Button
-                  label={applying === font.id ? '下载中…' : '使用'}
-                  size="small"
+                  style={styles.miniBtn}>
+                  <Text variant="label" weight="700" color="accent">{previewId === font.id ? '收起' : '预览'}</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="使用这个字体"
                   disabled={Boolean(applying)}
                   onPress={() => {
                     pushRecent(font.id);
                     void onPick(font);
                   }}
-                />
+                  style={[styles.miniBtn, styles.miniBtnPrimary]}>
+                  <Text variant="label" weight="700" color="onAccent">{applying === font.id ? '下载中' : '使用'}</Text>
+                </Pressable>
               </View>
               {progress && progress[font.id] !== undefined ? (
                 <View style={styles.progressBox}>
@@ -287,7 +281,12 @@ export function OpenFontPicker({
             {error ? `字体目录没读出来：${error}` : '没有匹配的字体。'}
           </Text>
         ) : null}
-        {busy ? <Text variant="label" color="muted2" style={styles.empty}>正在读取字体库…</Text> : null}
+        {busy ? (
+          <View style={styles.loadingRow}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Text variant="label" color="muted2">正在读取字体库…</Text>
+          </View>
+        ) : null}
       </ScrollView>
 
       <View style={styles.foot}>
@@ -344,15 +343,18 @@ const styles = StyleSheet.create({
   previewCard: {marginHorizontal: space.l, marginTop: 6, padding: space.m, borderRadius: radius.lg, backgroundColor: colors.sand, gap: 4},
   previewLine: {fontSize: 22, color: colors.text},
   previewClose: {alignSelf: 'flex-end'},
-  list: {paddingHorizontal: space.l, paddingTop: 6, paddingBottom: 16, gap: 10},
-  card: {padding: space.m, borderRadius: radius.lg, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, gap: 4},
-  cardHead: {flexDirection: 'row', alignItems: 'center', gap: 8},
-  sample: {fontSize: 20, color: colors.text, paddingVertical: 4},
-  actions: {flexDirection: 'row', justifyContent: 'flex-end', gap: 8, paddingTop: 2},
+  list: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 8, paddingHorizontal: space.l, paddingTop: 6, paddingBottom: 16},
+  card: {width: '48.5%', padding: 8, borderRadius: radius.md, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, gap: 2},
+  cardHead: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  sample: {fontSize: 16, color: colors.text, paddingVertical: 2},
+  actions: {flexDirection: 'row', gap: 4, paddingTop: 2},
+  miniBtn: {flex: 1, minWidth: 0, alignItems: 'center', paddingVertical: 5, borderRadius: radius.pill, backgroundColor: colors.sand},
+  miniBtnPrimary: {backgroundColor: colors.accent},
   progressBox: {gap: 4, paddingTop: 4},
   progressTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, overflow: 'hidden'},
   progressFill: {height: 4, borderRadius: 2, backgroundColor: colors.accent, opacity: 0.7},
   empty: {paddingVertical: 16},
+  loadingRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 16},
   foot: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.l, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.line},
   footActions: {flexDirection: 'row', gap: 8},
 });

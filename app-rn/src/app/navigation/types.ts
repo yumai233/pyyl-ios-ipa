@@ -22,11 +22,21 @@ export type RootStackParamList = {
   Favorites: undefined;
   OfflineCenter: undefined;
   Settings: undefined;
+  Thanks: undefined;
   Diagnostics: undefined;
   MeCenter: undefined;
   Sessions: undefined;
   AuthorHome: undefined;
   Submissions: undefined;
+  SubmissionDetail: {
+    id?: string;
+    title?: string;
+    status?: string;
+    reviewNote?: string;
+    createdAt?: string;
+    sourceKind?: string;
+    bytes?: number;
+  };
   Collections: undefined;
   CollectionDetail: {id: string; title: string};
   GroupDetail: {id: string; title: string};

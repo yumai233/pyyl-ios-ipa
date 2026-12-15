@@ -109,14 +109,27 @@ export function SubmissionsScreen() {
         <ScrollView contentContainerStyle={styles.list} showsVerticalScrollIndicator={false}>
           {items.map(item => {
             const tone = statusTone(item.status);
-            const canOpen = !!item.designKey;
+            const listed = (item.status === 'approved' || item.status === 'imported') && !!item.designKey;
             return (
               <Pressable
                 key={item.id}
                 scaleTo={0.99}
-                disabled={!canOpen}
                 onPress={() => {
-                  if (item.designKey) nav.navigate('Detail', {designId: item.designKey});
+                  /* 2026-12-14：已上架 → 作品详情；未上架 → 投稿详情页（写明「还未通过」），
+                     不再出现「点了没反应」的卡片。 */
+                  if (listed && item.designKey) {
+                    nav.navigate('Detail', {designId: item.designKey});
+                    return;
+                  }
+                  nav.navigate('SubmissionDetail', {
+                    id: item.id,
+                    title: item.title,
+                    status: item.status,
+                    reviewNote: item.reviewNote,
+                    createdAt: item.createdAt,
+                    sourceKind: item.sourceKind,
+                    bytes: item.bytes,
+                  });
                 }}
                 style={styles.card}>
                 <View style={styles.cardHead}>
@@ -141,10 +154,10 @@ export function SubmissionsScreen() {
                   </Text>
                 ) : null}
                 <View style={styles.footer}>
-                  <Text variant="label" color={canOpen ? 'accent' : 'muted2'} weight="600">
-                    {canOpen ? '查看作品' : '作品还未生成公开详情'}
+                  <Text variant="label" color="accent" weight="600">
+                    {listed ? '查看作品' : '查看投稿状态'}
                   </Text>
-                  {canOpen ? <Icon name="chevronRight" size={15} color="accent" /> : null}
+                  <Icon name="chevronRight" size={15} color="accent" />
                 </View>
               </Pressable>
             );

@@ -2,6 +2,7 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   BackHandler,
+  Clipboard,
   Image,
   Linking,
   Platform,
@@ -11,6 +12,7 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import {SvgXml} from 'react-native-svg';
 import Animated, {useAnimatedStyle, useSharedValue, withTiming, FadeIn, runOnJS} from 'react-native-reanimated';
 import {easing, motionMs} from '../../design/motion';
 import {clearDetailOrigin, getDetailOrigin} from '../../ui/detailOrigin';
@@ -29,6 +31,7 @@ import {BackButton} from '../../ui/BackButton';
 import {Chip} from '../../ui/Chip';
 import {Divider} from '../../ui/Divider';
 import {Skeleton} from '../../ui/Skeleton';
+import {VerifiedBadge} from '../../ui/VerifiedBadge';
 import {Sheet} from '../../ui/Sheet';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
@@ -43,15 +46,51 @@ import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {mark} from '../../app/breadcrumb';
 import {files} from '../../data/local/files';
 import {kv} from '../../data/local/kv';
+import {rememberPackage} from '../../data/local/library';
+import {enforceCacheLimit} from '../../data/local/cachePolicy';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
 import {bleSession} from '../../ble/session';
 import {watchConnection} from '../../ble/connection';
-import {assertWatchfaceBin, compilePackage} from '../../engine/bridge';
+import {assertWatchfaceBin, compilePackage, parseDesignPackage} from '../../engine/bridge';
+import {saveDraft} from '../../data/local/drafts';
+import {createProject} from '../../editor-core';
+import {saveProProject} from '../../data/local/proProject';
 import {auth} from '../../ble/auth';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 type InstallState = 'no-package' | 'not-downloaded' | 'downloaded' | 'offline';
+
+/** 服务端 `/api/public/qr` 返回 `data:image/svg+xml;charset=utf-8,<encoded svg>`（与网页同一张码面）。 */
+function svgFromDataUri(uri: string): string {
+  const text = String(uri || '');
+  const comma = text.indexOf(',');
+  if (comma < 0) return '';
+  const head = text.slice(0, comma);
+  const body = text.slice(comma + 1);
+  if (/;base64/i.test(head)) {
+    try {
+      const bin = globalThis.atob ? globalThis.atob(body) : '';
+      return bin ? decodeURIComponent(escape(bin)) : '';
+    } catch {
+      return '';
+    }
+  }
+  try {
+    return decodeURIComponent(body);
+  } catch {
+    return body;
+  }
+}
+
+/** 与网页用户端 `fmtDate` 同口径：YYYY-MM-DD；空/非法返回 —。 */
+function fmtDay(value?: string): string {
+  if (!value) return '—';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
 
 export function DetailScreen() {
   const nav = useNavigation<Nav>();
@@ -219,6 +258,52 @@ export function DetailScreen() {
     void Linking.openURL(`${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`);
   }, [design]);
 
+  /* FX-2290（站长）：分享面板与网页端同一套 —— 专门一张分享二维码（同一 `/api/public/qr` 码面），
+     扫码去表盘详情页；另有「一键分享 / 复制链接 / 在浏览器打开」。 */
+  const [shareOpen, setShareOpen] = useState(false);
+  const [qrXml, setQrXml] = useState('');
+  const [qrUri, setQrUri] = useState('');
+  const [qrLoading, setQrLoading] = useState(false);
+  const [qrError, setQrError] = useState('');
+  const openShare = useCallback(() => {
+    setMoreOpen(false);
+    setShareOpen(true);
+  }, []);
+  const shareKey = String(design?.key || design?.id || '');
+  const qrSize = Math.min(220, Math.max(160, Math.round(width * 0.52)));
+  useEffect(() => {
+    if (!shareOpen || !design) return;
+    let alive = true;
+    setQrLoading(true);
+    setQrError('');
+    setQrXml('');
+    setQrUri('');
+    const url = `${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`;
+    fetch(`${API_BASE}/api/public/qr?text=${encodeURIComponent(url)}`, {headers: {Accept: 'application/json'}})
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((j: {qrCode?: string}) => {
+        if (!alive) return;
+        const code = String(j?.qrCode || '');
+        if (!code) throw new Error('二维码为空');
+        if (code.startsWith('data:image/svg+xml')) {
+          const xml = svgFromDataUri(code);
+          if (xml) setQrXml(xml);
+          else setQrUri(code);
+        } else {
+          setQrUri(code);
+        }
+      })
+      .catch(() => {
+        if (alive) setQrError('二维码生成失败，请稍后再试');
+      })
+      .finally(() => {
+        if (alive) setQrLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [shareOpen, design]);
+
   useFocusEffect(
     useCallback(() => {
       setLoggedIn(auth.isLoggedIn());
@@ -242,8 +327,11 @@ export function DetailScreen() {
     mark('detail:close');
     if (heroFlight && heroRect) {
       heroVisible.value = 1;
-      heroP.value = withTiming(0, {duration: motionMs(260), easing: easing.decel});
-      pageP.value = withTiming(0, {duration: motionMs(180), easing: easing.standard}, finished => {
+      /* FX-2266：先把详情内容快速淡掉（140ms），再把封面飞回卡片；**等封面落地才退页**。
+         原来 180ms 就 goBack，而飞行要 260ms —— 封面飞到一半被卸载，看起来就是「闪一下 +
+         阴影留在原地」。 */
+      pageP.value = withTiming(0, {duration: motionMs(140), easing: easing.standard});
+      heroP.value = withTiming(0, {duration: motionMs(300), easing: easing.decel}, finished => {
         if (finished) runOnJS(finishBack)();
       });
     } else {
@@ -251,7 +339,7 @@ export function DetailScreen() {
         if (finished) runOnJS(finishBack)();
       });
     }
-    backTimer.current = setTimeout(finishBack, 420);
+    backTimer.current = setTimeout(finishBack, 480);
   }, [finishBack, heroP, heroRect, heroVisible, heroFlight, pageP]);
   useEffect(() => () => {
     if (backTimer.current) clearTimeout(backTimer.current);
@@ -272,7 +360,8 @@ export function DetailScreen() {
     setLoading(true);
     setError(null);
     try {
-      const found = await repo.getDesign(route.params.designId);
+      /* FX-2288：详情打开时向服务端同一份公开目录核一次（已下架/改时间/改 ID 与网页同步）。 */
+      const found = await repo.getDesign(route.params.designId, {fresh: true});
       if (!found) {
         setError('没有找到这款表盘');
       } else {
@@ -312,13 +401,16 @@ export function DetailScreen() {
     setBusy(true);
     try {
       const key = design.key || design.id;
-      const targetId = bleSession.connected?.target?.id ?? design.models?.[0]?.targetId ?? 'pace-4';
+      /* FX-2304：网页/目录不再要求用户选机型；App 只按当前连接手表的目标分辨率编译。
+         未连接时沿用默认目标（安装向导里连接后仍会按实际手表校验）。 */
+      const targetId = bleSession.connected?.target?.id ?? 'pace-4';
 
       /* FX-2218（站长 2026-12-12 再定口径）：
          「浏览的和网页一模一样；要装就直接拉 ZIP，拉下来自己编译成 BIN 再装。
            服务器不再默认帮用户存 BIN。」
          ⇒ 有 ZIP：下载 ZIP → 本机编译；**编译失败就如实报错，不再偷偷换成服务器 BIN**。
-         ⇒ 没 ZIP（老作品）：才走服务器按机型现渲染的过渡路径。 */
+         ⇒ 没 ZIP（老作品）：才走服务器按机型现渲染的过渡路径。
+         FX-2304：新作品只有一份 ZIP，下载不再带机型参数。 */
       let bin: Uint8Array | null = null;
       setDownloadProgress(0);
       setDownloadStage('正在下载表盘…');
@@ -352,13 +444,55 @@ export function DetailScreen() {
           {label: '正在下载表盘…', silent: true, onProgress: ratio => setDownloadProgress(ratio)},
         );
         if (!art.ok || !art.bytes) {
-          throw new Error(art.error ? `这款表盘没有下载成功：${art.error}` : '这款表盘还没有可安装的 ZIP');
+          throw new Error(
+            art.status === 404 || pkg.status === 404
+              ? '这款表盘在服务器上还没有生成可安装包（不是你的网络或账号问题），请稍后重试或联系站长'
+              : art.error
+                ? `这款表盘没有下载成功：${art.error}`
+                : '这款表盘还没有可安装的 ZIP',
+          );
         }
         bin = art.bytes;
       }
       assertWatchfaceBin(bin);
       await files.savePackage(design.id, bin);
       await kv.set(`package:target:${design.id}`, targetId);
+      /* 2026-12-14：记下名字与封面（离线中心不再只显示一串作品 id）。 */
+      await rememberPackage({id: design.id, name: design.name, coverUrl: design.coverUrl, targetId}).catch(() => {});
+      void enforceCacheLimit(undefined, {keepId: design.id}).catch(() => {});
+      /* 2026-12-15（站长）：下载后也要进创作中心草稿（官方/社区作品都落一份可再编辑的稿）。
+         同一个作品重复下载只更新同一份草稿（id 稳定），不产生重复卡。 */
+      if (pkg.ok && pkg.bytes) {
+        try {
+          const parsed = await parseDesignPackage(pkg.bytes);
+          const rawDesign = parsed?.design && typeof parsed.design === 'object' ? parsed.design as Record<string, any> : null;
+          if (rawDesign && (Array.isArray(rawDesign.components) || Array.isArray(rawDesign.layers))) {
+            const draftId = `dl-${String(key).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80)}`;
+            const coverUrl = String(design.coverUrl || '');
+            const coverUri = /^(https?:|data:|file:)/i.test(coverUrl)
+              ? coverUrl
+              : coverUrl
+                ? `${API_BASE}${coverUrl.startsWith('/') ? '' : '/'}${coverUrl}`
+                : undefined;
+            const savedDesign: Record<string, any> = {...(rawDesign as Record<string, any>), ...(coverUri ? {coverUri} : null), name: design.name};
+            const simple = Array.isArray(savedDesign.layers) && !Array.isArray(savedDesign.components);
+            await saveDraft({
+              id: draftId,
+              name: design.name,
+              targetId,
+              updatedAt: new Date().toISOString(),
+              design: savedDesign as any,
+              editorMode: simple ? 'wizard' : 'advanced',
+              ...(simple ? {wizardStep: 'model'} : null),
+            }).catch(() => {});
+            if (!simple) {
+              await saveProProject(draftId, createProject({design: savedDesign as any, manifest: parsed.manifest as any, name: design.name})).catch(() => {});
+            }
+          }
+        } catch {
+          /* 解析失败不影响下载/安装；草稿只是附带保存。 */
+        }
+      }
       setDownloaded(true);
       toast.show('已准备好，可以装到手表了', 'ok');
       return true;
@@ -448,7 +582,7 @@ export function DetailScreen() {
                   setHeroRect({x, y, w, h});
                 });
               }}
-              style={[styles.coverRing, {borderRadius: coverSize / 2 + 10}]}>
+              style={[styles.coverTarget, {borderRadius: coverSize / 2}]}>
               <Cover
                 coverUrl={design.coverUrl}
                 palette={design.palette}
@@ -512,16 +646,7 @@ export function DetailScreen() {
                 <Text variant="caption" color={slug ? 'accent' : 'muted'} weight={slug ? '600' : undefined} style={styles.authorName}>
                   {design.author ?? '未署名'}
                 </Text>
-                {design.authorVerified ? (
-                  <>
-                    <View style={styles.verified}>
-                      <Icon name="check" size={10} color="onAccent" strokeWidth={2.6} />
-                    </View>
-                    <Text variant="label" color="muted2" style={styles.verifiedText}>
-                      已认证作者
-                    </Text>
-                  </>
-                ) : null}
+                {design.authorVerified ? <VerifiedBadge label="已认证作者" /> : null}
                 {slug ? <Icon name="chevronRight" size={13} color="muted2" /> : null}
               </Pressable>
             );
@@ -541,7 +666,7 @@ export function DetailScreen() {
                 收藏
               </Text>
             </Pressable>
-            <Pressable onPress={() => void shareFace()} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="分享">
+            <Pressable onPress={openShare} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="分享">
               <Icon name="share" size={22} color="ink" />
               <Text variant="label" weight="700" color="muted">
                 分享
@@ -633,9 +758,77 @@ export function DetailScreen() {
         />
       </View>
 
-        <Sheet visible={moreOpen} onClose={() => setMoreOpen(false)} heightRatio={0.34}>
+        <Sheet visible={shareOpen} onClose={() => setShareOpen(false)} heightRatio={0.62}>
+          <View style={styles.shareSheet}>
+            <Text variant="headline" weight="700" align="center">分享这款表盘</Text>
+            <Text variant="caption" color="muted2" align="center" numberOfLines={1}>
+              {design.name}
+            </Text>
+            <View style={[styles.qrBox, {width: qrSize + 24, height: qrSize + 24}]}>
+              {qrLoading ? (
+                <Skeleton width={qrSize} height={qrSize} borderRadius={radius.md} />
+              ) : qrError ? (
+                <Text variant="label" color="muted2" align="center">{qrError}</Text>
+              ) : qrXml ? (
+                <SvgXml xml={qrXml} width={qrSize} height={qrSize} />
+              ) : qrUri ? (
+                <Image source={{uri: qrUri}} style={{width: qrSize, height: qrSize}} resizeMode="contain" />
+              ) : null}
+            </View>
+            <Text variant="label" color="muted2" align="center">
+              手机扫码查看表盘详情并选择机型安装
+            </Text>
+            <Button label="一键分享" full onPress={() => void shareFace()} />
+            <View style={styles.shareBtns}>
+              <Button
+                label="复制链接"
+                variant="secondary"
+                onPress={() => {
+                  if (!shareKey) return;
+                  Clipboard.setString(`${API_BASE}/user#d=${encodeURIComponent(shareKey)}`);
+                  toast.show('链接已复制', 'ok');
+                }}
+                style={styles.shareBtn}
+              />
+              <Button
+                label="在浏览器打开"
+                variant="secondary"
+                onPress={() => {
+                  setShareOpen(false);
+                  openInBrowser();
+                }}
+                style={styles.shareBtn}
+              />
+            </View>
+            <Button label="取消" variant="ghost" full onPress={() => setShareOpen(false)} />
+          </View>
+        </Sheet>
+
+        <Sheet visible={moreOpen} onClose={() => setMoreOpen(false)} heightRatio={0.46}>
           <View style={styles.moreSheet}>
             <Text variant="headline" weight="700">更多</Text>
+            {/* FX-2288（站长）：与网页详情页「更多」同一份内容 —— 上传时间 / 更新时间 / 表盘 · ID。
+                数据来自服务端同一份公开目录，时间格式与网页 fmtDate 一致（YYYY-MM-DD）。 */}
+            <View style={styles.moreInfo}>
+              <View style={styles.moreInfoRow}>
+                <Text variant="label" color="muted">上传时间</Text>
+                <Text variant="label" weight="600" style={styles.moreInfoValue}>
+                  {fmtDay(design.createdAt || design.listedAt)}
+                </Text>
+              </View>
+              <View style={styles.moreInfoRow}>
+                <Text variant="label" color="muted">更新时间</Text>
+                <Text variant="label" weight="600" style={styles.moreInfoValue}>
+                  {fmtDay(design.updatedAt)}
+                </Text>
+              </View>
+              <View style={styles.moreInfoRow}>
+                <Text variant="label" color="muted">表盘 · ID</Text>
+                <Text variant="label" weight="600" style={styles.moreInfoValue} numberOfLines={1}>
+                  {String(design.numId ?? design.key ?? design.id)}
+                </Text>
+              </View>
+            </View>
             <Pressable accessibilityRole="button" accessibilityLabel="在浏览器打开" onPress={openInBrowser} style={styles.moreRow}>
               <Icon name="forward" size={20} color="text" />
               <Text variant="body" weight="600" style={{flex: 1}}>在浏览器打开</Text>
@@ -692,8 +885,34 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
+  /* FX-2290：专用分享面板（与网页同一张二维码码面）。 */
+  shareSheet: {paddingHorizontal: space.l, paddingBottom: space.l, gap: space.s},
+  qrBox: {
+    alignSelf: 'center',
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radius.lg,
+    backgroundColor: '#ffffff',
+    marginVertical: space.s,
+  },
+  shareBtns: {flexDirection: 'row', gap: space.s},
+  shareBtn: {flex: 1},
   /* FX-2237cm：自定义「更多」抽屉。 */
   moreSheet: {paddingHorizontal: space.l, paddingBottom: space.l, gap: space.s},
+  moreInfo: {
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    paddingHorizontal: space.m,
+    paddingVertical: 4,
+  },
+  moreInfoRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space.m,
+    paddingVertical: 10,
+  },
+  moreInfoValue: {flexShrink: 1, minWidth: 0, textAlign: 'right'},
   moreRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -704,17 +923,7 @@ const styles = StyleSheet.create({
   },
   actionItem: {alignItems: 'center', gap: 6, minWidth: 64, minHeight: 44, justifyContent: 'center'},
   hero: {alignItems: 'center', backgroundColor: colors.bg, paddingBottom: space.l},
-  coverRing: {
-    padding: 10,
-    backgroundColor: colors.panel,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    shadowColor: '#000000',
-    shadowOpacity: 0.08,
-    shadowRadius: 18,
-    shadowOffset: {width: 0, height: 8},
-    elevation: 6,
-  },
+  coverTarget: {alignSelf: 'center'},
   skeletonBody: {padding: space.screenPadding},
   content: {
     marginTop: 0,
@@ -728,16 +937,6 @@ const styles = StyleSheet.create({
   name: {fontSize: 24, lineHeight: 30, flexShrink: 1, minWidth: 0, textAlign: 'center'},
   authorRow: {flexDirection: 'row', alignItems: 'center', marginTop: space.s},
   authorName: {marginLeft: space.s},
-  verified: {
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: colors.accent,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginLeft: space.s,
-  },
-  verifiedText: {marginLeft: space.xs},
   models: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.l},
   modelChip: {marginRight: space.s, marginTop: space.xs},
   stats: {marginTop: space.m},

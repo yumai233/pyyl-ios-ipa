@@ -13,6 +13,7 @@ import {ErrorState} from '../../ui/ErrorState';
 import {Button} from '../../ui/Button';
 import {Sheet} from '../../ui/Sheet';
 import {DynamicBrand} from '../../ui/DynamicBrand';
+import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {usePopOnChange} from '../../ui/Motion';
 import {hapticTap} from '../../design/platform';
 import {useToast} from '../../ui/Toast';
@@ -233,9 +234,15 @@ export function EngageScreen() {
     suggestions: suggestions.length,
   };
 
+  /* 2026-12-15：其余 tab 页补上同款顶部渐进式模糊（与首页 / 市场同一形态：
+     模糊层在滚动内容之上、顶栏之下；列表从顶栏下方起步、滚动时从模糊层下面穿过）。 */
+  const headerH = 52 + 58 + space.s + (searchOpen ? 42 + space.s : 0);
+  const barHeight = insets.top + headerH;
+
   return (
-    <Animated.View style={[styles.root, {paddingTop: insets.top}]}>
-      <View style={styles.header}>
+    <Animated.View style={styles.root}>
+      <TopBarBackdrop height={barHeight} />
+      <View style={[styles.header, styles.headerOverlay, {paddingTop: insets.top}]}>
         <View style={styles.topbar}>
           <DynamicBrand brand={site.brand} height={34} />
           <Pressable onPress={() => setSearchOpen(v => !v)} scaleTo={0.94} style={styles.searchBtn} accessibilityLabel="搜索">
@@ -270,22 +277,21 @@ export function EngageScreen() {
           );
         })}
         </View>
+        {searchOpen ? (
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder="搜索心愿 / Bug / 建议"
+            placeholderTextColor={colors.muted2}
+            style={styles.searchInput}
+          />
+        ) : null}
       </View>
-
-      {searchOpen ? (
-        <TextInput
-          value={query}
-          onChangeText={setQuery}
-          placeholder="搜索心愿 / Bug / 建议"
-          placeholderTextColor={colors.muted2}
-          style={styles.searchInput}
-        />
-      ) : null}
 
       <ScrollView
         ref={scrollRef}
         style={styles.scroll}
-        contentContainerStyle={{paddingBottom: insets.bottom + 100, width: '100%'}}
+        contentContainerStyle={{paddingTop: insets.top + headerH + space.s, paddingBottom: insets.bottom + 100, width: '100%'}}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled">
         {/* FX-2176：切 tab 立即换内容（不再让整块内容做 opacity/位移动画；
@@ -606,7 +612,8 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  header: {backgroundColor: colors.bg},
+  header: {backgroundColor: 'transparent'},
+  headerOverlay: {position: 'absolute', left: 0, right: 0, top: 0, zIndex: 3},
   tabs: {
     flexDirection: 'row',
     alignItems: 'stretch',

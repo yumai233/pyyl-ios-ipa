@@ -13,7 +13,6 @@ import type {EditorDesign} from '../../../domain/types';
 import {Text} from '../../../ui/Text';
 import {Pressable} from '../../../ui/Pressable';
 import {Button} from '../../../ui/Button';
-import {Slider} from '../../../ui/Slider';
 import {photoDataUrl} from './photoData';
 
 const SOLID = ['#000000', '#1A1A1A', '#2F3A3F', '#FBF8F2', '#FFFFFF', '#F7E8D6'];
@@ -53,10 +52,6 @@ export function BackgroundStep({
 
   return (
     <View style={styles.root}>
-      <Text variant="caption" color="muted" style={styles.hint}>
-        {hasPhoto ? '照片优先显示；想换回纯色请先移除照片。' : '默认黑色。也可以选一个纯色，或从相册选照片（选完可以在表盘上拖动）。'}
-      </Text>
-
       {/* 站长 2026-12-12：有照片时颜色不再出现（照片优先展示）；移除照片后颜色才回来。 */}
       {hasPhoto ? null : (
         <>
@@ -87,17 +82,8 @@ export function BackgroundStep({
           <Image source={{uri: design.backgroundImage}} style={styles.photo} resizeMode="cover" />
           <View style={styles.photoSide}>
             <Text variant="label" color="muted2">
-              在表盘上拖动照片；缩放 {(design.backgroundZoom ?? 1).toFixed(2)}×
+              直接在表盘上拖动照片调整位置；双指可以放大缩小。
             </Text>
-            <Slider
-              value={design.backgroundZoom ?? 1}
-              min={1}
-              max={2.25}
-              step={0.05}
-              onLive={v => patch({backgroundZoom: v})}
-              onCommit={v => patch({backgroundZoom: v})}
-              accessibilityLabel="照片缩放"
-            />
             <Button label="换一张" variant="secondary" size="small" onPress={pickPhoto} />
             <Button label="移除照片" variant="ghost" size="small" onPress={() => patch({backgroundImage: undefined})} />
           </View>

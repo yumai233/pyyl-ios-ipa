@@ -28,7 +28,8 @@ import {ErrorBoundary} from '../../../ui/ErrorBoundary';
 import {FACE_ICONS, getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {iconGroups, recommendationScore, recommendationTokens} from './iconCatalog';
 import {listFonts, previewFontFamily, type FontEntry} from '../../../data/local/fonts';
-import {fetchOfficialIcons, type OfficialIcon} from '../../../data/remote/iconLibrary';
+import {fetchIconManifest, fetchIconPage, fetchIconsByIds, fetchOfficialIcons, type LibraryIcon, type OfficialIcon} from '../../../data/remote/iconLibrary';
+import {kv} from '../../../data/local/kv';
 import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
 import {OfficialFontPicker} from '../../../components/OfficialFontPicker';
 import {OpenFontPicker} from './OpenFontPicker';
@@ -238,7 +239,21 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
   const [fontPickerOpen, setFontPickerOpen] = useState(false);
   const [fontKind, setFontKind] = useState<'digits' | 'week' | 'month'>('digits');
   const [animPlaying, setAnimPlaying] = useState(false);
-  const [iconSource, setIconSource] = useState<'builtin' | 'official'>('builtin');
+  const [iconSource, setIconSource] = useState<'builtin' | 'open' | 'official'>('builtin');
+  /* 2026-12-15（站长）：网页有几个开源图标库（Bootstrap / Phosphor…）可下载可选 —— App 也接同一套接口。 */
+  const [openSources, setOpenSources] = useState<{id: string; label: string; count?: number}[]>([]);
+  const [openSourceId, setOpenSourceId] = useState('');
+  const [openIcons, setOpenIcons] = useState<LibraryIcon[]>([]);
+  const [openTotal, setOpenTotal] = useState(0);
+  const [openHasMore, setOpenHasMore] = useState(false);
+  const [openLoading, setOpenLoading] = useState(false);
+  const [openError, setOpenError] = useState('');
+  const openSeq = React.useRef(0);
+  /* 2026-12-15（站长）：开源图标页补「收藏 / 最近使用」（只存本机，和网页同一口径）。 */
+  const [openMode, setOpenMode] = useState<'all' | 'fav' | 'recent'>('all');
+  const [openFavorites, setOpenFavorites] = useState<string[]>([]);
+  const [openRecent, setOpenRecent] = useState<string[]>([]);
+  const [openSpecialIcons, setOpenSpecialIcons] = useState<LibraryIcon[]>([]);
   /* FX-2237cj：与网页同一套「分类 + 计数 + 智能推荐」。 */
   const [iconCategory, setIconCategory] = useState('');
   const [iconQuery, setIconQuery] = useState('');
@@ -297,6 +312,120 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
       alive = false;
     };
   }, [activeTab, iconSource, officialIcons.length, editor.target]);
+
+  useEffect(() => {
+    void kv.get<string[]>('editor:openIconFavorites').then(v => setOpenFavorites(Array.isArray(v) ? v.filter(Boolean) : []));
+    void kv.get<string[]>('editor:openIconRecent').then(v => setOpenRecent(Array.isArray(v) ? v.filter(Boolean) : []));
+  }, []);
+
+  const persistOpenFavorites = useCallback((next: string[]) => {
+    const unique = [...new Set(next)].slice(0, 200);
+    setOpenFavorites(unique);
+    void kv.set('editor:openIconFavorites', unique).catch(() => {});
+  }, []);
+  const toggleOpenFavorite = useCallback((id: string) => {
+    const key = String(id || '');
+    if (!key) return;
+    persistOpenFavorites(openFavorites.includes(key)
+      ? openFavorites.filter(item => item !== key)
+      : [key, ...openFavorites]);
+  }, [openFavorites, persistOpenFavorites]);
+  const recordOpenRecent = useCallback((id: string) => {
+    const key = String(id || '');
+    if (!key) return;
+    const next = [key, ...openRecent.filter(item => item !== key)].slice(0, 24);
+    setOpenRecent(next);
+    void kv.set('editor:openIconRecent', next).catch(() => {});
+  }, [openRecent]);
+
+  /* 收藏 / 最近使用：只存 id，切过去时按 id 重新取一遍 paint（图标库缓存可能换代）。 */
+  useEffect(() => {
+    if (iconSource !== 'open' || openMode === 'all') {
+      setOpenSpecialIcons([]);
+      return;
+    }
+    const ids = openMode === 'fav' ? openFavorites : openRecent;
+    if (!ids.length) {
+      setOpenSpecialIcons([]);
+      return;
+    }
+    let alive = true;
+    void fetchIconsByIds(ids).then(list => {
+      if (!alive) return;
+      setOpenSpecialIcons(ids.map(id => list.find(item => item.id === id)).filter(Boolean) as LibraryIcon[]);
+    }).catch(() => {
+      if (alive) setOpenSpecialIcons([]);
+    });
+    return () => { alive = false; };
+  }, [iconSource, openMode, openFavorites, openRecent]);
+
+  /* 开源图标库：清单只取一次；换来源 / 搜索 / 加载更多都走同一份分页接口。 */
+  useEffect(() => {
+    if (activeTab !== 'icons' || iconSource !== 'open' || openSources.length) return;
+    let alive = true;
+    void fetchIconManifest()
+      .then(manifest => {
+        if (alive && manifest.sources.length) setOpenSources(manifest.sources);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, iconSource, openSources.length]);
+
+  useEffect(() => {
+    if (activeTab !== 'icons' || iconSource !== 'open') return;
+    let alive = true;
+    const seq = ++openSeq.current;
+    setOpenLoading(true);
+    setOpenError('');
+    const timer = setTimeout(() => {
+      void fetchIconPage({source: openSourceId, q: iconQuery.trim(), offset: 0, limit: 120})
+        .then(page => {
+          if (!alive || seq !== openSeq.current) return;
+          setOpenIcons(page.icons);
+          setOpenTotal(page.total);
+          setOpenHasMore(page.hasMore);
+        })
+        .catch(error => {
+          if (!alive || seq !== openSeq.current) return;
+          setOpenIcons([]);
+          setOpenError(String((error as Error)?.message || '开源图标库加载失败'));
+        })
+        .finally(() => {
+          if (alive && seq === openSeq.current) setOpenLoading(false);
+        });
+    }, iconQuery.trim() ? 280 : 0);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [activeTab, iconSource, openSourceId, iconQuery]);
+
+  const loadMoreOpenIcons = React.useCallback(async () => {
+    if (openLoading) return;
+    const seq = ++openSeq.current;
+    setOpenLoading(true);
+    try {
+      const page = await fetchIconPage({source: openSourceId, q: iconQuery.trim(), offset: openIcons.length, limit: 120});
+      if (seq !== openSeq.current) return;
+      setOpenIcons(prev => [...prev, ...page.icons]);
+      setOpenTotal(page.total);
+      setOpenHasMore(page.hasMore);
+    } catch (error) {
+      if (seq === openSeq.current) setOpenError(String((error as Error)?.message || '开源图标库加载失败'));
+    } finally {
+      if (seq === openSeq.current) setOpenLoading(false);
+    }
+  }, [openLoading, openSourceId, iconQuery, openIcons.length]);
+
+  const chooseOpenIcon = React.useCallback((icon: LibraryIcon) => {
+    const paint = icon.paint || getIconPaint(icon.id);
+    if (!paint) return;
+    editor.applyBuiltinIcon(icon.id, paint);
+    recordOpenRecent(icon.id);
+  }, [editor, recordOpenRecent]);
+  const openDisplayIcons = openMode === 'all' ? openIcons : openSpecialIcons;
 
   const builtinIcons = FACE_ICONS.filter((item: any) => {
     const q = iconQuery.trim().toLowerCase();
@@ -466,6 +595,11 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
                 onPress={() => (time ? editor.applyClockStyle(time.id, item.id) : editor.addComponent('time'))}
               />
             ))}
+          </View>
+          {/* 2026-12-14（站长）：时 / 分 / 秒要是**各自独立的元素**；这里一次拆开，之后各自可拖可调。 */}
+          <View style={styles.chipRow}>
+            <Chip label="拆成 时 / 分" onPress={() => editor.splitTime(false)} />
+            <Chip label="拆成 时 / 分 / 秒" onPress={() => editor.splitTime(true)} />
           </View>
           <Text variant="caption" color="muted2" style={styles.fontHint}>
             官方字模 / 开源字体 / 本机字体，三选一。
@@ -856,15 +990,37 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
           </Card>
           <Card title="图标库" hint="选中一个数字/心率元素后点图标就会换掉它；官方图标是真实帧（与网页同一组）。">
             <View style={styles.chipRow}>
-              {(['builtin', 'official'] as const).map(id => (
+              {(['builtin', 'open', 'official'] as const).map(id => (
                 <Chip
                   key={id}
-                  label={id === 'builtin' ? '内置 / 开源（Material · MIT）' : '官方图标（真实帧）'}
+                  label={id === 'builtin' ? '内置（Material）' : id === 'open' ? '开源图标库（Bootstrap · Phosphor）' : '官方图标（真实帧）'}
                   active={iconSource === id}
                   onPress={() => setIconSource(id)}
                 />
               ))}
             </View>
+            {iconSource === 'open' ? (
+              <>
+                <View style={styles.chipRow}>
+                  {[{id: '', label: '全部', count: 0}, ...openSources].map(src => (
+                    <Chip
+                      key={src.id || 'all'}
+                      label={`${src.label}${src.count ? ` ${src.count}` : ''}`}
+                      active={openSourceId === src.id}
+                      onPress={() => setOpenSourceId(src.id)}
+                    />
+                  ))}
+                </View>
+                <View style={styles.chipRow}>
+                  <Chip label="全部图标" active={openMode === 'all'} onPress={() => setOpenMode('all')} />
+                  <Chip label={`收藏 ${openFavorites.length}`} active={openMode === 'fav'} onPress={() => setOpenMode('fav')} />
+                  <Chip label={`最近 ${openRecent.length}`} active={openMode === 'recent'} onPress={() => setOpenMode('recent')} />
+                </View>
+                <Text variant="label" color="muted2" style={styles.fontHint}>
+                  长按图标可收藏 / 取消收藏；选中后会自动进入「最近使用」。
+                </Text>
+              </>
+            ) : null}
             <TextInput
               value={iconQuery}
               onChangeText={setIconQuery}
@@ -900,6 +1056,38 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
                   );
                 })}
                 {!iconList.length ? <Text variant="label" color="muted2">没有匹配的图标。</Text> : null}
+              </View>
+            ) : iconSource === 'open' ? (
+              <View style={styles.iconGrid}>
+                {openDisplayIcons.map(icon => {
+                  const paint = icon.paint || getIconPaint(icon.id);
+                  if (!paint) return null;
+                  const fav = openFavorites.includes(icon.id);
+                  return (
+                    <Pressable
+                      key={icon.id}
+                      onPress={() => chooseOpenIcon(icon)}
+                      onLongPress={() => toggleOpenFavorite(icon.id)}
+                      style={styles.iconCell}
+                    >
+                      <IconGlyph paint={paint} size={26} color={colors.text} />
+                      <Text variant="label" color="muted2" numberOfLines={1}>{icon.zh || icon.label || icon.name || icon.id}</Text>
+                      {fav ? <Text variant="label" color="accent" style={styles.iconFav}>★</Text> : null}
+                    </Pressable>
+                  );
+                })}
+                {openMode === 'all' && openLoading && !openIcons.length ? <Text variant="label" color="muted2">加载开源图标库…</Text> : null}
+                {!openDisplayIcons.length && !openLoading ? (
+                  <Text variant="label" color="muted2">
+                    {openMode === 'fav' ? '还没有收藏：长按任意图标收藏。' : openMode === 'recent' ? '还没有最近使用：选一个图标后会自动记录。' : (openError || '没有匹配的图标，换个关键词或来源试试。')}
+                  </Text>
+                ) : null}
+                {openMode === 'all' && openHasMore ? (
+                  <Pressable onPress={() => void loadMoreOpenIcons()} style={styles.iconCell}>
+                    <Text variant="label" weight="700" color="accent">加载更多</Text>
+                    <Text variant="label" color="muted2">{openIcons.length} / {openTotal || '…'}</Text>
+                  </Pressable>
+                ) : null}
               </View>
             ) : (
               <View style={styles.iconGrid}>
@@ -1187,6 +1375,7 @@ const styles = StyleSheet.create({
   search: {marginTop: 8, borderWidth: 1, borderColor: colors.line, borderRadius: radius.md, paddingHorizontal: 10, paddingVertical: 8, color: colors.text, backgroundColor: colors.panel},
   iconGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: 8},
   iconCell: {width: 62, alignItems: 'center', gap: 2, paddingVertical: 6, borderRadius: radius.md, backgroundColor: colors.sand},
+  iconFav: {position: 'absolute', top: 2, right: 4, fontSize: 11},
   iconImage: {width: 28, height: 28},
   fontRow: {paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.line, gap: 2},
   animPreview: {width: '100%', height: 160, borderRadius: radius.md, backgroundColor: colors.sand},

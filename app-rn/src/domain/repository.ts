@@ -13,7 +13,7 @@ export type ListParams = {
  */
 export interface MarketRepository {
   listDesigns(p: ListParams): Promise<{items: Design[]; total: number}>;
-  getDesign(id: string): Promise<Design | null>;
+  getDesign(id: string, opts?: {fresh?: boolean}): Promise<Design | null>;
   getGroups(): Promise<MarketGroup[]>;
 }
 

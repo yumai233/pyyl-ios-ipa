@@ -75,6 +75,7 @@ function alignStyleOf(flags) {
  */
 function framesAreMask(frames) {
   let opaque = 0;
+  let brightSum = 0;
   for (const frame of (Array.isArray(frames) ? frames : []).slice(0, 3)) {
     const base64 = String(frame?.dataUrl || "").split(",")[1] || "";
     if (!base64) continue;
@@ -85,11 +86,18 @@ function framesAreMask(frames) {
       if (img.data[i + 3] < 40) continue;
       const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
       if (Math.max(r, g, b) - Math.min(r, g, b) > 12) return false;
+      brightSum += (r + g + b) / 3;
       opaque += 1;
       if (opaque >= 4000) break;
     }
   }
-  return opaque > 0;
+  if (!opaque) return false;
+  /* 2026-12-15（站长：官方表盘导入编译后装表样式全丢/字像像素块）：
+     只有**亮色/白色灰度蒙版**才是「原包没颜色、需要按 `_font_color` 上色」的蒙版。
+     实测归档：半数字模是**黑色已上色像素**（浅色背景上的黑字，avg≈0）且 config 没有
+     `_font_color`；以前只看「有没有彩度」把黑字模也当蒙版 ⇒ 编译按默认 #ffffff 洗成白字，
+     装到浅色表盘上几乎看不见/像像素块，原官方表盘样式全丢。 */
+  return brightSum / opaque >= 60;
 }
 function colorOf(v) {
   const m = /^0x([0-9a-f]{6})$/i.exec(String(v || "").trim());
@@ -196,63 +204,16 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
     && hasFile(eightDir, "background.png")
     && pngCount(eightDir) >= 30
     && dirWeight(eightDir) >= Math.max(30, Math.max(0, ...deviceFirst.map(dirWeight)) * 0.5);
-  /* FX-1696（站长 2026-11-29：「大迫杰导入编辑器变成鬼样子」）：
-     有些包的 800 目录**不是**真机布局的等比母版，而是另一套排版（位置/字号都不同）。
-     这时优先 800 会让编辑器与公开页（真机目录）完全对不上：字巨大、上下错位。
-     只在 800 的 time 关键坐标确实是「真机坐标 × 800/真机屏」时才用它；否则回真机目录。
-     真实包对照：大迫杰 390 hour_high=140 → ×800/390=287，而 800 写的是 190 ⇒ 不是母版。 */
-  const scaledPreview800 = (() => {
-    if (!eightUsable || !deviceFirst.length) return eightUsable;
-    const devDir = deviceFirst[0];
-    const devScreen = Number((/^watchface_(\d+)x\d+$/i.exec(devDir) || [])[1]) || 0;
-    if (!devScreen) return eightUsable;
-    const readCfg = (dir) => {
-      const entry = byName.get(`${dir}/config.txt`);
-      if (!entry) return {};
-      const out = {};
-      for (const line of Buffer.from(entry.data).toString("utf8").split(/\r?\n/)) {
-        const m = /^\s*\[([^\]]+)\]\s*=(.*)$/.exec(line);
-        if (m) out[m[1].trim()] = m[2].trim();
-      }
-      return out;
-    };
-    const k = 800 / devScreen;
-    const devCfg = readCfg(devDir);
-    const eightCfg = readCfg(eightDir);
-    /* FX-2182：有些成品包的真机目录是恢复出来的占位坐标（time_*_pos 全是 {0,0}），
-       而 800 母版仍是完整布局。此时「按放大比例核对」必然失败，但它才是唯一正确的几何。 */
-    const posKeys = ["time_center_pos", "time_hour_high_pos", "time_hour_low_pos", "time_minute_high_pos", "time_minute_low_pos", "time_second_high_pos", "time_second_low_pos"];
-    const devPositions = posKeys.map((key) => parsePair(devCfg[key])).filter(Boolean);
-    if (!devPositions.length || devPositions.every((p) => p.x === 0 && p.y === 0)) return true;
-    let compared = 0;
-    for (const key of ["time_center_pos", "time_hour_high_pos", "time_hour_low_pos", "time_minute_high_pos", "time_minute_low_pos", "time_second_high_pos", "time_second_low_pos"]) {
-      const a = parsePair(devCfg[key]);
-      const b = parsePair(eightCfg[key]);
-      if (!a || !b) continue;
-      compared += 1;
-      const tol = Math.max(2, Math.round(k * 1.5));
-      if (Math.abs(b.x - a.x * k) > tol || Math.abs(b.y - a.y * k) > tol) return false;
-    }
-    /* FX-1734（站长 2026-11-30）：「多轮改编不能糊」——
-       字体也必须是等比母版。800 目录若把真机字模原样抄过去（高度不变），
-       一旦被当母版，下一轮导出就会按 390/800 再缩一次，逐轮腰斩。
-       高度对不上 ⇒ 这个 800 不是母版，回真机目录。 */
-    const fontKey = ["time_hour_high_font", "time_minute_high_font", "time_hour_low_font"]
-      .find((name) => devCfg[name] && eightCfg[name]);
-    if (fontKey) {
-      const devFrames = framesOfGroup(list, devDir, devCfg[fontKey]);
-      const eightFrames = framesOfGroup(list, eightDir, eightCfg[fontKey]);
-      const devH = Number(devFrames[0]?.height) || 0;
-      const eightH = Number(eightFrames[0]?.height) || 0;
-      if (devH > 0 && eightH > 0) {
-        const want = devH * k;
-        const tol = Math.max(3, Math.round(want * 0.03));
-        if (Math.abs(eightH - want) > tol) return false;
-      }
-    }
-    /* 两边都没有可比坐标：退回原来的「完整设计」判据。 */
-    return compared ? true : eightUsable;
-  })();
+  /* 2026-12-14（站长：与 C-LINK 保持一致）：
+     C-LINK 的编辑器把 **watchface_800x800 当作画布母版**（StudioEditor："" 就是 800 母版，
+     所有编辑坐标都在 800 上；导出时再从 800 生成各机型布局）。
+     我们以前额外要求「800 必须是真机布局的等比放大」，否则回真机目录 —— 那不是 Link 的行为，
+     而且会让同一份包在 Link 与这里得到两套不同的编辑画布。
+     现在的判据只保留**完整性**（config + background + PNG≥30 + 体量达到真机目录一半），
+     防止把分享页那种只有几张占位图的 800 目录当母版；完整就直接用 800。
+     ⚠ 已知个例：有些包的 800 与真机目录是两套排版（FX-1696 的「大迫杰」）。按站长 2026-12-14
+       的口径，这种也跟随 Link 用 800 —— 保持两边同一套编辑几何。 */
+  const scaledPreview800 = eightUsable;
   if (!deviceFirst.length && !eightUsable) {
     throw Object.assign(
       new Error("ZIP 里只有 watchface_800x800（分享页预览目录），而且它不像一套完整设计（缺 config/背景/素材）—— 这份包不能当设计源导入。"),
@@ -1296,7 +1257,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
         const f = dateFontFor(cfg[k.fontKey], part, `${label}字模`);
         if (f) {
           const roleKey = part === "week" ? "week" : part === "month" ? "month" : "day";
-          langFonts[roleKey] = { ...(langFonts[roleKey] || {}), [language]: { id: f.id, kind: f.kind, name: f.name, mask: f.mask === true, fontSize: fontSizeOf(f) || null } };
+          langFonts[roleKey] = { ...(langFonts[roleKey] || {}), [language]: { id: f.id, kind: f.kind, name: f.name, mask: f.mask === true, sourceDir: f.sourceDir, fontSize: fontSizeOf(f) || null } };
         }
         {
           const roleKey = part === "week" ? "week" : part === "month" ? "month" : "day";
@@ -1366,7 +1327,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
             if (!f2) continue;
             langFonts[role2] = {
               ...(langFonts[role2] || {}),
-              [language2]: { id: f2.id, kind: f2.kind, name: f2.name, mask: f2.mask === true, fontSize: fontSizeOf(f2) || null },
+              [language2]: { id: f2.id, kind: f2.kind, name: f2.name, mask: f2.mask === true, sourceDir: f2.sourceDir, fontSize: fontSizeOf(f2) || null },
             };
           }
         }
@@ -1378,7 +1339,10 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
           const roleColorUnset = langColorUnset[roleKey];
           item.comp.style = {
             ...item.comp.style,
-            ...(roleFonts && Object.keys(roleFonts).length ? { langFonts: roleFonts } : {}),
+            /* 2026-12-15：统一写成 role 嵌套形态 `{week:{english,chinese…}}`（DesignFontExport /
+               ImportSourceAssets / 网页 ensureOfficialFonts 都按这份契约读）；以前写成扁平
+               `{english,chinese…}` ⇒ 多语言星期/月份字模找不到源帧，全语言都用了英文那套字模。 */
+            ...(roleFonts && Object.keys(roleFonts).length ? { langFonts: { [roleKey]: roleFonts } } : {}),
             ...(roleRects && Object.keys(roleRects).length ? { langRects: roleRects } : {}),
             ...(langRectsControl[roleKey] && Object.keys(langRectsControl[roleKey]).length ? { langRectsControl: langRectsControl[roleKey] } : {}),
             ...(langColorsControl[roleKey] && Object.keys(langColorsControl[roleKey]).length ? { langColorsControl: langColorsControl[roleKey] } : {}),
@@ -1606,6 +1570,17 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
       };
       if (color) override.style = { ...(override.style || {}), color };
       aodComponents.push(override);
+    }
+  }
+
+  /* 2026-12-15（站长：官方表盘导入后样式不对）：亮屏有、但 AODconfig 完全没提到的组件，
+     在息屏一律隐藏（官方 AOD 只画自己那几层）。以前只给「有变化」的组件写覆盖，
+     未提到的组件在息屏跟着亮屏一起被编译出来 ⇒ 息屏多出日期/步数/状态图标等几十个键。 */
+  {
+    const covered = new Set(aodComponents.map((item) => item && item.id).filter(Boolean));
+    for (const comp of components) {
+      if (!comp?.id || covered.has(comp.id)) continue;
+      aodComponents.push({ id: comp.id, visible: false, opacity: 0, box: { ...(comp.box || {}) } });
     }
   }
 

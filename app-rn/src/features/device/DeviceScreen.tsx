@@ -8,6 +8,7 @@ import {colors, radius, shadow, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
 import {dur, easing, motionMs} from '../../design/motion';
 import {PageHeader} from '../../ui/PageHeader';
+import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
@@ -20,6 +21,7 @@ import {watchConnection} from '../../ble/connection';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import {listSlotFaces, type SlotFace} from '../../data/local/slotFaces';
+import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 /**
@@ -44,6 +46,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [slotMeta, setSlotMeta] = useState<Record<number, {name: string | null; previewUrl: string | null}>>({});
   const [slotPreview, setSlotPreview] = useState<Record<number, string>>({});
   const [slotMetaNote, setSlotMetaNote] = useState('');
+  /* 2026-12-15（站长）：读槽位需要高驰账号认证 —— 没登录/认证失败直接弹登录框，不再显示错位的占位图。 */
+  const [corosLoginOpen, setCorosLoginOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confetti, setConfetti] = useState(false);
   const [scanVisible, setScanVisible] = useState(false);
@@ -100,7 +104,15 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       `/api/editor/slot-faces?model=${encodeURIComponent(model)}&ids=${wanted.join(',')}`,
     ).catch(() => null);
     if (!res || res.status !== 200 || res.body?.ok !== true) {
-      setSlotMetaNote(res?.body?.needCorosLogin ? '绑定高驰账号后，这里会显示表盘名和预览图。' : '');
+      if (res?.body?.needCorosLogin) {
+        /* 没登录：槽位预览图一律不显示（之前会留一排对不齐的占位图）。 */
+        setSlotMeta({});
+        setSlotPreview({});
+        setSlotMetaNote('');
+        setCorosLoginOpen(true);
+      } else {
+        setSlotMetaNote('');
+      }
       return;
     }
     setSlotMetaNote('');
@@ -140,12 +152,20 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       void loadSlotFaces(ids);
       setSavedFaces(await listSlotFaces(bleSession.connected?.id || '').catch(() => ({})));
     } catch (e) {
+      const msg = e instanceof Error ? e.message : '读不到手表上的表盘';
+      const code = (e as {code?: string})?.code || '';
+      const needCoros = code === 'BLE_AUTH_REQUIRED' || /COROS_LOGIN|高驰账号|还没有登录/.test(msg);
       /* 读不到时至少按默认 10 个位置显示，不能让整块空白。 */
       setSlots(Array.from({length: 10}, () => 0xffffffff));
       setSlotsUnknown(true);
       setSlotMeta({});
       setSlotPreview({});
-      setSlotsError(e instanceof Error ? e.message : '读不到手表上的表盘');
+      if (needCoros) {
+        setSlotsError('');
+        setCorosLoginOpen(true);
+      } else {
+        setSlotsError(msg);
+      }
     } finally {
       setSlotsLoading(false);
     }
@@ -153,7 +173,14 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
 
   useFocusEffect(
     useCallback(() => {
-      if (bleSession.connected) void loadSlots();
+      if (bleSession.connected) {
+        void loadSlots();
+        return;
+      }
+      /* 2026-12-15：进设备页先读记住的手表并静默连一次（不用再点扫描）。 */
+      void watchConnection.refreshKnown().then(known => {
+        if (known[0] && !bleSession.connected) void watchConnection.connectSilently();
+      });
     }, [loadSlots]),
   );
 
@@ -202,17 +229,22 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const occupied = (slots || []).filter(id => (id >>> 0) !== 0xffffffff).length;
 
   return (
-    <Animated.View style={[styles.root, {paddingTop: insets.top}]}>
-      <PageHeader
-        title="设备"
-        onBack={
-          asTab
-            ? undefined
-            : () => (nav.canGoBack() ? nav.goBack() : nav.navigate('Tabs', {screen: 'Profile'}))
-        }
-      />
+    <Animated.View style={styles.root}>
+      <TopBarBackdrop height={insets.top + 52} />
+      <View style={[styles.headerOverlay, {paddingTop: insets.top}]}>
+        <PageHeader
+          title="设备"
+          onBack={
+            asTab
+              ? undefined
+              : () => (nav.canGoBack() ? nav.goBack() : nav.navigate('Tabs', {screen: 'Profile'}))
+          }
+        />
+      </View>
 
-      <ScrollView contentContainerStyle={{paddingBottom: insets.bottom + 100}} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        contentContainerStyle={{paddingTop: insets.top + 52 + space.s, paddingBottom: insets.bottom + 100}}
+        showsVerticalScrollIndicator={false}>
         {/* 连接状态：唯一的大卡，不放账号、不放电量统计。 */}
         <View style={styles.heroCard}>
           <Pressable onPress={() => setMenuOpen(true)} containerStyle={styles.cardMenuBtn} accessibilityLabel={menuOpen ? '关闭更多操作' : '更多操作'}>
@@ -281,15 +313,41 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           ) : (
             <>
               <Text variant="caption" color="muted" align="center" style={styles.pairHint}>
-                把手表放在手机旁边，点下面的按钮就能找到它。
+                {conn.known[0]
+                  ? '上次连接过的手表就在下面，点一下直接连回，不用重新扫描。'
+                  : '把手表放在手机旁边，点下面的按钮就能找到它。'}
               </Text>
-              <Button
-                label={conn.autoConnecting ? '正在连接上次的手表…' : '查找我的手表'}
-                full
-                style={{marginTop: space.m}}
-                disabled={conn.autoConnecting}
-                onPress={() => setScanVisible(true)}
-              />
+              {conn.autoConnecting || conn.connectingId ? (
+                <Button
+                  label="正在连接上次的手表…"
+                  full
+                  style={{marginTop: space.m}}
+                  disabled
+                />
+              ) : conn.known[0] ? (
+                <>
+                  <Button
+                    label={`连接上次的手表${conn.known[0].name ? ` · ${conn.known[0].name}` : ''}`}
+                    full
+                    style={{marginTop: space.m}}
+                    onPress={() => void watchConnection.connect({id: conn.known[0].id, name: conn.known[0].name})}
+                  />
+                  <Button
+                    label="查找其他手表"
+                    variant="secondary"
+                    full
+                    style={{marginTop: space.s}}
+                    onPress={() => setScanVisible(true)}
+                  />
+                </>
+              ) : (
+                <Button
+                  label="查找我的手表"
+                  full
+                  style={{marginTop: space.m}}
+                  onPress={() => setScanVisible(true)}
+                />
+              )}
             </>
           )}
 
@@ -321,6 +379,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                   {slotMetaNote}
                 </Text>
               ) : null}
+              {!slotsUnknown ? (
               <View style={styles.slotGrid}>
               {(slots ?? Array.from({length: 10}, () => 0xffffffff)).map((id, i) => {
                 const unknown = slotsUnknown || !slots;
@@ -355,6 +414,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 );
               })}
               </View>
+              ) : null}
             </>
           )}
         </View>
@@ -455,6 +515,17 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         }}
       />
 
+      {/* 读槽位 / 槽位预览图需要高驰账号认证：没登录或固化凭据恢复失败时直接弹登录，
+          登录成功后自动重读（凭据永久保存在本机，下次不用再登）。 */}
+      <CorosLoginModal
+        visible={corosLoginOpen}
+        onClose={() => setCorosLoginOpen(false)}
+        onBound={() => {
+          setCorosLoginOpen(false);
+          void loadSlots();
+        }}
+      />
+
     </Animated.View>
   );
 
@@ -462,6 +533,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+  headerOverlay: {position: 'absolute', left: 0, right: 0, top: 0, zIndex: 3},
   header: {
     height: 52,
     paddingHorizontal: space.screenPadding,

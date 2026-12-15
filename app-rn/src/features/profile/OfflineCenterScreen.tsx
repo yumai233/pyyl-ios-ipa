@@ -1,5 +1,5 @@
 import {PageHeader} from '../../ui/PageHeader';
-import React, {useCallback, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {ScrollView, StyleSheet, View} from 'react-native';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -10,38 +10,118 @@ import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
 import {Divider} from '../../ui/Divider';
 import {Button} from '../../ui/Button';
+import {Cover} from '../../ui/Cover';
 import {files} from '../../data/local/files';
-import {readOutbox, updateOutbox} from '../../data/local/outbox';
+import {readLibrary} from '../../data/local/library';
+import {readOutbox} from '../../data/local/outbox';
+import {retryOutboxItem, retryPendingOutbox} from '../../data/local/outboxRunner';
+import {enforceCacheLimit} from '../../data/local/cachePolicy';
+import {useDataSource} from '../../app/providers/DataSourceProvider';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 const mb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
 
+type CachedFace = {
+  id: string;
+  bytes: number;
+  name: string;
+  coverUrl?: string;
+  /** 目录里查到了（能点进详情）；查不到就是纯本地包。 */
+  resolved: boolean;
+};
+
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
+
+/**
+ * 离线内容（原「我的下载」，2026-12-14 站长统一叫法）。
+ *
+ * 「已缓存表盘」以前只显示作品 id —— 现在读 `library.ts` 的索引拿名字/封面；
+ * 老版本装过的包没有索引时，用目录接口补一次（离线就退回「本地表盘」占位，不白屏）。
+ */
 export function OfflineCenterScreen() {
   const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
-  const [packages, setPackages] = useState<{id: string; bytes: number}[]>([]);
+  const {repo} = useDataSource();
+  const [faces, setFaces] = useState<CachedFace[]>([]);
   const [outbox, setOutbox] = useState<OutboxItem[]>([]);
   const [usage, setUsage] = useState({files: 0, bytes: 0});
+  const [retrying, setRetrying] = useState(false);
+  const [notice, setNotice] = useState('');
+  const retryingRef = useRef(false);
 
   const load = useCallback(() => {
-    void files.listPackages().then(p => setPackages(p.map(x => ({id: x.id, bytes: x.bytes}))));
-    void files.storageUsage().then(setUsage);
+    void (async () => {
+      await enforceCacheLimit().catch(() => {});
+      const packs = await files.listPackages();
+      const library = await readLibrary();
+      const known = new Map(library.map(e => [e.id, e]));
+      /* 老缓存没有索引：**一次**取整份目录来补名字/封面（逐条 getDesign 会并发拉多次整表）。 */
+      let catalog = new Map<string, {name: string; coverUrl?: string}>();
+      if (packs.some(p => !known.get(p.id)?.name)) {
+        const list = await repo.listDesigns({offset: 0, limit: 500}).catch(() => null);
+        catalog = new Map((list?.items ?? []).map(d => [d.id, {name: d.name, coverUrl: d.coverUrl}]));
+      }
+      const rows = packs.map(p => {
+        const meta = known.get(p.id);
+        const hit = catalog.get(p.id);
+        const name = meta?.name || hit?.name || '';
+        return {
+          id: p.id,
+          bytes: p.bytes,
+          name: name || '本地表盘',
+          coverUrl: meta?.coverUrl || hit?.coverUrl,
+          resolved: Boolean(name),
+        };
+      });
+      setFaces(rows);
+      void files.storageUsage().then(setUsage);
+    })();
     void readOutbox().then(setOutbox);
-  }, []);
+  }, [repo]);
   useFocusEffect(load);
+
+  /* 进入页面 / 回到前台时自动重试 pending；失败会写成 failed 并带原因，不会无限循环。 */
+  useEffect(() => {
+    if (retryingRef.current) return;
+    if (!outbox.some(item => item.status === 'pending')) return;
+    retryingRef.current = true;
+    setRetrying(true);
+    setNotice('正在重试待上传…');
+    void retryPendingOutbox().finally(async () => {
+      const list = await readOutbox();
+      setOutbox(list);
+      setUsage(await files.storageUsage());
+      retryingRef.current = false;
+      setRetrying(false);
+      setNotice('');
+    });
+  }, [outbox]);
+
+  const retryOne = useCallback(async (item: OutboxItem) => {
+    setNotice(`正在重试「${item.label}」…`);
+    const result = await retryOutboxItem(item);
+    const list = await readOutbox();
+    setOutbox(list);
+    setUsage(await files.storageUsage());
+    setNotice(result.message);
+  }, []);
 
   const pending = outbox.filter(o => o.status === 'pending');
   const failed = outbox.filter(o => o.status === 'failed');
-  const empty = !packages.length && !outbox.length;
+  const empty = !faces.length && !outbox.length;
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <PageHeader title="离线内容" onBack={() => nav.goBack()} />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+        {notice ? (
+          <View style={styles.noticeBox}>
+            <Text variant="label" color="muted">{notice}</Text>
+          </View>
+        ) : null}
         {empty ? (
           <View style={styles.okBox}>
             <Icon name="check" size={22} color="ok" strokeWidth={2.2} />
@@ -54,15 +134,43 @@ export function OfflineCenterScreen() {
           </View>
         ) : null}
 
-        <Section
-          title="已缓存表盘"
-          value={`${packages.length} 款 · ${mb(usage.bytes)} MB`}
-          rows={packages.map(p => ({
-            id: p.id,
-            label: p.id,
-            meta: `${mb(p.bytes)} MB`,
-          }))}
-        />
+        <View style={styles.card}>
+          <View style={styles.cardHead}>
+            <Text variant="caption" weight="600">
+              已缓存表盘
+            </Text>
+            <Text variant="label" color="muted2">
+              {faces.length} 款 · {mb(usage.bytes)} MB
+            </Text>
+          </View>
+          {faces.map(f => (
+            <Pressable
+              key={f.id}
+              disabled={!f.resolved}
+              onPress={() => {
+                if (f.resolved) nav.navigate('Detail', {designId: f.id});
+              }}
+              scaleTo={0.99}
+              accessibilityLabel={`${f.name}，${mb(f.bytes)} MB`}
+              style={styles.faceRow}>
+              <Cover coverUrl={f.coverUrl} seed={f.id} size={44} />
+              <View style={styles.faceMeta}>
+                <Text variant="caption" weight="600" numberOfLines={1}>
+                  {f.name}
+                </Text>
+                <Text variant="label" color="muted2">
+                  {mb(f.bytes)} MB{f.resolved ? '' : ' · 只在本地'}
+                </Text>
+              </View>
+              {f.resolved ? <Icon name="chevronRight" size={16} color="muted2" /> : null}
+            </Pressable>
+          ))}
+          {!faces.length ? (
+            <Text variant="label" color="muted2">
+              还没有缓存过表盘。在市场里点「下载并安装」后会出现在这里。
+            </Text>
+          ) : null}
+        </View>
 
         <Section
           title="待上传队列"
@@ -89,9 +197,9 @@ export function OfflineCenterScreen() {
                 label="立即重试"
                 variant="secondary"
                 size="small"
-                onPress={() => {
-                  void updateOutbox(f.id, {status: 'pending', reason: undefined}).then(setOutbox);
-                }}
+                loading={retrying}
+                disabled={retrying}
+                onPress={() => void retryOne(f)}
               />
             </View>
           ))}
@@ -104,7 +212,7 @@ export function OfflineCenterScreen() {
 
         <Divider style={styles.divider} />
         <Text variant="label" color="muted2">
-          缓存文件保存在 App 私有目录；待上传队列只是本地记录，本期不联网发送。
+          缓存文件保存在 App 私有目录；超过设置里的上限会自动清最旧的。待上传队列会在打开本页时自动重试（需已登录引力号），失败记录可点「立即重试」。
         </Text>
       </ScrollView>
     </View>
@@ -151,8 +259,6 @@ function Section({
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  header: {height: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.l},
-  back: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
   body: {padding: space.screenPadding, gap: space.m},
   okBox: {
     alignItems: 'center',
@@ -162,6 +268,7 @@ const styles = StyleSheet.create({
     gap: space.xs,
   },
   okText: {marginTop: space.xs},
+  noticeBox: {backgroundColor: colors.panel2, borderRadius: radius.md, padding: space.m, marginBottom: space.s},
   card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line},
   cardHead: {flexDirection: 'row', justifyContent: 'space-between', marginBottom: space.s},
   row: {
@@ -172,6 +279,15 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.line,
   },
   rowLabel: {flex: 1, marginRight: space.m},
+  faceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.m,
+    paddingVertical: space.s,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+  },
+  faceMeta: {flex: 1, minWidth: 0},
   failRow: {
     flexDirection: 'row',
     alignItems: 'center',

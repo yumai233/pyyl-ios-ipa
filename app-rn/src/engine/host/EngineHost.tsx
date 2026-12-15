@@ -22,40 +22,45 @@ export function EngineHost() {
     handleEngineMessage(event.nativeEvent.data);
   }, []);
 
-  if (!on) return null;
-
-  const source = {uri: 'https://pyyl.club/download/engine.html'};
+  /* 2026-12-14（真机闪退）：和 DownloadProgressBar 同因 —— 它也是 SafeAreaProvider 的直接子视图。
+     引擎未启动时也必须保留外层容器（1×1、不可见），只切换里面的 WebView，
+     避免在一次绘制中增删原生子视图触发 `contains null child`。 */
+  /* 2026-12-15：带版本查询串 —— 云端 engine.html 更新后 WebView 立刻拿新引擎，
+     不会因旧的 max-age=60 缓存继续跑旧编译链（旧引擎不认 fontPlan ⇒ 表上全是像素字体）。 */
+  const source = {uri: 'https://pyyl.club/download/engine.html?rev=20261215-fx2300'};
 
   return (
     <View style={styles.host} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-      <WebView
-        ref={ref}
-        source={source}
-        /* FX-2236：隐藏引擎舱不参与滚动/回弹，走硬件层，少一层合成开销。 */
-        scrollEnabled={false}
-        overScrollMode="never"
-        androidLayerType="hardware"
-        contentInsetAdjustmentBehavior="never"
-        showsVerticalScrollIndicator={false}
-        originWhitelist={['*']}
-        javaScriptEnabled
-        domStorageEnabled={false}
-        allowFileAccess
-        allowFileAccessFromFileURLs
-        allowUniversalAccessFromFileURLs
-        mixedContentMode="always"
-        cacheEnabled={false}
-        onMessage={onMessage}
-        onLoadEnd={() => {
-          registerEngineInject(js => ref.current?.injectJavaScript(js));
-          /* 不在这里 markReady：页面脚本可能还没跑完；等引擎页自己 post({type:'ready'})。
-             FX-2237h：callEngine 会 waitForEngineReady，早到的渲染请求会排队而不是失败。 */
-        }}
-        onError={() => {
-          markEngineReady(false);
-        }}
-        style={styles.web}
-      />
+      {on ? (
+        <WebView
+          ref={ref}
+          source={source}
+          /* FX-2236：隐藏引擎舱不参与滚动/回弹，走硬件层，少一层合成开销。 */
+          scrollEnabled={false}
+          overScrollMode="never"
+          androidLayerType="hardware"
+          contentInsetAdjustmentBehavior="never"
+          showsVerticalScrollIndicator={false}
+          originWhitelist={['*']}
+          javaScriptEnabled
+          domStorageEnabled={false}
+          allowFileAccess
+          allowFileAccessFromFileURLs
+          allowUniversalAccessFromFileURLs
+          mixedContentMode="always"
+          cacheEnabled={false}
+          onMessage={onMessage}
+          onLoadEnd={() => {
+            registerEngineInject(js => ref.current?.injectJavaScript(js));
+            /* 不在这里 markReady：页面脚本可能还没跑完；等引擎页自己 post({type:'ready'})。
+               FX-2237h：callEngine 会 waitForEngineReady，早到的渲染请求会排队而不是失败。 */
+          }}
+          onError={() => {
+            markEngineReady(false);
+          }}
+          style={styles.web}
+        />
+      ) : null}
     </View>
   );
 }

@@ -8,21 +8,14 @@
  * 这里只负责「长什么样」：选机型 → 填名字/简介 → 编译 → 自己用 / 发布 / 分享。
  * 具体怎么编译、怎么装机、怎么上架由调用方通过回调注入（两个编辑器的链路不同）。
  */
-import React, {useMemo, useState} from 'react';
-import {Image, ScrollView, StyleSheet, Switch, TextInput, View} from 'react-native';
-import {launchImageLibrary} from 'react-native-image-picker';
+import React, {useEffect, useMemo, useState} from 'react';
+import {ActivityIndicator, Image, ScrollView, StyleSheet, Switch, TextInput, View} from 'react-native';
 import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
-import {
-  PUBLISH_FAMILIES,
-  PUBLISH_MODELS,
-  DEFAULT_PUBLISH_MODEL,
-  type PublishModel,
-} from '../../domain/publishModels';
-import {CoverCrop} from './CoverCrop';
+import {DEFAULT_PUBLISH_MODEL, PUBLISH_FAMILIES, PUBLISH_MODELS, type PublishModel} from '../../domain/publishModels';
 
 export type PublishMeta = {name: string; description: string; author: string; coverDataUrl?: string};
 export type PublishCompiled = {label: string; detail?: string} | null;
@@ -55,14 +48,20 @@ export type PublishActionsProps = {
   /** FX-2237ch：发布高级设置（design.publishMeta）。 */
   publishMeta?: Record<string, any>;
   onPublishMetaChange?: (patch: Record<string, any>) => void;
+  /** 表盘昵称变更（同步回草稿，避免草稿一直叫「未命名表盘」）。 */
+  onNameChange?: (name: string) => void;
   /** FX-2237ck：整屏发布页 —— 内容滚动、底部动作条固定在屏幕底部。 */
   fill?: boolean;
-  /** 当前已连接的机型（手动切换机型时用来提示「请核对」）。 */
+  /** 当前已连接手表对应的编译目标（内部自动沿用，界面不再选/显示机型）。 */
   connectedModel?: PublishModel | null;
   /** 取消（整屏发布页底部动作条）。 */
   onClose?: () => void;
   /** 安装完成后「去我的表盘」（可选）。 */
   onOpenMyFaces?: () => void;
+  /** 0–1：当前编译进度（来自编辑器）。 */
+  compileProgress?: number | null;
+  /** 0–1：当前安装（传输）进度。 */
+  installProgress?: number | null;
 };
 
 export function PublishActions({
@@ -86,19 +85,22 @@ export function PublishActions({
   coverUri = '',
   publishMeta = {},
   onPublishMetaChange,
+  onNameChange,
   fill = false,
   connectedModel = null,
   onClose,
   onOpenMyFaces,
+  compileProgress = null,
+  installProgress = null,
 }: PublishActionsProps) {
-  const [model, setModel] = useState<PublishModel>(initialModel ?? DEFAULT_PUBLISH_MODEL);
-  const [modelOpen, setModelOpen] = useState(true);
-  /* FX-2237by：默认只列「同分辨率」机型，其它机型折叠起来 —— 一屏能看清、不糊一大片。 */
-  const [showAllModels, setShowAllModels] = useState(false);
-  /* FX-2237cf（站长 2026-12-14「完全按照网页端」）：发布顺序 = 封面 → 机型 → 确认发布。 */
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+  /* 2026-12-15（站长）：机型彻底去除 —— 不再让用户选机型；静默沿用已连接手表/初始/默认目标。 */
+  /* 2026-12-15（站长）：恢复机型切换 —— 默认已连接手表/默认机型，可手动切到任意机型（按所选分辨率编译）。 */
+  const [model, setModel] = useState<PublishModel>(initialModel ?? connectedModel ?? DEFAULT_PUBLISH_MODEL);
+  const [modelOpen, setModelOpen] = useState(false);
+  const [step, setStep] = useState<1 | 2>(1);
   const [cover, setCover] = useState(coverUri);
-  const [cropUri, setCropUri] = useState('');
+  /* 抓封面是异步的：打开安装页后才拿到，到了就换上去（用户不需要手动选图）。 */
+  useEffect(() => { if (coverUri) setCover(coverUri); }, [coverUri]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [name, setName] = useState(defaultName);
@@ -108,8 +110,9 @@ export function PublishActions({
   const compiling = busy === 'compile';
   const installing = busy === 'install';
   const publishing = busy === 'publish';
-  /* FX-2237ck：默认就是当前连接的机型；手动改过就明确警告（不是禁止，但要核对）。 */
-  const manualModel = Boolean((connectedModel || initialModel) && model.label !== (connectedModel || initialModel)?.label);
+  const activeProgress = installing ? installProgress : compiling ? compileProgress : null;
+  const activePercent = activeProgress == null ? null : Math.round(Math.max(0, Math.min(1, activeProgress)) * 100);
+
 
   return (
     <View style={[styles.root, fill && styles.rootFill]}>
@@ -119,10 +122,10 @@ export function PublishActions({
         scrollEnabled={fill}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}>
-      {/* FX-2237bz（站长 2026-12-13）：「安装要一页一页排，跟网页端一致」——
-          拆成三步：① 封面 ② 选择机型 ③ 确认安装。 */}
+      {/* 2026-12-15（站长）：机型彻底去除，不再有「确认机型」这一页；
+          安装流程 = ① 填写信息 ② 安装到手表。 */}
       <View style={styles.steps}>
-        {['封面', '选择机型', '确认安装'].map((label, index) => {
+        {['填写信息', '安装'].map((label, index) => {
           const at = index + 1;
           const done = step > at;
           const active = step === at;
@@ -130,7 +133,7 @@ export function PublishActions({
             <React.Fragment key={label}>
               {index > 0 ? <View style={[styles.stepLine, step > index && styles.stepLineOn]} /> : null}
               <Pressable
-                onPress={() => setStep(at as 1 | 2 | 3)}
+                onPress={() => setStep(at as 1 | 2)}
                 accessibilityLabel={`第 ${at} 步：${label}`}
                 accessibilityState={{selected: active}}
                 style={[styles.stepDot, active && styles.stepDotOn, done && styles.stepDotDone]}>
@@ -142,321 +145,171 @@ export function PublishActions({
           );
         })}
         <Text variant="label" color="muted2" style={styles.stepLabel}>
-          {step === 1 ? '封面' : step === 2 ? '选择机型' : '确认安装'}
+          {step === 1 ? '填写信息' : '安装'}
         </Text>
       </View>
 
       {step === 1 ? (
-        <View style={styles.card}>
-          <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
-            封面
-          </Text>
-          <View style={styles.coverCircle}>
-            {cover ? (
-              <Image source={{uri: cover}} style={styles.coverImg} resizeMode="cover" />
-            ) : (
-              <View style={styles.coverEmpty}>
-                <Icon name="dial" size={34} color="muted2" />
-              </View>
-            )}
-          </View>
-          <Button
-            label="选择封面并裁切"
-            variant="secondary"
-            full
-            onPress={() => {
-              void launchImageLibrary({mediaType: 'photo', selectionLimit: 1}, response => {
-                const uri = response.assets?.[0]?.uri;
-                if (uri) setCropUri(uri);
-              });
-            }}
-          />
-          <Text variant="label" color="muted2" align="center">
-            选完图会按方形居中裁切（圆形表盘只保留中间那一块），不会直接套用原图。
-          </Text>
-        </View>
-      ) : null}
-
-          {step === 2 ? (
-        <View style={styles.card}>
-          <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
-            选择机型
-          </Text>
-          <Text variant="caption" color="muted" align="center" style={styles.headHint}>
-            {(connectedModel || initialModel) ? `默认按已连接的机型「${(connectedModel || initialModel)?.label}」发布；同一分辨率的机型通用。` : '同一分辨率的机型通用。'}
-          </Text>
-          {manualModel ? (
-            <View style={styles.manualWarn}>
-              <Text variant="label" color="err" weight="700">
-                你手动改了机型：装错机型会直接失败，发布前请一定再核对一遍。
-              </Text>
-            </View>
-          ) : null}
-          <Pressable onPress={() => setModelOpen(open => !open)} style={styles.modelCurrent}>
-            <Text variant="body" weight="700">{model.label}</Text>
-            <Text variant="caption" color="muted">{model.resolution}px · {modelOpen ? '收起' : '换机型'}</Text>
-          </Pressable>
-          {modelOpen ? (
-            <View style={styles.modelList}>
-              {/* 先把「同分辨率」的机型放前面（这才是能直接装的），其余收进「其它机型」。 */}
-              <View style={styles.modelGroup}>
-                <Text variant="label" color="muted2" style={styles.modelFamily}>同分辨率（{model.resolution}px）</Text>
-                <View style={styles.modelWrap}>
-                  {PUBLISH_MODELS.filter(item => item.resolution === model.resolution).map(item => {
-                    const active = item.label === model.label;
-                    return (
-                      <Pressable
-                        key={`same-${item.label}`}
-                        onPress={() => {
-                          setModel(item);
-                          setModelOpen(false);
-                        }}
-                        style={[styles.modelChip, active && styles.modelChipOn]}>
-                        <Text variant="caption" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'}>
-                          {item.label}
-                        </Text>
-                        <Text variant="label" color="muted2">{item.resolution}px</Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </View>
-
-              <Pressable onPress={() => setShowAllModels(v => !v)} style={styles.modelMore}>
-                <Text variant="caption" weight="600" color="accent">
-                  {showAllModels ? '收起其它机型' : `其它机型（${PUBLISH_MODELS.length - PUBLISH_MODELS.filter(item => item.resolution === model.resolution).length}）`}
-                </Text>
-              </Pressable>
-
-              {showAllModels ? PUBLISH_FAMILIES.map(family => {
-                const items = PUBLISH_MODELS
-                  .filter(item => item.family === family && item.resolution !== model.resolution)
-                  .sort((a, b) => b.resolution - a.resolution);
-                if (!items.length) return null;
-                return (
-                  <View key={family} style={styles.modelGroup}>
-                    <Text variant="label" color="muted2" style={styles.modelFamily}>{family}</Text>
-                    <View style={styles.modelWrap}>
-                      {items.map(item => {
-                        const active = item.label === model.label;
-                        return (
-                          <Pressable
-                            key={item.label}
-                            onPress={() => {
-                              setModel(item);
-                              setModelOpen(false);
-                            }}
-                            style={[styles.modelChip, active && styles.modelChipOn]}>
-                            <Text variant="caption" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'}>
-                              {item.label}
-                            </Text>
-                            <Text variant="label" color="muted2">{item.resolution}px</Text>
-                          </Pressable>
-                        );
-                      })}
-                    </View>
-                  </View>
-                );
-              }) : null}
-            </View>
-          ) : null}
-
-          {/* FX-2237ch：高级发布设置（网页 `<details>高级发布设置` 的同一组字段）。 */}
-          <Pressable onPress={() => setAdvancedOpen(v => !v)} style={styles.moreToggle}>
-            <Text variant="label" weight="700" color="accent">
-              {advancedOpen ? '收起高级发布设置' : '高级发布设置'}
-            </Text>
-          </Pressable>
-          {advancedOpen ? (
-            <View style={styles.advanced}>
-              <Text variant="label" color="warn" style={styles.advancedWarn}>
-                ⚠ 如果你不清楚以下是什么意思，请不要动它 —— 默认值就是自动选好的，改了会直接影响上架的表盘。
-              </Text>
-
-              <Text variant="label" color="muted">表盘版本</Text>
-              <TextInput
-                value={publishMeta.version === undefined || publishMeta.version === null ? '' : String(publishMeta.version)}
-                onChangeText={text => onPublishMetaChange?.({version: text.trim() === '' ? undefined : Math.max(0, Math.min(999, Number(text.replace(/[^0-9]/g, '')) || 0))})}
-                placeholder="0"
-                placeholderTextColor={colors.muted2}
-                keyboardType="number-pad"
-                style={styles.input}
-              />
-
-              <Text variant="label" color="muted">清单名</Text>
-              <View style={styles.chipRow}>
-                {['STANDARD', 'DIVIDED'].map(name => (
-                  <Pressable
-                    key={name}
-                    onPress={() => onPublishMetaChange?.({mName: name})}
-                    style={[styles.optionChip, (publishMeta.mName || 'STANDARD') === name && styles.optionChipOn]}>
-                    <Text variant="label" weight="700" color={(publishMeta.mName || 'STANDARD') === name ? 'accent' : 'text'}>{name}</Text>
-                  </Pressable>
-                ))}
-              </View>
-
-              <Text variant="label" color="muted">发布语言</Text>
-              <View style={styles.chipRow}>
-                {[['zh-CN', '简体中文'], ['en-US', 'English']].map(([value, label]) => (
-                  <Pressable
-                    key={value}
-                    onPress={() => onPublishMetaChange?.({language: value})}
-                    style={[styles.optionChip, (publishMeta.language || 'zh-CN') === value && styles.optionChipOn]}>
-                    <Text variant="label" weight="700" color={(publishMeta.language || 'zh-CN') === value ? 'accent' : 'text'}>{label}</Text>
-                  </Pressable>
-                ))}
-              </View>
-
-              <Text variant="label" color="muted">模板编号覆盖（留空 = 自动）</Text>
-              <TextInput
-                value={String(publishMeta.templateId ?? '')}
-                onChangeText={text => onPublishMetaChange?.({templateId: text.replace(/[^0-9]/g, '').slice(0, 20)})}
-                placeholder="留空 = 自动"
-                placeholderTextColor={colors.muted2}
-                keyboardType="number-pad"
-                style={styles.input}
-              />
-
-              <Text variant="label" color="muted">血统模板编号（留空 = 同模板编号）</Text>
-              <TextInput
-                value={String(publishMeta.lineageTemplateId ?? '')}
-                onChangeText={text => onPublishMetaChange?.({lineageTemplateId: text.replace(/[^0-9]/g, '').slice(0, 20)})}
-                placeholder="留空 = 同模板编号"
-                placeholderTextColor={colors.muted2}
-                keyboardType="number-pad"
-                style={styles.input}
-              />
-
-              <View style={styles.switchRow}>
-                <Text variant="caption" weight="700">清空空键</Text>
-                <Switch value={publishMeta.clearEmptyKeys === true} onValueChange={value => onPublishMetaChange?.({clearEmptyKeys: value})} />
-              </View>
-              <View style={styles.switchRow}>
-                <Text variant="caption" weight="700">按发布语言翻译日期标签</Text>
-                <Switch value={publishMeta.translateLabels === true} onValueChange={value => onPublishMetaChange?.({translateLabels: value})} />
-              </View>
-
-              <Text variant="label" color="muted">主题色（MIP 机型，0–13；不选 = 跟随模板）</Text>
-              <View style={styles.chipRow}>
-                {Array.from({length: 14}, (_, index) => index).map(index => (
-                  <Pressable
-                    key={index}
-                    onPress={() => onPublishMetaChange?.({watchThemeColor: Number(publishMeta.watchThemeColor) === index ? undefined : index})}
-                    style={[styles.optionChip, Number(publishMeta.watchThemeColor) === index && styles.optionChipOn]}>
-                    <Text variant="label" weight="700" color={Number(publishMeta.watchThemeColor) === index ? 'accent' : 'text'}>{index}</Text>
-                  </Pressable>
-                ))}
-              </View>
-            </View>
-          ) : null}
-        </View>
-      ) : null}
-
-      {step === 3 ? (
         <>
           <View style={styles.card}>
-            <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
-              安装到哪种机型
-            </Text>
-            <View style={[styles.coverCircle, styles.modelCover]}>
+            <Text variant="caption" weight="700" color="muted" align="center">表盘昵称（必填）</Text>
+            <TextInput
+              value={name}
+              onChangeText={next => {
+                setName(next);
+                onNameChange?.(next);
+              }}
+              placeholder="输入表盘昵称"
+              placeholderTextColor={colors.muted2}
+              style={styles.input}
+            />
+          </View>
+          {/* 2026-12-15（站长）：重新允许调整机型（官方模板/表盘、简易/完整编辑器共用这一处）。 */}
+          <View style={styles.card}>
+            <Text variant="caption" weight="700" color="muted" align="center">安装机型</Text>
+            <Pressable
+              onPress={() => setModelOpen(v => !v)}
+              scaleTo={0.98}
+              accessibilityRole="button"
+              accessibilityLabel={`切换安装机型，当前 ${model.label}`}
+              style={styles.modelCurrent}>
+              <Text variant="secondary" weight="700" color="text">{model.label}</Text>
+              <Text variant="label" color="muted2">
+                {model.family} · {model.resolution}px
+              </Text>
+              <Text variant="label" weight="700" color="accent">
+                {modelOpen ? '收起机型列表' : '切换机型'}
+              </Text>
+            </Pressable>
+            {modelOpen ? (
+              <View style={styles.modelList}>
+                {PUBLISH_FAMILIES.map(family => {
+                  const list = PUBLISH_MODELS.filter(item => item.family === family);
+                  if (!list.length) return null;
+                  return (
+                    <View key={family} style={styles.modelGroup}>
+                      <Text variant="label" color="muted2" style={styles.modelFamily}>{family}</Text>
+                      <View style={styles.modelWrap}>
+                        {list.map(item => {
+                          const on = item.label === model.label;
+                          return (
+                            <Pressable
+                              key={`${item.family}-${item.label}`}
+                              onPress={() => {
+                                setModel(item);
+                                setModelOpen(false);
+                              }}
+                              scaleTo={0.97}
+                              accessibilityRole="button"
+                              accessibilityLabel={`选择机型 ${item.label}`}
+                              accessibilityState={{selected: on}}
+                              style={[styles.modelChip, on && styles.modelChipOn]}>
+                              <Text variant="label" weight={700} color={on ? 'accent' : 'text'}>
+                                {item.label}
+                              </Text>
+                              <Text variant="label" color="muted2">
+                                {item.resolution}px
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
+            {connectedModel && connectedModel.targetId !== model.targetId ? (
+              <Text variant="label" color="warn" align="center">
+                当前连接的是 {connectedModel.label}；将按 {model.label} 编译，装到不匹配的手表可能显示异常。
+              </Text>
+            ) : null}
+          </View>
+        </>
+      ) : null}
+
+      {step === 2 ? (
+        <View style={styles.card}>
+          <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
+            安装
+          </Text>
+          <Pressable
+            onPress={() => onInstall(model)}
+            disabled={!name.trim() || compiling || installing || publishing}
+            accessibilityRole="button"
+            accessibilityLabel="点击手表开始安装"
+            style={styles.installWatch}>
+            <View style={styles.coverCircle}>
               {cover ? (
                 <Image source={{uri: cover}} style={styles.coverImg} resizeMode="cover" />
               ) : (
                 <View style={styles.coverEmpty}>
-                  <Icon name="dial" size={28} color="muted2" />
+                  <Icon name="dial" size={44} color="muted2" />
                 </View>
               )}
+              {installing || compiling ? (
+                <View style={styles.installWatchBusy}>
+                  <ActivityIndicator color={colors.accent} />
+                </View>
+              ) : null}
             </View>
-            <Text variant="headline" weight="700" align="center">{model.label}</Text>
-            <Text variant="label" color="muted2" align="center">{model.resolution}px · 同一分辨率机型通用</Text>
-            <Pressable onPress={() => setStep(2)} accessibilityLabel="换机型" style={styles.linkBtn}>
-              <Text variant="label" weight="700" color="accent">换机型</Text>
-            </Pressable>
-            <Text variant="label" color="err" weight="700" align="center">机型不对就装不上，安装前再核对一遍</Text>
-          </View>
-
-          <View style={styles.card}>
-            <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
-              表盘信息
-            </Text>
-            <Text variant="caption" weight="700" color="muted" align="center">表盘名称（必填）</Text>
-            <TextInput
-              value={name}
-              onChangeText={setName}
-              placeholder="手动输入表盘名称"
-              placeholderTextColor={colors.muted2}
-              style={styles.input}
-            />
-            <Pressable onPress={() => setMoreOpen(v => !v)} style={styles.moreToggle}>
-              <Text variant="label" weight="700" color="accent">
-                {moreOpen ? '收起更多信息' : '更多信息（描述 / 作者，可选）'}
-              </Text>
-            </Pressable>
-            {moreOpen ? (
-              <>
-                <TextInput
-                  value={description}
-                  onChangeText={setDescription}
-                  placeholder="描述（可选）"
-                  placeholderTextColor={colors.muted2}
-                  style={styles.input}
-                />
-                <TextInput
-                  value={author}
-                  onChangeText={setAuthor}
-                  placeholder="作者名（可选）"
-                  placeholderTextColor={colors.muted2}
-                  style={[styles.input, styles.gapSmall]}
-                />
-              </>
-            ) : null}
-          </View>
-
-          <View style={styles.card}>
-            <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
-              安装
-            </Text>
-            <Text variant="caption" color="muted" align="center" style={styles.installHint}>
-              点安装会先自动编译，然后进入蓝牙安装向导：
-              没连接手表会先让你连接；已连接就直接选槽位。
-            </Text>
             <Text variant="label" color="muted2" align="center">
-              自己用：安装到手表 · 上传到社区：安装后到「我的表盘 → ⋯」再决定
+              {installed ? '已装过' : installing || compiling ? '正在准备…' : ''}
             </Text>
-            {errors.length ? (
-              <Text variant="caption" color="err" align="center">
-                {errors.join('；')}
+          </Pressable>
+          {compiling || installing ? (
+            <View style={styles.progressBox}>
+              <View style={styles.progressTrack}>
+                <View style={[styles.progressFill, {width: `${activePercent ?? 0}%`}]} />
+              </View>
+              <Text variant="label" color="accent" align="center">
+                {installing ? `正在安装 ${activePercent ?? 0}%` : `正在编译 ${activePercent ?? 0}%`}
               </Text>
-            ) : null}
-            <Button
-              label={installed ? '重新安装到手表' : '安装到手表'}
-              full
-              onPress={() => onInstall(model)}
-              loading={installing || compiling}
-              disabled={!name.trim() || compiling || installing || publishing}
-            />
-            {compiled ? (
-              <Text variant="label" color="muted2" align="center">
-                {compiled.label}
-                {compiled.detail ? ` · ${compiled.detail}` : ''}
+            </View>
+          ) : null}
+          <Button
+            label={
+              compiling
+                ? '正在编译…'
+                : installing
+                  ? '正在安装…'
+                  : installed
+                    ? '重新安装到手表'
+                    : '安装到手表'
+            }
+            full
+            disabled={!name.trim() || compiling || installing || publishing}
+            onPress={() => onInstall(model)}
+          />
+          {errors.length ? (
+            <Text variant="caption" color="err" align="center">
+              {errors.join('；')}
+            </Text>
+          ) : null}
+          {compiled ? (
+            <Text variant="label" color="muted2" align="center">
+              {compiled.label}
+              {compiled.detail ? ` · ${compiled.detail}` : ''}
+            </Text>
+          ) : null}
+          <Text variant="label" color="muted2" align="center">
+            当前机型：{model.label} · {model.resolution}px
+          </Text>
+          {installed ? (
+            <>
+              <Text variant="caption" color="ok" weight="700" align="center">
+                已安装 · 已存到创作中心 / 我的表盘（未上架只在本机，卸载或换机无法找回）
               </Text>
-            ) : null}
-            {installed ? (
-              <>
-                <Text variant="caption" color="ok" weight="700" align="center">
-                  已安装 · 已存到创作中心 / 我的表盘（未上架只在本机，卸载或换机无法找回）
-                </Text>
-                {onOpenMyFaces ? (
-                  <Button label="去我的表盘" variant="ghost" full onPress={onOpenMyFaces} />
-                ) : null}
-              </>
-            ) : (
-              <Text variant="label" color="muted2" align="center">
-                安装完成后自动保存到「我的表盘」，不会自动公开。
-              </Text>
-            )}
-          </View>
-        </>
+              {onOpenMyFaces ? (
+                <Button label="去我的表盘" variant="ghost" full onPress={onOpenMyFaces} />
+              ) : null}
+            </>
+          ) : (
+            <Text variant="label" color="muted2" align="center">
+              安装完成后自动保存到「我的表盘」，不会自动公开。
+            </Text>
+          )}
+        </View>
       ) : null}
 
       {message ? (
@@ -469,28 +322,19 @@ export function PublishActions({
       {/* 底部动作条（FX-2237ck）：取消 / 上一步 / 下一步 在同一行、固定在屏幕底部。 */}
       <View style={[styles.navRow, fill && styles.navSticky]}>
         {step > 1 ? (
-          <Button label="上一步" variant="ghost" onPress={() => setStep((step - 1) as 1 | 2 | 3)} />
+          <Button label="上一步" variant="ghost" onPress={() => setStep(1)} />
         ) : null}
         {onClose ? <Button label="取消" variant="ghost" onPress={onClose} /> : null}
-        {step < 3 ? (
+        {step < 2 ? (
           <Button
             label="下一步"
-            onPress={() => setStep((step + 1) as 1 | 2 | 3)}
+            disabled={!name.trim()}
+            onPress={() => setStep(2)}
           />
         ) : null}
       </View>
       {fill ? null : <View style={{height: 24}} />}
 
-      {cropUri ? (
-        <CoverCrop
-          uri={cropUri}
-          onCancel={() => setCropUri('')}
-          onDone={data => {
-            setCover(data);
-            setCropUri('');
-          }}
-        />
-      ) : null}
     </View>
   );
 }
@@ -549,6 +393,14 @@ const styles = StyleSheet.create({
   navRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: space.s, paddingTop: space.m},
   headHint: {paddingTop: 2},
   /* FX-2237cf：封面（网页 .fe-pub-cover）—— 安装页统一居中圆形。 */
+  installWatch: {alignItems: 'center', gap: 6, paddingVertical: 8},
+  installWatchBusy: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(255,255,255,0.55)',
+  },
   coverCircle: {
     width: 140,
     height: 140,
@@ -565,6 +417,9 @@ const styles = StyleSheet.create({
   modelCover: {width: 96, height: 96, borderRadius: 48},
   linkBtn: {paddingVertical: 4},
   installHint: {lineHeight: 20, maxWidth: 320},
+  progressBox: {width: '100%', gap: 4, paddingTop: 2},
+  progressTrack: {height: 6, borderRadius: 3, backgroundColor: colors.panel2, overflow: 'hidden'},
+  progressFill: {height: 6, borderRadius: 3, backgroundColor: colors.accent},
   /* 确认页：机型必须显眼（网页 FX-1992）。 */
   moreToggle: {paddingVertical: 10},
   advanced: {gap: 6, paddingVertical: 6},
@@ -574,11 +429,11 @@ const styles = StyleSheet.create({
   optionChipOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
   switchRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12, paddingVertical: 4},
   modelCurrent: {
-    flexDirection: 'row',
+    width: '100%',
     alignItems: 'center',
-    justifyContent: 'space-between',
+    justifyContent: 'center',
     paddingHorizontal: space.m,
-    paddingVertical: 10,
+    paddingVertical: 14,
     borderRadius: radius.md,
     backgroundColor: colors.panel2,
     marginVertical: 6,

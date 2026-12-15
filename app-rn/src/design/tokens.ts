@@ -21,6 +21,8 @@ export const colors = {
   brandGold: '#FDC711',
   onAccent: '#FFFFFF',
   ok: '#1F7A4D',
+  /** 徽标（认证作者）的浅色底：与网页 `.au-badge` 同一档。 */
+  okSoft: 'rgba(31,122,77,0.12)',
   warn: '#8A5A00',
   err: '#B3261E',
   heroRing: '#EFE6D6',

@@ -109,6 +109,9 @@ export function InstallScreen() {
   const install = useCallback(
     async (slot: number) => {
       if (stage === 'sending') return;
+      /* 2026-12-15：会话可能还在从本机固化凭据恢复（冷启动/刚连上）——
+         先等 restore 再判断，别明明登录过了还弹「登录高驰」。 */
+      if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
       if (!auth.isLoggedIn()) {
         setBindOpen(true);
         return;
@@ -129,7 +132,14 @@ export function InstallScreen() {
           },
         });
         const deviceId = bleSession.connected?.id || '';
-        await rememberSlotFace(deviceId, slot, {designId, name, coverUrl, faceId: result.faceId}).catch(() => null);
+        /* 2026-12-15：安装页没带 coverUrl 时，从草稿里补封面（完整编辑器/旧入口都能记住槽位图）。 */
+        let coverForSlot = String(coverUrl || '');
+        if (!coverForSlot) {
+          const draft = await getDraft(designId).catch(() => null);
+          const fromDraft = String((draft?.design as Record<string, any> | undefined)?.coverUri || '');
+          if (fromDraft) coverForSlot = fromDraft;
+        }
+        await rememberSlotFace(deviceId, slot, {designId, name, coverUrl: coverForSlot, faceId: result.faceId}).catch(() => null);
         /* FX-2237al：「已装到手表」标记只在这里写（简易编辑器回来时据此显示），
            以前写完被别的重构删掉了，徽章就再也没出现过。 */
         await kv.set(`installed:design:${designId}`, new Date().toISOString()).catch(() => {});

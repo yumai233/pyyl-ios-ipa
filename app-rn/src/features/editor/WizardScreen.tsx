@@ -1,6 +1,6 @@
 import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import Animated, {runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {
   Alert,
   BackHandler,
@@ -19,7 +19,6 @@ import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-na
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
-import {motionEnabled, motionMs} from '../../design/motion';
 import type {EditorDesign, Draft, Layer, LayerKind} from '../../domain/types';
 import {WATCH_TARGETS} from '../../domain/fixtures';
 import {Text} from '../../ui/Text';
@@ -37,20 +36,27 @@ import {mark} from '../../app/breadcrumb';
 import {getDraft, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
 import {takePendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {files} from '../../data/local/files';
+import {rememberPackage} from '../../data/local/library';
+import {enforceCacheLimit} from '../../data/local/cachePolicy';
+import {enqueuePublishFailure} from '../../data/local/outboxRunner';
 import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFontFamily, hasPreviewFont, type FontEntry} from '../../data/local/fonts';
 import {decodeBase64} from '../../data/local/base64';
 import {readOfficialFontFrames} from '../../data/remote/officialFonts';
 import {OfficialFontPicker} from '../../components/OfficialFontPicker';
 import {OpenFontPicker} from '../editor-pro/panels/OpenFontPicker';
 import {kv} from '../../data/local/kv';
-import {compile, registerFont, renderDesignPreview, validationErrors, normalizeTargetId} from '../../engine/bridge';
+import {registerFont, renderDesignPreview, validationErrors, normalizeTargetId} from '../../engine/bridge';
+import {compileSimpleDesign} from '../publish/compilePipeline';
 import {buildWizardPayload} from './wizard/wizardPreview';
-import {publishBin} from '../../data/remote/binPublish';
+import {publishPackage} from '../../data/remote/binPublish';
+import {publishRightsOf} from '../../../../src/watchfaces/editor/PublishRights.mjs';
 import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {bleSession} from '../../ble/session';
 import {PublishActions} from '../publish/PublishActions';
 import {DEFAULT_PUBLISH_MODEL, PUBLISH_MODELS, type PublishModel} from '../../domain/publishModels';
 import {ModelStep, ElementsStep} from './panels/BasicSteps';
+import {ensureSlotIconPaints} from '../../components/IconPickerSheet';
+import {FeedbackSheet} from '../editor-pro/panels/FeedbackSheet';
 import {BackgroundStep} from './panels/BackgroundStep';
 import {StyleStep} from './panels/StyleStep';
 import {AodStep} from './panels/AodStep';
@@ -60,6 +66,7 @@ import {CanvasStage} from './canvas/CanvasStage';
 import {WatchCanvas} from './canvas/WatchCanvas';
 import {
   createBlankDesign,
+  layoutSplitTimeRow,
   makeLayer,
   placeLayer,
   SINGLETON_KINDS,
@@ -72,7 +79,6 @@ import {
   type StepId,
   WIZARD_STEPS,
 } from './wizard/steps';
-import {fixLayout, layoutIssues} from './wizard/layoutIssues';
 import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../data/local/downloadProgress';
 import {
   clearsAutoContrast,
@@ -104,6 +110,39 @@ const fmtTime = (minutes: number) =>
   `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
 
 /**
+ * 2026-12-14（站长）：「编译器永远都要用手机当前的时间。」
+ * 引擎的时间文字取的是 **UTC 分量**（DesignSample 的 getUTCHours），所以这里把
+ * 手机本地时间平移到 UTC 再交给它 —— 预览显示的就是手机上看到的 HH:MM。
+ */
+/** 照片默认多留 15% 余量：1 倍时也能在表盘上直接拖动（不再靠自动放大到 1.2）。 */
+const PHOTO_OVERSCAN = 1.15;
+
+const isoAtLocalMinutes = (minutes: number): string => {
+  const d = new Date();
+  d.setHours(Math.floor(minutes / 60), minutes % 60, 0, 0);
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString();
+};
+
+/** 第 8 步模拟读数：随机填充优先，否则用场景预设。 */
+function simulationValuesOf(
+  sceneId: string,
+  random: Record<string, number> | null,
+): Record<string, number> | undefined {
+  if (random) return random;
+  const scene = SIMULATION_SCENES.find((s: {id: string}) => s.id === sceneId) as
+    | {battery?: number; steps?: number; values?: {heartRate?: number}}
+    | undefined;
+  if (!scene) return undefined;
+  return {
+    ...(typeof scene.battery === 'number' ? {battery: scene.battery} : null),
+    ...(typeof scene.steps === 'number' ? {steps: scene.steps} : null),
+    ...(typeof scene.values?.heartRate === 'number' ? {heart: scene.values.heartRate} : null),
+    calories: 620,
+    progress: 60,
+  };
+}
+
+/**
  * 七步向导（与网页 face-wizard.js 同一套步骤 / 同一套硬闸）。
  *
  * 网页的规矩（2026-12-01 站长）：
@@ -121,27 +160,94 @@ export function WizardScreen() {
   const {width} = useWindowDimensions();
 
   const [design, setDesign] = useState<EditorDesign | null>(null);
+  const [, setIconPaintTick] = useState(0);
+  /* 2026-12-14：安装封面不再让用户选 —— 打开安装页时抓一张当前表盘（当前时间）的整图。 */
+  const [publishCover, setPublishCover] = useState('');
+  /* 2026-12-14（Link 对齐）：改编/导入的稿子只能安装自用，不能投稿到社区。
+     判据只认 PublishRights（origin/importMeta），界面隐藏只是结果，不是依据。 */
+  const rights = useMemo(() => {
+    try { return (publishRightsOf as (d: unknown, o?: unknown) => {ok: boolean; message?: string})(design); }
+    catch { return {ok: false, code: 'PUBLISH_NOT_YOURS', reason: 'NOT_MADE', message: '这款表盘不能投稿到社区。'}; }
+  }, [design]);
   const [step, setStep] = useState<StepId>('model');
   const [selectedLight, setSelectedLight] = useState<string | null>(null);
   const [selectedAod, setSelectedAod] = useState<string | null>(null);
   const [history, setHistory] = useState<EditorDesign[]>([]);
   const [future, setFuture] = useState<EditorDesign[]>([]);
+  /* 2026-12-15（站长）：向导只能一步一步往后走（不能从第 4 步直接跳第 7 步）；
+     已经到过的步骤会记在 reached 里，之后可以随时点回去（例如到第 7 步后回看第 4 步）。 */
+  const [reached, setReached] = useState<Set<StepId>>(() => new Set<StepId>(['model']));
+  const [savedAt, setSavedAt] = useState<Date | null>(null);
 
   const [busy, setBusy] = useState(false);
+  const [compilePercent, setCompilePercent] = useState<number | null>(null);
+  /* 预览左下角的「亮屏 / 息屏」开关：只切换预览，不改变正在编辑的步骤。 */
+  const [previewAod, setPreviewAod] = useState<boolean | null>(null);
+  useEffect(() => {
+    setPreviewAod(null);
+  }, [step]);
   const [busyStage, setBusyStage] = useState('');
   const [installed, setInstalled] = useState(false);
   const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
-  const [compiledBin, setCompiledBin] = useState<{bytes: Uint8Array; targetId: string; magic: string; sha256: string} | null>(null);
+  const [compiledBin, setCompiledBin] = useState<{bytes: Uint8Array; targetId: string; magic: string; sha256: string; packageZip?: Uint8Array} | null>(null);
   const [publishing, setPublishing] = useState(false);
   /* FX-2237aq：最后一步先只做「模拟」，点右下角「发布」才切到发布页（同一屏两态）。 */
   const [publishOpen, setPublishOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   /* FX-2237ac：测试页的模拟状态放到页面级 —— 圆形预览固定在顶部，下面的控件单独滚动。 */
   const [simAod, setSimAod] = useState(false);
-  const [simMinutes, setSimMinutes] = useState(10 * 60 + 24);
+  /* 2026-12-14（站长）：预览时间默认用手机当前时间（不是写死的 10:24）。 */
+  const [simMinutes, setSimMinutes] = useState(() => {
+    const d = new Date();
+    return d.getHours() * 60 + d.getMinutes();
+  });
   const [simSceneId, setSimSceneId] = useState('daily');
   const [simRandomValues, setSimRandomValues] = useState<Record<string, number> | null>(null);
   const [handles, setHandles] = useState(true);
-  const [nowText, setNowText] = useState(() => fmtTime(new Date().getHours() * 60 + new Date().getMinutes()));
+  /* FX-2309：底栏按网页简易编辑器同一节奏自动收起/出现（下滑收起、上滑或停下 240ms 出现）。 */
+  const [footerHidden, setFooterHidden] = useState(false);
+  const footerHiddenRef = useRef(false);
+  const footerShown = useSharedValue(1);
+  const lastScrollY = useRef(0);
+  const footerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showFooter = useCallback((animate = true) => {
+    if (!footerHiddenRef.current) return;
+    footerHiddenRef.current = false;
+    setFooterHidden(false);
+    footerShown.value = withTiming(1, {duration: animate ? 180 : 0});
+  }, [footerShown]);
+  const hideFooter = useCallback(() => {
+    if (footerHiddenRef.current) return;
+    footerHiddenRef.current = true;
+    setFooterHidden(true);
+    footerShown.value = withTiming(0, {duration: 180});
+  }, [footerShown]);
+  const onBodyScroll = useCallback((event: any) => {
+    const y = Math.max(0, Number(event?.nativeEvent?.contentOffset?.y) || 0);
+    const dy = y - lastScrollY.current;
+    lastScrollY.current = y;
+    if (dy > 6) hideFooter();
+    else if (dy < -6) showFooter();
+    if (footerTimer.current) clearTimeout(footerTimer.current);
+    footerTimer.current = setTimeout(() => showFooter(), 240);
+  }, [hideFooter, showFooter]);
+  useEffect(() => {
+    /* 换页时底栏必须回来（网页 renderWizard 同样清掉 is-foot-hidden）。 */
+    lastScrollY.current = 0;
+    showFooter(false);
+    return () => {
+      if (footerTimer.current) clearTimeout(footerTimer.current);
+    };
+  }, [step, showFooter]);
+  const footerStyle = useAnimatedStyle(() => ({
+    opacity: footerShown.value,
+    transform: [
+      {translateY: (1 - footerShown.value) * 76},
+      {scale: 0.96 + footerShown.value * 0.04},
+    ],
+  }));
+  /* 每 30 秒对齐一次：跨分钟后预览与「现在几点」一起更新（秒不实时）。 */
+  const [clockTick, setClockTick] = useState(() => Date.now());
   const [fontOpen, setFontOpen] = useState(false);
   const [fonts, setFonts] = useState<FontEntry[]>([]);
   const [fontsLoading, setFontsLoading] = useState(false);
@@ -153,6 +259,9 @@ export function WizardScreen() {
   const [wallpaperTone, setWallpaperTone] = useState<WallpaperTone>('dark');
 
   const latest = useRef<{design: EditorDesign | null; step: StepId}>({design: null, step: 'model'});
+  /* renderCoverB64 定义在 previewUri state 之前，用 ref 取当前引擎预览图（避免 TDZ）。 */
+  const previewUriRef = useRef<string | null>(null);
+  const leavingRef = useRef(false);
   /* 静态层烘焙：只有引擎预览图拿不到时才兜底截图（正常路径不再走原生截图）。 */
   const staticArt = useStaticArtwork(design);
 
@@ -176,12 +285,29 @@ export function WizardScreen() {
       mark('wizard:load:draft-ok');
       const baseRaw = pending ?? draft?.design ?? createBlankDesign(bleSession.connected?.target?.id);
       /* 官方导入的草稿 targetId 可能是 W336 这类硬件码，先收敛成 App 的机型 id。 */
-      const base = {...baseRaw, targetId: normalizeTargetId(baseRaw.targetId)};
+      /* 2026-12-15（站长）：第 5 步是全新的空白息屏画布 —— 旧稿里的 follow 不再自动沿用亮屏，
+         统一收敛成 custom 空息屏；要沿用就在第 6 步明确点「跟随亮屏」。 */
+      const rawAod = baseRaw.aod;
+      const base = {
+        ...baseRaw,
+        targetId: normalizeTargetId(baseRaw.targetId),
+        aod: {
+          mode: 'custom' as const,
+          backgroundColor: rawAod?.backgroundColor || '#000000',
+          layers: Array.isArray(rawAod?.layers) ? rawAod.layers : [],
+        },
+      };
       if (!alive) return;
       setDesign(base);
       mark('wizard:load:ok');
-      const wanted = (route.params?.startStep || (pending ? 'style' : draft?.wizardStep) || 'model') as StepId;
-      setStep(WIZARD_STEPS.some(s => s.id === wanted) ? wanted : 'model');
+      const wantedRaw = (route.params?.startStep || (pending ? 'style' : draft?.wizardStep) || 'model') as StepId;
+      const wanted = WIZARD_STEPS.some(s => s.id === wantedRaw) ? wantedRaw : 'model';
+      setStep(wanted);
+      const visibleIds = visibleSteps(Boolean(targetById(base.targetId)?.mip)).map(s => s.id);
+      const wantedAt = Math.max(0, visibleIds.indexOf(wanted));
+      setReached(new Set(visibleIds.slice(0, wantedAt + 1)));
+      const draftTime = draft?.updatedAt ? new Date(draft.updatedAt) : null;
+      setSavedAt(draftTime && !Number.isNaN(draftTime.getTime()) ? draftTime : new Date());
       /* FX-2237bc：旧版存法的超大草稿读不出来 —— 明确说一句，别让人以为稿丢了。 */
       if (tooBig) toast.show('这份草稿是旧版存法、太大读不出来，请重新导入一次', 'err');
       /* 首帧之后 800ms 还在，说明画布真的挂住了。 */
@@ -195,6 +321,29 @@ export function WizardScreen() {
   useEffect(() => {
     latest.current = {design, step};
   }, [design, step]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setClockTick(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, []);
+  /* 2026-12-15（站长：一进第 8 步时间/样式就错）：进入「测试」时把模拟时间对齐手机当前时间，
+     清掉上一次停留留下的随机读数/场景；之后在这一步里拖滑杆、点随机填充才由用户控制。 */
+  useEffect(() => {
+    if (step !== 'publish') return;
+    const d = new Date();
+    setSimMinutes(d.getHours() * 60 + d.getMinutes());
+    setSimSceneId('daily');
+    setSimRandomValues(null);
+  }, [step]);
+
+  /* 息屏元素步骤默认选中第一块：第 7 步点开就能直接改，而不是先让用户猜要点哪块。 */
+  useEffect(() => {
+    if (!design) return;
+    if (step !== 'aodStyle' && step !== 'aodElements') return;
+    if (selectedAod && design.aod.layers.some(l => l.id === selectedAod)) return;
+    const first = design.aod.layers[0];
+    if (first) setSelectedAod(first.id);
+  }, [design, step, selectedAod]);
 
   /* 装没装到手表：由设备页（真正写完 BLE 之后）落的标记决定；只用于「已装到手表」提示。 */
   useFocusEffect(
@@ -212,14 +361,6 @@ export function WizardScreen() {
       };
     }, [route.params?.designId, design?.id]),
   );
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      const d = new Date();
-      setNowText(fmtTime(d.getHours() * 60 + d.getMinutes()));
-    }, 30000);
-    return () => clearInterval(timer);
-  }, []);
 
   /* FX-2237：壁纸明暗 —— 纯色/渐变按同一公式算；照片走原生平均亮度（Android）。
      只要壁纸变化就重算，并且**只重刷仍带 autoContrast 的层**（手改过颜色的不覆盖）。 */
@@ -262,13 +403,27 @@ export function WizardScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [design?.id]);
 
+  /* 草稿里选了开源图标库图标（bs-/ph- 等）：冷启动先把绘制数据从图标库取回注册，
+     否则画布上找不到 paint 会退回默认 Tabler 字形。 */
+  useEffect(() => {
+    if (!design) return;
+    let alive = true;
+    void ensureSlotIconPaints(design).then(added => {
+      if (alive && added > 0) setIconPaintTick(tick => tick + 1);
+    });
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [design?.id, design?.layers, design?.aod?.layers]);
+
 
   /* ---------------- 自动存草稿（含离开页面时补存） ---------------- */
   useEffect(() => {
     if (!design) return;
     /* FX-2237bh：拖滑块/打字时不要每 450ms 就整份序列化一次，900ms 足够「几乎不丢」。 */
     const timer = setTimeout(() => {
-      void saveDraft(draftOf(design, step)).catch(() => {});
+      void saveDraft(draftOf(design, step)).then(() => setSavedAt(new Date())).catch(() => {});
     }, 900);
     return () => clearTimeout(timer);
   }, [design, step]);
@@ -281,54 +436,140 @@ export function WizardScreen() {
     [],
   );
 
+  /** 亮屏最新画布 → 封面。不可用时退回当前引擎预览 / 原生截图（仍不拿息屏或选中层的图）。 */
+  const renderCoverB64 = async (): Promise<string | undefined> => {
+    const cur = latest.current.design ?? design;
+    try {
+      if (cur) {
+        const built = await buildWizardPayload(cur, Math.max(466, canvasSize * 2), {aod: false});
+        if (built) {
+          const out = await renderDesignPreview(built.payload);
+          const comma = out.dataUrl.indexOf(',');
+          if (comma >= 0) return out.dataUrl.slice(comma + 1);
+        }
+      }
+    } catch {
+      /* 引擎不可用 ⇒ 退回当前预览 / 原生截图。 */
+    }
+    const fallbackPreview = previewUriRef.current;
+    if (fallbackPreview) {
+      const comma = fallbackPreview.indexOf(',');
+      return comma >= 0 ? fallbackPreview.slice(comma + 1) : fallbackPreview;
+    }
+    return staticArt.capture();
+  };
+
   const persistDraft = useCallback(
-    async (notify = false) => {
-      if (!design) return;
-      await saveDraft(draftOf(design, step));
+    async (notify = false, withCover = false) => {
+      const cur = latest.current.design ?? design;
+      if (!cur) return;
+      let next = cur;
+      if (withCover) {
+        const b64 = await renderCoverB64();
+        if (b64) {
+          next = {...cur, coverUri: `data:image/png;base64,${b64}`};
+          latest.current = {...latest.current, design: next};
+          setDesign(next);
+        }
+      }
+      await saveDraft(draftOf(next, latest.current.step));
+      setSavedAt(new Date());
       if (notify) toast.show('已保存到草稿', 'ok');
     },
-    [design, step, toast],
+    [design, staticArt, toast],
   );
 
+  /** 关闭/返回工程前：先把**当前亮屏画布**写成封面并落盘，再离开。 */
+  const leaveEditor = useCallback(async () => {
+    leavingRef.current = true;
+    await persistDraft(false, true).catch(() => {});
+    if (route.params?.fromCreate) nav.navigate('Tabs', {screen: 'Create'});
+    else nav.goBack();
+  }, [persistDraft, nav, route.params]);
+
+  /* 任何返回路径（含 iOS 侧滑/手势）都先刷新封面，再真正离开。 */
+  useEffect(() => {
+    const unsub = (nav as any).addListener('beforeRemove', (event: any) => {
+      if (leavingRef.current) return;
+      event.preventDefault();
+      leavingRef.current = true;
+      void persistDraft(false, true).finally(() => nav.dispatch(event.data.action));
+    });
+    return () => { try { unsub(); } catch { /* 老导航版本无返回值 */ } };
+  }, [nav, persistDraft]);
+
   /* ---------------- 编辑：统一走这一份数据 ---------------- */
+  /* 2026-12-15：与网页 markImportEdited 同口径 —— 用户一改就退出「官方源包原件直出」，
+     改完的稿子仍按源稿快照叠加改动编译（不再从简化图层模型重造整表）。 */
+  const markEdited = (next: EditorDesign): EditorDesign => {
+    const meta = (next as Record<string, any>).importMeta;
+    if (!meta || meta.verbatimConfig !== true) return next;
+    return {...next, importMeta: {...meta, verbatimConfig: false}} as EditorDesign;
+  };
+
   const commit = useCallback(
     (next: EditorDesign) => {
       if (design) {
         setHistory(h => [...h, design].slice(-HISTORY));
         setFuture([]);
       }
-      setDesign({...next, updatedAt: new Date().toISOString()});
+      setDesign({...markEdited(next), updatedAt: new Date().toISOString()});
     },
     [design],
   );
+
+  /**
+   * 2026-12-15（站长）：「第 5 步只应该显示息屏壁纸（默认纯黑）。
+   * 用户点『跟随亮屏』之后，再把亮屏元素铺到息屏上。」
+   * 所以这里不再自动镜像；只有用户主动点「跟随亮屏」才复制（同 id = 覆盖，样式一起带过去）。
+   */
+  const followLightInAod = useCallback(() => {
+    if (!design) return;
+    if (!design.layers.length) {
+      toast.show('亮屏还没有元素，先在第 3 步放上内容', 'normal');
+      return;
+    }
+    const layers = design.layers.map(layer => ({...layer}));
+    commit({...design, aod: {...design.aod, mode: 'custom', layers}});
+    setSelectedAod(layers[0]?.id ?? null);
+    toast.show('已把亮屏元素铺到息屏，之后可以单独调', 'ok');
+  }, [design, commit, toast]);
+
 
   const patchDesign = useCallback(
     (patch: Partial<EditorDesign>) => {
       if (!design) return;
       setHistory(h => [...h, design].slice(-HISTORY));
       setFuture([]);
-      setDesign({...design, ...patch, updatedAt: new Date().toISOString()});
+      setDesign({...markEdited({...design, ...patch} as EditorDesign), updatedAt: new Date().toISOString()});
     },
     [design],
   );
 
   const patchLayer = useCallback(
     (id: string, patch: Partial<Layer>, scope: 'light' | 'aod', record: boolean) => {
-      if (!design) return;
+      /* 2026-12-15（站长：加前景图/后景图后显示空白/回退）：相册选图是异步回调，
+         旧闭包里的 design 是**加图层之前**的旧快照 —— patch 打上去就把新图层冲没了。
+         统一从 latest.current.design 取最新一份，并同步回写到 ref。 */
+      const cur = latest.current.design ?? design;
+      if (!cur) return;
       /* FX-2237：手动改颜色/阴影 ⇒ 这一层退出「自动对比色」，换壁纸不再覆盖它（网页同一规则）。 */
       const nextPatch = !('autoContrast' in patch) && clearsAutoContrast(patch)
         ? {...patch, autoContrast: false}
         : patch;
       if (record) {
-        setHistory(h => [...h, design].slice(-HISTORY));
+        setHistory(h => [...h, cur].slice(-HISTORY));
         setFuture([]);
       }
       const apply = (layers: Layer[]) => layers.map(l => (l.id === id ? {...l, ...nextPatch} : l));
-      setDesign(
+      const nextDesign = markEdited(
         scope === 'aod'
-          ? {...design, aod: {...design.aod, layers: apply(design.aod.layers)}, updatedAt: new Date().toISOString()}
-          : {...design, layers: apply(design.layers), updatedAt: new Date().toISOString()},
+          ? {...cur, aod: {...cur.aod, layers: apply(cur.aod.layers)}}
+          : {...cur, layers: apply(cur.layers)},
       );
+      const stamped = {...nextDesign, updatedAt: new Date().toISOString()};
+      latest.current = {...latest.current, design: stamped};
+      setDesign(stamped);
     },
     [design],
   );
@@ -371,6 +612,39 @@ export function WizardScreen() {
     return layer;
   };
 
+  /**
+   * 2026-12-14（站长）：时间必须「时 / 分（/ 秒）/ 冒号」一次性加好 ——
+   * 以前连续调用 addLayer 三次，每次都基于同一份 `design` 快照提交，前两块会被后一次覆盖，
+   * 结果只剩冒号；再点一次又把上一块冒号留在画面里（看起来像被烘焙）。
+   * 这里同一笔 commit 全部写入；已存在的同类（时/分/秒）跳过，冒号复用已有的那块。
+   */
+  const addLayers = (entries: {kind: LayerKind; extra?: Partial<Layer>}[]) => {
+    if (!design || !entries.length) return;
+    let layers = design.layers;
+    /* 拆分布局时把旧的"整段时间"层移除，避免整段 + 拆分两份叠在一起。 */
+    if (entries.some(e => e.kind === 'hours')) layers = layers.filter(l => l.kind !== 'time');
+    const added: Layer[] = [];
+    const splitTime = entries.some(e => e.kind === 'hours');
+    for (const entry of entries) {
+      const kind = entry.kind;
+      if (kind !== 'text' && layers.some(l => l.kind === kind)) continue;
+      if (kind === 'text' && entry.extra?.textLocked && layers.some(l => l.textLocked && l.text === entry.extra?.text)) continue;
+      const base: Layer = {...makeLayer(kind, layers.length + 1), ...entry.extra};
+      const toned = !entry.extra?.color && !entry.extra?.textGradient?.enabled ? withAutoContrast(base, wallpaperTone) : base;
+      /* 拆分时间不用「找空位」算法（它会把时/分/冒号挤成一坨），而是同一行按字形宽度排。 */
+      const placed = splitTime ? toned : placeLayer(layers, toned);
+      added.push(placed);
+      layers = [...layers, placed];
+    }
+    if (!added.length) {
+      toast.show('时间已经放好了，点它就能改样式', 'normal');
+      return;
+    }
+    if (splitTime) layers = layoutSplitTimeRow(layers);
+    commit({...design, layers});
+    setSelectedLight(splitTime ? (added.find(l => l.kind === 'hours')?.id ?? added[0].id) : added[added.length - 1].id);
+  };
+
   const removeLayer = (scope: 'light' | 'aod', id: string) => {
     if (!design) return;
     const source = scope === 'aod' ? design.aod.layers : design.layers;
@@ -384,7 +658,11 @@ export function WizardScreen() {
       commit({...design, aod: {...design.aod, layers: design.aod.layers.filter(l => l.id !== id)}});
     } else {
       if (selectedLight === id) setSelectedLight(null);
-      commit({...design, layers: design.layers.filter(l => l.id !== id)});
+      /* 删亮屏元素时把同 id 的息屏覆盖一起删 —— 否则它会以「息屏专属组件」的身份复活。 */
+      const aod = design.aod.mode === 'custom'
+        ? {...design.aod, layers: design.aod.layers.filter(l => l.id !== id)}
+        : design.aod;
+      commit({...design, layers: design.layers.filter(l => l.id !== id), aod});
     }
   };
 
@@ -414,11 +692,16 @@ export function WizardScreen() {
       toast.show('这个元素只能有一个', 'normal');
       return;
     }
-    const layer = {
-      ...makeLayer(kind, design.aod.layers.length + 1),
-      ...contrastDefaults('dark'),
-      autoContrast: false,
-    };
+    /* 息屏从亮屏同款开始（同一个字体/字号/颜色/id）—— 同 id 是「覆盖」，不会多出一层。 */
+    const fromLight = design.layers.find(l => l.kind === kind);
+    const layer: Layer = fromLight
+      ? {...fromLight}
+      : {
+          ...makeLayer(kind, design.aod.layers.length + 1),
+          id: `aod-${kind}-${Date.now()}`,
+          ...contrastDefaults('dark'),
+          autoContrast: false,
+        };
     commit({...design, aod: {...design.aod, mode: 'custom', layers: [...design.aod.layers, layer]}});
     setSelectedAod(layer.id);
   };
@@ -438,13 +721,13 @@ export function WizardScreen() {
         return true;
       }
       if (nav.canGoBack()) {
-        nav.goBack();
+        void leaveEditor();
         return true;
       }
       return false;
     });
     return () => sub.remove();
-  }, [publishOpen, nav]);
+  }, [publishOpen, nav, leaveEditor]);
 
   /* ---------------- 步骤与硬闸 ---------------- */
   const target = design ? targetById(design.targetId) : null;
@@ -453,7 +736,6 @@ export function WizardScreen() {
   const stepIds = steps.map(s => s.id);
   const at = Math.max(0, stepIds.indexOf(step));
   const current = steps[at] ?? steps[0];
-  const index = at + 1;
 
   useEffect(() => {
     if (design && !stepIds.includes(step)) {
@@ -471,18 +753,26 @@ export function WizardScreen() {
   const go = (id: StepId) => {
     setPublishOpen(false);
     setStep(id);
+    setReached(prev => {
+      if (prev.has(id)) return prev;
+      const nextSet = new Set(prev);
+      nextSet.add(id);
+      return nextSet;
+    });
     if (id === 'style' && design && !selectedLight) setSelectedLight(design.layers[0]?.id ?? null);
     if (id === 'aodStyle' && design && !selectedAod) setSelectedAod(design.aod.layers[0]?.id ?? null);
   };
 
   const next = nextStepId(step, mip, 1);
   const prev = nextStepId(step, mip, -1);
-  const allOk = check(step).ok;
 
-  /* 画布边长：元素/样式步更小（给左右动作按钮留位置）。只依赖宽度与步骤。 */
+  /* 画布边长：编辑步骤更小（给右侧动作按钮留位置）。只依赖宽度与步骤。
+     2026-12-14（站长）：「第 4 步调好样式、去第 5 步字体突然变大」——
+     第 5 步（息屏壁纸）以前不在这一档，画布从 236 跳到 280，整块预览连字号一起被放大。
+     现在息屏壁纸与样式步骤同一档。 */
   const canvasSize = Math.min(
     width - space.screenPadding * 2 - space.m,
-    ['elements', 'style', 'aodElements', 'aodStyle'].includes(step) ? 236 : 280,
+    ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle'].includes(step) ? 236 : 280,
   );
 
   /**
@@ -532,15 +822,15 @@ export function WizardScreen() {
           .enabled(photoEnabled)
           .onBegin(() => {
             photoDragging.value = 1;
-            /* 1 倍时没有行程：先补到 1.2，保证「一上手就能拖」。 */
-            if (photoZoom.value <= 1.02) photoZoom.value = withTiming(1.2, {duration: motionMs(160)});
+            /* 2026-12-15：不再「一上手先放大到 1.2」（那一下就是拖动开始时的跳/卡）。
+               照片始终多留 15% 余量（PHOTO_OVERSCAN），所以 1 倍也能直接拖。 */
             photoBaseX.value = photoX.value;
             photoBaseY.value = photoY.value;
-            photoBaseZ.value = Math.max(1.2, photoZoom.value);
+            photoBaseZ.value = photoZoom.value;
           })
           .onUpdate(e => {
             const size = Math.max(1, canvasSizeSV.value);
-            const lim = Math.max(0, (photoBaseZ.value - 1) / 2);
+            const lim = Math.max(0, (photoBaseZ.value * PHOTO_OVERSCAN - 1) / 2);
             const nx = photoBaseX.value + e.translationX / size;
             const ny = photoBaseY.value + e.translationY / size;
             photoX.value = Math.min(lim, Math.max(-lim, nx));
@@ -561,7 +851,7 @@ export function WizardScreen() {
           .onUpdate(e => {
             const z = Math.min(2.25, Math.max(1, photoBaseZ.value * e.scale));
             photoZoom.value = z;
-            const lim = Math.max(0, (z - 1) / 2);
+            const lim = Math.max(0, (z * PHOTO_OVERSCAN - 1) / 2);
             photoX.value = Math.min(lim, Math.max(-lim, photoBaseX.value));
             photoY.value = Math.min(lim, Math.max(-lim, photoBaseY.value));
           })
@@ -574,17 +864,19 @@ export function WizardScreen() {
   );
 
   /* 拖动中的照片：整张贴到圆形画布里，跟手的是它，不是整块 SVG。
-     FX-2237aw：worklet 里出错在 iOS 上会跨 JSI 直接 abort，这里兜一层（出错就退回不动）。 */
+     FX-2237aw：worklet 里出错在 iOS 上会跨 JSI 直接 abort，这里兜一层（出错就退回不动）。
+     2026-12-15（站长）：「壁纸拖动非常卡。」旧实现每帧改 width/height/left/top ——
+     那是**布局属性**，每帧都要重新排版；现在只动 transform（translate + scale），
+     走合成层，拖动不再触发排版。 */
   const photoStyle = useAnimatedStyle(() => {
     try {
       const size = canvasSizeSV.value;
-      const side = size * photoZoom.value;
       return {
-        position: 'absolute' as const,
-        width: side,
-        height: side,
-        left: (size - side) / 2 + photoX.value * size,
-        top: (size - side) / 2 + photoY.value * size,
+        transform: [
+          {translateX: photoX.value * size},
+          {translateY: photoY.value * size},
+          {scale: photoZoom.value * PHOTO_OVERSCAN},
+        ],
       };
     } catch {
       return {};
@@ -592,23 +884,30 @@ export function WizardScreen() {
   });
 
   /* ---------------- 编译 / 导出 / 安装 / 发布 ---------------- */
-  const compileCurrent = async (model?: PublishModel | null): Promise<{bytes: Uint8Array; sha256: string; magic: string}> => {
+  const compileCurrent = async (model?: PublishModel | null): Promise<{bytes: Uint8Array; sha256: string; magic: string; packageZip?: Uint8Array}> => {
     if (!design) throw new Error('没有设计稿');
     const targetId = model?.targetId || design.targetId;
     await prepareDesignFonts(design, () => {});
     beginDownloadProgress('正在打包表盘…', null);
+    setCompilePercent(0);
     try {
-      const result = await compile({...design, targetId}, targetId, (ratio, stage) =>
-        updateDownloadProgress(ratio, stage || '正在打包表盘…'),
-      );
+      const result = await compileSimpleDesign({...design, targetId}, targetId, (ratio, stage) => {
+        setCompilePercent(typeof ratio === 'number' ? ratio : null);
+        updateDownloadProgress(ratio, stage || '正在打包表盘…');
+      });
       await files.savePackage(design.id, result.bytes);
       await kv.set(`package:target:${design.id}`, targetId);
+      /* 2026-12-14：记下名字（离线中心会显示，而不是一串 id）。 */
+      await rememberPackage({id: design.id, name: String((design as any).name || ''), targetId}).catch(() => {});
+      void enforceCacheLimit(undefined, {keepId: design.id}).catch(() => {});
       endDownloadProgress();
-      setCompiledBin({bytes: result.bytes, targetId, magic: result.magic, sha256: result.sha256});
+      setCompilePercent(null);
+      setCompiledBin({bytes: result.bytes, targetId, magic: result.magic, sha256: result.sha256, packageZip: result.packageZip});
       if (model) setCompiledModel(model);
       return result;
     } catch (error) {
       hideDownloadProgress();
+      setCompilePercent(null);
       throw error;
     }
   };
@@ -795,12 +1094,12 @@ export function WizardScreen() {
     }
   };
 
-  const install = async () => {
+  const install = async (modelOverride?: PublishModel | null) => {
     if (!design) return;
     setBusy(true);
     setBusyStage('正在编译…');
     try {
-      await compileCurrent(compiledModel);
+      await compileCurrent(modelOverride ?? compiledModel);
       setBusyStage('正在准备发送…');
       await persistDraft(false);
       /* FX-2197：安装屏要拿这张封面当「表盘背景」；画布还在，顺手截一张。 */
@@ -820,19 +1119,28 @@ export function WizardScreen() {
   };
 
   const captureCover = async (): Promise<string | undefined> => {
-    /* 2026-12-14：优先用编辑器同一引擎渲染出的 PNG（previewUri），不再默认走原生截图；
-       只有引擎预览还没出图时，才退回静态层烘焙截图。 */
-    if (previewUri) {
-      const comma = previewUri.indexOf(',');
-      return comma >= 0 ? previewUri.slice(comma + 1) : previewUri;
+    /* 封面唯一来源：当前亮屏画布的最新一帧。抓到后写回 design.coverUri 并立刻存草稿。 */
+    const b64 = await renderCoverB64();
+    if (!b64) return undefined;
+    const cur = latest.current.design || design;
+    if (cur) {
+      const next = {...cur, coverUri: `data:image/png;base64,${b64}`};
+      latest.current = {...latest.current, design: next};
+      setDesign(next);
+      void saveDraft(draftOf(next, latest.current.step)).catch(() => {});
     }
-    return staticArt.capture();
+    return b64;
   };
 
   const publishAll = async (meta: {name: string; author: string; description: string}) => {
     if (!design) return;
     if (!account.user) {
       openLoginPrompt('上传到社区需要登录引力号');
+      return;
+    }
+    /* 2026-12-14：改编 / 导入的表盘不能投稿（Link G17）；可安装自用。 */
+    if (rights.ok === false) {
+      toast.show(String((rights as {message?: string}).message || '改编或导入的表盘只能自己用，不能投稿到社区。'), 'err');
       return;
     }
     const name = (meta.name || design.name).trim();
@@ -842,22 +1150,37 @@ export function WizardScreen() {
     }
     setPublishing(true);
     try {
-      /* FX-2237ah：与完整编辑器同一套上传/发布系统 —— 本地编译好的 BIN 直接走 publish-bin，
-         不再走另一条 publish-design/服务端重编链。 */
+      /* FX-2303：与完整编辑器统一走「设计源包直传」——本地编译时已生成 R01 设计包 ZIP，
+         上传的是它（服务器存源包、按机型映射、待审上架），不再上传成品 BIN。
+         旧 publish-bin 仅留给未升级的旧 APK。 */
       if (!compiledBin) throw new Error('先点「确认，为…编译」');
+      if (!compiledBin.packageZip?.length) throw new Error('这次编译没有生成设计包，请重新编译一次再上传');
       const coverDataUrl = await captureCover();
-      const out = await publishBin({
+      const out = await publishPackage({
         name,
         authorName: meta.author,
         description: meta.description,
         targetId: compiledBin.targetId,
-        bytes: compiledBin.bytes,
+        zip: compiledBin.packageZip,
         coverDataUrl: coverDataUrl ? `data:image/png;base64,${coverDataUrl}` : undefined,
       });
       toast.show(out.message, 'ok');
       await persistDraft(false);
     } catch (e) {
-      toast.show(e instanceof Error ? `上传失败：${e.message}` : '上传失败', 'err');
+      const message = e instanceof Error ? e.message : '上传失败';
+      toast.show(`上传失败：${message}`, 'err');
+      /* 2026-12-15：断网/服务器抖动时入待上传队列，打开「离线内容」会自动重试。 */
+      if (compiledBin?.packageZip?.length) {
+        await persistDraft(false).catch(() => {});
+        await enqueuePublishFailure({
+          draftId: String(design.id || ''),
+          editorMode: 'wizard',
+          name,
+          author: meta.author,
+          description: meta.description,
+          targetId: compiledBin.targetId,
+        }, message).catch(() => {});
+      }
     } finally {
       setPublishing(false);
     }
@@ -888,22 +1211,52 @@ export function WizardScreen() {
   /* FX-2237bu（站长：「简易编辑器的底图也要和网页 / 完整编辑器同一套像素」）：
      底图改为**引擎渲染的一张 PNG**；出图失败就继续用自绘（下面渲染分支会自动判断）。 */
   const [previewUri, setPreviewUri] = useState<string | null>(null);
+  previewUriRef.current = previewUri;
   const previewSeq = useRef(0);
   const previewRetry = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aodEditing = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle';
   const aodStep = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle' || (step === 'publish' && simAod);
-  const editingLayer = step === 'style' || step === 'elements' ? selectedLight : step === 'aodStyle' || step === 'aodElements' ? selectedAod : null;
+  const stageAod = previewAod ?? aodStep;
+  const previewOverride = previewAod != null && previewAod !== aodStep;
+  const componentEditing = ['elements', 'style', 'aodElements', 'aodStyle'].includes(step);
+  const editingLayer = previewOverride
+    ? null
+    : step === 'style' || step === 'elements'
+      ? selectedLight
+      : step === 'aodStyle' || step === 'aodElements'
+        ? selectedAod
+        : null;
+  /* 手机当前时间（每 30 秒对齐一次；秒不实时）。 */
+  const nowDate = new Date(clockTick);
+  const nowMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
+  const previewMinutes = step === 'publish' ? simMinutes : nowMinutes;
+  const sceneValues = simulationValuesOf(simSceneId, simRandomValues);
+  const engineValues = sceneValues
+    ? {...sceneValues, ...(typeof sceneValues.heart === 'number' ? {heartRate: sceneValues.heart} : {})}
+    : undefined;
   const previewKey = [
     design ? 'd' : 'null',
     design?.id ?? '',
     design?.updatedAt ?? '',
     design?.layers?.length ?? 0,
+    design?.aod?.layers?.length ?? 0,
     step,
-    aodStep ? 'aod' : 'bright',
+    stageAod ? 'aod' : 'bright',
+    previewOverride ? 'override' : '',
     editingLayer ?? '',
     canvasSize,
+    /* 时间 / 模拟读数变了，引擎图也要重出（否则第 8 步的滑杆与随机填充没有效果）。 */
+    previewMinutes,
+    step === 'publish' ? JSON.stringify(sceneValues ?? null) : '',
   ].join('|');
   useEffect(() => {
     if (!design) return;
+    if (aodEditing) {
+      /* 第 5/6/7 步（息屏）是**可编辑的矢量画布**（纯黑底 + AOD 图层，见下面 WatchCanvas / EditorCanvas）。
+         以前这里还去引擎出一张「息屏壁纸」PNG 叠在画布上：出图慢、看起来像被烘焙死，而且会盖住编辑层。 */
+      setPreviewUri(null);
+      return;
+    }
     let alive = true;
     const seq = ++previewSeq.current;
     const timer = setTimeout(() => {
@@ -911,7 +1264,15 @@ export function WizardScreen() {
         void buildWizardPayload(design, canvasSize * 2, {
           excludeLayerId: editingLayer,
           dropBackground: step === 'background',
-          aod: aodStep,
+          aod: stageAod,
+          /* 2026-12-15：元素/样式步骤也用完整引擎图（不再只出空背景再拿矢量重画所有层）。
+             选中哪一层，引擎图就排除哪一层、只由叠加层画那一层（见下面 EditorCanvas 的 ghost）。 */
+          backgroundOnly: false,
+          at: isoAtLocalMinutes(previewMinutes),
+          /* 2026-12-15（站长：第 8 步样式错位、时间不对）：测试步骤也必须走引擎渲染 ——
+             与前面几步/网页/编译同一条渲染链，不再回退到自绘矢量画布（字号/字距/位置全不一样）。
+             随机填充和场景读数从 values 传入，时间和预设从 at 传入。 */
+          values: step === 'publish' ? engineValues : undefined,
         })
           .then(async built => {
             if (!built || !alive || seq !== previewSeq.current) return;
@@ -945,19 +1306,10 @@ export function WizardScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [previewKey]);
 
-  /* FX-2237bu：滚动 → 预览收缩（与完整编辑器一致：UI 线程驱动、不 setState）。 */
-  const collapse = useSharedValue(0);
-  const onWizardScroll = useAnimatedScrollHandler(event => {
-    const y = event.contentOffset.y;
-    collapse.value = Math.min(1, Math.max(0, (y - 20) / 90));
-  });
-  const wizardPreviewBox = useAnimatedStyle(() => {
-    const side = canvasSize * (1 - 0.45 * collapse.value);
-    return {width: side, height: side};
-  });
-  const wizardPreviewScale = useAnimatedStyle(() => ({
-    transform: [{scale: 1 - 0.45 * collapse.value}],
-  }));
+  /* 2026-12-15（站长）：「上下拖动编辑器会非常快地闪动，菜单内容少的更明显。」
+     根因：滚动时改预览的 width/height + transform —— width/height 是布局属性，
+     内容高度跟着变 ⇒ ScrollView 的偏移被重新夹取 ⇒ 又触发滚动回调（反馈环）。
+     现在预览尺寸固定，滚动不再联动任何尺寸/缩放。 */
 
   if (!design || !current) {
     return (
@@ -970,57 +1322,54 @@ export function WizardScreen() {
   }
 
   const errors = validationErrors(design);
-  const simScene = SIMULATION_SCENES.find((s: {id: string}) => s.id === simSceneId);
-  const simValues = simRandomValues ?? (simScene
-    ? {
-        battery: simScene.battery,
-        steps: simScene.steps,
-        heart: simScene.values?.heartRate,
-        calories: 620,
-        progress: 60,
-      }
-    : undefined);
+  const simValues = sceneValues;
   const showCanvas = true;
+  /* 2026-12-14（站长）：删除按钮与「显示把手」都放到表盘预览右边；面板里的「删掉」已移除。 */
+  const deleteTarget = step === 'style' || step === 'elements'
+    ? selectedLight
+    : step === 'aodStyle' || step === 'aodElements'
+      ? selectedAod
+      : null;
+  const deleteScope: 'light' | 'aod' = step === 'aodStyle' || step === 'aodElements' ? 'aod' : 'light';
 
   return (
     <View style={styles.root}>
       {staticArt.node}
       <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
-        <BackButton
-          onPress={() => {
-            if (route.params?.fromCreate) nav.navigate('Tabs', {screen: 'Create'});
-            else nav.goBack();
-          }}
-        />
+        <BackButton onPress={() => void leaveEditor()} />
         <View style={styles.headTitle}>
-          <Text variant="secondary" weight="700" numberOfLines={1}>
+          {/* 2026-12-15（站长）铁律：顶栏两行小字 —— 第一行表盘名，第二行绿点 + 保存时间；
+              下方不再重复显示表盘名，也不显示元素数量。 */}
+          <Text variant="label" weight="700" numberOfLines={1} style={styles.headName}>
             {design.name}
           </Text>
+          <View style={styles.headStatusRow}>
+            <View style={styles.captionDot} />
+            <Text variant="label" color="muted2" numberOfLines={1} style={styles.headSaveText}>
+              {savedAt ? `已保存 ${fmtTime(savedAt.getHours() * 60 + savedAt.getMinutes())}` : '已保存'}
+            </Text>
+          </View>
         </View>
-        {/* FX-2237at：与网页端一致 —— 撤销 / 重做放在顶栏，随时能点。 */}
+        {/* 2026-12-15（站长）：右上角只留「保存 / 反馈」两颗文字按钮；
+            撤销 / 重做移到下面「亮屏 · 把手」那一行的后面。 */}
         <Pressable
-          onPress={undo}
-          disabled={!history.length}
-          accessibilityLabel="撤销"
-          scaleTo={0.9}
-          style={[styles.headCircle, !history.length && styles.headDisabled]}>
-          <Icon name="undo" size={18} color="text" />
-        </Pressable>
-        <Pressable
-          onPress={redo}
-          disabled={!future.length}
-          accessibilityLabel="重做"
-          scaleTo={0.9}
-          style={[styles.headCircle, !future.length && styles.headDisabled]}>
-          <Icon name="redo" size={18} color="text" />
-        </Pressable>
-        <Pressable
-          onPress={() => void persistDraft(true)}
+          onPress={() => void persistDraft(true, true)}
           accessibilityLabel="保存草稿（每次编辑都会自动保存）"
           scaleTo={0.94}
-          style={styles.saveBtn}>
-          <Text variant="label" weight="600" color="accent">
+          style={styles.headerPill}>
+          <Icon name="check" size={14} color="text" />
+          <Text variant="label" weight="700" color="text">
             保存
+          </Text>
+        </Pressable>
+        <Pressable
+          onPress={() => setFeedbackOpen(true)}
+          accessibilityLabel="反馈 Bug"
+          scaleTo={0.94}
+          style={styles.headerPill}>
+          <Icon name="info" size={14} color="text" />
+          <Text variant="label" weight="700" color="text">
+            反馈
           </Text>
         </Pressable>
       </View>
@@ -1032,21 +1381,33 @@ export function WizardScreen() {
               高驰表盘 · 引力表盘
             </Text>
             <Text variant="label" color="muted2">
-              微信公众号 引力表盘
+              微信公众号 跑有引力
             </Text>
           </View>
-          <Animated.View style={[styles.canvasSlot, wizardPreviewBox]}>
-            <Animated.View style={[{width: canvasSize, height: canvasSize}, wizardPreviewScale]}>
+          {/* 固定高度的提示槽：亮屏 / 息屏切换时表盘不会上下跳（2026-12-15 站长）。 */}
+          <View style={styles.aodSlot}>
+            {stageAod ? (
+              <View style={styles.aodBanner}>
+                <Icon name="star" size={13} color="onAccent" />
+                <Text variant="label" weight="700" color="onAccent">
+                  {previewOverride || step === 'publish' ? '正在预览：息屏' : '息屏编辑 · 黑底 = 手表息屏时的样子'}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+          <View style={styles.stageRow}>
+          <View style={styles.canvasSlot}>
+            <View style={{width: canvasSize, height: canvasSize}}>
               <GestureDetector gesture={photoGesture}>
                 <View
                   collapsable={step === 'publish'}
                   style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
               {/* FX-2237bb：画布改成「分步挂载」——上次挂画布崩过就默认不自动挂（见 canvasStage.ts）。 */}
               <CanvasStage size={canvasSize}>
-              {previewUri ? (
+              {previewUri && !aodEditing ? (
                 <Image source={{uri: previewUri}} style={StyleSheet.absoluteFillObject} resizeMode="contain" fadeDuration={0} />
               ) : null}
-              {step === 'style' || step === 'elements' ? (
+              {!previewOverride && (step === 'style' || step === 'elements') ? (
                 <>
                   {/* 壁纸由 WatchCanvas 画在最底层（没有引擎图时）；有引擎图就直接用那张 PNG。 */}
                   {previewUri ? null : (
@@ -1058,9 +1419,11 @@ export function WizardScreen() {
                     design={design}
                     size={canvasSize}
                     transparentBase
-                    /* 有引擎底图时，叠加层只画被选中的那一层；**没选中就一层都不画**
-                       （以前 `null` 等于「不过滤」，于是引擎图 + 矢量层叠了两遍，看起来「两层字叠在一起」）。 */
-                    onlyLayerId={previewUri ? selectedLight ?? '__none__' : null}
+                    /* 2026-12-15（站长：导入 SLENDER 进简易编辑器文字全错位）：引擎图就是完整设计稿；
+                       叠加层保留所有层的点击热区，但未选中的层透明（ghost）—— 不再把矢量层叠在引擎图上，
+                       选中哪一层引擎图排除它，叠加层才真正画出被选中的那一层并带把手。 */
+                    onlyLayerId={null}
+                    ghostWhenUnselected={Boolean(previewUri)}
                     selectedId={selectedLight}
                     handles={handles}
                     onSelect={id => {
@@ -1069,6 +1432,28 @@ export function WizardScreen() {
                       if (id && step === 'elements') setStep('style');
                     }}
                     onChange={(id, patch) => patchLayer(id, patch, 'light', true)}
+                  />
+                </>
+              ) : !previewOverride && aodEditing ? (
+                <>
+                  {/* 2026-12-15（站长）：第 5 步息屏就是一份**全新的可编辑图层**（纯黑底、默认空白）；
+                      不再显示引擎烘焙死的壁纸图。第 6 步加/跟随亮屏元素，第 7 步调样式 —— 都在这块画布上直接点、拖。 */}
+                  <View style={StyleSheet.absoluteFillObject}>
+                    <WatchCanvas design={{...design, layers: [], aod: {...design.aod, layers: []}}} size={canvasSize} aod flat />
+                  </View>
+                  <EditorCanvas
+                    design={design}
+                    scope="aod"
+                    size={canvasSize}
+                    transparentBase
+                    onlyLayerId={null}
+                    ghostWhenUnselected={false}
+                    selectedId={selectedAod}
+                    handles={handles}
+                    onSelect={id => {
+                      setSelectedAod(id);
+                    }}
+                    onChange={(id, patch) => patchLayer(id, patch, 'aod', true)}
                   />
                 </>
               ) : step === 'background' && design.backgroundImage ? (
@@ -1082,34 +1467,86 @@ export function WizardScreen() {
                     <Animated.Image
                       source={{uri: design.backgroundImage}}
                       resizeMode="cover"
-                      style={photoStyle}
+                      style={[{position: 'absolute', left: 0, top: 0, width: canvasSize, height: canvasSize}, photoStyle]}
                     />
                   </View>
                 </>
-              ) : previewUri ? null : (
+              ) : !previewUri ? (
+                /* 仅当引擎图还没出/失败时兜底；正常情况下第 8 步也用引擎渲染图，
+                   与前面几步、网页预览和编译结果保持同一套像素。 */
                 <WatchCanvas
-                  design={design}
+                  design={
+                    step === 'aodBackground'
+                      ? {...design, layers: [], aod: {...design.aod, mode: 'custom', layers: []}}
+                      : design
+                  }
                   size={canvasSize}
-                  aod={step === 'publish' ? simAod : step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle'}
+                  aod={step === 'publish' ? stageAod : step === 'aodBackground'}
                   time={step === 'publish' ? fmtTime(simMinutes) : undefined}
                   values={step === 'publish' ? simValues : undefined}
-                  selectedId={step === 'aodStyle' ? selectedAod : undefined}
                   flat
                 />
-              )}
+              ) : null}
               </CanvasStage>
                 </View>
               </GestureDetector>
-            </Animated.View>
-          </Animated.View>
-          <View style={styles.captionRow}>
-            <Text variant="caption" weight="600">
-              {design.name}
-            </Text>
-            <View style={styles.captionDot} />
-            <Text variant="label" color="muted2">
-              {design.layers.length} 元素 · {nowText}
-            </Text>
+            </View>
+          </View>
+          </View>
+          {/* 2026-12-15（站长）：亮屏/息屏开关固定左下、删除固定右下；
+              始终占同样的高度，切换模式时表盘不会上下跳。 */}
+          <View style={styles.stageBottomRow}>
+            <Pressable
+              onPress={() => setPreviewAod(stageAod ? false : true)}
+              accessibilityLabel={stageAod ? '切换到亮屏预览' : '切换到息屏预览'}
+              scaleTo={0.94}
+              style={styles.stageActionBtn}>
+              <Icon name={stageAod ? 'eyeOff' : 'eye'} size={16} color={stageAod ? 'accent' : 'muted'} />
+              <Text variant="label" weight="600" color={stageAod ? 'accent' : 'muted'}>
+                {stageAod ? '息屏' : '亮屏'}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setHandles(v => !v)}
+              accessibilityLabel={handles ? '隐藏把手' : '显示把手'}
+              scaleTo={0.94}
+              style={styles.stageActionBtn}
+            >
+              <Icon name="sliders" size={14} color="muted2" />
+              <Text variant="label" weight="600" color="muted">
+                {handles ? '把手已开' : '把手已关'}
+              </Text>
+            </Pressable>
+            {/* 2026-12-15（站长）：撤销 / 重做紧跟在「亮屏 · 把手」后面，顶栏和步骤标题里不再重复放。 */}
+            <Pressable
+              onPress={undo}
+              disabled={!history.length}
+              accessibilityLabel="撤销"
+              scaleTo={0.9}
+              style={[styles.undoBtn, !history.length && styles.headCircleOff]}>
+              <Icon name="undo" size={16} color={history.length ? 'text' : 'muted2'} />
+            </Pressable>
+            <Pressable
+              onPress={redo}
+              disabled={!future.length}
+              accessibilityLabel="重做"
+              scaleTo={0.9}
+              style={[styles.undoBtn, !future.length && styles.headCircleOff]}>
+              <Icon name="redo" size={16} color={future.length ? 'text' : 'muted2'} />
+            </Pressable>
+            <View style={styles.stageBottomSpacer} />
+            {deleteTarget && !previewOverride ? (
+              <Pressable
+                onPress={() => removeLayer(deleteScope, deleteTarget)}
+                accessibilityLabel="删除当前元素"
+                scaleTo={0.92}
+                style={styles.stageActionBtn}>
+                <Icon name="trash" size={16} color="err" />
+                <Text variant="label" weight="600" color="err">删除</Text>
+              </Pressable>
+            ) : (
+              <View style={styles.stageBottomPlaceholder} />
+            )}
           </View>
         </View>
       ) : null}
@@ -1119,16 +1556,17 @@ export function WizardScreen() {
           滚动回调本来就是普通 JS（只切两档），换成原生 ScrollView 行为完全一致，
           但不再让 reanimated 在挂载时注册 UI 线程的滚动事件（那条链出错是跨 JSI 直接 abort，
           JS 层一条日志都留不下，和 .ips 里的 `throwPendingError ← DisplayLink` 对得上）。 */}
-      <Animated.ScrollView
+      <ScrollView
         style={styles.scroll}
         contentContainerStyle={styles.body}
         showsVerticalScrollIndicator={false}
-        onScroll={onWizardScroll}
-        scrollEventThrottle={16}
-        keyboardShouldPersistTaps="handled">
+        keyboardShouldPersistTaps="handled"
+        onScroll={onBodyScroll}
+        scrollEventThrottle={16}>
         <View style={styles.rail}>
           {steps.map((s, i) => {
-            const canJump = i <= at || allOk;
+            /* 只能一步一步往后走：只有已到过的步骤才能点（到过第 7 步后可随时点回第 4 步）。 */
+            const canJump = reached.has(s.id) || s.id === step;
             const done = i < at;
             return (
               <React.Fragment key={s.id}>
@@ -1153,32 +1591,6 @@ export function WizardScreen() {
             <Text variant="secondary" weight="800">
               {current.title}
             </Text>
-            <Text variant="label" color="muted2">
-              第 {index} / {steps.length} 步
-            </Text>
-          </View>
-          <View style={styles.stepHeadActions}>
-            {['elements', 'style', 'aodElements', 'aodStyle'].includes(step) ? (
-            <Pressable onPress={() => setHandles(v => !v)} scaleTo={0.94} style={styles.handlesBtn}>
-              <Text variant="label" weight="600" color="muted">
-                {handles ? '隐藏把手' : '显示把手'}
-              </Text>
-            </Pressable>
-            ) : null}
-            <Pressable
-              onPress={undo}
-              disabled={!history.length}
-              scaleTo={0.9}
-              style={[styles.headCircle, !history.length && styles.headCircleOff]}>
-              <Icon name="undo" size={16} color={history.length ? 'text' : 'muted2'} />
-            </Pressable>
-            <Pressable
-              onPress={redo}
-              disabled={!future.length}
-              scaleTo={0.9}
-              style={[styles.headCircle, !future.length && styles.headCircleOff]}>
-              <Icon name="redo" size={16} color={future.length ? 'text' : 'muted2'} />
-            </Pressable>
           </View>
         </View>
 
@@ -1192,6 +1604,7 @@ export function WizardScreen() {
             design={design}
             selectedId={selectedLight}
             onAdd={addLayer}
+            onAddMany={addLayers}
             onSelect={id => {
               setSelectedLight(id);
             }}
@@ -1211,8 +1624,6 @@ export function WizardScreen() {
             onDelete={id => removeLayer('light', id)}
             onToggleVisible={id => toggleVisible('light', id)}
             onMove={(id, dir) => moveLayer('light', id, dir)}
-            layoutProblems={layoutIssues(design, 'light').count}
-            onFixLayout={() => commit(fixLayout(design, 'light'))}
           />
         ) : null}
         {step === 'aodBackground' ? (
@@ -1226,32 +1637,14 @@ export function WizardScreen() {
           <AodStep
             design={design}
             selectedId={selectedAod}
-            onChange={patch => patchDesign({aod: {...design.aod, ...patch}})}
             onAddAodLayer={addAodLayer}
             onSelect={setSelectedAod}
-            onDelete={id => removeLayer('aod', id)}
+            onFollowLight={followLightInAod}
             mip={mip}
           />
         ) : null}
         {step === 'aodStyle' ? (
-          design.aod.mode === 'follow' || !design.aod.layers.length ? (
-            <View style={styles.aodEmpty}>
-              <Text variant="caption" color="muted">
-                当前是「跟随亮屏」：息屏没有独立元素，样式直接跟亮屏走。
-              </Text>
-              <Button
-                label="改为自定义息屏"
-                variant="secondary"
-                size="small"
-                onPress={() => {
-                  const layer = makeLayer('time', 1);
-                  commit({...design, aod: {...design.aod, mode: 'custom', layers: [layer]}});
-                  setSelectedAod(layer.id);
-                }}
-                style={styles.gapSmall}
-              />
-            </View>
-          ) : (
+          design.aod.layers.length ? (
             <StyleStep
               design={design}
               scope="aod"
@@ -1263,9 +1656,13 @@ export function WizardScreen() {
               onDelete={id => removeLayer('aod', id)}
               onToggleVisible={id => toggleVisible('aod', id)}
               onMove={(id, dir) => moveLayer('aod', id, dir)}
-              layoutProblems={layoutIssues(design, 'aod').count}
-              onFixLayout={() => commit(fixLayout(design, 'aod'))}
             />
+          ) : (
+            <View style={styles.aodEmpty}>
+              <Text variant="caption" color="muted">
+                息屏元素还是空的。回到第 6 步点「跟随亮屏」把亮屏元素搬过来，或在那里直接加息屏元素。
+              </Text>
+            </View>
           )
         ) : null}
         {step === 'publish' ? (
@@ -1281,9 +1678,11 @@ export function WizardScreen() {
           />
         ) : null}
         </Animated.View>
-      </Animated.ScrollView>
+      </ScrollView>
 
-      <View style={[styles.footer, {paddingBottom: Math.max(insets.bottom, space.m)}]}>
+      <Animated.View
+        pointerEvents={footerHidden ? 'none' : 'auto'}
+        style={[styles.footer, footerStyle, {paddingBottom: Math.max(insets.bottom, space.m)}]}>
         {prev ? (
           <Button label="上一步" variant="secondary" size="small" onPress={() => go(prev)} style={styles.footBtn} />
         ) : (
@@ -1301,6 +1700,9 @@ export function WizardScreen() {
                 return;
               }
               setPublishOpen(true);
+              void captureCover().then(c => {
+                if (c) setPublishCover(`data:image/png;base64,${c}`);
+              });
             }}
           />
         ) : next ? (
@@ -1317,7 +1719,7 @@ export function WizardScreen() {
             }}
           />
         ) : null}
-      </View>
+      </Animated.View>
 
       {/* FX-2237ar（站长 2026-12-13）：「发布面板单独一个界面」——
           模拟页点「发布」后整屏滑入这一页（不是挤在模拟下面的一坨控件）。 */}
@@ -1339,12 +1741,20 @@ export function WizardScreen() {
             showsVerticalScrollIndicator={false}>
             <PublishActions
               initialModel={PUBLISH_MODELS.find(item => item.targetId === bleSession.connected?.target?.id) ?? DEFAULT_PUBLISH_MODEL}
-              compiled={compiledModel ? {label: `已为 ${compiledModel.label}（${compiledModel.resolution}px）编译`} : null}
+              connectedModel={PUBLISH_MODELS.find(item => item.targetId === bleSession.connected?.target?.id) ?? null}
+              compiled={compiledModel ? {label: '已编译'} : null}
               installed={installed}
               busy={busy ? 'compile' : publishing ? 'publish' : ''}
+              compileProgress={compilePercent}
               message={busyStage}
-              canPublish={Boolean(account.user)}
+              canPublish={Boolean(account.user) && rights.ok !== false}
               defaultName={design.name}
+              onNameChange={nextName => {
+                const cur = latest.current.design;
+                if (!cur || cur.name === nextName) return;
+                setDesign({...cur, name: nextName});
+              }}
+              coverUri={publishCover || undefined}
               onLogin={() => openLoginPrompt('上传到社区需要登录引力号')}
               onCompile={model => {
                 if (errors.length) {
@@ -1354,22 +1764,29 @@ export function WizardScreen() {
                 changeModel({targetId: model.targetId});
                 setCompiledModel(null);
                 setBusy(true);
-                setBusyStage(`正在为 ${model.label} 编译…`);
+                setBusyStage('正在编译…');
                 void compileCurrent(model)
-                  .then(() => toast.show(`已为 ${model.label} 编译`, 'ok'))
+                  .then(() => toast.show('编译完成', 'ok'))
                   .catch(e => toast.show(e instanceof Error ? `编译失败：${e.message}` : '编译失败', 'err'))
                   .finally(() => {
                     setBusy(false);
                     setBusyStage('');
                   });
               }}
-              onInstall={() => {
+              onInstall={model => {
                 if (errors.length) {
                   toast.show(errors[0], 'err');
                   return;
                 }
-                /* FX-2237cc：一个按钮 = 编译 + 安装（与完整编辑器同一口径）。 */
-                void compileCurrent().then(() => install()).catch(() => {});
+                /* 2026-12-15：恢复所选机型 —— 切换机型后按该目标编译再安装（不能再用旧 design.targetId）。 */
+                changeModel({targetId: model.targetId});
+                setBusy(true);
+                setBusyStage('正在编译…');
+                void install(model).catch(e => {
+                  setBusy(false);
+                  setBusyStage('');
+                  toast.show(e instanceof Error ? `安装失败：${e.message}` : '安装失败', 'err');
+                });
               }}
               onPublish={(model, meta) => {
                 changeModel({targetId: model.targetId});
@@ -1400,6 +1817,7 @@ export function WizardScreen() {
         applying={fontApplying}
       />
 
+      <FeedbackSheet visible={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
 
     </View>
   );
@@ -1437,34 +1855,53 @@ function PublishBody({
           />
         ))}
       </View>
-      <View style={styles.simToggle}>
-        {(['light', 'aod'] as const).map(k => (
-          <Chip
-            key={k}
-            label={k === 'light' ? '亮屏' : '息屏'}
-            selected={aod === (k === 'aod')}
-            onPress={() => {
-              setAod(k === 'aod');
-            }}
-            style={styles.simChip}
-          />
-        ))}
-        <Chip
-          label="随机填充"
-          onPress={() => {
-            setSceneId('');
-            setMinutes(Math.floor(Math.random() * 1440));
-            setRandomValues({
-              battery: 5 + Math.floor(Math.random() * 96),
-              steps: Math.floor(Math.random() * 30000),
-              heart: 55 + Math.floor(Math.random() * 90),
-              calories: Math.floor(Math.random() * 2000),
-              progress: Math.floor(Math.random() * 101),
-            });
-          }}
-          style={styles.simChip}
-        />
+      <View style={styles.previewModeRow}>
+        {(['light', 'aod'] as const).map(k => {
+          const on = aod === (k === 'aod');
+          return (
+            <Pressable
+              key={k}
+              onPress={() => setAod(k === 'aod')}
+              scaleTo={0.97}
+              accessibilityState={{selected: on}}
+              style={[
+                styles.previewModeBtn,
+                on && (k === 'aod' ? styles.previewModeBtnAodOn : styles.previewModeBtnOn),
+              ]}>
+              <Icon name={k === 'aod' ? 'eyeOff' : 'eye'} size={20} color={on ? 'onAccent' : 'text'} />
+              <Text variant="secondary" weight="800" color={on ? 'onAccent' : 'text'}>
+                {k === 'light' ? '亮屏预览' : '息屏预览'}
+              </Text>
+              <Text variant="label" color={on ? 'onAccent' : 'muted2'}>
+                {k === 'light' ? '当前样式' : '黑底息屏'}
+              </Text>
+            </Pressable>
+          );
+        })}
       </View>
+      <Pressable
+        onPress={() => {
+          /* 2026-12-15（站长）：随机填充要像网页端一样把时间 + 状态全随机。 */
+          setSceneId('');
+          setMinutes(Math.floor(Math.random() * 1440));
+          const heart = 55 + Math.floor(Math.random() * 90);
+          setRandomValues({
+            battery: 5 + Math.floor(Math.random() * 96),
+            steps: Math.floor(Math.random() * 30000),
+            heart,
+            heartRate: heart,
+            calories: Math.floor(Math.random() * 2000),
+            progress: Math.floor(Math.random() * 101),
+          });
+        }}
+        scaleTo={0.97}
+        accessibilityLabel="随机填充时间与状态"
+        style={styles.randomFillBtn}>
+        <Icon name="refresh" size={18} color="onAccent" />
+        <Text variant="secondary" weight="800" color="onAccent">
+          随机填充（时间 + 电量 / 步数 / 心率…）
+        </Text>
+      </Pressable>
       <View style={styles.timeRow}>
         <Text variant="caption" color="muted" style={styles.timeLabel}>
           {fmtTime(minutes)}
@@ -1484,6 +1921,23 @@ function PublishBody({
             accessibilityLabel="模拟时间"
           />
         </View>
+      </View>
+      <View style={styles.timePresets}>
+        {[
+          {label: '现在', value: new Date().getHours() * 60 + new Date().getMinutes()},
+          {label: '06:30', value: 6 * 60 + 30},
+          {label: '12:00', value: 12 * 60},
+          {label: '18:45', value: 18 * 60 + 45},
+          {label: '23:59', value: 23 * 60 + 59},
+        ].map(p => (
+          <Chip
+            key={p.label}
+            label={p.label}
+            selected={minutes === p.value}
+            onPress={() => setMinutes(p.value)}
+            style={styles.simChip}
+          />
+        ))}
       </View>
 
       <View style={styles.checklist}>
@@ -1535,8 +1989,36 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   headCircleOff: {opacity: 0.45},
-  headTitle: {flex: 1, alignItems: 'center', marginHorizontal: space.s},
+  headTitle: {flex: 1, alignItems: 'center', marginHorizontal: space.s, gap: 1},
+  headName: {maxWidth: '100%', textAlign: 'center'},
+  headStatusRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  headSaveText: {fontSize: 10},
   headDisabled: {opacity: 0.35},
+  /* 顶栏右侧文字按钮（保存 / 反馈）：与完整编辑器、安装按钮同一套胶囊形状。 */
+  headerPill: {
+    height: 32,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    marginLeft: 6,
+  },
+  /* 表盘下方动作行里的撤销 / 重做：紧跟在亮屏、把手按钮后面。 */
+  undoBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
   handlesBtn: {
     paddingHorizontal: space.m,
     paddingVertical: 8,
@@ -1610,6 +2092,32 @@ const styles = StyleSheet.create({
   },
   hint: {paddingHorizontal: space.screenPadding, marginTop: space.xs},
   stage: {alignItems: 'center', paddingTop: space.s, backgroundColor: colors.panel2},
+  stageRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.s},
+  stageActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    minWidth: 72,
+    height: 36,
+    paddingHorizontal: 12,
+    borderRadius: 18,
+    justifyContent: 'center',
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  stageBottomRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 44,
+    gap: space.s,
+    paddingHorizontal: space.m,
+    marginTop: 2,
+  },
+  stageBottomSpacer: {flex: 1},
+  stageBottomPlaceholder: {width: 72, height: 36},
+  stageBottomHandle: {width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center'},
+  aodSlot: {height: 30, justifyContent: 'center', marginTop: 2, marginBottom: 2},
   canvasSlot: {alignItems: 'center', justifyContent: 'center'},
   brandRow: {flexDirection: 'row', alignItems: 'baseline', gap: space.s, marginBottom: space.s, flexWrap: 'wrap', justifyContent: 'center'},
   captionRow: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.s, marginBottom: space.m},
@@ -1620,8 +2128,46 @@ const styles = StyleSheet.create({
   summary: {marginBottom: space.s, lineHeight: 18},
   simHint: {marginTop: space.s},
   sim: {alignItems: 'center'},
-  simToggle: {flexDirection: 'row', justifyContent: 'center', marginTop: space.m},
-  simChip: {marginHorizontal: space.xs},
+  simToggle: {flexDirection: 'row', justifyContent: 'center', marginTop: space.m, flexWrap: 'wrap'},
+  simChip: {marginHorizontal: space.xs, marginBottom: space.xs},
+  /* 2026-12-15（站长）：「这个界面要能快速区分亮屏 / 息屏，着重显示。」 */
+  previewModeRow: {flexDirection: 'row', gap: space.s, marginTop: space.m, paddingHorizontal: space.screenPadding},
+  previewModeBtn: {
+    flex: 1,
+    minHeight: 84,
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    borderRadius: radius.lg,
+    borderWidth: 1.5,
+    borderColor: colors.line2,
+    backgroundColor: colors.panel,
+  },
+  previewModeBtnOn: {backgroundColor: colors.accent, borderColor: colors.accent},
+  previewModeBtnAodOn: {backgroundColor: colors.text, borderColor: colors.text},
+  randomFillBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space.s,
+    marginTop: space.s,
+    marginHorizontal: space.screenPadding,
+    minHeight: 48,
+    borderRadius: radius.lg,
+    backgroundColor: colors.accent,
+    paddingHorizontal: space.m,
+  },
+  timePresets: {flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap', marginTop: space.s, paddingHorizontal: space.screenPadding},
+  aodBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.s,
+    paddingHorizontal: space.l,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    backgroundColor: colors.text,
+  },
   timeRow: {
     flexDirection: 'row',
     alignItems: 'center',

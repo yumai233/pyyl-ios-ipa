@@ -1,8 +1,6 @@
-import React, {useEffect, useState} from 'react';
+import React, {useState} from 'react';
 import {Image, Platform, StyleSheet, View, type ViewStyle} from 'react-native';
-import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {colors, radius} from '../design/tokens';
-import {dur, motionMs} from '../design/motion';
 import {CoverArt} from './CoverArt';
 
 type Props = {
@@ -10,24 +8,23 @@ type Props = {
   palette?: [string, string];
   seed?: string;
   size: number;
-  /** 宽高可以不同（详情头图）；不给就正方形。 */
+  /** 圆角可以不同于宽高（例如头条图是横向矩形）。 */
   height?: number;
   rounded?: boolean | number;
   style?: ViewStyle | ViewStyle[];
   detail?: boolean;
-  /** 图片填充方式：表盘是正圆，用 cover 会切边；需要完整圆形时传 contain。 */
+  /** 图片适配方式：封面是正方形圆盘用 cover，详情大图需要完整圆时用 contain。 */
   fit?: 'cover' | 'contain';
 };
 
 /**
- * 作品封面：线上有 coverUrl 就用真图（失败自动退回程序化表盘），断网 / 示例数据仍能看。
- * 唯一封面组件，卡片/首页/详情共用。
+ * 商品封面：有 coverUrl 就用网络图，失败自动回退到简化表盘（渐变 + 指针）。
+ * 唯一样式来源：卡片 / 详情 / 收藏三家共用。
  *
- * 加载观感（站长 2026-12-09「图片要模糊加载出来」）：
- *   · 沙色底先占位，不会出现「白洞」；
- *   · iOS 先铺一层同一张图的模糊版（blurRadius），图到了再淡入清晰版 —— 模糊→清晰；
- *   · Android 没有稳定的 blurRadius，改为「沙色底 → 淡入」，同样不闪白；
- *   · 解码仍按显示尺寸（resizeMethod=resize / fadeDuration=0），滚动不卡。
+ * 2026-12-15（站长：「快速上下滑会非常卡、白屏几秒」）：
+ * 以前每张卡的封面都挂淡入动画（共享值 + 动画样式 + 额外动画图片层，onLoad 写动画值）——
+ * 一屏 8~12 张卡就是十几套动画节点 + 每次图片解码都触发 JS 回调，快速滑过屏幕时卡顿/掉帧。
+ * 现在直接原生 Image（fadeDuration=0、resizeMethod=resize），不再挂任何动画节点。
  */
 export function Cover({
   coverUrl,
@@ -41,45 +38,19 @@ export function Cover({
   fit = 'cover',
 }: Props) {
   const [failed, setFailed] = useState(false);
-  const fade = useSharedValue(0);
   const h = height ?? size;
   const borderRadius = rounded === true ? Math.min(size, h) / 2 : rounded === false ? 0 : rounded;
-
-  useEffect(() => {
-    fade.value = 0;
-  }, [coverUrl, fade]);
-
-  const fadeStyle = useAnimatedStyle(() => {
-    try {
-      return {opacity: fade.value};
-    } catch {
-      return {};
-    }
-  });
 
   if (coverUrl && !failed) {
     return (
       <View style={[{width: size, height: h, borderRadius, overflow: 'hidden', backgroundColor: colors.sand}, style]}>
-        {Platform.OS === 'ios' ? (
-          <Image
-            source={{uri: coverUrl}}
-            style={StyleSheet.absoluteFill}
-            resizeMode={fit}
-            blurRadius={18}
-            fadeDuration={0}
-            resizeMethod="resize"
-            accessibilityIgnoresInvertColors
-          />
-        ) : null}
-        <Animated.Image
+        <Image
           source={{uri: coverUrl}}
-          style={[StyleSheet.absoluteFill, fadeStyle]}
+          style={StyleSheet.absoluteFill}
           resizeMode={fit}
           fadeDuration={0}
           resizeMethod="resize"
-          onLoad={() => {
-            fade.value = withTiming(1, {duration: motionMs(dur.normal)});
-          }}
+          progressiveRenderingEnabled={Platform.OS === 'android'}
           onError={() => setFailed(true)}
           accessibilityIgnoresInvertColors
         />

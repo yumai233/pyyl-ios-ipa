@@ -14,8 +14,6 @@ import Animated, {
   FadeIn,
   useAnimatedStyle,
   useSharedValue,
-  withDelay,
-  withSequence,
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
@@ -37,10 +35,13 @@ import {SegmentedControl} from '../../ui/SegmentedControl';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {DynamicBrand} from '../../ui/DynamicBrand';
+import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
+import {VerifiedBadge} from '../../ui/VerifiedBadge';
+import {useToast} from '../../ui/Toast';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
@@ -69,6 +70,8 @@ type AuthorRow = {
   avatarUrl: string;
   bio: string;
   verified: boolean;
+  /** 后台填的「认证说明」（网页 `.au-badge` 显示的就是这句话）。 */
+  verifiedNote: string;
   works: number;
   totalWorks: number;
   likes: number;
@@ -76,7 +79,8 @@ type AuthorRow = {
 
 const HOME_TABS: {id: HomeTab; label: string; icon: 'star' | 'folder' | 'dial' | 'clock' | 'profile'}[] = [
   {id: 'featured', label: '精选', icon: 'star'},
-  {id: 'collections', label: '合集', icon: 'folder'},
+  /* 2026-12-14（站长：「合集暂时用不上」）：先不露出「合集」页签；
+     页面代码与后台数据都保留，接回来只需要把这一行放回去。 */
   {id: 'ranking', label: '排行榜', icon: 'dial'},
   {id: 'all', label: '全部表盘', icon: 'clock'},
   {id: 'authors', label: '优质作者', icon: 'profile'},
@@ -88,10 +92,10 @@ const RANK_SEGMENTS: {id: RankBy; label: string; icon: 'heart' | 'star' | 'downl
   {id: 'installs', label: '最多安装', icon: 'download'},
 ];
 
-const AUTHOR_SEGMENTS: {id: AuthorSort; label: string}[] = [
-  {id: 'works', label: '作品数'},
-  {id: 'likes', label: '最多点赞'},
-  {id: 'verified', label: '认证优先'},
+const AUTHOR_SEGMENTS: {id: AuthorSort; label: string; icon: 'dial' | 'heart' | 'check'}[] = [
+  {id: 'works', label: '作品数', icon: 'dial'},
+  {id: 'likes', label: '最多点赞', icon: 'heart'},
+  {id: 'verified', label: '认证优先', icon: 'check'},
 ];
 
 const HOME_SORTS: {id: HomeSort; label: string; icon: 'star' | 'heart' | 'download' | 'refresh'}[] = [
@@ -105,6 +109,7 @@ export function HomeScreen() {
   const {width} = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
+  const toast = useToast();
   const {repo, offline, firstPage, setFirstPage, refreshSource} = useDataSource();
   const site = useSiteConfig();
   const {favorites, isFavorite, toggle} = useFavorites();
@@ -115,7 +120,6 @@ export function HomeScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<HomeTab>('featured');
   const [sort, setSort] = useState<HomeSort>('recommend');
-  const [author, setAuthor] = useState<string | null>(null);
 
   /**
    * FX-2205（站长 2026-12-12）：「胶囊像水滴一样流过去：前沿先到、后沿半拍跟上，
@@ -128,49 +132,35 @@ export function HomeScreen() {
   const chipPos = useRef<Record<string, {x: number; w: number}>>({});
   const pillLeft = useSharedValue(0);
   const pillRight = useSharedValue(0);
-  const pillSquash = useSharedValue(0);
-  const contentShiftX = useSharedValue(0);
-  const tabIndexRef = useRef(HOME_TABS.findIndex(t => t.id === tab));
   const lastTabRef = useRef<HomeTab>(tab);
 
+  /**
+   * 2026-12-14（站长：「这几个 tab 之间切换的动画太 low，每次都要卡一下才弹过去」）：
+   * 旧实现有三件事同时发生：两条边分别跑弹簧（后沿延迟 70ms）、胶囊压扁再回弹、
+   * **整块内容**再横向推 12px 回 0。安卓上后者会让几百张卡片每帧重新合成 ——
+   * 看起来就是「先卡一下，然后胶囊才弹过去」。
+   *
+   * 现在只做主流做法：一条弹簧（左右同拍，~240ms）把胶囊直接移到目标位置；
+   * 内容立即切换、不做横向位移。图标不再额外弹跳。
+   */
   const placePill = useCallback(
     (id: HomeTab, animate: boolean) => {
       const pos = chipPos.current[id];
       if (!pos) return;
-      /* 点的是当前这一颗：不动（否则会白推一下内容）。 */
       if (animate && lastTabRef.current === id) return;
       lastTabRef.current = id;
       const targetLeft = pos.x;
       const targetRight = pos.x + pos.w;
-      const nextIndex = HOME_TABS.findIndex(t => t.id === id);
-      const dir = nextIndex >= tabIndexRef.current ? 1 : -1;
-      tabIndexRef.current = Math.max(0, nextIndex);
-
       if (!animate) {
         pillLeft.value = targetLeft;
         pillRight.value = targetRight;
         return;
       }
-
-      const lead = {damping: 19, stiffness: 230, mass: 0.9};
-      const trail = {damping: 15, stiffness: 150, mass: 1.05};
-      if (dir >= 0) {
-        pillRight.value = withSpring(targetRight, lead);
-        pillLeft.value = withDelay(70, withSpring(targetLeft, trail));
-      } else {
-        pillLeft.value = withSpring(targetLeft, lead);
-        pillRight.value = withDelay(70, withSpring(targetRight, trail));
-      }
-      /* 高度略变扁再回来（130ms 压、270ms 回，合计 400ms）。 */
-      pillSquash.value = withSequence(
-        withTiming(1, {duration: motionMs(130), easing: easing.decel}),
-        withTiming(0, {duration: motionMs(270), easing: easing.standard}),
-      );
-      /* 内容沿点击方向轻微推入，再回到原位。 */
-      contentShiftX.value = dir * 12;
-      contentShiftX.value = withTiming(0, {duration: motionMs(400), easing: easing.decel});
+      const spring = {damping: 30, stiffness: 320, mass: 0.7};
+      pillLeft.value = withSpring(targetLeft, spring);
+      pillRight.value = withSpring(targetRight, spring);
     },
-    [pillLeft, pillRight, pillSquash, contentShiftX],
+    [pillLeft, pillRight],
   );
 
   useEffect(() => {
@@ -179,12 +169,8 @@ export function HomeScreen() {
 
   const chipPillStyle = useAnimatedStyle(() => ({
     width: Math.max(0, pillRight.value - pillLeft.value),
-    transform: [{translateX: pillLeft.value}, {scaleY: 1 - 0.12 * pillSquash.value}],
+    transform: [{translateX: pillLeft.value}],
     opacity: pillRight.value - pillLeft.value > 0 ? 1 : 0,
-  }));
-
-  const contentShiftStyle = useAnimatedStyle(() => ({
-    transform: [{translateX: contentShiftX.value}],
   }));
 
   const [groups, setGroups] = useState<MarketGroup[]>([]);
@@ -228,6 +214,7 @@ export function HomeScreen() {
                 : String(a.avatarUrl || ''),
               bio: String(a.bio || ''),
               verified: a.verified === true,
+              verifiedNote: String(a.verifiedNote || ''),
               works: Number(a.works || 0),
               totalWorks: Number(a.totalWorks || 0),
               likes: Number(a.likes || 0),
@@ -284,7 +271,7 @@ export function HomeScreen() {
   const cardWidth = gridCardWidth(width);
 
   const sorted = useMemo(() => {
-    const arr = items.filter(d => !author || (d.author || '未署名') === author);
+    const arr = items;
     const effectiveSort = tab === 'ranking' && sort === 'recommend' ? 'installs' : sort;
     const bySort = (list: Design[]) => {
       if (effectiveSort === 'likes') return list.slice().sort((a, b) => (b.stats?.likes || 0) - (a.stats?.likes || 0));
@@ -295,7 +282,7 @@ export function HomeScreen() {
       return list;
     };
     return bySort(arr);
-  }, [items, sort, author, tab]);
+  }, [items, sort, tab]);
 
   const featured = useMemo(() => {
     const marked = items.filter(d => d.featured);
@@ -345,41 +332,54 @@ export function HomeScreen() {
     );
   }, [authors, authorSort]);
 
-  const openDetail = (id: string) => nav.navigate('Detail', {designId: id, ids: items.map(d => d.id)});
+  const openDetail = useCallback(
+    (id: string) => nav.navigate('Detail', {designId: id, ids: itemsRef.current.map(d => d.id)}),
+    [nav],
+  );
 
-  /* 只有「精选 / 全部表盘」是无限网格，其余三个 Tab 是少量块，直接放进表头。 */
-  const gridItems = tab === 'featured' ? featured : tab === 'all' ? sorted : [];
+  /* 只有「精选 / 全部表盘」是网格，其余几个 Tab 是少量块，直接放进表头。
+     2026-12-15（站长）：「表盘页快速上下滑动非常卡」—— 以前 500 款一次全挂进 FlatList。
+     现在每页只铺 24 款，滑到底给「加载更多」按钮，点一下再铺下一批。 */
+  const allGridItems = tab === 'featured' ? featured : tab === 'all' ? sorted : [];
+  const [gridShown, setGridShown] = useState(24);
+  useEffect(() => {
+    setGridShown(24);
+  }, [tab, sort, allGridItems.length]);
+  const gridItems = allGridItems.slice(0, gridShown);
+  const hasMoreGrid = gridItems.length < allGridItems.length;
 
+  /* 2026-12-15（站长）：快速上下滑卡顿/白屏修复 ——
+     卡片本身不再挂 Reanimated 动画（DesignCard/Cover 已改纯 View+Image）；
+     列表窗口放大一点避免快速滑动时回收后一片空白；renderItem / 详情回调保持稳定引用，
+     父级任何状态变化（收藏/计数/刷新）不再让可见卡片整批重建。 */
+  const renderGridItem = useCallback(
+    ({item, index}: {item: Design; index: number}) => (
+      <DesignCard
+        design={item}
+        index={index}
+        width={cardWidth}
+        favorite={isFavorite(item.id)}
+        onPress={() => openDetail(item.id)}
+        onToggleFavorite={() => void toggle(item.id)}
+      />
+    ),
+    [cardWidth, isFavorite, toggle, openDetail],
+  );
+
+  /* 2026-12-15（站长）：顶部渐进式模糊真正落位 —— 顶栏悬浮在列表之上（zIndex 3），
+     渐进模糊层在内容之上、顶栏之下（zIndex 2），列表内容从顶栏下方起步、滚动时从模糊层下面穿过。
+     这样两端都能看到毛玻璃渐隐，且顶栏 Logo/搜索永远清晰不被盖成空白。 */
+  const listTopPad = insets.top + 52 + space.s;
+  const barHeight = insets.top + 52;
   return (
-    <Animated.View style={[styles.root, {paddingTop: insets.top}]}>
-      <OfflineBanner visible={offline} />
-      <View style={styles.topbar}>
-        <BrandMark />
-        <Pressable
-          onPress={() => nav.navigate('Market')}
-          scaleTo={0.94}
-          style={styles.searchBtn}
-          accessibilityLabel="搜索表盘">
-          <Icon name="search" size={20} color="text" />
-        </Pressable>
-      </View>
-
-      <Animated.View style={[styles.fill, contentShiftStyle]}>
+    <Animated.View style={styles.root}>
+      <View style={[styles.fill, styles.fillZ0]}>
         <FlatList
           data={gridItems}
           numColumns={2}
           keyExtractor={d => d.id}
           extraData={favorites}
-          renderItem={({item, index}) => (
-            <DesignCard
-              design={item}
-              index={index}
-              width={cardWidth}
-              favorite={isFavorite(item.id)}
-              onPress={() => openDetail(item.id)}
-              onToggleFavorite={() => void toggle(item.id)}
-            />
-          )}
+          renderItem={renderGridItem}
           columnWrapperStyle={gridItems.length ? styles.gridRow : undefined}
           ListHeaderComponent={
             <>
@@ -414,21 +414,6 @@ export function HomeScreen() {
 
         {tab === 'ranking' ? <SegmentedControl items={RANK_SEGMENTS} value={rankBy} onChange={setRankBy} /> : null}
 
-        {author ? (
-          <View style={styles.authorFilter}>
-            <View style={styles.authorChip}>
-              <Text variant="label" color="cocoa" weight="700">
-                作者：{author}
-              </Text>
-              <Pressable onPress={() => setAuthor(null)} scaleTo={0.94} hitSlop={8}>
-                <Text variant="label" color="accent" weight="700">
-                  清除
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        ) : null}
-
         {loading ? (
           <View style={styles.loading}>
             <View style={styles.skeletonRow}>
@@ -455,10 +440,7 @@ export function HomeScreen() {
           )
         ) : tab === 'all' ? (
           sorted.length ? null : (
-            <EmptyState
-              title="没有符合条件的表盘"
-              body={author ? `「${author}」还没有上架表盘` : '换一个筛选看看'}
-            />
+            <EmptyState title="没有符合条件的表盘" body="换一个筛选看看" />
           )
         ) : tab === 'collections' ? (
           groups.length ? (
@@ -541,14 +523,17 @@ export function HomeScreen() {
           )
         ) : tab === 'authors' ? (
           <>
-            <SegmentedControl items={AUTHOR_SEGMENTS} value={authorSort} onChange={setAuthorSort} style={{paddingHorizontal: 0}} />
+            <SegmentedControl items={AUTHOR_SEGMENTS} value={authorSort} onChange={setAuthorSort} />
             <View style={styles.authorList}>
             {sortedAuthors.map(a => (
               <Pressable
                 key={a.slug || a.name}
                 onPress={() => {
-                  setAuthor(a.name);
-                  setTab('all');
+                  /* 2026-12-14（站长）：「点谁就进谁的详情页，彻底去掉筛选」——
+                     以前是 setAuthor(name) + 切到「全部表盘」做筛选；现在直接进作者主页。
+                     没有 slug 的作者没有公开主页，就如实说一句，不再落到筛选。 */
+                  if (a.slug) nav.navigate('Author', {slug: a.slug});
+                  else toast.show('这位作者还没有作者主页', 'normal');
                 }}
                 scaleTo={0.985}
                 ripple
@@ -557,10 +542,10 @@ export function HomeScreen() {
                 <Avatar name={a.name} size={44} uri={a.avatarUrl} />
                 <View style={styles.authorMeta}>
                   <View style={styles.authorNameRow}>
-                    <Text variant="secondary" weight="600" numberOfLines={1}>
+                    <Text variant="secondary" weight="600" numberOfLines={1} style={styles.authorName}>
                       {a.name}
                     </Text>
-                    {a.verified ? <Icon name="check" size={13} color="accent" /> : null}
+                    {a.verified ? <VerifiedBadge note={a.verifiedNote} /> : null}
                   </View>
                   <Text variant="label" color="muted2" numberOfLines={1}>
                     {a.works || a.totalWorks} 款表盘{a.bio ? ` · ${a.bio}` : ''}
@@ -578,12 +563,27 @@ export function HomeScreen() {
             {gridItems.length ? <View style={styles.gridPad} /> : null}
             </>
           }
-          contentContainerStyle={{paddingBottom: insets.bottom + 100}}
+          contentContainerStyle={{paddingTop: listTopPad, paddingBottom: insets.bottom + 100}}
           showsVerticalScrollIndicator={false}
-          initialNumToRender={6}
+          initialNumToRender={4}
           maxToRenderPerBatch={6}
-          updateCellsBatchingPeriod={40}
-          windowSize={7}
+          updateCellsBatchingPeriod={50}
+          windowSize={11}
+          removeClippedSubviews={false}
+          ListFooterComponent={
+            hasMoreGrid ? (
+              <View style={styles.loadMoreWrap}>
+                <Pressable
+                  onPress={() => setGridShown(n => Math.min(allGridItems.length, n + 24))}
+                  accessibilityLabel="加载更多"
+                  style={styles.loadMoreBtn}>
+                  <Text variant="label" weight="700" color="accent">
+                    加载更多
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null
+          }
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
@@ -597,17 +597,31 @@ export function HomeScreen() {
             />
           }
         />
-      </Animated.View>
+      </View>
+      <TopBarBackdrop height={barHeight} />
+      <View style={[styles.topbar, styles.topbarOverlay, {top: insets.top}]}>
+        <BrandMark />
+        <Pressable
+          onPress={() => nav.navigate('Market')}
+          scaleTo={0.94}
+          style={styles.searchBtn}
+          accessibilityLabel="搜索表盘">
+          <Icon name="search" size={20} color="text" />
+        </Pressable>
+      </View>
+      <View style={[styles.offlineFloat, {top: insets.top + 52}]}>
+        <OfflineBanner visible={offline} />
+      </View>
     </Animated.View>
   );
 }
 
 /**
- * FX-2205：首页分类按钮。
- * 旧实现只换颜色（一闪而过）；现在：
- *   · 文字 / 图标用「两层交叉淡入」做颜色过渡（220ms）；
- *   · 选中的新图标先缩到 0.78 再弹簧回 1（与胶囊同一个 ~400ms 拍子）。
- * 外观仍是同一颗 chip，没有第二套样式。
+ * 首页分类按钮。
+ *
+ * 2026-12-14（站长：「动画太 low、每次要卡一下才弹过去」）：
+ * 去掉「选中图标先缩到 0.78 再弹回」和整块内容的横向位移 —— 一次点击只做
+ * 颜色交叉淡入（120ms，快于胶囊滑动），不再有多余的弹跳。
  */
 function HomeTabChip({
   item,
@@ -621,19 +635,13 @@ function HomeTabChip({
   onLayoutChip: (e: any) => void;
 }) {
   const active = useSharedValue(on ? 1 : 0);
-  const pop = useSharedValue(1);
 
   useEffect(() => {
-    active.value = withTiming(on ? 1 : 0, {duration: motionMs(220), easing: easing.standard});
-    if (on) {
-      pop.value = 0.78;
-      pop.value = withSpring(1, {damping: 12, stiffness: 220, mass: 0.8});
-    }
-  }, [on, active, pop]);
+    active.value = withTiming(on ? 1 : 0, {duration: motionMs(dur.fast), easing: easing.standard});
+  }, [on, active]);
 
   const offStyle = useAnimatedStyle(() => ({opacity: 1 - active.value}));
   const onStyle = useAnimatedStyle(() => ({opacity: active.value}));
-  const iconPopStyle = useAnimatedStyle(() => ({transform: [{scale: pop.value}]}));
 
   return (
     <Pressable
@@ -650,9 +658,7 @@ function HomeTabChip({
         </Text>
       </Animated.View>
       <Animated.View pointerEvents="none" style={[styles.chipLayer, styles.chipLayerOn, onStyle]}>
-        <Animated.View style={iconPopStyle}>
-          <Icon name={item.icon} size={13} color="onAccent" />
-        </Animated.View>
+        <Icon name={item.icon} size={13} color="onAccent" />
         <Text variant="label" weight="700" color="onAccent">
           {item.label}
         </Text>
@@ -907,22 +913,8 @@ const styles = StyleSheet.create({
   groupCover: {marginRight: -26},
   groupCoverOverlap: {marginLeft: 0},
   groupMeta: {flex: 1, marginHorizontal: space.m, minWidth: 0},
-  authorNameRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
-  authorFilter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: space.screenPadding,
-    paddingBottom: space.s,
-  },
-  authorChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    height: 34,
-    paddingHorizontal: 14,
-    borderRadius: radius.pill,
-    backgroundColor: colors.sand,
-  },
+  authorNameRow: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  authorName: {flexShrink: 1},
   collections: {paddingHorizontal: space.screenPadding},
   collectionBlock: {marginBottom: space.l},
   collectionHead: {flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: space.s},
@@ -948,6 +940,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  topbarOverlay: {position: 'absolute', left: 0, right: 0, zIndex: 3},
+  fillZ0: {zIndex: 0},
+  offlineFloat: {position: 'absolute', left: 0, right: 0, zIndex: 4},
   brandClip: {width: 118, height: 34, overflow: 'hidden', borderRadius: radius.sm, backgroundColor: colors.panel2},
   brandImage: {width: 120, height: 34},
   bannerBlock: {marginTop: space.s, marginBottom: space.l},
@@ -1018,6 +1013,15 @@ const styles = StyleSheet.create({
     marginBottom: CARD_GEOMETRY.rowGap,
   },
   gridPad: {height: 12},
+  loadMoreWrap: {alignItems: 'center', paddingVertical: space.l},
+  loadMoreBtn: {
+    paddingHorizontal: space.l,
+    paddingVertical: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
   explore: {marginTop: space.xl},
   example: {alignItems: 'center', paddingVertical: space.l},
 });

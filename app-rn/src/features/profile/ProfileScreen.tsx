@@ -21,6 +21,7 @@ import {Text} from '../../ui/Text';
 import {Avatar} from '../../ui/Avatar';
 import {Icon, type IconName} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
+import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Button} from '../../ui/Button';
 import {AccountLoginSheet} from '../../components/AccountLoginSheet';
 import {Sheet} from '../../ui/Sheet';
@@ -50,12 +51,13 @@ const CREATE_ITEMS: MenuItem[] = [
 
 const GENERAL_ITEMS: MenuItem[] = [
   {key: 'Settings', label: '设置', hint: '缓存、版本更新、关注我们', icon: 'settings'},
+  {key: 'Thanks', label: '致谢与贡献者', hint: '感谢让跑有引力更好的人', icon: 'heart'},
 ];
 
 const CONTENT_ITEMS: MenuItem[] = [
-  {key: 'Collections', label: '我的合集', hint: '你建的合集', icon: 'folder'},
+  /* 2026-12-14：合集暂时不露出（站长：「暂时用不上」）；路由与数据保留，接回只需加一行。 */
   {key: 'Favorites', label: '我的收藏', hint: '账号里的收藏', icon: 'heart'},
-  {key: 'OfflineCenter', label: '我的下载', hint: '下载过的表盘', icon: 'cloud'},
+  {key: 'OfflineCenter', label: '离线内容', hint: '已缓存表盘与待上传', icon: 'cloud'},
   {key: 'Sessions', label: '登录设备', hint: '管理正在登录的手机', icon: 'lock'},
 ];
 
@@ -107,17 +109,17 @@ export function ProfileScreen() {
 
   return (
     <Animated.View style={[{flex: 1}]}>
+      <TopBarBackdrop height={insets.top + 52} />
+      <View style={[styles.topbar, styles.topbarOverlay, {paddingTop: insets.top, height: insets.top + 52, marginBottom: 0}]}>
+        <Text variant="headline" weight="700">
+          个人中心
+        </Text>
+        <DynamicBrand brand={site.brand} height={34} />
+      </View>
       <ScrollView
         style={styles.root}
-        contentContainerStyle={{paddingTop: insets.top + space.l, paddingBottom: insets.bottom + 100}}
+        contentContainerStyle={{paddingTop: insets.top + space.l + 52 + space.l, paddingBottom: insets.bottom + 100}}
         showsVerticalScrollIndicator={false}>
-        <View style={styles.topbar}>
-          <Text variant="headline" weight="700">
-            个人中心
-          </Text>
-          <DynamicBrand brand={site.brand} height={34} />
-        </View>
-
         {account.user ? (
           <View style={styles.profileCard}>
             <Avatar name={account.user.displayName} size={64} uri={account.user.avatarUrl} />
@@ -212,6 +214,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.screenPadding,
     marginBottom: space.l,
   },
+  topbarOverlay: {position: 'absolute', left: 0, right: 0, top: 0, zIndex: 3, backgroundColor: 'transparent'},
   brandLogo: {width: 108, height: 34},
   profileCard: {
     marginHorizontal: space.screenPadding,

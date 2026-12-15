@@ -87,12 +87,16 @@ class BleSession {
     });
     /* FX-2237w：连接只做连接。SystemBind（0xA5）会把时间/时区/单位/12-24 小时制一起带给手表，
        以前每次连上都做 ⇒ 只是连一下，表盘设置就可能被改。现在交给真正需要授权时
-       （读槽位 / 装表盘）再懒执行，见 `transport.ensureAuthenticated()`。 */
-    this.transport.setAuthHandler(
-      auth.isLoggedIn()
-        ? () => authenticateWatch(this.transport, watchInfo.deviceName, () => {})
-        : null,
-    );
+       （读槽位 / 装表盘）再懒执行，见 `transport.ensureAuthenticated()`。
+       2026-12-15（站长）：「明明登录了还一直让我重新登录 / 登录完还说没登录」——
+       以前只在**连接那一刻**已经登录才挂 authHandler（连接后登录 / restore 还没跑完就永远不认证）。
+       现在永远挂：真正需要时先尝试用本机固化凭据恢复，恢复不了才要求用户登录。 */
+    const tr = this.transport;
+    tr.setAuthHandler(async () => {
+      if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
+      if (!auth.isLoggedIn()) throw new Error('COROS_LOGIN_REQUIRED');
+      await authenticateWatch(tr, watchInfo.deviceName, () => {});
+    });
     /* 电量只是锦上添花：读不到不影响连接（以前这里会一起卡住）。 */
     const battery = await this.transport.readBattery().catch(() => null);
     const resolved = resolveWatchModel(watchInfo.deviceName, watchInfo.modelNumber);

@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {Linking, StyleSheet, View, AppState} from 'react-native';
 import {NavigationContainer, DefaultTheme} from '@react-navigation/native';
 import {colors, radius, space} from '../design/tokens';
@@ -44,9 +44,44 @@ const navTheme = {
  * - 后台点了「强制最新」/ 设了最低 versionCode，低于它的 App 锁在更新页；
  * - 不做开屏动画；检查期间只有一块纯色底。
  */
-export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVersionCode: number}) {  const [state, setState] = useState<'checking' | 'ok' | 'blocked'>('checking');
+export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVersionCode: number}) {
+  /* 2026-12-14（站长「不能秒开、先灰屏再白屏」）：
+     启动**不再等版本接口**。以前 `state` 从 checking 开始，要等网络（最长 5s）才进主界面，
+     期间只有一块纯色底 —— 看起来就是灰屏/白屏。现在先用本机缓存策略直接进，
+     后台再核对；只有确实需要强制更新时才切到更新页。 */
+  const [state, setState] = useState<'checking' | 'ok' | 'blocked'>('ok');
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
+  /* 2026-12-15（FX-2290 收尾）：冷启动先进引导页时 NavigationContainer 还没挂载，
+     React Navigation 的 Linking 监听还没开始；这期间到达的深链（pyyl://face/<key>）
+     会丢。这里从第一帧就抓住首链 + 监听 url 事件，挂载时通过 getInitialURL 交回。 */
+  const initialUrlRef = useRef<Promise<string | null> | null>(null);
+  if (initialUrlRef.current === null) {
+    initialUrlRef.current = Linking.getInitialURL().catch(() => null);
+  }
+  const pendingUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sub = Linking.addEventListener('url', ({url}) => {
+      if (url) pendingUrlRef.current = url;
+    });
+    return () => sub.remove();
+  }, []);
+  const linking = useMemo(
+    () => ({
+      ...appLinking,
+      getInitialURL: async () => {
+        if (pendingUrlRef.current) {
+          const url = pendingUrlRef.current;
+          pendingUrlRef.current = null;
+          return url;
+        }
+        const initial = await initialUrlRef.current;
+        if (initial) return initial;
+        return Linking.getInitialURL().catch(() => null);
+      },
+    }),
+    [],
+  );
 
   useEffect(() => {
     void kv
@@ -73,8 +108,14 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
   useEffect(() => {
     if (onboarded !== true || state !== 'ok') return;
     const sub = AppState.addEventListener('change', next => {
-      if (next === 'active' && !auth.isLoggedIn()) {
-        void auth.restore().catch(() => false);
+      if (next !== 'active') return;
+      if (!auth.isLoggedIn()) {
+        void auth.restore().catch(() => false).finally(() => {
+          void watchConnection.connectSilently();
+        });
+      } else {
+        /* 2026-12-15：回前台如果还没连上就静默连回上次那只表（不等用户进设备页/点按钮）。 */
+        void watchConnection.connectSilently();
       }
     });
     return () => sub.remove();
@@ -160,10 +201,15 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
           style={styles.blockedBtn}
         />
         <Text variant="label" color="muted2" align="center" style={styles.blockedHint}>
-          在微信里打开「引力表盘」公众号，下载最新版覆盖安装，不会丢数据。
+          在微信里打开「跑有引力」公众号，下载最新版覆盖安装，不会丢数据。
         </Text>
       </View>
     );
+  }
+
+  /* 本地引导状态还没读出来（通常几十毫秒）：保持同一块底色，避免"先白一下再进"。 */
+  if (onboarded === null) {
+    return <View style={styles.checking} />;
   }
 
   /* 首次进入（或开发者模式重走）：先登录高驰、当场连手表，连上就进首页。 */
@@ -181,7 +227,7 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
   return (
     <NavigationContainer
       theme={navTheme}
-      linking={appLinking}
+      linking={linking}
       /* FX-2237au：把「当前页面」记下来当崩溃面包屑（只写本机）。 */
       onStateChange={state => {
         try {

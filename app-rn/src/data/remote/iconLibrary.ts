@@ -76,6 +76,23 @@ export async function fetchIconPage(options: {source?: string; q?: string; offse
   return {total: Number(body.total) || 0, hasMore: body.hasMore === true, icons};
 }
 
+export async function fetchIconsByIds(ids: string[]): Promise<LibraryIcon[]> {
+  const wanted = [...new Set(ids.map(String).filter(Boolean))].slice(0, 200);
+  if (!wanted.length) return [];
+  const body = await json(`${API_BASE}/api/editor/icon-library?for=editor&ids=${encodeURIComponent(wanted.join(','))}`);
+  return (Array.isArray(body.icons) ? body.icons : [])
+    .filter((item: any) => item && item.id && item.paint && Array.isArray(item.paint.paths))
+    .map((item: any) => ({
+      id: String(item.id),
+      label: String(item.label || item.zh || item.name || item.id),
+      name: String(item.name || ''),
+      zh: String(item.zh || ''),
+      group: String(item.group || ''),
+      source: String(item.source || ''),
+      paint: item.paint as IconPaint,
+    }));
+}
+
 export async function fetchOfficialIcons(options: {screen?: number; q?: string; limit?: number} = {}): Promise<OfficialIcon[]> {
   const params = [
     'for=editor',

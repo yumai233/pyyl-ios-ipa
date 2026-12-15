@@ -39,9 +39,47 @@ export type AppPermissions = {
   uploadBin: boolean;
 };
 
+export type ThanksMember = {
+  id?: string;
+  name?: string;
+  role?: string;
+  bio?: string;
+  avatar?: string;
+  link?: string;
+  enabled?: boolean;
+};
+export type ThanksGroup = {
+  id?: string;
+  name?: string;
+  note?: string;
+  enabled?: boolean;
+  order?: number;
+  members?: ThanksMember[];
+};
+export type ThanksProject = {
+  id?: string;
+  type?: string;
+  name?: string;
+  note?: string;
+  license?: string;
+  version?: string;
+  icon?: string;
+  link?: string;
+  enabled?: boolean;
+  order?: number;
+};
+export type ThanksConfig = {
+  enabled: boolean;
+  title: string;
+  intro: string;
+  groups: ThanksGroup[];
+  projects: ThanksProject[];
+};
+
 type Ctx = {
   brand: BrandConfig | null;
   banners: Banner[];
+  thanks: ThanksConfig | null;
   icp: string;
   permissions: AppPermissions;
   loading: boolean;
@@ -73,6 +111,7 @@ const DEFAULTS: BrandConfig = {
 const SiteConfigContext = createContext<Ctx>({
   brand: null,
   banners: [],
+  thanks: null,
   icp: '',
   permissions: DEFAULT_PERMISSIONS,
   loading: true,
@@ -84,6 +123,61 @@ function absolute(url: string): string {
   return `${API_BASE}${url.startsWith('/') ? '' : '/'}${url}`;
 }
 
+function httpsOnly(url: unknown): string {
+  const s = String(url || '').trim();
+  return /^https:\/\//i.test(s) ? s : '';
+}
+
+/** 与网页致谢页同一份过滤口径：隐藏停用分组/成员/条目，只保留 https 链接，头像转绝对地址。 */
+function normalizeThanks(raw: any): ThanksConfig | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const groups: ThanksGroup[] = (Array.isArray(raw.groups) ? raw.groups : [])
+    .filter((g: any) => g && g.enabled !== false)
+    .map((g: any) => ({
+      id: String(g.id || ''),
+      name: String(g.name || '贡献者'),
+      note: String(g.note || ''),
+      enabled: true,
+      order: Number(g.order) || 0,
+      members: (Array.isArray(g.members) ? g.members : [])
+        .filter((m: any) => m && m.enabled !== false)
+        .map((m: any) => ({
+          id: String(m.id || ''),
+          name: String(m.name || ''),
+          role: String(m.role || ''),
+          bio: String(m.bio || ''),
+          avatar: absolute(String(m.avatar || '')),
+          link: httpsOnly(m.link),
+          enabled: true,
+        })),
+    }))
+    .filter((g: ThanksGroup) => (g.members || []).some(m => String(m.name || '').trim()))
+    .sort((a: ThanksGroup, b: ThanksGroup) => (a.order || 0) - (b.order || 0));
+  const projects: ThanksProject[] = (Array.isArray(raw.projects) ? raw.projects : [])
+    .filter((p: any) => p && p.enabled !== false)
+    .map((p: any) => ({
+      id: String(p.id || ''),
+      type: String(p.type || ''),
+      name: String(p.name || ''),
+      note: String(p.note || ''),
+      license: String(p.license || ''),
+      version: String(p.version || ''),
+      icon: absolute(String(p.icon || '')),
+      link: httpsOnly(p.link),
+      enabled: true,
+      order: Number(p.order) || 0,
+    }))
+    .filter((p: ThanksProject) => String(p.name || '').trim())
+    .sort((a: ThanksProject, b: ThanksProject) => (a.order || 0) - (b.order || 0));
+  return {
+    enabled: raw.enabled !== false,
+    title: String(raw.title || '致谢与贡献者'),
+    intro: String(raw.intro || ''),
+    groups,
+    projects,
+  };
+}
+
 /**
  * App 自己的公开配置（`GET /api/public/app-config`）。
  * 品牌 / Banner / 开关 / 配额都由 `/app-admin` 的「设置」拥有；
@@ -92,6 +186,7 @@ function absolute(url: string): string {
 export function SiteConfigProvider({children}: {children: React.ReactNode}) {
   const [brand, setBrand] = useState<BrandConfig | null>(null);
   const [banners, setBanners] = useState<Banner[]>([]);
+  const [thanks, setThanks] = useState<ThanksConfig | null>(null);
   const [icp, setIcp] = useState('');
   const [permissions, setPermissions] = useState<AppPermissions>(DEFAULT_PERMISSIONS);
   const [loading, setLoading] = useState(true);
@@ -144,6 +239,23 @@ export function SiteConfigProvider({children}: {children: React.ReactNode}) {
           setPermissions({...DEFAULT_PERMISSIONS, ...c.permissions});
         }
         setIcp(String(c.footer?.icp?.text || c.icp?.text || ''));
+        const fromApp = normalizeThanks(c.ui?.thanks);
+        if (fromApp) {
+          setThanks(fromApp);
+        } else {
+          /* 旧云端 app-config 还没带 thanks 时回退读网页同一份公开站点配置（同一个 ui.thanks）。 */
+          fetch(`${API_BASE}/api/public/site-config`, {
+            signal: controller.signal,
+            headers: {accept: 'application/json', 'X-App-Client': 'pyyl-app'},
+          })
+            .then(r => (r.ok ? r.json() : null))
+            .then((siteJson: any) => {
+              if (!alive) return;
+              const fallback = normalizeThanks(siteJson?.config?.ui?.thanks ?? siteJson?.ui?.thanks);
+              if (fallback) setThanks(fallback);
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {})
       .finally(() => {
@@ -158,8 +270,8 @@ export function SiteConfigProvider({children}: {children: React.ReactNode}) {
   }, []);
 
   const value = useMemo<Ctx>(
-    () => ({brand, banners, icp, permissions, loading}),
-    [brand, banners, icp, permissions, loading],
+    () => ({brand, banners, thanks, icp, permissions, loading}),
+    [brand, banners, thanks, icp, permissions, loading],
   );
   return <SiteConfigContext.Provider value={value}>{children}</SiteConfigContext.Provider>;
 }

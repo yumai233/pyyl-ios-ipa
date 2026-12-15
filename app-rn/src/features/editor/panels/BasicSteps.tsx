@@ -58,7 +58,10 @@ export function ModelStep({
         const rows = raw
           .map(m => {
             const id = String(m.id || m.code || m.name || '');
-            const label = String(m.name || m.label || m.code || id);
+            /* 2026-12-14（站长）：选机型只显示机型名，不显示分辨率。 */
+            const label = String(m.name || m.label || m.code || id)
+              .replace(/[（(]?\s*\d{2,4}\s*[×xX*]\s*\d{2,4}\s*(?:px)?\s*[)）]?/g, '')
+              .trim();
             return id ? {id, label, family: familyOf(label)} : null;
           })
           .filter((x): x is ModelRow => Boolean(x));
@@ -79,9 +82,18 @@ export function ModelStep({
   const groups = MODEL_FAMILIES.map(f => ({family: f, items: list.filter(m => m.family === f)})).filter(
     g => g.items.length,
   );
+  const mip = Boolean(targetById(design.targetId)?.mip);
 
   return (
     <View style={styles.step}>
+      {mip ? (
+        <View style={styles.mipNote}>
+          <Icon name="info" size={16} color="warn" />
+          <Text variant="caption" color="warn" style={styles.mipNoteText}>
+            你当前选择的是 M 屏（MIP）。这台手表没有息屏显示，装到你的表上不会出现息屏；你仍然可以继续编辑息屏部分，内容会保存，方便以后上架到网页供 A 屏用户下载。
+          </Text>
+        </View>
+      ) : null}
       {groups.map(group => (
         <View key={group.family} style={styles.modelGroup}>
           <Text variant="label" weight="600" color="muted2" style={styles.modelGroupTitle}>
@@ -364,6 +376,7 @@ export function ElementsStep({
   design,
   selectedId,
   onAdd,
+  onAddMany,
   onSelect,
   onDelete,
   onPatch,
@@ -371,6 +384,8 @@ export function ElementsStep({
   design: EditorDesign;
   selectedId?: string | null;
   onAdd: (kind: LayerKind, extra?: Partial<Layer>) => Layer;
+  /** 2026-12-14：一次加多块（时/分/冒号必须同一笔提交，否则后一次会覆盖前一次）。 */
+  onAddMany?: (entries: {kind: LayerKind; extra?: Partial<Layer>}[]) => void;
   onSelect: (id: string) => void;
   onDelete?: (id: string) => void;
   onPatch?: (id: string, patch: Partial<Layer>) => void;
@@ -423,7 +438,14 @@ export function ElementsStep({
 
   const tap = (kind: LayerKind) => {
     const existing = design.layers.find(l => l.kind === kind);
+    /* 时间在 App 里永远是拆分图层：hours / minutes / seconds / 冒号。
+       已经放过任意一块，就视为「时间已添加」——点它直接选中，不再打开格式窗口。 */
+    const timeLayer = design.layers.find(l => l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'time');
     const once = kind === 'time' || kind === 'date' || kind === 'steps' || kind === 'heart' || kind === 'battery' || kind === 'slot';
+    if (kind === 'time' && timeLayer) {
+      onSelect(timeLayer.id);
+      return;
+    }
     if (once && existing) {
       onSelect(existing.id);
       return;
@@ -435,15 +457,43 @@ export function ElementsStep({
     addWithImage(kind);
   };
 
-  const timeOptions: {label: string; extra: Partial<Layer>; kind?: LayerKind}[] = [
-    {label: '24 小时 · 时:分', extra: {timeFormat: '24', timeGrouped: true, showSeconds: false}},
-    {label: '24 小时 · 时 分', extra: {timeFormat: '24', timeGrouped: false, showSeconds: false}},
-    {label: '12 小时 · 时:分', extra: {timeFormat: '12', timeGrouped: true, showSeconds: false}},
-    {label: '带秒 · 时:分:秒', extra: {timeFormat: '24', timeGrouped: true, showSeconds: true}},
-    /* FX-2237aq：与网页端一样，时 / 分 / 冒号可以**分开**摆、分开调。 */
-    {label: '只要小时（分开摆）', extra: {}, kind: 'hours'},
-    {label: '只要分钟（分开摆）', extra: {}, kind: 'minutes'},
-    {label: '冒号（单独调大小/颜色）', extra: {text: ':', fontSize: 48, name: '冒号'}, kind: 'text'},
+  /* 2026-12-14（站长）：不再有「整段时间」和「分开调」两种模式 —— 任何格式都直接放
+     时 / 分（/ 秒）/ 冒号 独立图层，永远可以分别选中、分别调。 */
+  const colon = (x: number) => ({kind: 'text' as LayerKind, extra: {x, y: 0.44, text: ':', name: '冒号', fontSize: 44, textLocked: true}});
+  const timeOptions: {label: string; parts: {kind: LayerKind; extra?: Partial<Layer>}[]}[] = [
+    {
+      label: '24 小时 · 时:分',
+      parts: [
+        {kind: 'hours', extra: {x: 0.36, y: 0.44, timeFormat: '24'}},
+        colon(0.5),
+        {kind: 'minutes', extra: {x: 0.64, y: 0.44, timeFormat: '24'}},
+      ],
+    },
+    {
+      label: '24 小时 · 时 分',
+      parts: [
+        {kind: 'hours', extra: {x: 0.4, y: 0.44, timeFormat: '24'}},
+        {kind: 'minutes', extra: {x: 0.6, y: 0.44, timeFormat: '24'}},
+      ],
+    },
+    {
+      label: '12 小时 · 时:分',
+      parts: [
+        {kind: 'hours', extra: {x: 0.36, y: 0.44, timeFormat: '12'}},
+        colon(0.5),
+        {kind: 'minutes', extra: {x: 0.64, y: 0.44, timeFormat: '12'}},
+      ],
+    },
+    {
+      label: '带秒 · 时:分:秒',
+      parts: [
+        {kind: 'hours', extra: {x: 0.32, y: 0.44, timeFormat: '24'}},
+        colon(0.44),
+        {kind: 'minutes', extra: {x: 0.54, y: 0.44, timeFormat: '24'}},
+        colon(0.64),
+        {kind: 'seconds', extra: {x: 0.74, y: 0.44, timeFormat: '24'}},
+      ],
+    },
   ];
   const dateOptions: {label: string; extra: Partial<Layer>}[] = [
     {label: '12月07日', extra: {dateFormat: 'MM月DD日', showWeekday: false}},
@@ -464,20 +514,16 @@ export function ElementsStep({
           <Text variant="caption" color="muted2" numberOfLines={1} style={styles.currentName}>
             正在改：{current.name}
           </Text>
-          {onDelete ? (
-            <Pressable onPress={() => onDelete(current.id)} scaleTo={0.94} style={styles.currentDel}>
-              <Text variant="label" color="err">
-                删掉
-              </Text>
-            </Pressable>
-          ) : null}
         </View>
       ) : null}
 
       <View style={styles.chipGrid}>
         {kinds.map(k => {
           const existing = design.layers.find(l => l.kind === k.kind);
-          const exists = Boolean(existing) && k.kind !== 'image' && k.kind !== 'bgImage' && k.kind !== 'text' && k.kind !== 'shape';
+          const timePlaced = design.layers.some(l => l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'time');
+          const exists =
+            (k.kind === 'time' ? timePlaced : Boolean(existing)) &&
+            k.kind !== 'image' && k.kind !== 'bgImage' && k.kind !== 'text' && k.kind !== 'shape';
           return (
             <Pressable
               key={k.kind}
@@ -540,9 +586,13 @@ export function ElementsStep({
             <Pressable
               key={opt.label}
               onPress={() => {
-                const kind = (opt as {kind?: LayerKind}).kind ?? (formatKind === 'time' ? 'time' : 'date');
+                const optAny = opt as {parts?: {kind: LayerKind; extra?: Partial<Layer>}[]; extra?: Partial<Layer>};
                 setFormatKind(null);
-                addWithImage(kind, opt.extra);
+                if (optAny.parts) {
+                  onAddMany?.(optAny.parts);
+                  return;
+                }
+                addWithImage(formatKind === 'time' ? 'time' : 'date', optAny.extra);
               }}
               scaleTo={0.98}
               style={styles.formatRow}>
@@ -561,6 +611,18 @@ export function ElementsStep({
 
 const styles = StyleSheet.create({
   step: {paddingHorizontal: 12, paddingTop: 10},
+  mipNote: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    padding: 12,
+    marginBottom: space.l,
+    borderRadius: radius.md,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line2,
+    backgroundColor: colors.sand,
+  },
+  mipNoteText: {flex: 1, lineHeight: 18},
   modelGroup: {marginBottom: space.l},
   modelGroupTitle: {marginBottom: space.s},
   modelGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},

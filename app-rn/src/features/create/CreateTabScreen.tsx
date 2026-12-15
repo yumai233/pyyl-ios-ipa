@@ -1,5 +1,5 @@
 import React, {useCallback, useMemo, useRef, useState} from 'react';
-import {FlatList, Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
+import {ActivityIndicator, Alert, FlatList, Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
 import Animated, {Easing, useAnimatedStyle, useSharedValue, withRepeat, withTiming} from 'react-native-reanimated';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -12,27 +12,29 @@ import {Pressable} from '../../ui/Pressable';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Sheet} from '../../ui/Sheet';
+import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Skeleton} from '../../ui/Skeleton';
 import {useToast} from '../../ui/Toast';
 import {AccountLoginSheet} from '../../components/AccountLoginSheet';
-import {deleteDraft, listDrafts, saveDraft, type DraftMeta} from '../../data/local/drafts';
+import {deleteDraft, listDrafts, renameDraft, saveDraft, type DraftMeta} from '../../data/local/drafts';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import RNFS from 'react-native-fs';
 import {accountCall, accountGetImageUri} from '../../web/account/client';
 import {targetById} from '../editor/wizard/createDesign';
-import {WATCH_TARGETS} from '../../domain/fixtures';
 import {createProject} from '../../editor-core';
 import {saveProProject} from '../../data/local/proProject';
 import {setPendingProProject} from '../../data/local/pendingProProject';
 import {setPendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {editorDesignFromPackage, parseDesignPackage} from '../../engine/bridge';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
+import {decodeBase64} from '../../data/local/base64';
 import {isFullDesign, openDraftInEditor, openMarketDesignAsDraft} from '../editor/openAsEditor';
 import {mark} from '../../app/breadcrumb';
 import {materializeDesignAssets} from '../../data/local/materialize';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {entriesFromSourceFiles, dataUrlBytes} from '../../data/remote/officialEntries';
 import {bleSession} from '../../ble/session';
+import {PUBLISH_MODELS} from '../../domain/publishModels';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -48,6 +50,13 @@ type GalleryItem = {
 
 /* FX-2170：官方预览 PNG 留白多 —— 统一让服务端按内容外框裁掉。 */
 const withFit = (path: string) => `${path}${path.includes('?') ? '&' : '?'}fit=1&size=720`;
+
+/**
+ * 2026-12-14（站长：「官方表盘一页显示所有，太多；分批次加载，这一页加载完接下一页」）：
+ * 目录接口一次给几百条，以前整份直接铺进 FlatList。现在**按页追加**：
+ * 首屏 24 款（8 行），滑到底再追加 24 款；预览仍只取屏幕内可见的那几张。
+ */
+const GALLERY_PAGE = 24;
 
 /** file:// → data:（只在「布局没恢复、要用封面当底图」这一个点上用；平时封面保持 file://）。 */
 async function imageDataUrl(uri?: string): Promise<string> {
@@ -109,20 +118,27 @@ const dateText = (iso: string) => {
 
 export function CreateTabScreen({
   embedded = false,
+  visible = true,
   onClose,
 }: {
   embedded?: boolean;
+  /** 浮层形态下由外面告诉我们「现在是不是在最前面」——常驻挂载后靠它刷新草稿列表。 */
+  visible?: boolean;
   onClose?: () => void;
 } = {}) {
   const nav = useNavigation<Nav>();
   const insets = useSafeAreaInsets();
-  const {width} = useWindowDimensions();
+  const {width, height} = useWindowDimensions();
   const {repo} = useDataSource();
   const [drafts, setDrafts] = useState<DraftMeta[]>([]);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<'recent' | 'name'>('recent');
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
+  /* 2026-12-14：每张草稿的「⋯」打开操作菜单（重命名 / 编辑 / 删除），不再只是跳去作品页。 */
+  const [menuFor, setMenuFor] = useState<DraftMeta | null>(null);
+  const [renameFor, setRenameFor] = useState<DraftMeta | null>(null);
+  const [renameText, setRenameText] = useState('');
   const toast = useToast();
   const [modeOpen, setModeOpen] = useState(false);
   /* 关掉抽屉再进下一屏/开下一个抽屉：iOS 上连续 present 两个 Modal 时，
@@ -130,32 +146,31 @@ export function CreateTabScreen({
   const afterClose = useCallback((fn: () => void) => {
     setTimeout(fn, 240);
   }, []);
-  /* FX-2237aq / FX-2237au：从「创作」浮层进编辑器前先关掉浮层 —— 否则它一直挂在编辑器后面，
-     手机返回键会被它截走（看起来像「返回直接退出软件」）。
-     FX-2237au：改成**延后**关（等转场开始后再卸载），避免在 push 的同一帧把整页拆掉（iOS 会崩）。 */
+  /* 2026-12-15（站长）：「打开编辑器时像写了两层动画，老看到一层骨架在下面。」
+     旧实现延后 420ms 才关浮层：编辑器已经滑进来、底下创作中心还挂着（它的卡片占位/骨架
+     就跟着露出来，和原生转场叠成两层）。现在浮层常驻不卸载（见 CreateOverlay），
+     直接关掉即可，不用再等 420ms。 */
   const leaveOverlay = useCallback(() => {
     if (!embedded) return;
-    setTimeout(() => {
-      try {
-        onClose?.();
-      } catch {
-        /* 忽略 */
-      }
-    }, 420);
+    try {
+      onClose?.();
+    } catch {
+      /* 忽略 */
+    }
   }, [embedded, onClose]);
   const [galleryOpen, setGalleryOpen] = useState(false);
-  /* FX-2237q：导入完成后先问「完整 / 简易编辑器」，不再直接跳完整编辑器。 */
-  const [editorChoice, setEditorChoice] = useState<{
+  /* FX-2308：模板/官方表盘打开统一进简易编辑器的第 1 步（选表）。 */
+  type EditorChoice = {
     id: string;
     targetId: string;
     name: string;
     design: Record<string, any>;
     sourceFiles: any[];
+    fonts?: any[];
+    aodBackgroundDataUrl?: string;
     coverUri?: string;
-  } | null>(null);
-  const [galleryModelId, setGalleryModelId] = useState('');
-  /* FX-2237as：机型选择收进按钮，点开才展开。 */
-  const [galleryModelOpen, setGalleryModelOpen] = useState(false);
+  };
+  const [editorChoice, setEditorChoice] = useState<EditorChoice | null>(null);
   const [importPickOpen, setImportPickOpen] = useState(false);
   const [importLinkOpen, setImportLinkOpen] = useState(false);
   const [importZipOpen, setImportZipOpen] = useState(false);
@@ -166,23 +181,41 @@ export function CreateTabScreen({
   const [galleryItems, setGalleryItems] = useState<GalleryItem[]>([]);
   const [galleryLoading, setGalleryLoading] = useState(false);
   const [galleryError, setGalleryError] = useState('');
+  /* 当前已经铺到第几款（按页追加，不再一次性全铺）。 */
+  const [galleryShown, setGalleryShown] = useState(GALLERY_PAGE);
   /* FX-2200：官方目录要登录引力号 —— 直接弹登录卡片，不再只丢一句红字。 */
   const [loginOpen, setLoginOpen] = useState(false);
   const [loginHint, setLoginHint] = useState('请登录引力号后使用');
   const [importingKey, setImportingKey] = useState('');
   const [importingStage, setImportingStage] = useState<'download' | 'prepare'>('download');
   const galleryReq = useRef(0);
-  const activeModelId = galleryModelId || bleSession.connected?.target?.id || 'pace-4';
+  /* 2026-12-15（站长）：恢复机型切换 —— 官方模板/官方表盘下载前可以切机型（默认已连接手表，没有用 PACE 4）。 */
+  const [activeModelId, setActiveModelId] = useState(() => bleSession.connected?.target?.id || 'pace-4');
   const targetLabel = targetById(activeModelId)?.label || 'PACE 4';
+  /* 同分辨率组只留一条（PACE 3 / PACE 2 编译产物完全相同；仍展示组内代表机型）。 */
+  const galleryModels = useMemo(
+    () => PUBLISH_MODELS.filter((item, index, all) => all.findIndex(other => other.targetId === item.targetId) === index),
+    [],
+  );
   /* FX-2179：列表改成一行 3 个（网页端同款密度）；预览框按三列宽度算，不再整屏一张。 */
   /* FX-2234：三列等宽 —— 可用宽 = 屏宽 - 两侧留白 - 两个列间距；卡片再留 12px 内边距给文字。 */
   const galleryTile = Math.max(72, Math.floor((width - space.xl * 2 - space.s * 2) / 3));
+  /* 骨架铺满一屏（以前固定 6 个 ⇒ 下面一大片空白，看起来像「只加载了 6 个」）。 */
+  const gallerySkeletonCount = Math.max(9, Math.ceil(Math.max(0, height - 240) / (galleryTile + 36)) * 3);
+  const galleryVisible = galleryItems.slice(0, galleryShown);
+  const galleryHasMore = galleryShown < galleryItems.length;
 
   useFocusEffect(
     useCallback(() => {
       void listDrafts().then(setDrafts);
     }, []),
   );
+
+  /* 浮层常驻（CreateOverlay）：不再卸载后重挂，所以「再次打开」时自己刷新一次草稿索引。 */
+  React.useEffect(() => {
+    if (!embedded || !visible) return;
+    void listDrafts().then(setDrafts);
+  }, [embedded, visible]);
 
   const list = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -211,6 +244,7 @@ export function CreateTabScreen({
       setGalleryLoading(true);
       setGalleryError('');
       setGalleryItems([]);
+      setGalleryShown(GALLERY_PAGE);
       try {
         const path = `/api/editor/official-faces?model=${encodeURIComponent(modelId)}&catalog=${encodeURIComponent(kind)}`;
         const res = await accountCall('GET', path, undefined, 30000).catch(() => null);
@@ -251,6 +285,7 @@ export function CreateTabScreen({
            之前先 setLoading(false) 再逐张取图，空列表会在中间闪一句「没有可用的…」。
            预览改成「滚到哪张取哪张」（onViewableItemsChanged），60 张变几百张也不炸。 */
         setGalleryItems(mapped);
+        setGalleryShown(GALLERY_PAGE);
         setGalleryLoading(false);
       } finally {
         if (req === galleryReq.current) setGalleryLoading(false);
@@ -333,12 +368,56 @@ export function CreateTabScreen({
     },
   ).current;
 
+  /** FX-2308：模板 / 官方表盘统一进简易编辑器第 1 步（不再先问完整/简易）。 */
+  const openChoiceInSimpleEditor = useCallback((choice: EditorChoice) => {
+    void (async () => {
+      /* FX-2237u：真的进简易编辑器（Wizard）：把完整 design 转成 layers，
+         同时把官方字模帧/背景图一起带过去。 */
+      const converted = editorDesignFromPackage({}, choice.design, choice.targetId, choice.sourceFiles, {
+        fonts: choice.fonts,
+        aodBackgroundDataUrl: choice.aodBackgroundDataUrl,
+      });
+      /* FX-2237ba：转出来的字模帧还是 data URI —— 落成本机文件，避免几十 MB 在 JS 堆里。 */
+      const simple = await materializeDesignAssets(converted);
+      simple.id = choice.id;
+      simple.name = choice.name;
+      if (choice.coverUri) simple.coverUri = choice.coverUri;
+      /* 一个元素都还原不出来时，别把用户丢进一张空白简易稿：直接进完整编辑器并说明原因。 */
+      if (!simple.layers?.length) {
+        toast.show('这款官方表盘的元素没法在简易编辑器里还原，已改用完整编辑器打开。', 'normal');
+        afterClose(() => {
+          leaveOverlay();
+          nav.navigate('EditorPro', {
+            designId: choice.id,
+            targetId: choice.targetId,
+            fromCreate: true,
+          });
+        });
+        return;
+      }
+      setPendingSimpleDesign(choice.id, simple);
+      void saveDraft({
+        id: choice.id,
+        name: choice.name,
+        targetId: choice.targetId,
+        updatedAt: new Date().toISOString(),
+        design: simple,
+        editorMode: 'wizard',
+        wizardStep: 'model',
+      }).catch(() => {});
+      afterClose(() => {
+        leaveOverlay();
+        nav.navigate('Wizard', {designId: choice.id, fromCreate: true, startStep: 'model'});
+      });
+    })();
+  }, [afterClose, leaveOverlay, nav, toast]);
+
   const importItem = useCallback(
     async (item: GalleryItem) => {
       setImportingKey(item.key);
       setImportingStage('download');
       try {
-        const model = targetLabel;
+        const model = activeModelId || 'pace-4';
         const res = await accountCall(
           'POST',
           '/api/editor/official-face-import',
@@ -353,7 +432,50 @@ export function CreateTabScreen({
         const targetId = activeModelId;
         const size = targetById(targetId)?.width || 390;
         const meta = (res.body.meta ?? {}) as Record<string, any>;
-        const design = designRaw as Record<string, any>;
+        /* 2026-12-15：旧云端解析结果的 langFonts/aodFont/slotFonts 没带 sourceDir，
+           用同一次响应里的 fonts 表（id → sourceDir）补齐，App 编译才拿得到每个语言/槽位字模帧。 */
+        const design = (() => {
+          const raw = designRaw as Record<string, any>;
+          const dirs = new Map<string, string>(
+            (Array.isArray(res.body.fonts) ? res.body.fonts : [])
+              .map((f: any) => [String(f?.id || ''), String(f?.sourceDir || '')] as [string, string])
+              .filter(([id, dir]) => Boolean(id && dir)),
+          );
+          if (!dirs.size) return raw;
+          const out = JSON.parse(JSON.stringify(raw)) as Record<string, any>;
+          const fill = (entry: any) => {
+            if (!entry || typeof entry !== 'object') return;
+            const dir = dirs.get(String(entry.id || ''));
+            if (dir && !entry.sourceDir) entry.sourceDir = dir;
+          };
+          const visit = (c: any) => {
+            const st = c?.style;
+            if (!st || typeof st !== 'object') return;
+            fill(st.officialFont);
+            fill(st.aodFont);
+            if (st.slotFonts && typeof st.slotFonts === 'object') Object.values(st.slotFonts).forEach(fill);
+            if (st.langFonts && typeof st.langFonts === 'object') {
+              for (const byLang of Object.values(st.langFonts)) {
+                if (!byLang || typeof byLang !== 'object') continue;
+                if ((byLang as any).id) fill(byLang);
+                else Object.values(byLang as Record<string, any>).forEach(fill);
+              }
+            }
+          };
+          (out.components || []).forEach(visit);
+          (out.modeOverrides?.aod?.components || []).forEach(visit);
+          /* 旧云端解析结果没给「AODconfig 未提到的组件」补隐藏覆盖；这里按同一口径补齐，
+             否则旧数据导入后息屏会把亮屏所有组件都画出来。 */
+          if (Array.isArray(out.modeOverrides?.aod?.components) && Array.isArray(out.components)) {
+            const covered = new Set(out.modeOverrides.aod.components.map((c: any) => c?.id).filter(Boolean));
+            for (const comp of out.components) {
+              if (!comp?.id || covered.has(comp.id)) continue;
+              covered.add(comp.id);
+              out.modeOverrides.aod.components.push({id: comp.id, visible: false, opacity: 0, box: {...(comp.box || {})}});
+            }
+          }
+          return out;
+        })();
         const dir = String(design.importMeta?.sourceDir || meta.sourceDir || `watchface_${size}x${size}`);
         const background = res.body.background as {dataUrl?: string} | null | undefined;
         /* FX-2182：官方成品包有时只恢复得出占位坐标（多个组件都是 0,0 / 800×800），
@@ -419,12 +541,29 @@ export function CreateTabScreen({
         })();
         /* 草稿瀑布流用的真实封面；没有 cover 的旧稿才退回 ProCanvas/背景图。 */
         const entries = entriesFromSourceFiles(res.body.sourceFiles as any[], dir);
+        const srcCfgForBase = (design.importMeta as Record<string, any> | undefined)?.sourceConfig || {};
+        const encText = new TextEncoder();
+        if (srcCfgForBase.text) entries.push({path: `${dir}/config.txt`, data: encText.encode(String(srcCfgForBase.text))});
+        if (srcCfgForBase.aodText) entries.push({path: `${dir}/AODconfig.txt`, data: encText.encode(String(srcCfgForBase.aodText))});
         if (aodBgDataUrl) {
-          entries.push({path: 'assets/images/aod_bg_import.png', data: dataUrlBytes(aodBgDataUrl)});
+          const bgBytes = dataUrlBytes(aodBgDataUrl);
+          entries.push({path: 'assets/images/aod_bg_import.png', data: bgBytes});
+          entries.push({path: `${dir}/AODbg.png`, data: bgBytes});
+          /* 源 AODconfig 的 background_icon 指向 recovered/group-NN/00.png，不在 sourceFiles 里；
+             不补进去「原件直出」自检会判缺图而退回重建配置。 */
+          const aodBgRef = /\[background_icon\]\s*=\s*([^\r\n]+)/.exec(String(srcCfgForBase.aodText || ''));
+          const aodBgRel = aodBgRef ? String(aodBgRef[1]).trim().replace(/\\/g, '/').replace(/^\/+/, '') : '';
+          if (aodBgRel && !aodBgRel.startsWith('AODbg.png')) entries.push({path: `${dir}/${aodBgRel}`, data: bgBytes});
         }
         const id = `pro-${Date.now().toString(36)}`;
         const savedCover = coverFile ? await persistCover(coverFile, id) : '';
-        const withCover = savedCover ? {...withAod, coverUri: savedCover} : withAod;
+        /* 2026-12-15（站长：官方表盘导入字体/字模不一样）：像网页/ Link 一样，导入且未编辑时
+           默认「原件直出」—— 编译直接沿用源包 config/AODconfig/字模/素材；第一次真正的编辑会清掉此标记。 */
+        const rawMeta = (withAod as Record<string, any>)?.importMeta;
+        const withVerbatim = rawMeta?.sourceConfig?.text
+          ? {...withAod, importMeta: {...rawMeta, verbatimConfig: true}}
+          : withAod;
+        const withCover = savedCover ? {...withVerbatim, coverUri: savedCover} : withVerbatim;
         const name = item.name || '官方表盘';
         /* 服务端下载 + 解析已完成；下面是把大图落成本机文件。阶段文本给用户真实反馈。 */
         setImportingStage('prepare');
@@ -432,6 +571,17 @@ export function CreateTabScreen({
            设计里只留 file:// 路径 —— 否则几十 MB base64 在 JS 堆里，进编辑器就 OOM 闪退。 */
         const lightDesign = await materializeDesignAssets(withCover as Record<string, any>);
         const project = createProject({entries, design: lightDesign as any, name});
+        /* 2026-12-15（站长）：官方表盘/官方模板下载后先落一份创作中心草稿（即使还没选编辑器/随后取消也在）；
+           后面选简易/完整编辑器会用同一 id 覆盖成对应形态。 */
+        await saveDraft({
+          id,
+          name,
+          targetId,
+          updatedAt: new Date().toISOString(),
+          design: lightDesign as any,
+          editorMode: 'advanced',
+        }).catch(() => {});
+        setDrafts(await listDrafts().catch(() => []));
         /* FX-2237p：先把工程交给编辑器内存，落盘失败也不能退回默认预设。
            落盘放后台，别让进入画布等 AsyncStorage。 */
         setPendingProProject(id, project);
@@ -441,21 +591,24 @@ export function CreateTabScreen({
         }
         setGalleryOpen(false);
         setModeOpen(false);
-        afterClose(() => setEditorChoice({
+        const choice: EditorChoice = {
           id,
           targetId,
           name,
           design: lightDesign,
           sourceFiles: Array.isArray(res.body.sourceFiles) ? res.body.sourceFiles as any[] : [],
+          fonts: Array.isArray(res.body.fonts) ? res.body.fonts as any[] : [],
+          aodBackgroundDataUrl: aodBgDataUrl,
           coverUri: savedCover || undefined,
-        }));
+        };
+        afterClose(() => openChoiceInSimpleEditor(choice));
       } catch (e) {
         toast.show(e instanceof Error ? e.message : '导入失败', 'err');
       } finally {
         setImportingKey('');
       }
     },
-    [catalog, nav, targetLabel, toast],
+    [activeModelId, catalog, nav, targetLabel, toast, openChoiceInSimpleEditor],
   );
 
   const chooseFullEditor = useCallback(() => {
@@ -484,43 +637,8 @@ export function CreateTabScreen({
     const choice = editorChoice;
     if (!choice) return;
     setEditorChoice(null);
-    void (async () => {
-      /* FX-2237u：真的进简易编辑器（Wizard）：把完整 design 转成 layers，
-         同时把官方字模帧/背景图一起带过去。 */
-      const converted = editorDesignFromPackage({}, choice.design, choice.targetId, choice.sourceFiles);
-      /* FX-2237ba：转出来的字模帧还是 data URI —— 落成本机文件，避免几十 MB 在 JS 堆里。 */
-      const simple = await materializeDesignAssets(converted);
-      simple.id = choice.id;
-      simple.name = choice.name;
-      if (choice.coverUri) simple.coverUri = choice.coverUri;
-      /* 一个元素都还原不出来时，别把用户丢进一张空白简易稿：直接进完整编辑器并说明原因。 */
-      if (!simple.layers?.length) {
-        toast.show('这款官方表盘的元素没法在简易编辑器里还原，已改用完整编辑器打开。', 'normal');
-        afterClose(() => {
-          leaveOverlay();
-          nav.navigate('EditorPro', {
-            designId: choice.id,
-            targetId: choice.targetId,
-            fromCreate: true,
-          });
-        });
-        return;
-      }
-      setPendingSimpleDesign(choice.id, simple);
-      void saveDraft({
-        id: choice.id,
-        name: choice.name,
-        targetId: choice.targetId,
-        updatedAt: new Date().toISOString(),
-        design: simple,
-        editorMode: 'wizard',
-      }).catch(() => {});
-      afterClose(() => {
-        leaveOverlay();
-        nav.navigate('Wizard', {designId: choice.id, fromCreate: true});
-      });
-    })();
-  }, [afterClose, editorChoice, leaveOverlay, nav, toast]);
+    openChoiceInSimpleEditor(choice);
+  }, [editorChoice, openChoiceInSimpleEditor]);
 
   /* 「外部链接」= 作品 key：草稿就继续草稿，市场作品就生成一份底稿，两条都只进简易 / 完整两个编辑器。 */
   const commitImportLink = useCallback(async () => {
@@ -556,8 +674,50 @@ export function CreateTabScreen({
     }
   }, [drafts, importText, nav, repo, toast]);
 
-  /* FX-2175：ZIP 地址在创作中心里输入，这里直接下载 + 解析，
-     完整设计 → 完整编辑器，简易设计 → 简易编辑器；不再经过第三个编辑器。 */
+  /* FX-2175：ZIP 在创作中心里导入，这里直接解析，
+     完整设计 → 完整编辑器，简易设计 → 简易编辑器；不再经过第三个编辑器。
+     2026-12-15（站长）：文案写“ZIP 文件 / 地址”，实际只有地址输入 —— 补本机文件选择。 */
+  const openImportedZipBytes = useCallback(async (bytes: Uint8Array) => {
+    const parsed = await parseDesignPackage(bytes);
+    const design = parsed.design as Record<string, any>;
+    /* 2026-12-14：外部 ZIP 是别人的表盘 —— 只允许安装自用，发布权属必须判成 import。 */
+    design.origin = 'import';
+    design.importMeta = {...(design.importMeta as Record<string, unknown> | undefined), source: 'external-zip'};
+    const name = String(parsed.manifest?.name || '导入的表盘');
+    if (isFullDesign(design)) {
+      const id = `pro-${Date.now().toString(36)}`;
+      const targetId = activeModelId || 'pace-4';
+      await saveProProject(id, createProject({design, name}));
+      await saveDraft({
+        id,
+        name,
+        targetId,
+        updatedAt: new Date().toISOString(),
+        design: design as any,
+        editorMode: 'advanced',
+      });
+      leaveOverlay();
+      nav.navigate('EditorPro', {designId: id});
+      return;
+    }
+    const imported = editorDesignFromPackage({}, design, activeModelId);
+    if (!imported.layers?.length) throw new Error('包里没有可识别的元素');
+    const id = `simple-${Date.now().toString(36)}`;
+    imported.id = id;
+    imported.name = name;
+    await saveDraft({
+      id,
+      name,
+      targetId: imported.targetId,
+      updatedAt: new Date().toISOString(),
+      design: imported,
+      editorMode: 'wizard',
+      wizardStep: 'model',
+    });
+    leaveOverlay();
+    nav.navigate('Wizard', {designId: id});
+  }, [activeModelId, nav]);
+
   const commitImportZip = useCallback(async () => {
     const url = importZipUrl.trim();
     if (!url) return;
@@ -567,47 +727,41 @@ export function CreateTabScreen({
     try {
       const out = await downloadBytesWithProgress(url, {label: '正在下载表盘…'});
       if (!out.ok || !out.bytes) throw new Error(out.error || `HTTP ${out.status}`);
-      const parsed = await parseDesignPackage(out.bytes);
-      const design = parsed.design as Record<string, any>;
-      const name = String(parsed.manifest?.name || '导入的表盘');
-      if (isFullDesign(design)) {
-        const id = `pro-${Date.now().toString(36)}`;
-        const targetId = activeModelId || 'pace-4';
-        await saveProProject(id, createProject({design, name}));
-        await saveDraft({
-          id,
-          name,
-          targetId,
-          updatedAt: new Date().toISOString(),
-          design: design as any,
-          editorMode: 'advanced',
-        });
-        leaveOverlay();
-        nav.navigate('EditorPro', {designId: id});
-        return;
-      }
-      const imported = editorDesignFromPackage({}, design, activeModelId);
-      if (!imported.layers?.length) throw new Error('包里没有可识别的元素');
-      const id = `simple-${Date.now().toString(36)}`;
-      imported.id = id;
-      imported.name = name;
-      await saveDraft({
-        id,
-        name,
-        targetId: imported.targetId,
-        updatedAt: new Date().toISOString(),
-        design: imported,
-        editorMode: 'wizard',
-        wizardStep: 'model',
-      });
-      leaveOverlay();
-      nav.navigate('Wizard', {designId: id});
+      await openImportedZipBytes(out.bytes);
     } catch (e) {
       toast.show(e instanceof Error ? `导入失败：${e.message}` : '导入失败', 'err');
     } finally {
       setImportBusy(false);
     }
-  }, [activeModelId, importZipUrl, nav, toast]);
+  }, [importZipUrl, openImportedZipBytes, toast]);
+
+  const importZipFileNow = useCallback(async () => {
+    setImportZipOpen(false);
+    setImportBusy(true);
+    try {
+      const [picked] = await pick({
+        type: ['application/zip', 'application/x-zip-compressed', 'application/octet-stream', '*/*'],
+        mode: 'import',
+      });
+      if (!picked) return;
+      const copies = await keepLocalCopy({
+        files: [{uri: picked.uri, fileName: picked.name || 'design.zip'}],
+        destination: 'cachesDirectory',
+      });
+      const copy = copies[0];
+      if (!copy || copy.status !== 'success') throw new Error('读取文件失败');
+      const base64 = await RNFS.readFile(copy.localUri.replace(/^file:\/\//, ''), 'base64');
+      const bytes = decodeBase64(base64);
+      if (!bytes.length) throw new Error('ZIP 文件为空');
+      if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) throw new Error('不是 ZIP 文件');
+      await openImportedZipBytes(bytes);
+    } catch (e) {
+      if (isErrorWithCode(e) && e.code === errorCodes.OPERATION_CANCELED) return;
+      toast.show(e instanceof Error ? `导入失败：${e.message}` : '导入失败', 'err');
+    } finally {
+      setImportBusy(false);
+    }
+  }, [openImportedZipBytes, toast]);
 
   const importBundleNow = useCallback(async () => {
     setImportPickOpen(false);
@@ -634,6 +788,8 @@ export function CreateTabScreen({
         if (!row || typeof row.id !== 'string' || !row.design) continue;
         const design = row.design as EditorDesign;
         if (!Array.isArray(design.layers) || !design.layers.length) continue;
+        /* 2026-12-14：外部草稿包按"来源不明"处理 —— 可安装自用，不能投稿。 */
+        if (!design.origin) design.origin = 'import';
         await saveDraft({
           id: String(row.id),
           name: String(row.name || '导入的草稿'),
@@ -664,14 +820,54 @@ export function CreateTabScreen({
   const cardWidth = (width - space.screenPadding * 2 - space.m) / 2;
   const previewSize = Math.max(96, Math.round(cardWidth - space.l));
 
+  /* 2026-12-14：删除必须二次确认（网页端有确认），批量删除也一样。 */
+  const confirmDelete = (ids: string[], label: string) => {
+    if (!ids.length) return;
+    Alert.alert('删除草稿', `确定删除${label}？删除后无法恢复（只影响本机草稿）。`, [
+      {text: '取消', style: 'cancel'},
+      {
+        text: '删除',
+        style: 'destructive',
+        onPress: async () => {
+          for (const id of ids) await deleteDraft(id);
+          setDrafts(await listDrafts());
+          setSelected([]);
+          setSelectMode(false);
+          setMenuFor(null);
+          toast.show(`已删除 ${ids.length} 份草稿`, 'ok');
+        },
+      },
+    ]);
+  };
+
+  const openMenu = (d: DraftMeta) => {
+    setMenuFor(d);
+  };
+
+  const startRename = (d: DraftMeta) => {
+    setMenuFor(null);
+    setRenameFor(d);
+    setRenameText(d.name || '');
+  };
+
+  const commitRename = async () => {
+    if (!renameFor) return;
+    const name = renameText.trim();
+    if (!name) {
+      toast.show('名字不能为空', 'err');
+      return;
+    }
+    await renameDraft(renameFor.id, name);
+    setDrafts(await listDrafts());
+    setRenameFor(null);
+    toast.show('已重命名', 'ok');
+  };
+
+  const headH = 58;
   return (
-    <Animated.View style={[{flex: 1}, {paddingTop: insets.top}]}>
-      <ScrollView
-        style={styles.root}
-        contentContainerStyle={[styles.body, {paddingTop: 8, paddingBottom: insets.bottom + (embedded ? 24 : 100)}]}
-        showsVerticalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled">
-        <View style={styles.headRow}>
+    <Animated.View style={{flex: 1}}>
+      <TopBarBackdrop height={insets.top + 8 + headH} />
+      <View style={[styles.headRow, styles.headOverlay, {paddingTop: insets.top + 8}]}>
           <View>
             <Text variant="headline" weight="700">
               创作中心
@@ -682,17 +878,21 @@ export function CreateTabScreen({
           </View>
           {selectMode ? (
             <View style={{flexDirection: 'row', gap: 8}}>
+              <Pressable
+                onPress={() => {
+                  const ids = list.map(d => d.id);
+                  setSelected(prev => (prev.length === ids.length ? [] : ids));
+                }}
+                style={styles.homePill}>
+                <Text variant="label" weight="600" color="muted">
+                  {selected.length === list.length ? '取消全选' : '全选'}
+                </Text>
+              </Pressable>
               <Pressable onPress={() => {setSelectMode(false); setSelected([]);}} style={styles.homePill}>
                 <Text variant="label" weight="600" color="muted">取消</Text>
               </Pressable>
               <Pressable
-                onPress={async () => {
-                  for (const id of selected) await deleteDraft(id);
-                  setDrafts(await listDrafts());
-                  setSelected([]);
-                  setSelectMode(false);
-                  toast.show(`已删除 ${selected.length} 份草稿`, 'ok');
-                }}
+                onPress={() => confirmDelete(selected, `已选的 ${selected.length} 份草稿`)}
                 style={styles.homePill}>
                 <Text variant="label" weight="700" color="err">删除 {selected.length}</Text>
               </Pressable>
@@ -724,8 +924,12 @@ export function CreateTabScreen({
               </Pressable>
             </View>
           )}
-        </View>
-
+      </View>
+      <ScrollView
+        style={styles.root}
+        contentContainerStyle={[styles.body, {paddingTop: insets.top + 8 + headH + space.s, paddingBottom: insets.bottom + (embedded ? 24 : 100)}]}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled">
         <Pressable
           onPress={() => setModeOpen(true)}
           scaleTo={0.985}
@@ -809,8 +1013,8 @@ export function CreateTabScreen({
                   scaleTo={0.985}
                   style={[styles.draftCard, {width: cardWidth}, selectMode && selected.includes(d.id) && {borderWidth: 2, borderColor: colors.accent}]}>
                   {selectMode ? (
-                    <View style={styles.selectMark}>
-                      <Icon name={selected.includes(d.id) ? 'check' : 'plus'} size={14} color={selected.includes(d.id) ? 'onAccent' : 'muted2'} />
+                    <View style={[styles.selectMark, selected.includes(d.id) && styles.selectMarkOn]}>
+                      {selected.includes(d.id) ? <Icon name="check" size={15} color="onAccent" /> : null}
                     </View>
                   ) : null}
                   <View style={styles.draftPreview}>
@@ -835,10 +1039,10 @@ export function CreateTabScreen({
                     )}
                   </View>
                   <Pressable
-                    onPress={() => nav.navigate('Drafts')}
+                    onPress={() => openMenu(d)}
                     scaleTo={0.9}
                     style={styles.draftMore}
-                    accessibilityLabel="草稿菜单">
+                    accessibilityLabel="草稿菜单：重命名 / 编辑 / 删除">
                     <Icon name="more" size={16} color="muted2" />
                   </Pressable>
                   <Text variant="secondary" weight="600" numberOfLines={1} style={styles.draftName}>
@@ -920,9 +1124,12 @@ export function CreateTabScreen({
               <Icon name="sliders" size={20} color="muted" />
             </View>
             <View style={styles.modeMeta}>
-              <Text variant="secondary" weight="600" color="muted">
-                完整编辑器
-              </Text>
+              <View style={styles.modeTitleRow}>
+                <Text variant="secondary" weight="600" color="muted">
+                  完整编辑器
+                </Text>
+                <Text variant="label" weight="700" color="muted2" style={styles.betaText}>beta 版</Text>
+              </View>
               <Text variant="label" color="muted2" style={styles.modeDesc}>
                 全部页签 + 原始键，适合深度调整（进阶）。
               </Text>
@@ -948,6 +1155,7 @@ export function CreateTabScreen({
               {
                 key: 'editable',
                 label: '官方模板',
+                beta: true,
                 hint: '挑一款现成的改',
                 icon: 'layers' as const,
                 run: () => {
@@ -958,6 +1166,7 @@ export function CreateTabScreen({
               {
                 key: 'official',
                 label: '官方表盘',
+                beta: true,
                 hint: '把成品改成自己的',
                 icon: 'dial' as const,
                 run: () => {
@@ -1007,7 +1216,12 @@ export function CreateTabScreen({
                   <Icon name={item.icon} size={19} color="muted" />
                 </View>
                 <View style={{flex: 1, minWidth: 0}}>
-                  <Text variant="secondary" weight="600">{item.label}</Text>
+                  <View style={styles.modeTitleRow}>
+                    <Text variant="secondary" weight="600">{item.label}</Text>
+                    {'beta' in item && item.beta ? (
+                      <Text variant="label" weight="700" color="muted2" style={styles.betaText}>beta 版</Text>
+                    ) : null}
+                  </View>
                   <Text variant="label" color="muted2" numberOfLines={1}>{item.hint}</Text>
                 </View>
                 <Icon name="chevronRight" size={16} color="muted2" />
@@ -1025,7 +1239,7 @@ export function CreateTabScreen({
             从外部 ZIP
           </Text>
           <Text variant="caption" color="muted" style={styles.sheetHint}>
-            粘贴 ZIP 地址（例如旧稿下载链接），解析后直接打开。
+            粘贴 ZIP 地址，或从本机选一个设计包 ZIP；解析后直接打开。
           </Text>
           <TextInput
             value={importZipUrl}
@@ -1037,7 +1251,8 @@ export function CreateTabScreen({
             style={styles.importLinkInput}
           />
           <View style={styles.importPickList}>
-            <Button label="解析并打开" full disabled={!importZipUrl.trim()} onPress={commitImportZip} />
+            <Button label="选择本机 ZIP" variant="secondary" full onPress={() => void importZipFileNow()} />
+            <Button label="解析地址并打开" full disabled={!importZipUrl.trim()} onPress={commitImportZip} />
             <Button label="取消" variant="ghost" full onPress={() => setImportZipOpen(false)} />
           </View>
         </View>
@@ -1072,60 +1287,51 @@ export function CreateTabScreen({
         <View style={[styles.sheetBody, styles.galleryBody, {paddingTop: insets.top + space.s, paddingBottom: insets.bottom + space.s}]}>
           <View style={styles.galleryHead}>
             <View style={styles.galleryHeadText}>
-              <Text variant="headline" weight="700">
-                {catalog === 'editable' ? '官方模板' : '官方表盘'}
-              </Text>
+              <View style={styles.modeTitleRow}>
+                <Text variant="headline" weight="700">
+                  {catalog === 'editable' ? '官方模板' : '官方表盘'}
+                </Text>
+                <Text variant="label" weight="700" color="muted2" style={styles.betaText}>beta 版</Text>
+              </View>
               <Text variant="label" color="muted2">
-                {targetLabel} · 挑完再用简易 / 完整编辑器打开
+                挑完再用简易 / 完整编辑器打开
               </Text>
             </View>
             <Button label="关闭" variant="ghost" size="small" onPress={() => setGalleryOpen(false)} />
           </View>
-          {/* FX-2237as（站长 2026-12-13）：机型不再平铺左右横滑，收进一个按钮，点开再选。 */}
-          <Pressable
-            onPress={() => setGalleryModelOpen(open => !open)}
-            scaleTo={0.98}
-            accessibilityLabel={`切换机型，当前 ${targetLabel}`}
-            style={styles.modelCurrent}>
-            <View style={styles.modelCurrentMain}>
-              <Icon name="dial" size={16} color="muted" />
-              <Text variant="caption" weight="700" numberOfLines={1} style={styles.modelCurrentLabel}>
-                {targetLabel}
-              </Text>
-            </View>
-            <View style={styles.modelCurrentMeta}>
-              <Text variant="label" color="muted2">
-                {galleryModelOpen ? '收起' : '换机型'}
-              </Text>
-              <Icon name={galleryModelOpen ? 'chevronUp' : 'chevronDown'} size={14} color="muted2" />
-            </View>
-          </Pressable>
-          {galleryModelOpen ? (
-            <View style={styles.modelWrap}>
-              {WATCH_TARGETS.map(t => {
-                const on = activeModelId === t.id;
+          {/* 2026-12-15（站长）：恢复官方目录的机型切换 —— 切机型后按该机型重新拉官方模板/官方表盘。 */}
+          <View style={styles.galleryModelBar}>
+            <Text variant="label" weight="700" color="muted">
+              下载机型
+            </Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.galleryModelScroll}>
+              {galleryModels.map(model => {
+                const on = model.targetId === activeModelId;
                 return (
                   <Pressable
-                    key={t.id}
+                    key={model.targetId}
                     onPress={() => {
-                      setGalleryModelId(t.id);
-                      setGalleryModelOpen(false);
-                      void openGallery(catalog, t.id);
+                      if (on) return;
+                      setActiveModelId(model.targetId);
+                      void openGallery(catalog, model.targetId);
                     }}
-                    style={[styles.modelChip, on && styles.modelChipOn]}>
-                    <Text variant="label" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
-                      {t.label}
+                    scaleTo={0.96}
+                    accessibilityLabel={`切换下载机型为 ${model.label}`}
+                    accessibilityState={{selected: on}}
+                    style={[styles.galleryModelChip, on && styles.galleryModelChipOn]}>
+                    <Text variant="label" weight={700} color={on ? 'accent' : 'muted'}>
+                      {model.label}
                     </Text>
                   </Pressable>
                 );
               })}
-            </View>
-          ) : null}
+            </ScrollView>
+          </View>
           {galleryLoading ? (
             /* 扫光骨架：一行 3 个，和真实卡片同尺寸（卡片宽已含 6px 内边距）。 */
             <ScrollView style={styles.galleryList} showsVerticalScrollIndicator={false} contentContainerStyle={styles.galleryScroll}>
               <View style={styles.galleryGrid3}>
-                {Array.from({length: 6}).map((_, index) => (
+                {Array.from({length: gallerySkeletonCount}).map((_, index) => (
                   <View key={index} style={[styles.galleryCardSkeleton, {width: galleryTile}]}>
                     <Skeleton width="100%" height={galleryTile - 12} borderRadius={radius.md} />
                     <Skeleton width="70%" height={10} style={{marginTop: 6}} />
@@ -1144,19 +1350,34 @@ export function CreateTabScreen({
           ) : (
             /* 一行 3 个 + 虚拟化：几百张卡片也只有屏幕内的预览留在显存里。 */
             <FlatList
-              data={galleryItems}
+              data={galleryVisible}
               keyExtractor={item => item.key}
               numColumns={3}
               columnWrapperStyle={styles.galleryRow}
               style={styles.galleryList}
               contentContainerStyle={styles.galleryScroll}
               showsVerticalScrollIndicator={false}
-              initialNumToRender={6}
-              maxToRenderPerBatch={6}
+              initialNumToRender={9}
+              maxToRenderPerBatch={9}
               windowSize={7}
               removeClippedSubviews={false}
               viewabilityConfig={viewabilityConfig}
               onViewableItemsChanged={onViewableItemsChanged}
+              /* 2026-12-15（站长）：底部只留一个「加载更多」按钮，不显示总数/已加载数量，也不自动续拉。 */
+              ListFooterComponent={
+                galleryHasMore ? (
+                  <View style={styles.galleryFoot}>
+                    <Pressable
+                      onPress={() => setGalleryShown(n => Math.min(galleryItems.length, n + GALLERY_PAGE))}
+                      accessibilityLabel="加载更多"
+                      style={styles.galleryMoreBtn}>
+                      <Text variant="label" weight="700" color="accent">
+                        加载更多
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null
+              }
               renderItem={({item}) => (
                 <Pressable
                   onPress={() => void importItem(item)}
@@ -1205,7 +1426,10 @@ export function CreateTabScreen({
               <Icon name="sliders" size={22} color="accent" />
             </View>
             <View style={styles.modeMeta}>
-              <Text variant="secondary" weight="700">完整编辑器</Text>
+              <View style={styles.modeTitleRow}>
+                <Text variant="secondary" weight="700">完整编辑器</Text>
+                <Text variant="label" weight="700" color="muted2" style={styles.betaText}>beta 版</Text>
+              </View>
               <Text variant="label" color="muted2" style={styles.modeDesc}>
                 全部页签 + 原始键，适合深度调整。
               </Text>
@@ -1230,6 +1454,62 @@ export function CreateTabScreen({
           <Button label="取消" variant="ghost" onPress={() => setEditorChoice(null)} full style={styles.sheetGap} />
         </View>
       </Sheet>
+      {/* 2026-12-14：草稿的 ⋯ 菜单（网页端同款操作） */}
+      <Sheet visible={Boolean(menuFor)} onClose={() => setMenuFor(null)} heightRatio={0.4}>
+        <View style={styles.sheetBody}>
+          <Text variant="headline" weight="700" numberOfLines={1}>
+            {menuFor?.name || '草稿'}
+          </Text>
+          <Text variant="caption" color="muted" style={styles.sheetHint}>
+            {menuFor ? `${menuFor.editorMode === 'advanced' ? '完整编辑器' : '简易编辑器'} · ${menuFor.elements ?? 0} 个元素` : ''}
+          </Text>
+          <Button
+            label="重命名"
+            variant="secondary"
+            full
+            onPress={() => { if (menuFor) startRename(menuFor); }}
+          />
+          <Button
+            label="打开编辑"
+            full
+            onPress={() => {
+              const d = menuFor;
+              setMenuFor(null);
+              if (!d) return;
+              leaveOverlay();
+              nav.navigate(d.editorMode === 'advanced' ? 'EditorPro' : 'Wizard', {designId: d.id, fromCreate: true});
+            }}
+            style={styles.sheetGap}
+          />
+          <Button
+            label="删除"
+            variant="ghost"
+            full
+            onPress={() => { if (menuFor) confirmDelete([menuFor.id], `「${menuFor.name}」`); }}
+            style={styles.sheetGap}
+          />
+        </View>
+      </Sheet>
+
+      <Sheet visible={Boolean(renameFor)} onClose={() => setRenameFor(null)} heightRatio={0.4}>
+        <View style={styles.sheetBody}>
+          <Text variant="headline" weight="700">重命名草稿</Text>
+          <Text variant="caption" color="muted" style={styles.sheetHint}>只改本机草稿的名字，不影响已上架作品。</Text>
+          <TextInput
+            value={renameText}
+            onChangeText={setRenameText}
+            placeholder="草稿名称"
+            placeholderTextColor={colors.muted2}
+            style={styles.importLinkInput}
+            autoFocus
+            onSubmitEditing={() => void commitRename()}
+          />
+          <View style={styles.importPickList}>
+            <Button label="保存" full onPress={() => void commitRename()} />
+            <Button label="取消" variant="ghost" full onPress={() => setRenameFor(null)} />
+          </View>
+        </View>
+      </Sheet>
       <AccountLoginSheet
         visible={loginOpen}
         hint={loginHint}
@@ -1247,8 +1527,23 @@ const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   body: {paddingHorizontal: space.screenPadding, paddingTop: space.xxl, paddingBottom: 40},
   headRow: {flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between'},
+  headOverlay: {position: 'absolute', left: 0, right: 0, top: 0, zIndex: 3, paddingHorizontal: space.screenPadding},
   sub: {marginTop: 2},
-  selectMark: {position: 'absolute', top: 8, left: 8, zIndex: 3, width: 24, height: 24, borderRadius: 12, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center'},
+  selectMark: {
+    position: 'absolute',
+    top: 8,
+    left: 8,
+    zIndex: 3,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.panel,
+    borderWidth: 1.5,
+    borderColor: colors.line2,
+  },
+  selectMarkOn: {backgroundColor: colors.accent, borderColor: colors.accent},
   homePill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1424,12 +1719,35 @@ const styles = StyleSheet.create({
   },
   modeIconMuted: {backgroundColor: colors.line},
   modeMeta: {flex: 1, minWidth: 0},
+  modeTitleRow: {flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap'},
+  betaText: {fontSize: 11},
   modeDesc: {marginTop: 2, lineHeight: 16},
   galleryHead: {flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: space.m},
   galleryHeadText: {flex: 1, minWidth: 0},
+  galleryModelBar: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.s, marginBottom: space.s},
+  galleryModelScroll: {gap: 6, paddingRight: space.m},
+  galleryModelChip: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  galleryModelChipOn: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
   galleryStatus: {paddingVertical: space.xl, textAlign: 'center'},
   galleryList: {flex: 1},
   galleryScroll: {paddingTop: 4, paddingBottom: space.xl, gap: space.s, justifyContent: 'flex-start'},
+  galleryFoot: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: space.s, paddingVertical: space.l},
+  galleryMoreBtn: {
+    paddingHorizontal: space.l,
+    paddingVertical: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  galleryFootEnd: {textAlign: 'center', paddingVertical: space.l},
   galleryRow: {gap: space.s},
   galleryGrid3: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
   galleryCard: {
@@ -1476,34 +1794,6 @@ const styles = StyleSheet.create({
   },
   importRingLabel: {marginTop: 8},
   galleryName: {marginTop: 4, textAlign: 'center'},
-  /* FX-2237as：机型收进一个按钮；点开是换行的胶囊列表（不再左右横滑）。 */
-  modelCurrent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space.s,
-    marginTop: space.s,
-    paddingHorizontal: space.m,
-    paddingVertical: 9,
-    borderRadius: radius.md,
-    backgroundColor: colors.panel,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-  },
-  modelCurrentMain: {flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1, minWidth: 0},
-  modelCurrentLabel: {flex: 1, minWidth: 0},
-  modelCurrentMeta: {flexDirection: 'row', alignItems: 'center', gap: 4},
-  modelWrap: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, paddingTop: space.s},
-  modelRow: {paddingTop: space.s, gap: space.s, paddingRight: space.l},
-  modelChip: {
-    paddingHorizontal: space.m,
-    paddingVertical: 6,
-    borderRadius: radius.pill,
-    backgroundColor: colors.panel,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-  },
-  modelChipOn: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
   galleryImgEmpty: {width: '100%', height: '100%', alignItems: 'center', justifyContent: 'center'},
   steps: {marginTop: space.xl},
   sectionTitle: {marginBottom: space.m},

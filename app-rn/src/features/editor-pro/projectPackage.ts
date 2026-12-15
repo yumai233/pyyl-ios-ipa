@@ -48,6 +48,9 @@ export async function buildPublishZip(
     name?: string;
     author?: string;
     fonts?: {id: string; frames: {name: string; bytes: Uint8Array}[]}[];
+    previewPng?: Uint8Array;
+    extraFiles?: {name: string; bytes: Uint8Array}[];
+    extraAssets?: {id: string; ext: string; bytes: Uint8Array}[];
   },
 ): Promise<PackageResult> {
   const extras: {id: string; ext: string; bytes: Uint8Array}[] = [];
@@ -69,11 +72,18 @@ export async function buildPublishZip(
     if (bytes && bytes.length) extras.push({id: String(imageId), ext: 'png', bytes});
   }
 
+  for (const extra of options.extraAssets ?? []) {
+    if (!extra || !extra.id || !extra.bytes || !extra.bytes.length) continue;
+    if (extras.some(item => item.id === extra.id)) continue;
+    extras.push({id: String(extra.id), ext: String(extra.ext || 'png'), bytes: extra.bytes});
+  }
   return buildProjectPackage(project, {
     targetId: options.targetId,
     name: options.name ?? project.name,
     author: options.author ?? '',
     extraAssets: extras,
     fonts: options.fonts ?? [],
+    ...(options.previewPng ? {previewPng: options.previewPng} : null),
+    ...(options.extraFiles ? {extraFiles: options.extraFiles} : null),
   });
 }

@@ -6,6 +6,9 @@ import {withAlpha} from '../../../design/colors';
 import type {EditorDesign, Layer} from '../../../domain/types';
 import {Text} from '../../../ui/Text';
 import {Icon, type IconName} from '../../../ui/Icon';
+import {IconGlyph} from '../../editor-pro/IconGlyph';
+import {getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
+import {watchfaceDateLabels} from '../../../../../src/watchfaces/editor/WatchfaceLanguages.mjs';
 import {CANVAS_SIZE} from '../../../design/tokens';
 import {previewFontFamily} from '../../../data/local/fonts';
 import {glyphLayout, glyphPunctWidth} from '../../../data/remote/officialFonts';
@@ -40,6 +43,59 @@ const DEFAULT_TEXT: Record<string, string> = {
   slot: '8,432',
   text: '文字',
 };
+
+const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/**
+ * 2026-12-14（站长）：「编译器永远都要用手机当前的时间 —— 秒可以不用实时刷新，
+ * 但分钟、小时得是当前时间。」
+ * 以前画布默认写死 `10:24`，日期写死 `12月07日`。现在不传 `time` 时取**手机本地时间**，
+ * 组件里每 20 秒对齐一次（跨分钟就会更新；秒不实时）。
+ */
+function clockOf(date: Date): string {
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function dateTextOf(date: Date, options: {format?: string; weekdayOnly?: boolean; showWeekday?: boolean; withYear?: boolean}): string {
+  const weekday = WEEKDAY_CN[date.getDay()];
+  if (options.weekdayOnly || options.format === 'weekday') return weekday;
+  if (options.format === 'MM/DD') {
+    const base = `${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`;
+    return options.showWeekday ? `${base} ${weekday}` : base;
+  }
+  const base = `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+  const short = `${date.getMonth() + 1}月${date.getDate()}日`;
+  const text = options.withYear ? base : short;
+  return options.showWeekday ? `${text} ${weekday}` : text;
+}
+
+/** 2026-12-15：官方稿的日期层按部件（月份 / 日 / 星期）和源语言出字 ——
+    以前所有 date 层都按一整段日期画，月份层和日层叠成两块「12月25日」。 */
+function dateLayerText(layer: Layer, now: Date): string {
+  const lang = String(layer.dateLanguage || 'english');
+  const labelStyle = String(layer.dateLabelStyle || 'upper');
+  const part = layer.kind === 'weekday'
+    ? 'weekday'
+    : (layer.datePart || (layer.showWeekday || layer.dateFormat === 'weekday' ? 'weekday' : ''));
+  if (part === 'weekday') {
+    const idx = (now.getDay() + 6) % 7;
+    return watchfaceDateLabels('week', labelStyle, lang)[idx] ?? WEEKDAY_CN[now.getDay()];
+  }
+  if (part === 'month') {
+    return layer.monthFormat === 'labels'
+      ? (watchfaceDateLabels('month', labelStyle, lang)[now.getMonth()] ?? String(now.getMonth() + 1))
+      : pad2(now.getMonth() + 1);
+  }
+  if (part === 'day') return pad2(now.getDate());
+  if (part === 'monthDay' && layer.dateFormat !== undefined) return dateTextOf(now, {format: layer.dateFormat});
+  if (part === 'monthDay') return `${pad2(now.getMonth() + 1)}/${pad2(now.getDate())}`;
+  return dateTextOf(now, {
+    format: layer.dateFormat,
+    weekdayOnly: layer.kind === 'weekday',
+    showWeekday: Boolean(layer.showWeekday),
+  });
+}
 
 const SLOT_SAMPLE: Record<string, string> = {
   steps: '8,432',
@@ -92,7 +148,7 @@ const SLOT_ICON: Record<string, IconName> = {
   weather_aqi: 'cloud',
 };
 
-const TEXT_LIKE = new Set(['time', 'hours', 'minutes', 'date', 'weekday', 'steps', 'calories', 'heart', 'battery', 'progress', 'slot', 'text']);
+const TEXT_LIKE = new Set(['time', 'hours', 'minutes', 'seconds', 'date', 'weekday', 'steps', 'calories', 'heart', 'battery', 'progress', 'slot', 'text']);
 
 /** FX-2237aq：息屏「跟随亮屏」时，亮屏的深色字在黑底上根本看不见（看起来就是「全黑」）。
  *  预览按手表的行为把深色文字提成白色（只改预览，不动设计稿）。 */
@@ -118,12 +174,19 @@ function WatchCanvasImpl({
   flat = false,
 }: Props) {
   const scale = size / CANVAS_SIZE;
+  /* 不传 time 时用手机当前时间；每 20 秒对齐一次（跨分钟才变，秒不实时）。 */
+  const [now, setNow] = useState(() => new Date());
+  React.useEffect(() => {
+    if (time) return;
+    const timer = setInterval(() => setNow(new Date()), 20000);
+    return () => clearInterval(timer);
+  }, [time]);
+  const clockText = time ?? clockOf(now);
   const aodCustom = design.aod.mode === 'custom';
-  const layers = aod
-    ? aodCustom && design.aod.layers.length
-      ? design.aod.layers
-      : design.layers.map(aodReadableLayer)
-    : design.layers;
+  /* 2026-12-15（站长）：「息屏壁纸那一步只该显示息屏的壁纸，默认纯黑。」
+     息屏没有自己的元素时就是空的（以前这里回退到亮屏图层，看起来像亮屏布局被保留了）。
+     从亮屏复制元素由用户点「跟随亮屏」明确执行。 */
+  const layers = aod ? (aodCustom ? design.aod.layers : []) : design.layers;
   const ordered = [...layers].sort((a, b) => {
     const rank = (l: Layer) =>
       l.imageLayer === 'background' || l.kind === 'bgImage' ? 0 : l.imageLayer === 'foreground' ? 2 : 1;
@@ -252,7 +315,8 @@ function WatchCanvasImpl({
           dim={dim}
           selected={showSelection && selectedId === layer.id}
           onSelect={onSelect}
-          time={time}
+          time={clockText}
+          now={now}
           values={values}
         />
       ))}
@@ -276,6 +340,7 @@ function LayerView({
   selected,
   onSelect,
   time,
+  now,
   values,
 }: {
   layer: Layer;
@@ -285,6 +350,7 @@ function LayerView({
   selected: boolean;
   onSelect?: (id: string | null) => void;
   time?: string;
+  now: Date;
   values?: Record<string, number>;
 }) {
   if (!layer.visible) return null;
@@ -302,6 +368,10 @@ function LayerView({
     return (Math.atan(sx - it) * 180) / Math.PI;
   })();
   const skewYDeg = Math.atan(Math.tan(((Number(layer.skewY) || 0) * Math.PI) / 180)) * (180 / Math.PI);
+  /* 2026-12-15（站长）：「控件槽前面的图标跟后面数字不在一条水平线上」——
+     用户自己加的控件槽（没有源包图标坐标）改成 icon + 数字同一行、alignItems:center，
+     不再把图标绝对定位到数字上方；导入稿带源包 icon.x/y 的仍按源坐标贴。 */
+  const inlineSlotIcon = layer.kind === 'slot' && layer.slotShowIcon !== false && !slotIconHasAt(layer);
 
   return (
     <View
@@ -313,6 +383,7 @@ function LayerView({
       } : undefined}
       style={[
         styles.layer,
+        inlineSlotIcon && styles.slotRow,
         {
           left,
           top,
@@ -325,19 +396,70 @@ function LayerView({
         },
         selected && styles.selected,
       ]}>
-      <LayerVisual layer={layer} size={size} scale={scale} dim={dim} time={time} values={values} />
-      {layer.kind === 'slot' && layer.slotShowIcon !== false ? (
+      {inlineSlotIcon ? (
+        <View style={{marginRight: Math.max(2, layer.fontSize * scale * 0.06)}}>
+          <SlotGlyph layer={layer} size={size} scale={scale} dim={dim} iconSize={slotIconSize(layer, scale)} />
+        </View>
+      ) : null}
+      <LayerVisual layer={layer} size={size} scale={scale} dim={dim} time={time} now={now} values={values} />
+      {!inlineSlotIcon && layer.kind === 'slot' && layer.slotShowIcon !== false ? (
         <SlotIcon
           layer={layer}
           size={size}
           scale={scale}
           dim={dim}
-          centerX={((layer.w ?? 0.3) * size) / 2}
-          centerY={((layer.h ?? 0.12) * size) / 2}
+          centerX={box.w ? box.w / 2 : ((layer.w ?? 0.3) * size) / 2}
+          centerY={box.h ? box.h / 2 : ((layer.h ?? 0.12) * size) / 2}
         />
       ) : null}
     </View>
   );
+}
+
+export function slotIconHasAt(layer: Layer): boolean {
+  const metric = layer.slotPreview || 'steps';
+  const spec = layer.slotIcons?.[metric];
+  return Number.isFinite(Number(spec?.x)) && Number.isFinite(Number(spec?.y));
+}
+
+export function slotIconSize(layer: Layer, scale: number): number {
+  const metric = layer.slotPreview || 'steps';
+  const spec = layer.slotIcons?.[metric];
+  const px = Math.max(8, Number(spec?.size) || layer.fontSize * scale * 0.95);
+  return Math.max(8, px * (layer.iconScale ?? 1));
+}
+
+/** 图标本体（不带定位）：Image（官方 PNG）/ IconGlyph（内置 & 开源矢量）/ Tabler 兜底。 */
+export function SlotGlyph({
+  layer,
+  size,
+  scale,
+  dim,
+  iconSize,
+}: {
+  layer: Layer;
+  size: number;
+  scale: number;
+  dim: number;
+  iconSize: number;
+}) {
+  const metric = layer.slotPreview || 'steps';
+  const spec = layer.slotIcons?.[metric];
+  const opacity = layer.opacity * dim;
+  const color = spec?.color || layer.iconColor || layer.color || '#FFFFFF';
+  if (spec?.image) {
+    return (
+      <Image
+        source={{uri: spec.image}}
+        style={{width: iconSize, height: iconSize, opacity}}
+        resizeMode="contain"
+      />
+    );
+  }
+  const paint = spec?.icon ? getIconPaint(String(spec.icon)) : null;
+  if (paint) return <IconGlyph paint={paint} size={iconSize} color={color} />;
+  const iconName = ((spec?.icon as IconName) || SLOT_ICON[metric] || 'sliders') as IconName;
+  return <Icon name={iconName} size={iconSize} color={color} />;
 }
 
 /**
@@ -351,13 +473,13 @@ function LayerView({
 export function SlotIcon({layer, size, scale, dim, centerX = 0, centerY = 0}: {layer: Layer; size: number; scale: number; dim: number; centerX?: number; centerY?: number}) {
   const metric = layer.slotPreview || 'steps';
   const spec = layer.slotIcons?.[metric];
-  const px = Math.max(8, Number(spec?.size) || layer.fontSize * scale * 0.95);
-  const iconSize = Math.max(8, px * (layer.iconScale ?? 1));
+  const iconSize = slotIconSize(layer, scale);
   /* spec.x / spec.y 是 466 画布坐标（bridge 里已按 466/800 换算）；换成「相对图层中心」的偏移。
      FX-2237bn：图层现在按中心锚定（父容器左上角 = 中心 - 半个盒子），所以再加回 centerX/centerY。 */
-  const hasAt = Number.isFinite(Number(spec?.x)) && Number.isFinite(Number(spec?.y));
+  const hasAt = slotIconHasAt(layer);
   const left = hasAt ? Number(spec!.x) * scale - layer.x * size + centerX : -iconSize - 2;
-  const top = hasAt ? Number(spec!.y) * scale - layer.y * size + centerY : -iconSize / 2;
+  /* 2026-12-15：默认叠放时图标垂直居中在数字盒里（以前 top=-iconSize/2 靠在盒顶，图标偏高）。 */
+  const top = hasAt ? Number(spec!.y) * scale - layer.y * size + centerY : centerY - iconSize / 2;
   const offsetX = (layer.iconOffsetX ?? 0) * scale;
   const offsetY = (layer.iconOffsetY ?? 0) * scale;
   const opacity = layer.opacity * dim;
@@ -377,6 +499,14 @@ export function SlotIcon({layer, size, scale, dim, centerX = 0, centerY = 0}: {l
       />
     );
   }
+  const paint = spec?.icon ? getIconPaint(String(spec.icon)) : null;
+  if (paint) {
+    return (
+      <View style={{position: 'absolute', left: left + offsetX, top: top + offsetY, opacity}}>
+        <IconGlyph paint={paint} size={iconSize} color={spec?.color || layer.iconColor || layer.color} />
+      </View>
+    );
+  }
   const iconName = ((spec?.icon as IconName) || SLOT_ICON[metric] || 'sliders') as IconName;
   return (
     <View style={{position: 'absolute', left: left + offsetX, top: top + offsetY, opacity}}>
@@ -392,6 +522,7 @@ export function LayerVisual({
   scale,
   dim = 1,
   time,
+  now,
   values,
 }: {
   layer: Layer;
@@ -399,6 +530,7 @@ export function LayerVisual({
   scale: number;
   dim?: number;
   time?: string;
+  now?: Date;
   values?: Record<string, number>;
 }) {
   const fontSize = layer.fontSize * scale;
@@ -427,21 +559,20 @@ export function LayerVisual({
       ? `${Math.round(sim)}%`
       : layer.kind === 'time'
       ? (() => {
-          const base = time ?? DEFAULT_TEXT.time;
+          const base = time ?? clockOf(now ?? new Date());
           if (!layer.showSeconds) return base;
-          return base.length === 5 ? `${base}:36` : base;
+          const sec = pad2((now ?? new Date()).getSeconds());
+          return base.length === 5 ? `${base}:${sec}` : base;
         })()
       /* FX-2237aq：时 / 分可以分开摆放（网页端就是这样）；冒号用 text 层单独调。 */
       : layer.kind === 'hours'
-      ? (time ?? DEFAULT_TEXT.time).slice(0, 2)
+      ? (time ?? clockOf(now ?? new Date())).slice(0, 2)
       : layer.kind === 'minutes'
-      ? (time ?? DEFAULT_TEXT.time).slice(3, 5)
+      ? (time ?? clockOf(now ?? new Date())).slice(3, 5)
+      : layer.kind === 'seconds'
+      ? pad2((now ?? new Date()).getSeconds())
       : layer.kind === 'date' || layer.kind === 'weekday'
-      ? (() => {
-          if (layer.dateFormat === 'weekday' || layer.kind === 'weekday') return '周日';
-          if (layer.dateFormat === 'MM/DD') return layer.showWeekday ? '12/07 周日' : '12/07';
-          return layer.showWeekday ? '12月07日 周日' : '12月07日';
-        })()
+      ? dateLayerText(layer, now ?? new Date())
       : layer.text ?? DEFAULT_TEXT[layer.kind] ?? '';
 
   if (layer.kind === 'shape') {
@@ -501,6 +632,28 @@ export function LayerVisual({
      现在用画布同一份 `content`（时间/步数/电量都算好了）；数字走帧，冒号/逗号/百分号/斜杠用文字。 */
   const glyphFrames = layer.officialFont && Array.isArray(layer.officialFont.frames) ? layer.officialFont.frames : null;
   const glyphText = String(content ?? '');
+  /* 官方星期 / 月份字模是「一张帧 = 一个标签」（7 / 12 帧），不是逐字符贴帧。 */
+  const officialKind = String(layer.officialFont?.kind || '');
+  if (glyphFrames && glyphFrames.length && !/[0-9]/.test(glyphText)
+      && (officialKind === 'week' || officialKind === 'month' || glyphFrames.length === 7 || glyphFrames.length === 12)) {
+    const d = now ?? new Date();
+    const frameIndex = glyphFrames.length === 7
+      ? (d.getDay() + 6) % 7
+      : glyphFrames.length === 12
+        ? d.getMonth()
+        : 0;
+    const frame = glyphFrames[Math.min(frameIndex, glyphFrames.length - 1)] || glyphFrames[0];
+    if (frame?.dataUrl) {
+      const height = Math.max(6, Number(layer.fontSize || 40) * scale);
+      const ratio = frame.w > 0 && frame.h > 0 ? frame.w / frame.h : 0.62;
+      const width = Math.max(1, height * ratio * Math.max(1, glyphText.length));
+      return (
+        <Svg width={width} height={height} opacity={layer.opacity}>
+          <SvgImage x={0} y={0} width={width} height={height} href={{uri: frame.dataUrl}} preserveAspectRatio="xMidYMid meet" />
+        </Svg>
+      );
+    }
+  }
   if (glyphFrames && glyphFrames.length && /[0-9]/.test(glyphText)) {
     const height = Math.max(6, Number(layer.fontSize || 40) * scale);
     const boxes = glyphLayout(glyphText, glyphFrames, height);
@@ -593,7 +746,7 @@ export function LayerVisual({
           fontSize,
           lineHeight: fontSize * 1.15,
           color: layer.color,
-          fontWeight: (layer.fontWeight ?? 500) as TextStyle['fontWeight'],
+          fontWeight: (layer.fontWeight ?? 400) as TextStyle['fontWeight'],
           fontFamily: previewFontFamily(layer.fontFamily),
           opacity: layer.opacity * dim,
           textAlign: layer.align ?? 'center',
@@ -625,7 +778,7 @@ export function LayerVisual({
           x={boxW / 2}
           y={fontSize * 1.12}
           fontSize={fontSize}
-          fontWeight={String(layer.fontWeight ?? (layer.kind === 'time' ? 700 : 500))}
+          fontWeight={String(layer.fontWeight ?? 400)}
           fontFamily={previewFontFamily(layer.fontFamily)}
           fill={`url(#${gid})`}
           textAnchor={layer.align === 'left' ? 'start' : layer.align === 'right' ? 'end' : 'middle'}
@@ -642,7 +795,7 @@ export function LayerVisual({
         fontSize,
         lineHeight: fontSize * 1.15,
         color: layer.color,
-        fontWeight: (layer.fontWeight ?? (layer.kind === 'time' ? 700 : 500)) as TextStyle['fontWeight'],
+        fontWeight: (layer.fontWeight ?? 400) as TextStyle['fontWeight'],
         fontStyle: (layer.italicAngle ?? 0) !== 0 ? 'italic' : 'normal',
         fontFamily: previewFontFamily(layer.fontFamily),
         textAlign: layer.align,
@@ -693,6 +846,7 @@ const styles = StyleSheet.create({
     elevation: 3,
   },
   layer: {position: 'absolute', alignItems: 'center', justifyContent: 'center'},
+  slotRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
   selected: {
     borderWidth: 1.5,
     borderStyle: 'dashed',

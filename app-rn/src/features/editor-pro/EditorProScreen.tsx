@@ -13,7 +13,6 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, BackHandler, Modal, ScrollView, StyleSheet, TextInput, useWindowDimensions, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {useNavigation, useRoute} from '@react-navigation/native';
-import Animated, {runOnJS, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
 import {Icon} from '../../ui/Icon';
@@ -33,13 +32,19 @@ import {tabForComponent} from './tabForComponent';
 import {mark} from '../../app/breadcrumb';
 import {EditorTabs, EditorAddBar, type EditorTabId} from './panels/EditorTabs';
 import {FeedbackSheet} from './panels/FeedbackSheet';
-import {InstallPublishPanel} from './panels/ExtrasPanels';
+import {InstallPublishPanel, ImportPanel, AutomationPanel} from './panels/ExtrasPanels';
+import {AiPanel} from './panels/AiPanel';
 import {buildScene} from '../../editor-core';
 
-type SheetId = 'more' | 'import' | 'install' | 'automation' | 'guides' | 'preview' | 'face';
+type SheetId = 'more' | 'import' | 'install' | 'automation' | 'guides' | 'preview' | 'face' | 'ai';
 
-/* 2026-12-14（站长）：元素清单不再是悬浮窗，也不是「更多」里的一行 —— 顶部「已添加」直接展开下面的清单卡。 */
-const MORE_ROWS: {id: SheetId; label: string; icon: 'layers' | 'sliders' | 'cloud' | 'download' | 'bluetooth' | 'settings' | 'device'}[] = [];
+/* 2026-12-14（站长）：元素清单不再是悬浮窗，也不是「更多」里的一行 —— 顶部「已添加」直接展开下面的清单卡。
+   2026-12-15：以前这张表是空的 ⇒ 右轨「更多」打开是一张空白抽屉；现在把导入 / 自动化 / AI 放回来。 */
+const MORE_ROWS: {id: SheetId; label: string; icon: 'layers' | 'sliders' | 'cloud' | 'download' | 'bluetooth' | 'settings' | 'device' | 'star'}[] = [
+  {id: 'import', label: '导入设计包', icon: 'download'},
+  {id: 'automation', label: '自动化命令', icon: 'settings'},
+  {id: 'ai', label: 'AI 助手（beta）', icon: 'star'},
+];
 
 export function EditorProScreen() {
   const navigation = useNavigation<any>();
@@ -61,26 +66,16 @@ export function EditorProScreen() {
   const [guideLines, setGuideLines] = useState<{v: number[]; h: number[]}>({v: [], h: []});
   /* 全屏预览（网页「全屏」）。 */
   const [fullscreen, setFullscreen] = useState(false);
-  /* 画布下方那行小字里的时间（网页「我的表盘 3 · 本机草稿 · 00:13」）。 */
-  const [nowLabel, setNowLabel] = useState(() => {
-    const d = new Date();
+  /* 2026-12-15（站长）铁律：顶栏两行小字 —— 第一行表盘名，第二行绿点 + 保存时间；
+     画布下方不再重复显示表盘名/元素数。 */
+  const savedClock = (() => {
+    const d = editor.savedAt instanceof Date ? editor.savedAt : new Date();
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  });
-  useEffect(() => {
-    const timer = setInterval(() => {
-      const d = new Date();
-      setNowLabel(`${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
-    }, 30000);
-    return () => clearInterval(timer);
-  }, []);
-  /* FX-2237br（站长：「网页上预览会随上下拖动缩放，两边按钮也随之只留常用的，为什么 App 没有」）：
-     和网页对齐的做法 —— 但**不能**在滚动里 setState（那正是之前「滚一下就闪」的原因）。
-     现在滚动位移只在 UI 线程写进共享值，预览尺寸/缩放/次要按钮的淡出全在 UI 线程算，
-     JS 线程一帧都不参与；只有「次要按钮能不能点」在跨阈值时切一次（不涉及布局）。 */
-  const collapse = useSharedValue(0);
-  const collapsedFlag = useSharedValue(0);
-  const [collapsed, setCollapsed] = useState(false);
-  const minPreviewScale = 0.55;
+  })();
+  /* 2026-12-15（站长）：「上下拖动编辑器会非常快地闪动，菜单内容少的更明显。」
+     根因：滚动时同时改预览的 width/height 和两侧按钮的 height —— 都是布局属性。
+     内容高度每帧变 ⇒ ScrollView 的滚动偏移被重新夹取 ⇒ collapse 抖回 ⇒ 尺寸又变（反馈环），
+     内容短（可滚动范围小）时尤其明显。现在预览和按钮尺寸固定，不做任何滚动联动。 */
   const [addOpen, setAddOpen] = useState(false);
   /* 添加到表盘的搜索（网页 `#feAddSearch`）。 */
   const [addQuery, setAddQuery] = useState('');
@@ -137,13 +132,26 @@ export function EditorProScreen() {
         return true;
       }
       if (navigation.canGoBack()) {
-        navigation.goBack();
+        /* FX-2306：离开工程前把当前亮屏画布写进封面并落盘。 */
+        leavingRef.current = true;
+        void editor.save(true, {withCover: true}).finally(() => navigation.goBack());
         return true;
       }
       return false;
     });
     return () => sub.remove();
-  }, [sheet, addOpen, navigation]);
+  }, [sheet, addOpen, navigation, editor]);
+
+  /* 任何返回路径（含 iOS 侧滑/手势）都先刷新封面，再真正离开。 */
+  useEffect(() => {
+    const unsub = (navigation as any).addListener('beforeRemove', (event: any) => {
+      if (leavingRef.current) return;
+      event.preventDefault();
+      leavingRef.current = true;
+      void editor.save(true, {withCover: true}).finally(() => navigation.dispatch(event.data.action));
+    });
+    return () => { try { unsub(); } catch { /* 老导航版本无返回值 */ } };
+  }, [navigation, editor]);
 
   /* FX-2237p：预览自动适应可用高度（不再手动拖分隔条）。
      网页端 Link 的画布会跟着可用区域自己缩放；这里同样按「屏高 - 安全区」的 46% 取，
@@ -309,6 +317,7 @@ export function EditorProScreen() {
   const dragIdRef = useRef('');
   const dragSeq = useRef(0);
   const dragCache = useRef<{id: string; key: string; uri: string} | null>(null);
+  const leavingRef = useRef(false);
   const settleRef = useRef(false);
   /* FX-2237ay：拖动底图的 key 也不再序列化整份设计（导入稿几十 MB，会卡死）。 */
   const dragBaseKey = useMemo(
@@ -523,44 +532,6 @@ export function EditorProScreen() {
     };
   }, [editor.version, editor.target, previewProject, previewDesign, editor.aodMode]);
 
-  /* 滚动 → 收起进度（UI 线程）。24px 起、120px 收满。 */
-  const onEditorScroll = useAnimatedScrollHandler(event => {
-    const y = event.contentOffset.y;
-    const p = Math.min(1, Math.max(0, (y - 24) / 96));
-    collapse.value = p;
-    const want = p > 0.5 ? 1 : 0;
-    if (want !== collapsedFlag.value) {
-      collapsedFlag.value = want;
-      runOnJS(setCollapsed)(want === 1);
-    }
-  });
-  /* 预览：外框真的变小（给下面的面板让出高度），内容同步缩放。 */
-  const previewBoxStyle = useAnimatedStyle(() => {
-    const side = previewSize * (1 - (1 - minPreviewScale) * collapse.value);
-    return {width: side, height: side};
-  });
-  const previewInnerStyle = useAnimatedStyle(() => ({
-    transform: [{scale: 1 - (1 - minPreviewScale) * collapse.value}],
-  }));
-  /* FX-2237ci（站长 2026-12-14）：「缩小之后下方内容也得跟上去」「缩小只保留亮屏息屏（左）+
-     撤销重做（右）」「要连贯的动画」。
-     ⇒ 收起时：左轨只剩亮屏/息屏；右轨换成撤销/重做；其余按钮的高度和透明度一起收，
-        这样整块预览区真的变矮，下面内容跟着上移（不再留一大段空白）。
-     ⚠ 收起系数必须在 worklet 里**就地算**：以前写成组件里的 `railFade()` 普通函数再在
-        useAnimatedStyle 里调用 —— UI 线程调非 worklet 函数会直接 abort（iOS/Android 都崩）。 */
-  const leftExtraStyle = useAnimatedStyle(() => {
-    const v = Math.min(1, collapse.value * 2.2);
-    return {opacity: 1 - v, height: (1 - v) * 148, overflow: 'hidden'};
-  });
-  const lookGroupStyle = useAnimatedStyle(() => {
-    const v = Math.min(1, collapse.value * 2.2);
-    return {opacity: 1 - v, height: (1 - v) * 252, overflow: 'hidden'};
-  });
-  const compactGroupStyle = useAnimatedStyle(() => {
-    const v = Math.min(1, collapse.value * 2.2);
-    return {opacity: v, height: v * 96, overflow: 'hidden'};
-  });
-
   const sheetTitle = useMemo(() => {
     if (!sheet) return '';
     const titles: Record<string, string> = {more: '更多', guides: '辅助线', preview: '预览与检查', face: '表盘设置'};
@@ -633,34 +604,50 @@ export function EditorProScreen() {
       <View style={styles.header}>
         <BackButton
           onPress={() => {
-            if (route.params?.fromCreate) navigation.navigate('Tabs', {screen: 'Create'});
-            else navigation.goBack();
+            /* FX-2306：关闭/返回前刷新封面（当前亮屏画布最新一帧） */
+            leavingRef.current = true;
+            void editor.save(true, {withCover: true}).finally(() => {
+              if (route.params?.fromCreate) navigation.navigate('Tabs', {screen: 'Create'});
+              else navigation.goBack();
+            });
           }}
         />
-        <View style={{flex: 1}} />
+        <View style={styles.titleBlock}>
+          <Text variant="label" weight="700" numberOfLines={1} style={styles.titleName}>
+            {editor.project.name}
+          </Text>
+          <View style={styles.titleStatusRow}>
+            <View style={styles.docDot} />
+            <Text variant="label" color="muted2" numberOfLines={1} style={styles.titleStatusText}>
+              已保存 {savedClock}
+            </Text>
+          </View>
+        </View>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="保存"
           onPress={() => {
-            void editor.save().then(ok => ok && editor.say('已保存到我的表盘'));
+            void editor.save(false, {withCover: true}).then(ok => ok && editor.say('已保存到我的表盘'));
           }}
           disabled={editor.saving}
-          style={[styles.headerBtn, editor.saving && styles.disabled]}>
-          <Icon name="check" size={20} color="text" />
+          style={[styles.headerTextBtn, editor.saving && styles.disabled]}>
+          <Icon name="check" size={14} color="text" />
+          <Text variant="label" weight="700" color="text">保存</Text>
         </Pressable>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="反馈 Bug"
           onPress={() => setFeedbackOpen(true)}
-          style={styles.headerBtn}>
-          <Icon name="info" size={20} color="text" />
+          style={styles.headerTextBtn}>
+          <Icon name="info" size={14} color="text" />
+          <Text variant="label" weight="700" color="text">反馈</Text>
         </Pressable>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="安装到手表"
           onPress={() => setSheet('install')}
           style={styles.publishBtn}>
-          <Icon name="download" size={16} color="onAccent" />
+          <Icon name="download" size={14} color="onAccent" />
           <Text variant="label" weight="700" color="onAccent">安装</Text>
         </Pressable>
       </View>
@@ -695,7 +682,7 @@ export function EditorProScreen() {
               <Icon name="eyeOff" size={18} color={editor.aodMode ? 'accent' : 'text'} />
               <Text variant="label" color={editor.aodMode ? 'accent' : 'muted'} style={styles.railLabel}>息屏</Text>
             </Pressable>
-            <Animated.View style={[styles.railGroup, leftExtraStyle]} pointerEvents={collapsed ? 'none' : 'auto'}>
+            <View style={styles.railGroup}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="撤销"
@@ -726,11 +713,11 @@ export function EditorProScreen() {
                 <Icon name="layers" size={18} color={multiMode ? 'accent' : 'text'} />
                 <Text variant="label" color={multiMode ? 'accent' : 'muted'} style={styles.railLabel}>多选</Text>
               </Pressable>
-            </Animated.View>
+            </View>
           </View>
 
-          <Animated.View style={[styles.previewCircle, previewBoxStyle]}>
-            <Animated.View style={[styles.previewScale, {width: previewSize, height: previewSize}, previewInnerStyle]}>
+          <View style={[styles.previewCircle, {width: previewSize, height: previewSize}]}>
+            <View style={[styles.previewScale, {width: previewSize, height: previewSize}]}>
               <CanvasStage size={previewSize}>
               <ProCanvas
                 scene={previewScene}
@@ -785,20 +772,24 @@ export function EditorProScreen() {
                   accessibilityLabel="下一页"
                   onPress={stepPage}
                   scaleTo={0.94}
-                  style={styles.watchKey}>
+                  /* 2026-12-15（站长：切到控件槽后「下一页」按钮跑到画面中间）：
+                     ui/Pressable 把 style 放在内层 Animated.View 上、外层 RNPressable 没有定位，
+                     absolute(right/bottom) 就失效被 flex 居中。绝对定位必须放 containerStyle。 */
+                  containerStyle={styles.watchKey}
+                  style={styles.watchKeyInner}>
                   {/* FX-2237bo（站长）：「右下角那个键不要圆形，像 link 一样贴在表盘上凸出来，像一个拟真按键」 */}
                   <View style={styles.watchKeyCap}>
                     <Icon name="chevronRight" size={13} color="muted2" />
                   </View>
                 </Pressable>
               ) : null}
-            </Animated.View>
-          </Animated.View>
+            </View>
+          </View>
 
           {/* 右侧动作轨（网页右侧「看与查」）：展开时 预览/辅助/全屏/表盘设置/更多；
               收起时只剩 撤销/重做（站长 2026-12-14 的排法：左亮息、右撤销重做）。 */}
           <View style={styles.rail}>
-            <Animated.View style={[styles.railGroup, lookGroupStyle]} pointerEvents={collapsed ? 'none' : 'auto'}>
+            <View style={styles.railGroup}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="预览"
@@ -839,8 +830,8 @@ export function EditorProScreen() {
                 <Icon name="more" size={18} color="text" />
                 <Text variant="label" color="muted" style={styles.railLabel}>更多</Text>
               </Pressable>
-            </Animated.View>
-            <Animated.View style={[styles.railGroup, compactGroupStyle]} pointerEvents={collapsed ? 'auto' : 'none'}>
+            </View>
+            <View style={[styles.railGroup, styles.railHidden]} pointerEvents="none">
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="撤销"
@@ -859,17 +850,8 @@ export function EditorProScreen() {
                 <Icon name="redo" size={18} color="text" />
                 <Text variant="label" color="muted" style={styles.railLabel}>重做</Text>
               </Pressable>
-            </Animated.View>
+            </View>
           </View>
-        </View>
-
-        {/* 网页 .fe-doc-line：画布下方一行小字（名字 · 本机草稿 · 时间） */}
-        <View style={styles.docLine}>
-          <Text variant="caption" weight="800" numberOfLines={1}>{editor.project.name}</Text>
-          <Text variant="label" color="muted2">·</Text>
-          <View style={styles.docDot} />
-          <Text variant="label" color="muted2">本机草稿</Text>
-          <Text variant="label" color="muted2">· {nowLabel}</Text>
         </View>
 
         {multiMode ? (
@@ -938,16 +920,14 @@ export function EditorProScreen() {
 
       {/* FX-2237br：滚动回调回到「UI 线程」——和网页一样，滚动时预览缩放、次要按钮淡出，
           但**不 setState**（之前「滚一下就闪」是 JS 线程每帧重渲染导致的）。 */}
-      <Animated.ScrollView
+      <ScrollView
         style={styles.scroll}
         contentContainerStyle={{paddingBottom: 40 + insets.bottom}}
         showsVerticalScrollIndicator={false}
-        onScroll={onEditorScroll}
-        scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled">
         {/* 页签 + 内容 */}
         <EditorTabs editor={editor} tab={tab} onChangeTab={setTab} onAdd={() => setAddOpen(true)} onLayers={() => { editor.setSelection(null); setTab('arrange'); }} multiIds={multiMode ? multiIds : []} />
-      </Animated.ScrollView>
+      </ScrollView>
 
       {/* 反馈 Bug（与网页同一个收件箱） */}
       <FeedbackSheet visible={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
@@ -1113,7 +1093,7 @@ export function EditorProScreen() {
               <Text variant="body" weight="600" style={{flex: 1}}>安装到手表</Text>
               <Icon name="chevronRight" size={16} color="muted2" />
             </Pressable>
-            <Pressable accessibilityRole="button" onPress={() => { void editor.save().then(ok => ok && editor.say('已保存到我的表盘')); }} style={styles.moreRow}>
+            <Pressable accessibilityRole="button" onPress={() => { void editor.save(false, {withCover: true}).then(ok => ok && editor.say('已保存到我的表盘')); }} style={styles.moreRow}>
               <Icon name="check" size={20} color="text" />
               <Text variant="body" weight="600" style={{flex: 1}}>保存到我的表盘</Text>
               <Icon name="chevronRight" size={16} color="muted2" />
@@ -1159,6 +1139,10 @@ export function EditorProScreen() {
             ))}
           </ScrollView>
         ) : null}
+
+        {sheet === 'import' ? <ImportPanel editor={editor} /> : null}
+        {sheet === 'automation' ? <AutomationPanel editor={editor} /> : null}
+        {sheet === 'ai' ? <AiPanel editor={editor} /> : null}
 
         
 
@@ -1221,8 +1205,22 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.line,
   },
   scroll: {flex: 1},
-  header: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.s, paddingVertical: 6},
+  header: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.s, paddingVertical: 6, gap: 6},
   headerBtn: {width: 40, height: 40, alignItems: 'center', justifyContent: 'center'},
+  /* 2026-12-15（站长）：顶栏右侧三颗按钮——保存 / 反馈 / 安装：形状、高度、字号、内边距统一（文字 + 图标）。
+     保存、反馈用中性胶囊，安装保持橙色强调。 */
+  headerTextBtn: {
+    height: 32,
+    paddingHorizontal: 14,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
   publishBtn: {
     height: 32,
     paddingHorizontal: 14,
@@ -1231,13 +1229,17 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    gap: 5,
   },
   /* FX-2237cf：品牌两行（网页 .fe-brand-lines）。 */
   brandRow: {alignItems: 'center', gap: 1, paddingBottom: 6},
   /* 画布下方一行小字（网页 .fe-doc-line）。 */
   docLine: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 2, paddingBottom: 6, maxWidth: '92%'},
-  docDot: {width: 7, height: 7, borderRadius: 4, backgroundColor: colors.ok},
+  docDot: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.ok},
+  titleBlock: {flex: 1, alignItems: 'center', justifyContent: 'center', minWidth: 0, paddingHorizontal: 4},
+  titleName: {maxWidth: '100%', textAlign: 'center'},
+  titleStatusRow: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  titleStatusText: {fontSize: 10},
   headerRight: {flexDirection: 'row', alignItems: 'center'},
   title: {flex: 1, alignItems: 'center'},
   disabled: {opacity: 0.3},
@@ -1247,6 +1249,7 @@ const styles = StyleSheet.create({
   rail: {width: 52, alignItems: 'center', gap: 10},
   /* FX-2237ci：轨道里可收起的一组（高度/透明度跟 collapse 一起变，内容自然上移）。 */
   railGroup: {alignItems: 'center', gap: 10},
+  railHidden: {display: 'none'},
   railBtn: {alignItems: 'center', justifyContent: 'center', paddingVertical: 4, width: 48},
   railBtnOn: {backgroundColor: colors.accentSoft, borderRadius: radius.md},
   railLabel: {marginTop: 2, fontSize: 10},
@@ -1265,12 +1268,12 @@ const styles = StyleSheet.create({
   multiActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
   previewCircle: {alignItems: 'center', justifyContent: 'center'},
   previewScale: {alignItems: 'center', justifyContent: 'center'},
-  /* FX-2237bo：表盘右下角的「下一页」做成**贴在表壳上、向外凸出的实体按键**（不是悬浮圆）。
-     底座深灰 + 顶面浅灰高光 + 投影，压在表圈边上。 */
+  /* FX-2307（站长）：「下一页」不要再悬浮在表盘上面；
+     放到整个手表预览区的右下角（预览方块角落、表圈之外），点一下切下一页。 */
   watchKey: {
     position: 'absolute',
-    right: -13,
-    bottom: 92,
+    right: 0,
+    bottom: 0,
     width: 58,
     height: 28,
     borderRadius: 6,
@@ -1284,6 +1287,12 @@ const styles = StyleSheet.create({
     shadowRadius: 6,
     shadowOffset: {width: 0, height: 3},
     elevation: 8,
+  },
+  watchKeyInner: {
+    flex: 1,
+    alignSelf: 'stretch',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   watchKeyCap: {
     width: 44,

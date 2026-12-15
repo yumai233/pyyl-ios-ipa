@@ -88,6 +88,16 @@ export function masterScale(canvasWidth, master = DESIGN_MASTER) {
  * @param {Array} components
  * @returns {Array<{component:object, index:number, z:number}>}
  */
+/** 后景图（image + binding.layer="background"）永远在普通组件之下。
+    App 简易编辑器的「后景图」/ 导入稿的背景图片都是这个形状；它即使被加得最晚
+    （z 最大）也不能盖住时间/日期/指针，否则预览里会“跑到最前面”，还会挡住点击。
+    FX-2304：这是绘制/命中的同一份排序，不是预览再补一层。 */
+export function isBackgroundImageComponent(component) {
+  return Boolean(component
+    && component.type === "image"
+    && String(component?.binding?.layer || "") === "background");
+}
+
 export function orderComponentsForPaint(components = []) {
   return (Array.isArray(components) ? components : [])
     .map((component, index) => ({
@@ -95,7 +105,10 @@ export function orderComponentsForPaint(components = []) {
       index,
       z: Number.isFinite(component?.z) ? component.z : 0,
     }))
-    .sort((a, b) => (a.z - b.z) || (a.index - b.index));
+    .sort((a, b) => {
+      const rank = (item) => (isBackgroundImageComponent(item.component) ? -1 : 0);
+      return (rank(a) - rank(b)) || (a.z - b.z) || (a.index - b.index);
+    });
 }
 
 /**

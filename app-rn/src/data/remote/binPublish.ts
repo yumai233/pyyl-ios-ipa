@@ -29,6 +29,73 @@ export type PublishBinResult = {
   message: string;
 };
 
+export type PublishPackageInput = {
+  name: string;
+  authorName: string;
+  description: string;
+  /** 当前编辑/安装所选机型（targetId，例如 pace-4）；服务器据此建立 机型→包 映射。 */
+  targetId: string;
+  /** 这个设计包声明支持的机型（targetId 列表；缺省 = [targetId]）。 */
+  models?: string[];
+  /** 设计源包 ZIP（R01：manifest.json + design.json + assets/preview）。 */
+  zip: Uint8Array;
+  tags?: string[];
+  coverDataUrl?: string;
+  /** 可选：一次多包（C-LINK 同形，每个包各自 models），不传就用 targetId 单包。 */
+  packages?: {targetId?: string; models?: string[]; zip: Uint8Array; name?: string}[];
+};
+
+export type PublishPackageResult = {
+  id: string;
+  key?: string;
+  status: string;
+  packageCount: number;
+  models: {targetId: string; label?: string}[];
+  message: string;
+};
+
+/**
+ * FX-2303：App 发布走「设计源包直传」——本地已经编过一次的 R01 设计包 ZIP
+ * 直接交 `/api/editor/publish-package`（账号自鉴权），服务器落待审，后台审核上架。
+ * 不再把成品 BIN 当发布物；旧 `/api/editor/publish-bin` 仍保留给旧 APK 兼容。
+ */
+export async function publishPackage(input: PublishPackageInput): Promise<PublishPackageResult> {
+  const coverBase64 = String(input.coverDataUrl || '').replace(/^data:image\/png;base64,/i, '');
+  /* FX-2304：网页/分发不再按机型拆分；App 发布只上传这一份设计源包，
+     服务器把它视为覆盖引擎全部可编译机型组，由 App 按当前连接手表编译。 */
+  const rawPackages = Array.isArray(input.packages) && input.packages.length
+    ? input.packages
+    : [{zip: input.zip, targetId: input.targetId}];
+  const packages = rawPackages
+    .filter(p => p && p.zip && p.zip.length)
+    .map(p => ({
+      zipBase64: encodeBase64(p.zip),
+      ...(p.name ? {name: p.name} : null),
+    }));
+  if (!packages.length) throw new Error('设计包为空，先编译一次');
+  const body = {
+    name: input.name.trim(),
+    authorName: input.authorName.trim(),
+    description: input.description.trim(),
+    tags: input.tags ?? [],
+    coverBase64,
+    packages,
+  };
+  const res = await accountCall('POST', '/api/editor/publish-package', body, 180000);
+  if (res.status !== 200 || res.body?.ok !== true) {
+    throw new Error(String(res.body?.message || res.body?.code || '上架失败'));
+  }
+  const item = res.body.item as Record<string, unknown> | undefined;
+  return {
+    id: String(res.body.key ?? item?.key ?? ''),
+    key: String(res.body.key ?? item?.key ?? ''),
+    status: String(res.body.status ?? 'pending'),
+    packageCount: Number(res.body.packageCount) || packages.length,
+    models: Array.isArray(res.body.models) ? res.body.models as {targetId: string; label?: string}[] : [],
+    message: String(res.body.message ?? '设计包已收到，等待后台上架。'),
+  };
+}
+
 export async function publishBin(input: PublishBinInput): Promise<PublishBinResult> {
   const bins = (input.bins ?? []).filter(b => b.bytes.length);
   if (!bins.length && !(input.bytes && input.bytes.length)) throw new Error('BIN 为空，先编译一次');

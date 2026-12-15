@@ -14,6 +14,18 @@ export type DesignModel = {
   hasAod?: boolean;
 };
 
+/** FX-2303：C-LINK 同形「一作品多包」——每个包声明它覆盖的机型（每机型只归一个包）。 */
+export type DesignPackageInfo = {
+  id: string;
+  name?: string;
+  format?: string;
+  bytes?: number;
+  sha256?: string;
+  sourceResolution?: string;
+  models?: {targetId: string; label?: string; modelCode?: string; firmwareType?: string; resolution?: string}[];
+  createdAt?: string;
+};
+
 export type DesignStats = {
   users?: number;
   likes?: number;
@@ -42,7 +54,10 @@ export type Design = {
   tags?: string[];
   groupIds?: string[];
   createdAt?: string;
+  updatedAt?: string;
   listedAt?: string;
+  /** 本站作品唯一序号（网页「表盘 · ID」同源；与 COROS 链接 ID 无关）。 */
+  numId?: number | string;
   hasPackage?: boolean;
   packageBytes?: number;
   packageSha256?: string;
@@ -50,6 +65,9 @@ export type Design = {
   installMode?: 'zip' | 'legacy-bin' | 'none';
   /** 新后台的 BIN 表盘：按机型提供成品 BIN，不走设计包。 */
   binTargets?: string[];
+  /** FX-2303：公开目录返回的设计包列表（按机型映射；App 下载时带 model 选包）。 */
+  packages?: DesignPackageInfo[];
+  hasPackages?: boolean;
 };
 
 export type DesignPackage = {
@@ -73,6 +91,7 @@ export type LayerKind =
   | 'time'
   | 'hours'
   | 'minutes'
+  | 'seconds'
   | 'date'
   | 'steps'
   | 'calories'
@@ -101,6 +120,8 @@ export type Layer = {
   fontSize: number;
   color: string;
   align: 'left' | 'center' | 'right';
+  /** 2026-12-15：导入官方稿保留纵向对齐（源 config 的 left|top 等），simple 编译不再全变居中。 */
+  alignV?: 'top' | 'center' | 'bottom';
   strokeWidth: number;
   /** 描边颜色（网页 `style.strokeColor`）。 */
   strokeColor?: string;
@@ -130,6 +151,11 @@ export type Layer = {
     w: number;
     h: number;
     frames?: {dataUrl: string; w: number; h: number}[];
+    /** 2026-12-15：导入官方字模的蒙版/来源标记（编译时按亮度当 alpha 再染色）。 */
+    mask?: boolean;
+    source?: string;
+    sourceDir?: string;
+    recolor?: boolean;
   };
   /** 位图字库的目录 id（发布时由 withFontIds 补齐；这里保存选中的那个）。 */
   fontId?: string;
@@ -142,6 +168,8 @@ export type Layer = {
   showSeconds?: boolean;
   /** 图片层内容；图片层为空，等真实素材接入（UNKNOWN）。 */
   text?: string;
+  /** 2026-12-14：文字内容锁定（冒号这类部件只调样式，不允许改文字）。 */
+  textLocked?: boolean;
   /** 图片层的 data URL（本地选图）与稳定 id（编译时作为资源 id）。 */
   imageData?: string;
   imageId?: string;
@@ -172,6 +200,12 @@ export type Layer = {
   timeGrouped?: boolean;
   dateFormat?: string;
   showWeekday?: boolean;
+  /** 2026-12-15：官方稿的日期部件（month / day / weekday / monthDay）与语言、格式 ——
+     以前所有 date 都当一整段「月日」，月份和日两层叠在一起、星期也掉回系统字体。 */
+  datePart?: string;
+  monthFormat?: string;
+  dateLanguage?: string;
+  dateLabelStyle?: string;
   /** 字体来源（网页 style.fontSource）。 */
   fontSource?: 'official' | 'open' | 'upload' | 'template';
   /** FX-2237：颜色/阴影仍是「按壁纸自动对比」生成的（手动改色后置 false，换壁纸不再覆盖）。 */
@@ -197,6 +231,14 @@ export type EditorDesign = {
   id: string;
   name: string;
   targetId: string;
+  /**
+   * 2026-12-14（Link 对齐）：这份稿从哪来。
+   * `import` / `remix` / `gallery` 都不是"你自己做的"——安装自用可以，**不能投稿到社区**。
+   * 缺省 = made（历史稿保持原行为）。
+   */
+  origin?: 'made' | 'import' | 'remix' | 'gallery';
+  /** 从别人表盘导入时留下的来源（用于展示与审计；发布权属只看 origin/importMeta）。 */
+  importMeta?: Record<string, unknown>;
   palette: [string, string];
   layers: Layer[];
   /** 固件 14 行主题色（仅 MIP；`watchface_default_theme_color`）。 */
@@ -246,6 +288,10 @@ export type OutboxItem = {
   status: 'pending' | 'failed' | 'done';
   reason?: string;
   createdAt: string;
+  updatedAt?: string;
+  attempts?: number;
+  /** 失败时留下足够重试的信息（只存本机；不含账号 token / 明文密码）。 */
+  payload?: Record<string, unknown>;
 };
 
 export type InstalledRecord = {

@@ -36,6 +36,7 @@ const KIND_META: Record<LayerKind, {name: string; fontSize: number; color: strin
   time: {name: '时间', fontSize: 72, color: '#1A1A1A'},
   hours: {name: '小时', fontSize: 72, color: '#1A1A1A'},
   minutes: {name: '分钟', fontSize: 72, color: '#1A1A1A'},
+  seconds: {name: '秒', fontSize: 56, color: '#1A1A1A'},
   date: {name: '日期', fontSize: 18, color: '#6E675C'},
   steps: {name: '步数', fontSize: 20, color: '#1A1A1A'},
   calories: {name: '卡路里', fontSize: 20, color: '#FF5A1F'},
@@ -137,6 +138,8 @@ export function makeLayer(kind: LayerKind, index: number): Layer {
     opacity: 1,
     visible: true,
     fontSize: meta.fontSize,
+    /* 2026-12-14（站长）：新加的元素默认**不加粗**，需要粗体再点「加粗」。 */
+    fontWeight: 400,
     color: meta.color,
     align: 'center',
     strokeWidth: 0,
@@ -172,6 +175,8 @@ export function makeLayer(kind: LayerKind, index: number): Layer {
     text:
       kind === 'time'
         ? 'HH:mm'
+        : kind === 'seconds'
+        ? '36'
         : kind === 'date'
         ? 'MM月DD日'
         : kind === 'text'
@@ -194,11 +199,74 @@ export function createBlankDesign(targetId = 'pace-4'): EditorDesign {
     /* FX-2237aq（站长 2026-12-13）：「一进去就有默认时间」不合理 ——
        空白稿就是空的，时间 / 日期 / 数据全部由用户自己加（时、分、冒号也能分开加）。 */
     layers: [],
-    aod: {mode: 'follow', backgroundColor: '#000000', layers: []},
+    aod: {mode: 'custom', backgroundColor: '#000000', layers: []},
     updatedAt: new Date().toISOString(),
   };
 }
 
 export function initialLayers(): Layer[] {
   return [makeLayer('time', 1)];
+}
+
+/**
+ * 把「时 / 分（/ 秒）+ 冒号」排成网页端那样的一行（2026-12-15，站长）：
+ *   「时分秒那些布局跟网页完全不一样，它都会被挤在一坨。」
+ *
+ * 网页规则（face-editor.js `fitTimeLayersNow`）：按字形宽度从左到右排、
+ * 整组水平居中、冒号真的占位；超过 86% 表盘宽就整体缩字号。
+ * 这里用同一套比例（466 画布）算一遍，x/y 是元素中心。
+ */
+export function layoutSplitTimeRow(layers: Layer[]): Layer[] {
+  const isPart = (l: Layer) =>
+    l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'seconds' ||
+    (l.kind === 'text' && String(l.text || '').trim() === ':');
+  const parts = layers.filter(isPart);
+  if (!parts.some(l => l.kind === 'hours') || !parts.some(l => l.kind === 'minutes')) return layers;
+
+  const CANVAS = 466;
+  /* 添加时那几块本来就按 x 从左到右给的（时 → 冒号 → 分 → 冒号 → 秒），按 x 排最稳。 */
+  let sorted = parts.slice().sort((a, b) => a.x - b.x);
+  const big = sorted.find(l => l.kind === 'hours');
+  const hoursSize = Math.max(8, Number(big?.fontSize) || 72);
+  /* 冒号与数字同字号/同字体，才不会看起来「粘在数字上」。 */
+  sorted = sorted.map(l =>
+    l.kind === 'text'
+      ? {
+          ...l,
+          fontSize: hoursSize,
+          color: big?.color ?? l.color,
+          fontFamily: big?.fontFamily ?? l.fontFamily,
+          fontWeight: big?.fontWeight ?? l.fontWeight,
+          officialFont: big?.officialFont ?? l.officialFont,
+        }
+      : l,
+  );
+  const widthOf = (l: Layer) =>
+    l.kind === 'text'
+      ? Math.max(8, (Number(l.fontSize) || hoursSize) * 0.34)
+      : Math.max(20, 2 * (Number(l.fontSize) || hoursSize) * 0.58);
+  const hasColon = sorted.some(l => l.kind === 'text');
+  const gap = hasColon ? 2 : 10;
+  const totalOf = (list: Layer[]) => list.reduce((n, l) => n + widthOf(l), 0) + gap * Math.max(0, list.length - 1);
+
+  let total = totalOf(sorted);
+  const maxTotal = CANVAS * 0.86;
+  if (total > maxTotal) {
+    const k = maxTotal / total;
+    sorted = sorted.map(l => ({...l, fontSize: Math.max(24, Math.round((Number(l.fontSize) || hoursSize) * k))}));
+    total = totalOf(sorted);
+  }
+
+  let cursor = (CANVAS - total) / 2;
+  const placed = new Map<string, {x: number; y: number; fontSize: number}>();
+  for (const layer of sorted) {
+    const w = widthOf(layer);
+    placed.set(layer.id, {
+      x: (cursor + w / 2) / CANVAS,
+      y: 0.44,
+      fontSize: Number(layer.fontSize) || hoursSize,
+    });
+    cursor += w + gap;
+  }
+  return layers.map(layer => (placed.has(layer.id) ? {...layer, ...placed.get(layer.id)} : layer));
 }

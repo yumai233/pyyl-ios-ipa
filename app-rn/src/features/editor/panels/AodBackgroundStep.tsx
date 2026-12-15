@@ -1,10 +1,18 @@
+/**
+ * panels/AodBackgroundStep.tsx —— 向导「息屏壁纸」步骤
+ *
+ * 2026-12-14（站长）：「这一步应该跟第二步（选壁纸）的布局一样；
+ * 纯黑里六个颜色的布局很乱，后面那个按钮也没有衬托，下面的解释删掉。」
+ *
+ * 息屏只支持**纯色底**（`aod.backgroundColor`，引擎/固件同一份），没有照片字段；
+ * 所以版式照第二步：一句用途在顶、下面就是一排色点 —— 不再用卡片 + 说明 + 尾注。
+ */
 import React from 'react';
 import {StyleSheet, View} from 'react-native';
-import {colors, radius, space} from '../../../design/tokens';
+import {colors, space} from '../../../design/tokens';
 import type {EditorDesign} from '../../../domain/types';
 import {Text} from '../../../ui/Text';
 import {Pressable} from '../../../ui/Pressable';
-import {Icon} from '../../../ui/Icon';
 
 type Props = {
   design: EditorDesign;
@@ -12,107 +20,44 @@ type Props = {
   mip: boolean;
 };
 
-/* 只给深色：AOD 下亮色壁纸/照片容易频闪、烧屏，也费电。 */
-const DARK_WALLPAPERS: {color: string; label: string; hint: string}[] = [
-  {color: '#000000', label: '纯黑', hint: '最推荐 · 最省电'},
-  {color: '#050505', label: '近黑', hint: '纯黑略柔'},
-  {color: '#0B1220', label: '夜蓝', hint: '深冷色'},
-  {color: '#0E1A16', label: '深绿', hint: '深暖色'},
-  {color: '#1A0D0D', label: '酒红', hint: '深红'},
-  {color: '#141414', label: '深灰', hint: '低对比'},
-];
+/* 只给深色：AOD 下亮色/照片容易频闪、烧屏，也费电（与网页同一建议，不写成段落）。 */
+const DARK = ['#000000', '#101A26', '#122019', '#241713', '#1E1B2E', '#2A2A2E'];
 
 export function AodBackgroundStep({design, onChange, mip}: Props) {
   const current = String(design.aod.backgroundColor || '#000000').toLowerCase();
   return (
     <View style={styles.root}>
-      <View style={styles.warning}>
-        <Icon name="info" size={18} color="warn" />
-        <View style={styles.warningText}>
-          <Text variant="caption" weight="700" color="warn">
-            息屏建议用纯黑或深色壁纸
-          </Text>
-          <Text variant="label" color="muted" style={styles.warningBody}>
-            亮色/照片壁纸在息屏下容易出现频闪、烧屏，也更费电。下面只列深色自带色。
-          </Text>
-        </View>
-      </View>
       {mip ? (
         <Text variant="label" color="warn" style={styles.mip}>
-          这台没有息屏，这一步会跳过。
+          你当前选择的是 M 屏（MIP）：可以继续编辑息屏，但装到你的手表上不会显示；这些内容可用于以后上架网页供 A 屏用户下载。
         </Text>
       ) : null}
-      <View style={styles.grid}>
-        {DARK_WALLPAPERS.map(item => {
-          const on = current === item.color.toLowerCase();
+
+      <Text variant="label" weight="700" style={styles.section}>颜色</Text>
+      <View style={styles.solidRow}>
+        {DARK.map(color => {
+          const on = current === color.toLowerCase();
           return (
             <Pressable
-              key={item.color}
-              onPress={() => onChange({backgroundColor: item.color, mode: 'custom'})}
-              scaleTo={0.97}
-              accessibilityLabel={`息屏壁纸：${item.label}`}
-              style={[styles.card, on && styles.cardOn]}>
-              <View style={[styles.swatch, {backgroundColor: item.color}, on && styles.swatchOn]}>
-                {on ? <Icon name="check" size={18} color="onAccent" /> : null}
-              </View>
-              <View style={styles.meta}>
-                <Text variant="caption" weight="700" color={on ? 'accent' : 'text'}>
-                  {item.label}
-                </Text>
-                <Text variant="label" color="muted2" numberOfLines={1}>
-                  {item.hint}
-                </Text>
-              </View>
-            </Pressable>
+              key={color}
+              onPress={() => onChange({backgroundColor: color, mode: 'custom'})}
+              accessibilityLabel={`息屏底色 ${color}`}
+              accessibilityState={{selected: on}}
+              style={[styles.dot, {backgroundColor: color}, on && styles.dotOn]}
+            />
           );
         })}
       </View>
-      <Text variant="label" color="muted2" style={styles.foot}>
-        深色壁纸只是底色；息屏要显示的时间/步数/心率，在下一步添加。
-      </Text>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {paddingHorizontal: space.l, paddingTop: space.s},
-  warning: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: space.s,
-    padding: space.m,
-    borderRadius: radius.md,
-    backgroundColor: colors.accentSoft,
-    marginBottom: space.m,
-  },
-  warningText: {flex: 1, minWidth: 0},
-  warningBody: {marginTop: 3, lineHeight: 17},
+  root: {paddingHorizontal: 12, paddingTop: space.s, gap: space.s},
+  hint: {lineHeight: 20},
   mip: {marginBottom: space.s},
-  grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
-  card: {
-    flexBasis: '47%',
-    flexGrow: 1,
-    flexShrink: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.m,
-    padding: space.s,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.line2,
-    backgroundColor: colors.panel,
-  },
-  cardOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
-  swatch: {
-    width: 44,
-    height: 44,
-    borderRadius: radius.md,
-    borderWidth: 1,
-    borderColor: colors.line2,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  swatchOn: {borderColor: colors.accent},
-  meta: {flex: 1, minWidth: 0},
-  foot: {marginTop: space.m, lineHeight: 17},
+  section: {marginTop: space.m},
+  solidRow: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
+  dot: {width: 40, height: 40, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line2},
+  dotOn: {borderColor: colors.accent, borderWidth: 2},
 });

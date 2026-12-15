@@ -1,0 +1,471 @@
+/**
+ * IconPickerSheet.tsx —— 统一图标选择器（内置 / 开源 / 官方图标）
+ *
+ * 2026-12-15（站长）：「网页端有好几个开源图标库可以选，还能选高驰官方图标，
+ * 为什么 App 换图标只有区区几个？」「换图标两套按钮」。
+ *
+ * 三类来源与网页同一套数据：
+ *   · 内置：FaceIconCatalog（Material + 精选，按健康 / 运动 / 数据 / 其它分组）；
+ *   · 开源：`/api/editor/icon-library`（Bootstrap Icons / Phosphor… 分页 + 搜索 + 分类）；
+ *   · 官方：`/api/editor/official-icons`（高驰官方模板抽出的真实 PNG 帧）。
+ */
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {ActivityIndicator, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {colors, radius, space} from '../design/tokens';
+import {Text} from '../ui/Text';
+import {Pressable} from '../ui/Pressable';
+import {Sheet} from '../ui/Sheet';
+import {IconGlyph} from '../features/editor-pro/IconGlyph';
+import {iconGroups} from '../features/editor-pro/panels/iconCatalog';
+import {
+  getIconPaint,
+  registerIconPaint,
+  OPEN_ICONS,
+} from '../../../src/watchfaces/editor/FaceIconCatalog.mjs';
+import {
+  fetchIconManifest,
+  fetchIconPage,
+  fetchIconsByIds,
+  fetchOfficialIcons,
+  fetchOfficialIconBytes,
+  officialIconUrl,
+  type LibraryIcon,
+  type OfficialIcon,
+} from '../data/remote/iconLibrary';
+import {encodeBase64} from '../data/local/base64';
+
+export type IconPickChoice =
+  | {kind: 'glyph'; id: string; label: string}
+  | {kind: 'image'; dataUrl: string; label: string};
+
+type Props = {
+  visible: boolean;
+  onClose: () => void;
+  onPick: (choice: IconPickChoice) => void;
+  title?: string;
+  /** 官方图标按目标机型屏取帧。 */
+  screen?: number;
+};
+
+type SourceTab = 'builtin' | 'open' | 'official';
+type BuiltinItem = {id: string; label?: string; zh?: string; name?: string; paint?: any};
+
+const OPEN_PAGE = 120;
+
+export function IconPickerSheet({visible, onClose, onPick, title = '换图标', screen = 466}: Props) {
+  const [tab, setTab] = useState<SourceTab>('builtin');
+  const [query, setQuery] = useState('');
+  const [builtinGroup, setBuiltinGroup] = useState('');
+  const [busyKey, setBusyKey] = useState('');
+
+  /* 内置 / 精选 */
+  const groups = useMemo(() => iconGroups(), []);
+  const builtinFlat = useMemo<BuiltinItem[]>(
+    () => groups.flatMap(group => group.items.map((item: any) => ({...item, __group: group.label}))),
+    [groups],
+  );
+  const builtinShown = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return builtinFlat
+      .filter(item => !builtinGroup || (item as any).__group === builtinGroup)
+      .filter(item => !needle || `${item.id} ${item.label || ''} ${item.zh || ''} ${item.name || ''}`.toLowerCase().includes(needle));
+  }, [builtinFlat, builtinGroup, query]);
+
+  /* 开源图标库（分页） */
+  const [sources, setSources] = useState<{id: string; label: string; license?: string; count?: number}[]>([]);
+  const [sourceId, setSourceId] = useState('');
+  const [openIcons, setOpenIcons] = useState<LibraryIcon[]>([]);
+  const [openTotal, setOpenTotal] = useState(0);
+  const [openHasMore, setOpenHasMore] = useState(false);
+  const [openLoading, setOpenLoading] = useState(false);
+  const [openError, setOpenError] = useState('');
+  const openSeq = useRef(0);
+
+  /* 官方图标 */
+  const [officialIcons, setOfficialIcons] = useState<OfficialIcon[]>([]);
+  const [officialLoading, setOfficialLoading] = useState(false);
+  const [officialLoaded, setOfficialLoaded] = useState(false);
+  const [officialError, setOfficialError] = useState('');
+
+  const loadOpenManifest = useCallback(async () => {
+    if (sources.length) return;
+    try {
+      const manifest = await fetchIconManifest();
+      if (manifest.sources.length) setSources(manifest.sources);
+    } catch {
+      /* 清单失败时退回随站精选开源图标 */
+    }
+  }, [sources.length]);
+
+  const loadOpenPage = useCallback(
+    async (offset: number, append: boolean) => {
+      const seq = ++openSeq.current;
+      setOpenLoading(true);
+      setOpenError('');
+      try {
+        const page = await fetchIconPage({source: sourceId, q: query.trim(), offset, limit: OPEN_PAGE});
+        if (seq !== openSeq.current) return;
+        const icons = page.icons.map(icon => {
+          if (icon.paint) registerIconPaint(icon.id, icon.paint);
+          return icon;
+        });
+        setOpenIcons(prev => (append ? [...prev, ...icons] : icons));
+        setOpenTotal(page.total);
+        setOpenHasMore(page.hasMore);
+      } catch (e) {
+        if (seq !== openSeq.current) return;
+        setOpenError(String((e as Error)?.message || '图标库加载失败'));
+        if (!append) setOpenIcons([]);
+      } finally {
+        if (seq === openSeq.current) setOpenLoading(false);
+      }
+    },
+    [query, sourceId],
+  );
+
+  const loadOfficial = useCallback(async () => {
+    if (officialLoaded || officialLoading) return;
+    setOfficialLoading(true);
+    setOfficialError('');
+    try {
+      const list = await fetchOfficialIcons({screen, limit: 500});
+      setOfficialIcons(list);
+      setOfficialLoaded(true);
+    } catch (e) {
+      setOfficialError(String((e as Error)?.message || '官方图标加载失败'));
+    } finally {
+      setOfficialLoading(false);
+    }
+  }, [officialLoaded, officialLoading, screen]);
+
+  useEffect(() => {
+    if (!visible) return;
+    if (tab === 'open') {
+      void loadOpenManifest();
+      const timer = setTimeout(() => void loadOpenPage(0, false), query.trim() ? 280 : 0);
+      return () => clearTimeout(timer);
+    }
+    if (tab === 'official') {
+      void loadOfficial();
+    }
+    return undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, tab, sourceId, query]);
+
+  const openFallback = useMemo<LibraryIcon[]>(() => {
+    const needle = query.trim().toLowerCase();
+    return (OPEN_ICONS as any[])
+      .filter(icon => !sourceId || icon.set === sourceId || icon.source === sourceId)
+      .filter(icon => !needle || `${icon.id} ${icon.label || ''} ${icon.name || ''}`.toLowerCase().includes(needle))
+      .map(icon => ({id: String(icon.id), label: String(icon.label || icon.name || icon.id), paint: getIconPaint(icon.id) || icon.paint}))
+      .filter(icon => Boolean(icon.paint));
+  }, [query, sourceId]);
+
+  const pickGlyph = (id: string, label: string, paint?: any) => {
+    if (paint) registerIconPaint(id, paint);
+    onPick({kind: 'glyph', id, label});
+    onClose();
+  };
+
+  const pickOfficial = async (asset: OfficialIcon) => {
+    setBusyKey(`official:${asset.id}`);
+    try {
+      const bytes = await fetchOfficialIconBytes(asset);
+      if (bytes?.length) {
+        const dataUrl = `data:image/png;base64,${encodeBase64(bytes)}`;
+        onPick({kind: 'image', dataUrl, label: asset.key.replace(/_icon$/, '') || '官方图标'});
+        onClose();
+      }
+    } catch {
+      /* 单张失败保持面板打开 */
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  return (
+    <Sheet visible={visible} onClose={onClose} heightRatio={0.86} expandable>
+      <View style={styles.body}>
+        <Text variant="headline" weight="800">{title}</Text>
+        <View style={styles.tabs}>
+          {(
+            [
+              ['builtin', '内置'],
+              ['open', '开源图标库'],
+              ['official', '官方图标'],
+            ] as const
+          ).map(([id, label]) => (
+            <Pressable
+              key={id}
+              onPress={() => setTab(id)}
+              scaleTo={0.97}
+              accessibilityState={{selected: tab === id}}
+              style={[styles.tab, tab === id && styles.tabOn]}>
+              <Text variant="label" weight="700" color={tab === id ? 'accent' : 'muted'}>{label}</Text>
+            </Pressable>
+          ))}
+        </View>
+
+        <TextInput
+          value={query}
+          onChangeText={setQuery}
+          placeholder="搜索图标（英文名 / 中文标签）"
+          placeholderTextColor={colors.muted2}
+          style={styles.search}
+          autoCapitalize="none"
+          autoCorrect={false}
+        />
+
+        {tab === 'builtin' ? (
+          <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+              {['', ...groups.map(g => g.label)].map(label => (
+                <Pressable
+                  key={label || 'all'}
+                  onPress={() => setBuiltinGroup(label)}
+                  scaleTo={0.96}
+                  style={[styles.chip, builtinGroup === label && styles.chipOn]}>
+                  <Text variant="label" weight="600" color={builtinGroup === label ? 'accent' : 'muted'}>
+                    {label || '全部'}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+              {builtinShown.map(item => {
+                const paint = (item as any).paint || getIconPaint(item.id);
+                if (!paint) return null;
+                return (
+                  <Pressable
+                    key={item.id}
+                    onPress={() => pickGlyph(item.id, item.zh || item.label || item.name || item.id, paint)}
+                    scaleTo={0.92}
+                    style={styles.cell}>
+                    <IconGlyph paint={paint} size={26} color={colors.text} />
+                    <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
+                      {item.zh || item.label || item.name || item.id}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+              {!builtinShown.length ? <Text variant="label" color="muted2">没有匹配的图标。</Text> : null}
+            </ScrollView>
+          </>
+        ) : null}
+
+        {tab === 'open' ? (
+          <>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+              {[{id: '', label: '全部', count: 0}, ...sources].map(src => (
+                <Pressable
+                  key={src.id || 'all'}
+                  onPress={() => setSourceId(src.id)}
+                  scaleTo={0.96}
+                  style={[styles.chip, sourceId === src.id && styles.chipOn]}>
+                  <Text variant="label" weight="600" color={sourceId === src.id ? 'accent' : 'muted'}>
+                    {src.label}{src.count ? ` ${src.count}` : ''}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            {openLoading && !openIcons.length ? (
+              <View style={styles.loadingRow}>
+                <ActivityIndicator size="small" color={colors.accent} />
+                <Text variant="label" color="muted2">正在加载开源图标库…</Text>
+              </View>
+            ) : openIcons.length ? (
+              <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+                {openIcons.map(icon => {
+                  const paint = icon.paint || getIconPaint(icon.id);
+                  if (!paint) return null;
+                  return (
+                    <Pressable
+                      key={icon.id}
+                      onPress={() => pickGlyph(icon.id, icon.zh || icon.label || icon.name || icon.id, paint)}
+                      scaleTo={0.92}
+                      style={styles.cell}>
+                      <IconGlyph paint={paint} size={26} color={colors.text} />
+                      <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
+                        {icon.zh || icon.label || icon.name || icon.id}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                {openHasMore ? (
+                  <Pressable
+                    onPress={() => void loadOpenPage(openIcons.length, true)}
+                    scaleTo={0.97}
+                    disabled={openLoading}
+                    style={styles.moreBtn}>
+                    <Text variant="label" weight="700" color="accent">
+                      {openLoading ? '加载中…' : `加载更多（已显示 ${openIcons.length} / ${openTotal || '…'}）`}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </ScrollView>
+            ) : openFallback.length ? (
+              <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+                {openFallback.map(icon => (
+                  <Pressable
+                    key={icon.id}
+                    onPress={() => pickGlyph(icon.id, icon.label || icon.zh || icon.name || icon.id, icon.paint)}
+                    scaleTo={0.92}
+                    style={styles.cell}>
+                    <IconGlyph paint={icon.paint} size={26} color={colors.text} />
+                    <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
+                      {icon.label || icon.zh || icon.name || icon.id}
+                    </Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+            ) : (
+              <View style={styles.emptyBox}>
+                <Text variant="label" color="muted2" align="center">
+                  {openError || (openLoading ? '正在加载开源图标库…' : '没有匹配的图标，换个关键词或来源试试。')}
+                </Text>
+                {openError ? (
+                  <Pressable onPress={() => void loadOpenPage(0, false)} scaleTo={0.96} style={styles.moreBtn}>
+                    <Text variant="label" weight="700" color="accent">重试</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            )}
+          </>
+        ) : null}
+
+        {tab === 'official' ? (
+          officialLoading && !officialIcons.length ? (
+            <View style={styles.loadingRow}>
+              <ActivityIndicator size="small" color={colors.accent} />
+              <Text variant="label" color="muted2">正在加载高驰官方图标…</Text>
+            </View>
+          ) : officialIcons.length ? (
+            <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+              {officialIcons
+                .filter(asset => {
+                  const q = query.trim().toLowerCase();
+                  if (!q) return true;
+                  return `${asset.key} ${asset.category}`.toLowerCase().includes(q);
+                })
+                .map(asset => (
+                  <Pressable
+                    key={asset.id}
+                    onPress={() => void pickOfficial(asset)}
+                    scaleTo={0.92}
+                    style={styles.cell}>
+                    <Image
+                      source={{uri: officialIconUrl(asset)}}
+                      style={styles.officialImg}
+                      resizeMode="contain"
+                    />
+                    <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
+                      {busyKey === `official:${asset.id}` ? '加载中…' : asset.key.replace(/_icon$/, '')}
+                    </Text>
+                  </Pressable>
+                ))}
+              {!officialIcons.some(asset => `${asset.key} ${asset.category}`.toLowerCase().includes(query.trim().toLowerCase())) ? (
+                <Text variant="label" color="muted2">没有匹配的官方图标。</Text>
+              ) : null}
+            </ScrollView>
+          ) : (
+            <View style={styles.emptyBox}>
+              <Text variant="label" color="muted2" align="center">
+                {officialError || '还没有官方图标索引：先导入一份高驰官方表盘，或稍后再试。'}
+              </Text>
+            </View>
+          )
+        ) : null}
+      </View>
+    </Sheet>
+  );
+}
+
+/** 草稿里用到开源/官方库图标时，冷启动把 paint 预取回来注册（否则预览会退回默认字形）。 */
+export async function ensureSlotIconPaints(design: {layers?: any[]; aod?: {layers?: any[]}} | null | undefined): Promise<number> {
+  if (!design) return 0;
+  const missing = new Set<string>();
+  const scan = (layers: any[] | undefined) => {
+    for (const layer of layers || []) {
+      if (!layer || layer.kind !== 'slot' || !layer.slotIcons) continue;
+      for (const spec of Object.values(layer.slotIcons as Record<string, any>)) {
+        const id = String(spec?.icon || '').trim();
+        if (id && !getIconPaint(id)) missing.add(id);
+      }
+    }
+  };
+  scan(design.layers);
+  scan(design.aod?.layers);
+  if (!missing.size) return 0;
+  try {
+    const icons = await fetchIconsByIds([...missing]);
+    let added = 0;
+    for (const icon of icons) {
+      if (icon?.paint && registerIconPaint(icon.id, icon.paint)) added += 1;
+    }
+    return added;
+  } catch {
+    return 0;
+  }
+}
+
+const styles = StyleSheet.create({
+  body: {flex: 1, paddingHorizontal: space.l, paddingBottom: space.l},
+  tabs: {flexDirection: 'row', gap: space.s, marginTop: space.s, marginBottom: space.s},
+  tab: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 38,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.line,
+  },
+  tabOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
+  search: {
+    height: 42,
+    borderRadius: radius.md,
+    backgroundColor: colors.sand,
+    paddingHorizontal: 12,
+    color: colors.text,
+    fontSize: 14,
+    marginBottom: 8,
+  },
+  chips: {gap: 6, paddingBottom: 8, paddingRight: 8},
+  chip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.line,
+  },
+  chipOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
+  grid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingBottom: 24},
+  cell: {
+    width: '22.5%',
+    minHeight: 78,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.line,
+  },
+  cellLabel: {maxWidth: '100%', fontSize: 10},
+  officialImg: {width: 32, height: 32},
+  loadingRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 18},
+  emptyBox: {alignItems: 'center', paddingVertical: 22, gap: 10},
+  moreBtn: {
+    width: '100%',
+    alignItems: 'center',
+    paddingVertical: 12,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.line,
+  },
+});

@@ -93,9 +93,13 @@ export function buildDesignPackageFromArchive({ archiveBytes, name = "", firmwar
   try { parsed = importCorosPackage({ entries, watchfaceName: String(name || ""), firmwareType: String(firmwareType || "") }); }
   catch (e) { return { ok: false, code: "IMPORT_FAILED", message: `归档解析失败：${e?.message || e}` }; }
   const design = parsed?.design;
-  if (!design || !Array.isArray(design.components) || !design.components.length) {
-    return { ok: false, code: "IMPORT_EMPTY", message: "归档里没有可识别的表盘控件（可能是成品包 / 恢复包）。" };
+  if (!design || !Array.isArray(design.components)) {
+    return { ok: false, code: "IMPORT_EMPTY", message: "归档里没有可识别的设计主体（可能是成品包 / 恢复包）。" };
   }
+  /* 2026-12-15：纯静态壁纸表盘（config 里所有 control_* 为空）也允许生成设计包 ——
+     compileDesignPackageToCoros 的 staticMode（firmware.length===0）会用预览图烘成背景，
+     产出可安装的静态表盘。此前一律判 IMPORT_EMPTY，导致后台「有源 ZIP」但 App 永远等待适配。 */
+  const staticOnly = design.components.length === 0;
 
   const sourceScreen = Number(design?.importMeta?.sourceScreen) || 390;
   const masterDir = `watchface_${sourceScreen}x${sourceScreen}`;
@@ -135,7 +139,8 @@ export function buildDesignPackageFromArchive({ archiveBytes, name = "", firmwar
     }
     if (frames.length) { fonts.push({ id: fontId, frames }); frameCount += frames.length; }
   }
-  if (!fonts.length) return { ok: false, code: "FONTS_MISSING", message: "归档里的字模目录没找到（config 指向的目录不在主分辨率下）。" };
+  if (!staticOnly && !fonts.length) return { ok: false, code: "FONTS_MISSING", message: "归档里的字模目录没找到（config 指向的目录不在主分辨率下）。" };
+  if (staticOnly) scaleWarnings.push("源归档没有动态控件：生成的是静态表盘（时间/日期不会变化）");
 
   const extraFiles = [];
   for (const f of parsed.sourceFiles || []) {

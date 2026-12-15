@@ -25,7 +25,7 @@ const px = (v) => Math.round(Number(v) * K * 100) / 100;
 const TIME_PARTS = {hours: 'hours', minutes: 'minutes'};
 const NUMBER_METRICS = {steps: 'steps', calories: 'calories'};
 
-function componentOfLayer(layer, index) {
+export function componentOfLayer(layer, index) {
   const kind = String(layer?.kind || '');
   let type = '';
   const binding = {};
@@ -33,6 +33,7 @@ function componentOfLayer(layer, index) {
     case 'time': type = 'time'; break;
     case 'hours': type = 'time'; binding.part = 'hours'; break;
     case 'minutes': type = 'time'; binding.part = 'minutes'; break;
+    case 'seconds': type = 'time'; binding.part = 'seconds'; break;
     case 'date': type = 'date'; break;
     case 'weekday': type = 'date'; binding.part = 'weekday'; break;
     case 'heart': type = 'heartRate'; break;
@@ -44,6 +45,7 @@ function componentOfLayer(layer, index) {
     case 'text': type = 'text'; break;
     case 'shape': type = 'shape'; break;
     case 'image': type = 'image'; break;
+    case 'bgImage': type = 'image'; break;
     default: return null;
   }
 
@@ -56,6 +58,7 @@ function componentOfLayer(layer, index) {
     fontSize: px(layer.fontSize ?? 28),
     color: String(layer.color || '#1A1A1A'),
     align: layer.align === 'left' || layer.align === 'right' ? layer.align : 'center',
+    ...(layer.alignV === 'top' || layer.alignV === 'bottom' ? {alignV: layer.alignV} : null),
     fontWeight: Number(layer.fontWeight ?? 400) || 400,
   };
   if (Number(layer.strokeWidth)) {
@@ -97,6 +100,11 @@ function componentOfLayer(layer, index) {
       name: String(layer.officialFont.name || ''),
       w: Number(layer.officialFont.w) || 0,
       h: Number(layer.officialFont.h) || 0,
+      /* 2026-12-15：mask/source 必须随设计稿保留，否则编译链判断不出这是导入的蒙版官方字模，
+         不会按亮度转 alpha 再染成组件颜色 → 装到表上黑字/像素块。 */
+      ...(layer.officialFont.mask === true ? {mask: true} : null),
+      ...(layer.officialFont.source ? {source: String(layer.officialFont.source)} : null),
+      ...(layer.officialFont.sourceDir ? {sourceDir: String(layer.officialFont.sourceDir)} : null),
     };
     style.fontSource = 'official';
   }
@@ -105,10 +113,16 @@ function componentOfLayer(layer, index) {
 
   if (type === 'text') binding.content = String(layer.text || '');
   if (type === 'image' && layer.imageId) binding.imageId = String(layer.imageId);
-  if (type === 'image' && layer.imageLayer) binding.layer = layer.imageLayer;
+  if (type === 'image' && (layer.imageLayer || kind === 'bgImage')) {
+    binding.layer = kind === 'bgImage' ? 'background' : layer.imageLayer;
+  }
+  /* FX-2304：后景图是「衬于时间之下」的那一层，不能被后加的 z 顶到最上面。
+     排序器（orderComponentsForPaint）也认这个形状；这里同时写一个最低 z，
+     让任何按 z 读取设计稿的消费者都不会把它画在时间/指针上面。 */
+  const backgroundImage = type === 'image' && binding.layer === 'background';
   if (type === 'shape') {
     binding.shape = layer.shape === 'circle' ? 'circle' : 'rect';
-    if (Number(layer.radius)) binding.radius = Number(layer.radius);
+    if (Number(layer.radius)) binding.radius = px(layer.radius);
     if (layer.fillColor) binding.fillColor = String(layer.fillColor);
     if (Number(layer.shapeStrokeWidth)) {
       binding.strokeWidth = px(layer.shapeStrokeWidth);
@@ -120,6 +134,15 @@ function componentOfLayer(layer, index) {
     binding.timeFormat = layer.timeFormat === '12' ? '12' : '24';
   }
   if (type === 'date') {
+    const part = layer.kind === 'weekday'
+      ? 'weekday'
+      : (layer.datePart
+        || (layer.showWeekday || layer.dateFormat === 'weekday'
+          ? 'weekday'
+          : (layer.dateFormat ? '' : 'monthDay')));
+    if (part) binding.part = String(part);
+    if (layer.monthFormat) binding.monthFormat = String(layer.monthFormat);
+    if (layer.dateLanguage) binding.language = String(layer.dateLanguage);
     if (layer.dateFormat) binding.dateFormat = String(layer.dateFormat);
     if (layer.showWeekday) binding.showWeekday = true;
   }
@@ -176,9 +199,9 @@ function componentOfLayer(layer, index) {
     },
     rotation: Number(layer.rotation || 0),
     opacity: layer.opacity === undefined ? 1 : Math.min(1, Math.max(0, Number(layer.opacity))),
-    visible: true,
+    visible: layer.visible !== false,
     locked: false,
-    z: index,
+    z: backgroundImage ? -1 : index,
     style,
     binding,
   };
@@ -186,7 +209,7 @@ function componentOfLayer(layer, index) {
 
 /**
  * @param {object} design App 的 EditorDesign
- * @param {{name?:string, author?:string, targetId?:string}} options
+ * @param {{name?:string, author?:string, targetId?:string, allowEmptyComponents?:boolean}} options
  * @returns {{ok:boolean, design?:object, backgroundAsset?:boolean, imageIds:string[], message?:string}}
  */
 export function designJsonFromEditor(design, options = {}) {
@@ -201,7 +224,9 @@ export function designJsonFromEditor(design, options = {}) {
     if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
     components.push(built);
   });
-  if (!components.length) return {ok: false, message: '这一版没有任何可发布的元素'};
+  /* 编辑器要「只渲染背景、元素交给矢量叠加层画」时会传 allowEmptyComponents：
+     这时没有任何组件也是合法的（否则拿不到背景图，画布会退回整张矢量）。 */
+  if (!components.length && !options.allowEmptyComponents) return {ok: false, message: '这一版没有任何可发布的元素'};
 
   const palette = Array.isArray(design.palette) ? design.palette : ['#101418', '#F5F5F5'];
   const background = {color: String(palette[0] || '#101418'), opacity: 1};
@@ -218,6 +243,11 @@ export function designJsonFromEditor(design, options = {}) {
     version: 1,
     background,
     components,
+    /* 2026-12-15：导入稿的来源信息（源模板 ID / 源配置原文）随简易编辑器设计稿继续传递，
+       否则 simple 编译链拿不到 srcTemplateId，模板底稿回退与完整编辑器不一致。 */
+    ...(design.importMeta && typeof design.importMeta === 'object'
+      ? {importMeta: JSON.parse(JSON.stringify(design.importMeta))}
+      : null),
   };
   /* FX-2237bv：未建模组件（指针等）原样带回网页 design（预览与发布都还能画）。 */
   const rawComponents = Array.isArray(design.rawComponents) ? design.rawComponents : [];
@@ -231,14 +261,22 @@ export function designJsonFromEditor(design, options = {}) {
     const known = new Set(components.map((c) => c.id));
     const aodComponents = [];
     design.aod.layers.forEach((layer, index) => {
-      if (!layer || layer.visible === false) return;
+      if (!layer) return;
       const id = String(layer.id || `aod${index}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80) || `aod${index}`;
-      /* 亮屏已有的组件在 AOD 里只写 {id}（覆盖），AOD 专属元素才写完整对象。 */
-      if (known.has(id)) { aodComponents.push({id}); return; }
+      const isKnown = known.has(id);
+      /* AOD 专属且已隐藏：不用出现在覆盖里。亮屏已有的 id 必须留着，才能把「在息屏隐藏」传到引擎。 */
+      if (!isKnown && layer.visible === false) return;
+      /* ⚠ 2026-12-14（站长：「息屏元素没有采用上一层，反而是重新给了一套字体」）：
+         以前亮屏已有的 id 只写 `{id}` —— 那等于「完全跟随」，**在息屏里改的字号/颜色/位置全部丢失**；
+         而 AOD 专属 id 又是完整对象 ⇒ 引擎在亮屏组件之上再叠一套，出现双层字/字体变大。
+         现在一律写完整覆盖（同 id = 覆盖原组件；新 id = 息屏专属组件），两种形状都对。 */
       const built = componentOfLayer(layer, index);
-      if (!built) return;
-      if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
-      aodComponents.push(built);
+      if (built) {
+        if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
+        aodComponents.push(built);
+      } else if (isKnown) {
+        aodComponents.push({id});
+      }
     });
     out.modeOverrides = {
       aod: {

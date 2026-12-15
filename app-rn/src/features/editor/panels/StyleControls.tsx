@@ -4,10 +4,10 @@ import {colors, radius, space} from '../../../design/tokens';
 import type {Layer} from '../../../domain/types';
 import {Text} from '../../../ui/Text';
 import {Pressable} from '../../../ui/Pressable';
-import {Icon, type IconName} from '../../../ui/Icon';
+import {Icon} from '../../../ui/Icon';
+import {IconPickerSheet, type IconPickChoice} from '../../../components/IconPickerSheet';
 import {Slider} from '../../../ui/Slider';
 import {Button} from '../../../ui/Button';
-import {Sheet} from '../../../ui/Sheet';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {ColorField} from './ColorField';
 
@@ -20,14 +20,15 @@ type Props = {
   aod?: boolean;
   onOpenFonts?: (kind: 'official' | 'open' | 'upload') => void;
   onDelete?: () => void;
-  layoutProblems?: number;
-  onFixLayout?: () => void;
+  /** 官方图标按目标机型屏取帧。 */
+  screen?: number;
 };
 
 const TEXT_KINDS = new Set<Layer['kind']>([
   'time',
   'hours',
   'minutes',
+  'seconds',
   'date',
   'weekday',
   'steps',
@@ -38,12 +39,6 @@ const TEXT_KINDS = new Set<Layer['kind']>([
   'slot',
   'text',
 ]);
-
-const ICONS: IconName[] = [
-  'heart', 'battery', 'clock', 'dial', 'text', 'shape', 'image',
-  'sliders', 'cloud', 'star', 'compass', 'device', 'profile', 'settings', 'lock',
-  'plus', 'minus', 'check', 'close', 'search', 'pen', 'copy', 'trash',
-];
 
 const SLOT_METRICS: {id: string; label: string}[] = [
   {id: 'steps', label: '步数'},
@@ -140,12 +135,10 @@ export function StyleControls({
   aod = false,
   onOpenFonts,
   onDelete,
-  layoutProblems = 0,
-  onFixLayout,
+  screen = 466,
 }: Props) {
   const [more, setMore] = useState(false);
   const [iconOpen, setIconOpen] = useState(false);
-  const [iconMetric, setIconMetric] = useState<string | null>(null);
 
   if (!layer) {
     return (
@@ -190,15 +183,6 @@ export function StyleControls({
 
   return (
     <View>
-      {layoutProblems > 0 && onFixLayout ? (
-        <View style={styles.fix}>
-          <Text variant="caption" weight="700">
-            {layoutProblems} 处排版问题（越界 / 重叠）
-          </Text>
-          <Button label="一键修复（可撤销）" onPress={onFixLayout} full style={styles.fixBtn} />
-        </View>
-      ) : null}
-
       <Text variant="caption" color="muted2" style={styles.current}>
         正在改：<Text variant="caption" weight="700">{layer.name}</Text>
       </Text>
@@ -248,7 +232,7 @@ export function StyleControls({
         </>
       ) : null}
 
-      {layer.kind === 'text' ? (
+      {layer.kind === 'text' && !layer.textLocked && String(layer.text || '').trim() !== ':' ? (
         <Section title="文字内容">
           <TextInput
             defaultValue={layer.text || ''}
@@ -361,16 +345,19 @@ export function StyleControls({
                 ))}
               </View>
             ) : null}
-            <RangeRow
-              label="字重"
-              value={layer.fontWeight ?? 600}
-              min={100}
-              max={900}
-              step={100}
-              /* FX-2208：加粗多少 = 字重（100–900），拖动时就能看到变化。 */
-              onLive={v => onLive({fontWeight: v})}
-              onCommit={v => onCommit({fontWeight: v})}
-            />
+            {/* 2026-12-15（站长）：官方字库不能调字重 —— 不显示这一条。 */}
+            {!layer.officialFont ? (
+              <RangeRow
+                label="字重"
+                value={layer.fontWeight ?? 600}
+                min={100}
+                max={900}
+                step={100}
+                /* FX-2208：加粗多少 = 字重（100–900），拖动时就能看到变化。 */
+                onLive={v => onLive({fontWeight: v})}
+                onCommit={v => onCommit({fontWeight: v})}
+              />
+            ) : null}
             {layer.kind === 'time' || (layer.kind === 'text' && (layer.text || '').trim().length > 1) ? (
               <RangeRow
                 label="字距"
@@ -386,7 +373,9 @@ export function StyleControls({
       ) : null}
 
       <Section title="位置">
-        {/* FX-2208：与网页 data-fw-pos 同一口径（上面 = 12% 顶 + 半高；下面 = 88% - 半高）。 */}
+        {/* 2026-12-15（站长）：与网页 `fw-subcap 上下` + `fw-actions` / `fw-seg` 同一布局：
+            上下三颗（上面/中间/下面），文字类再一行左右（靠左/居中/靠右）。 */}
+        <Text variant="label" color="muted2" style={styles.subcap}>上下</Text>
         <View style={styles.posRow}>
           {(() => {
             const h =
@@ -415,19 +404,25 @@ export function StyleControls({
           })()}
         </View>
         {isText ? (
-          <View style={styles.segRow}>
-            {(['left', 'center', 'right'] as const).map(a => (
-              <Pressable
-                key={a}
-                onPress={() => onCommit({align: a})}
-                scaleTo={0.94}
-                style={[styles.seg, layer.align === a && styles.segOn]}>
-                <Text variant="label" weight="600" color={layer.align === a ? 'accent' : 'muted'}>
-                  {a === 'left' ? '靠左' : a === 'center' ? '居中' : '靠右'}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
+          <>
+            <Text variant="label" color="muted2" style={styles.subcap}>左右</Text>
+            <View style={styles.posRow}>
+              {(['left', 'center', 'right'] as const).map(a => {
+                const on = layer.align === a || (a === 'center' && !layer.align);
+                return (
+                  <Pressable
+                    key={a}
+                    onPress={() => onCommit({align: a})}
+                    scaleTo={0.95}
+                    style={[styles.posBtn, on && styles.posBtnOn]}>
+                    <Text variant="label" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
+                      {a === 'left' ? '靠左' : a === 'center' ? '居中' : '靠右'}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </>
         ) : null}
       </Section>
 
@@ -436,17 +431,20 @@ export function StyleControls({
           <View style={styles.segRow}>
             <Toggle label={strokeOn ? '已描边' : '描边'} on={strokeOn} onPress={() => onCommit({strokeWidth: strokeOn ? 0 : 2})} />
             <Toggle label={bold ? '已加粗' : '加粗'} on={bold} onPress={() => onCommit({fontWeight: bold ? 400 : 700})} />
-            <Toggle label={italic ? '已斜体' : '斜体'} on={italic} onPress={() => onCommit({italicAngle: italic ? 0 : 12})} />
+            {/* 2026-12-14（站长）：倾斜要**先点开**才出现下面的角度摇杆，默认不占位。 */}
+            <Toggle label={italic ? '已倾斜' : '倾斜'} on={italic} onPress={() => onCommit({italicAngle: italic ? 0 : 12})} />
           </View>
-          <RangeRow
-            label="倾斜"
-            value={layer.italicAngle ?? 0}
-            min={-45}
-            max={45}
-            unit="°"
-            onLive={v => onLive({italicAngle: v})}
-            onCommit={v => onCommit({italicAngle: v})}
-          />
+          {italic ? (
+            <RangeRow
+              label="倾斜角度"
+              value={layer.italicAngle ?? 0}
+              min={-45}
+              max={45}
+              unit="°"
+              onLive={v => onLive({italicAngle: v})}
+              onCommit={v => onCommit({italicAngle: v})}
+            />
+          ) : null}
           {strokeOn ? (
             <>
               <RangeRow
@@ -482,7 +480,18 @@ export function StyleControls({
       {isSlot ? (
         <>
           <Section title="图标">
-            <Button label="换图标" onPress={() => { setIconMetric(null); setIconOpen(true); }} full />
+            {/* 2026-12-15（站长）：「换图标好像两套按钮」——只留这一个入口，打开统一图标选择器
+                （内置 / 开源图标库 / 高驰官方图标）；尺寸与左右/上下也只在图标这一块调。 */}
+            <Button
+              label={`换图标（${SLOT_METRICS.find(m => m.id === slotPreview)?.label || slotPreview}）`}
+              onPress={() => setIconOpen(true)}
+              full
+            />
+            <Text variant="label" color="muted2" style={styles.note}>
+              支持内置图标、开源图标库（Bootstrap / Phosphor…）和高驰官方图标；选中的图标用于「预览哪个指标」那一项。
+            </Text>
+          </Section>
+          <Section title="图标大小与位置">
             <RangeRow
               label="大小"
               value={layer.iconScale ?? 1}
@@ -555,22 +564,6 @@ export function StyleControls({
                 trackColor={{false: colors.panel3, true: colors.accent2}}
                 thumbColor={layer.slotShowIcon !== false ? colors.accent : colors.panel}
               />
-            </View>
-            <View style={styles.slotGrid}>
-              {slotMetrics.map(id => (
-                <Pressable
-                  key={`icon-${id}`}
-                  onPress={() => {
-                    setIconMetric(id);
-                    setIconOpen(true);
-                  }}
-                  scaleTo={0.95}
-                  style={styles.slotChip}>
-                  <Text variant="label" color="muted">
-                    {SLOT_METRICS.find(m => m.id === id)?.label || id} · 换图标
-                  </Text>
-                </Pressable>
-              ))}
             </View>
           </Section>
         </>
@@ -702,68 +695,23 @@ export function StyleControls({
         </>
       ) : null}
 
-      <View style={styles.row}>
-        <Text variant="caption" weight="600" style={styles.rowLabel}>
-          名称
-        </Text>
-        <TextInput
-          defaultValue={layer.name}
-          onChangeText={name => onLive({name})}
-          onBlur={() => onCommit({name: layer.name})}
-          placeholder="图层名称"
-          placeholderTextColor={colors.muted2}
-          style={styles.input}
-        />
-      </View>
-
-      {onDelete ? (
-        <Button label="删掉" variant="ghost" full onPress={onDelete} style={styles.deleteBtn} />
-      ) : null}
-
-      {aod ? (
-        <Text variant="label" color="muted2" style={styles.hint}>
-          息屏样式与亮屏同一套参数；改的是息屏图层。
-        </Text>
-      ) : null}
-
-      <Sheet visible={iconOpen} onClose={() => setIconOpen(false)} heightRatio={0.5} expandable>
-        <View style={styles.iconSheet}>
-          <Text variant="headline" weight="700">
-            换图标
-          </Text>
-          <Text variant="caption" color="muted2" style={styles.note}>
-            选一个图标。
-          </Text>
-          <View style={styles.iconGrid}>
-            {ICONS.map(name => (
-              <Pressable
-                key={name}
-                onPress={() => {
-                  if (iconMetric) {
-                    onCommit({
-                      slotIcons: {
-                        ...(layer.slotIcons || {}),
-                        [iconMetric]: {...(layer.slotIcons?.[iconMetric] || {}), icon: name},
-                      },
-                    });
-                  } else {
-                    onCommit({
-                      slotIcons: {
-                        ...(layer.slotIcons || {}),
-                        [slotPreview]: {...(layer.slotIcons?.[slotPreview] || {}), icon: name},
-                      },
-                    });
-                  }
-                  setIconOpen(false);
-                }}
-                scaleTo={0.92}
-                style={styles.iconCell}>
-                <Icon name={name} size={20} color="text" />
-              </Pressable>
-            ))}
-          </View>
-        </View>
-      </Sheet>
+      <IconPickerSheet
+        visible={iconOpen}
+        onClose={() => setIconOpen(false)}
+        title={`换图标（${SLOT_METRICS.find(m => m.id === slotPreview)?.label || slotPreview}）`}
+        screen={screen}
+        onPick={(choice: IconPickChoice) => {
+          if (!isSlot) return;
+          const prev = layer.slotIcons?.[slotPreview] || {};
+          const nextSpec =
+            choice.kind === 'glyph'
+              ? {...prev, icon: choice.id, image: undefined}
+              : {...prev, image: choice.dataUrl, icon: undefined};
+          onCommit({
+            slotIcons: {...(layer.slotIcons || {}), [slotPreview]: nextSpec},
+          });
+        }}
+      />
     </View>
   );
 }
@@ -805,6 +753,7 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   fontBtnLabel: {width: '100%', textAlign: 'center'},
+  subcap: {marginBottom: space.xs, marginTop: space.xs},
   posRow: {flexDirection: 'row', gap: space.s, marginBottom: space.m},
   posBtnOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
   posBtn: {

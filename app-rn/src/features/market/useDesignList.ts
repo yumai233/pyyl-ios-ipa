@@ -21,9 +21,17 @@ export type ListState = {
   hasMore: boolean;
 };
 
-const DEBOUNCE_MS = 300;
+const DEBOUNCE_MS = 250;
 
-/** 分页 + 搜索（300ms 防抖）+ 错误/重试 的唯一列表逻辑。 */
+/**
+ * 分页 + 搜索防抖（250ms）+ 错误/重试 的唯一列表逻辑。
+ *
+ * 2026-12-15（站长：搜索切换卡顿/结果不对）：以前用一个布尔闸门直接挡掉请求 ——
+ * 搜索词/筛选一变，若上一单还在路上，新单被丢掉且不会补发（列表停在旧结果，
+ * 看起来就是「切换很卡、搜了没反应」）。现在用请求序号丢弃过期响应：新搜索
+ * 立即发；旧响应回来发现序号过期直接忽略；加载更多也不再阻塞新搜索。
+ * 另外已经有列表时不闪骨架（避免每次输入都白屏一下）。
+ */
 export function useDesignList({repo, pageSize = 8, q, groupId, enabled = true}: Params): ListState {
   const [items, setItems] = useState<Design[]>([]);
   const [total, setTotal] = useState(0);
@@ -33,7 +41,12 @@ export function useDesignList({repo, pageSize = 8, q, groupId, enabled = true}: 
   const [tick, setTick] = useState(0);
   const [debouncedQ, setDebouncedQ] = useState(q);
   const offset = useRef(0);
-  const inFlight = useRef(false);
+  const seq = useRef(0);
+  const loadingMoreRef = useRef(false);
+  const itemsRef = useRef<Design[]>([]);
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQ(q), DEBOUNCE_MS);
@@ -42,12 +55,15 @@ export function useDesignList({repo, pageSize = 8, q, groupId, enabled = true}: 
 
   const load = useCallback(
     async (reset: boolean) => {
-      if (!enabled || inFlight.current) return;
-      inFlight.current = true;
+      if (!enabled) return;
+      if (!reset && loadingMoreRef.current) return;
+      const mySeq = reset ? ++seq.current : seq.current;
       if (reset) {
-        setLoading(true);
         setError(null);
+        /* 已有结果时不清空列表：输入/切词不再白屏闪骨架；首次加载才显示 loading。 */
+        if (!itemsRef.current.length) setLoading(true);
       } else {
+        loadingMoreRef.current = true;
         setLoadingMore(true);
       }
       try {
@@ -57,16 +73,24 @@ export function useDesignList({repo, pageSize = 8, q, groupId, enabled = true}: 
           q: debouncedQ?.trim() || undefined,
           groupId,
         });
+        /* 过期响应（期间又搜了新词 / 刷新）直接丢弃，不覆盖新结果。 */
+        if (mySeq !== seq.current) return;
         offset.current = (reset ? 0 : offset.current) + res.items.length;
         setTotal(res.total);
         setItems(prev => (reset ? res.items : [...prev, ...res.items]));
       } catch (e) {
-        setError(e instanceof Error ? e.message : '请求失败');
-        if (reset) setItems([]);
+        if (mySeq !== seq.current) return;
+        setError(e instanceof Error ? e.message : '加载失败');
+        if (reset) {
+          offset.current = 0;
+          setItems([]);
+        }
       } finally {
-        inFlight.current = false;
-        setLoading(false);
-        setLoadingMore(false);
+        if (mySeq === seq.current) {
+          setLoading(false);
+          setLoadingMore(false);
+          loadingMoreRef.current = false;
+        }
       }
     },
     [repo, pageSize, debouncedQ, groupId, enabled],
@@ -76,7 +100,7 @@ export function useDesignList({repo, pageSize = 8, q, groupId, enabled = true}: 
     if (!enabled) return;
     offset.current = 0;
     void load(true);
-    // tick 用来手动重试
+    // tick 用来手动触发刷新
   }, [load, enabled, tick]);
 
   const reload = useCallback(() => {

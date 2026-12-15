@@ -8,6 +8,7 @@
    ============================================================ */
 import { buildDesignPackage } from "../../../src/watchfaces/editor/DesignPackage.mjs";
 import { designAssetRefs, dropMissingFontRefs } from "../../../src/watchfaces/editor/DesignValidate.mjs";
+import { normalizeDesignForPublish } from "../../../src/watchfaces/editor/DesignRepair.mjs";
 
 /** 1×1 透明 PNG（preview.png 必须有，编译链只校验存在）。 */
 export const PLACEHOLDER_PREVIEW_PNG = Uint8Array.from([
@@ -33,7 +34,9 @@ export function imageAssetsFromEntries(entries = []) {
 
 function clampName(name) {
   const text = String(name ?? "").trim() || "我的表盘";
-  return text.length > 20 ? text.slice(0, 20) : text;
+  /* 2026-12-15（对账）：网页 info.json 保留完整模板名（30 字），App 以前截到 20 字，
+     导致同一款表盘的 watchFaceTemplateName 不一致。放宽到 40，不截断合法名称。 */
+  return text.length > 40 ? text.slice(0, 40) : text;
 }
 
 /**
@@ -50,6 +53,10 @@ export function buildProjectPackage(project, options = {}) {
   if (!targetId) return { ok: false, message: "缺少目标机型" };
 
   let design = JSON.parse(JSON.stringify(project.design));
+  /* 2026-12-15（站长：完整编辑器发出去报 [DESIGN_UNKNOWN_KEY] design/targetId / coverUri）：
+     App 草稿信封会把页面用的 targetId / coverUri 塞在 design 上，它们不是 R01 设计稿键。
+     打包前统一走网页发布同一个 normalizeDesignForPublish（顺手修 layerOrder 裸 id）。 */
+  design = normalizeDesignForPublish(design).design;
   const assets = imageAssetsFromEntries(project.entries ?? []);
 
   /* 官方字模帧只在编辑器内存里（服务端按需返回），包里没有 assets/fonts/<id>/。
@@ -99,9 +106,40 @@ export function buildProjectPackage(project, options = {}) {
   /* FX-2237v：官方导入稿的 AOD 背景是 `modeOverrides.aod.background.imageId = aod_bg_import`。
      旧草稿（修复前导入的）没有这个素材字节，照旧会整单失败；这里只对 **AOD 背景** 做降级：
      没有字节就把引用清空（不显示 AOD 背景），亮屏/其它图片仍严格校验。 */
+  /* 设计里引用了但包里没有的图片：先从工程原始条目里按相对路径/文件名找回
+     （导入官方模板的 image 组件、透传图标常常引用源包里的 recovered/... / icons/...）。
+     找不到的才返回 missing 让 UI 说出来。 */
+  const entryList = Array.isArray(project.entries) ? project.entries : [];
+  const findEntryForAsset = (assetId) => {
+    const rel = String(assetId || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!rel) return null;
+    const base = rel.split("/").pop() || "";
+    let hit = entryList.find((entry) => {
+      const p = String(entry?.path || "").replace(/\\/g, "/").replace(/^\/+/, "");
+      return p === rel || p.endsWith(`/${rel}`);
+    });
+    if (hit) return hit;
+    if (!base) return null;
+    return entryList.find((entry) => {
+      const p = String(entry?.path || "").replace(/\\/g, "/").replace(/^\/+/, "");
+      return (p === base || p.endsWith(`/${base}`)) && /\.(png|jpe?g|webp)$/i.test(p);
+    }) || null;
+  };
   const aodBg = design?.modeOverrides?.aod?.background;
   if (aodBg && typeof aodBg === "object" && aodBg.imageId && !assets.has(String(aodBg.imageId))) {
     aodBg.imageId = null;
+  }
+  const collectMissing = () => {
+    const { refs: current } = designAssetRefs(design);
+    return current.filter((ref) => ref && !ref.bad && String(ref.kind || "").startsWith("image") && !assets.has(String(ref.id)));
+  };
+  let stillMissing = collectMissing();
+  for (const ref of stillMissing) {
+    const id = String(ref.id);
+    const entry = findEntryForAsset(id);
+    if (!entry || !entry.data || !entry.data.length) continue;
+    const ext = (String(entry.path || "").split(".").pop() || "png").toLowerCase();
+    assets.set(id, {id, ext, bytes: entry.data});
   }
   const { refs, unique } = designAssetRefs(design);
   const missing = [];
@@ -140,6 +178,7 @@ export function buildProjectPackage(project, options = {}) {
     assets: [...assets.values()],
     fonts: Array.isArray(options.fonts) ? options.fonts : [],
     refs,
+    extraFiles: Array.isArray(options.extraFiles) ? options.extraFiles : [],
   });
   return {...built, dropped: droppedFonts.dropped};
 }

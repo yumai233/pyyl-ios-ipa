@@ -17,7 +17,14 @@ export async function enqueueOutbox(item: OutboxItem): Promise<OutboxItem[]> {
 
 export async function updateOutbox(id: string, patch: Partial<OutboxItem>): Promise<OutboxItem[]> {
   const list = await readOutbox();
-  const next = list.map(item => (item.id === id ? {...item, ...patch} : item));
+  const next = list.map(item => (item.id === id ? {...item, ...patch, updatedAt: new Date().toISOString()} : item));
+  await kv.set(OUTBOX, next);
+  return next;
+}
+
+export async function removeOutboxItem(id: string): Promise<OutboxItem[]> {
+  const list = await readOutbox();
+  const next = list.filter(item => item.id !== id);
   await kv.set(OUTBOX, next);
   return next;
 }

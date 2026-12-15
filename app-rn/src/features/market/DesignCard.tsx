@@ -1,6 +1,5 @@
 import React from 'react';
 import {StyleSheet, View} from 'react-native';
-import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import type {Design} from '../../domain/types';
 import {colors, radius} from '../../design/tokens';
 import {shape} from '../../design/platform';
@@ -9,8 +8,7 @@ import {Pressable} from '../../ui/Pressable';
 import {setDetailOrigin} from '../../ui/detailOrigin';
 import {useRef} from 'react';
 import {Text} from '../../ui/Text';
-import {MorphIcon} from '../../ui/MorphIcon';
-import {motionMs, dur} from '../../design/motion';
+import {Icon} from '../../ui/Icon';
 import {CARD_CHROME, CARD_GEOMETRY, cardBoxHeight, coverSize} from '../../ui/cardGeometry';
 import {hapticLight, hapticSuccess} from '../../ui/haptics';
 
@@ -43,18 +41,8 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
   const coverW = coverSize(width);
   const coverH = coverW;
   const cardHeight = cardBoxHeight(width);
-  /* 收藏态：空心心 → 实心心，用同一个 MorphIcon 过渡（站长要的「图标到图标之间形变」）。 */
-  const favP = useSharedValue(favorite ? 1 : 0);
-  React.useEffect(() => {
-    favP.value = withTiming(favorite ? 1 : 0, {duration: motionMs(dur.detail)});
-  }, [favorite, favP]);
-  const likeStyle = useAnimatedStyle(() => {
-    try {
-      return {transform: [{scale: 0.92 + 0.08 * favP.value}]};
-    } catch {
-      return {};
-    }
-  });
+  /* 2026-12-15（站长：快速滑动卡顿/白屏）：卡片不再为收藏态挂 Reanimated 节点与形变动画，
+     直接用普通 Icon —— 列表里几十张卡同屏时每张省掉一套 sharedValue/Animated.View。 */
   const pressFavorite = React.useCallback(() => {
     if (favorite) {
       hapticLight();
@@ -121,9 +109,7 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
           hitSlop={10}
           style={styles.like}
           accessibilityLabel={favorite ? '取消收藏' : '收藏'}>
-          <Animated.View style={likeStyle}>
-            <MorphIcon from="heart" to="heartFilled" progress={favP} size={15} color={favorite ? 'accent' : 'muted2'} />
-          </Animated.View>
+          <Icon name="heart" size={15} color={favorite ? 'accent' : 'muted2'} />
           <Text variant="label" weight="600" color={favorite ? 'accent' : 'muted2'} style={styles.likeText}>
             {likes}
           </Text>

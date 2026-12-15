@@ -299,7 +299,7 @@ export function DraftsScreen() {
                         {w.name || '未命名表盘'}
                       </Text>
                       <Text variant="label" color="muted2" numberOfLines={1} style={styles.sub}>
-                        {st.label} · {Number(w.modelCount || 0)} 个机型 · 更新 {fmtDate(w.updatedAt)}
+                        {st.label} · 更新 {fmtDate(w.updatedAt)}
                       </Text>
                       {note ? (
                         <Text variant="label" color="err" numberOfLines={2} style={styles.sub}>

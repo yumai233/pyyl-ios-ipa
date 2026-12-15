@@ -7,6 +7,7 @@ import {Pressable} from '../../../ui/Pressable';
 import {Icon} from '../../../ui/Icon';
 import {Chip} from '../../../ui/Chip';
 import {StyleControls} from './StyleControls';
+import {targetById} from '../wizard/createDesign';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -24,8 +25,6 @@ type Props = {
   onToggleVisible: (id: string) => void;
   onMove: (id: string, dir: -1 | 1) => void;
   onOpenFonts?: (kind: 'official' | 'open' | 'upload') => void;
-  layoutProblems?: number;
-  onFixLayout?: () => void;
 };
 
 export function StyleStep({
@@ -39,8 +38,6 @@ export function StyleStep({
   onToggleVisible,
   onMove,
   onOpenFonts,
-  layoutProblems,
-  onFixLayout,
 }: Props) {
   const layers = scope === 'aod' ? design.aod.layers : design.layers;
   const selected = layers.find(l => l.id === selectedId) ?? null;
@@ -52,11 +49,6 @@ export function StyleStep({
           <Text variant="caption" color="muted2" numberOfLines={1} style={styles.currentName}>
             正在改：{selected.name}
           </Text>
-          <Pressable onPress={() => onDelete(selected.id)} scaleTo={0.94} style={styles.currentDel}>
-            <Text variant="label" color="err">
-              删掉
-            </Text>
-          </Pressable>
         </View>
       ) : (
         <Text variant="caption" color="muted2" style={styles.empty}>
@@ -77,8 +69,7 @@ export function StyleStep({
         onCommit={patch => selected && onCommit(selected.id, patch)}
         onOpenFonts={onOpenFonts}
         onDelete={selected ? () => onDelete(selected.id) : undefined}
-        layoutProblems={layoutProblems}
-        onFixLayout={onFixLayout}
+        screen={targetById(design.targetId)?.width || 466}
       />
     </View>
   );

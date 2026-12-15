@@ -113,6 +113,7 @@ class WatchConnection {
   async bootstrap(): Promise<void> {
     if (this.autoTried || this.snapshot.connected) return;
     this.autoTried = true;
+    let ok = false;
     try {
       if (!(await hasBlePermissions())) return;
       await this.refreshKnown();
@@ -122,9 +123,13 @@ class WatchConnection {
       const info = await timeout(bleSession.connect(last.id, last.name), AUTO_CONNECT_MS);
       await rememberDevice(last.id, info.name || last.name);
       await this.refreshKnown();
+      ok = true;
     } catch {
       /* 上次那只不在附近 / 蓝牙没开：安静失败，等用户手动连 */
     } finally {
+      /* 2026-12-15：没权限 / 那次不在范围不是永久失败 —— 之前 autoTried 卡在 true，
+         回前台或进设备页永远不会再自动连上次那只表。失败后允许下一次再试。 */
+      if (!ok) this.autoTried = false;
       this.patch({autoConnecting: false});
     }
   }

@@ -9,7 +9,7 @@
  *      最近作品（8 个）+ 查看全部 / 分享主页。访客可看（与列表同一份公开投影）。
  */
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {FlatList, Linking, Share, StyleSheet, View} from 'react-native';
+import {FlatList, Linking, Share, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -27,6 +27,8 @@ import {EmptyState} from '../../ui/EmptyState';
 import {ErrorState} from '../../ui/ErrorState';
 import {useToast} from '../../ui/Toast';
 import {DesignCard} from '../market/DesignCard';
+import {CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
+import {VerifiedBadge} from '../../ui/VerifiedBadge';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {fetchAuthorPage, authorPageUrl, type AuthorPageResult, type PublicAuthor, type AuthorStats} from '../../data/remote/authorPage';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -50,6 +52,7 @@ export function AuthorScreen() {
   const route = useRoute<RouteProp<RootStackParamList, 'Author'>>();
   const insets = useSafeAreaInsets();
   const toast = useToast();
+  const {width} = useWindowDimensions();
   const {isFavorite, toggle} = useFavorites();
   const slug = String(route.params?.slug || '');
 
@@ -79,9 +82,12 @@ export function AuthorScreen() {
     void load();
   }, [load]);
 
-  /* 布局：卡片宽度 = (屏宽 - 两栏间距 - 页面留白) / 2 */
-  const [width, setWidth] = useState(0);
-  const cardWidth = Math.max(140, (width - space.screenPadding * 2 - space.m) / 2);
+  /* 布局：与首页 / 市场**同一套几何**（cardGeometry）。
+     2026-12-14（站长）：「作者页瀑布流的卡片上下间隙跟首页不一样」——
+     旧实现自己写 `(width - screenPadding*2 - space.m)/2` + `row.gap = space.m`，
+     而首页是 `gridCardWidth()`（12px 页边 + 8px 列距）+ `marginBottom 8`。
+     两套数字导致卡片更窄、上下贴在一起；现在只取那一份。 */
+  const cardWidth = gridCardWidth(width);
 
   const shown = useMemo(() => (all ? designs : designs.slice(0, PREVIEW)), [all, designs]);
   const avatarUri = author?.avatarUrl
@@ -104,11 +110,15 @@ export function AuthorScreen() {
   };
 
   const openDesign = (d: Design) => {
-    nav.navigate('Detail', {designId: d.id, ids: designs.map(x => x.id)});
+    /* 2026-12-14：从「作者页」再点一款表盘，必须和首页一样有「从卡片长到详情」的动画。
+       以前用 navigate：栈里已经有一个 Detail（是上一款）时会被**复用**而不是新开一屏，
+       看起来就是「没有动画 / 打开的还是上一款」。这里改用 push，新实例挂载时才会用
+       DesignCard 量到的卡片矩形做连续放大。 */
+    nav.push('Detail', {designId: d.id, ids: designs.map(x => x.id)});
   };
 
   return (
-    <View style={[styles.root, {paddingTop: insets.top}]} onLayout={e => setWidth(e.nativeEvent.layout.width)}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <PageHeader
         title="作者主页"
         onBack={() => nav.goBack()}
@@ -152,11 +162,7 @@ export function AuthorScreen() {
                     <Text variant="title" weight="800" numberOfLines={1} style={styles.name}>
                       {author.name}
                     </Text>
-                    {author.verified ? (
-                      <View style={styles.verified} accessibilityLabel="已认证作者">
-                        <Icon name="check" size={11} color="onAccent" strokeWidth={3} />
-                      </View>
-                    ) : null}
+                    {author.verified ? <VerifiedBadge note={author.verifiedNote} /> : null}
                   </View>
                   {author.uid != null || author.regNo != null ? (
                     <Text variant="label" color="muted2" numberOfLines={1}>
@@ -263,14 +269,6 @@ const styles = StyleSheet.create({
   heroMain: {flex: 1, marginLeft: space.m, minWidth: 0, gap: 4},
   nameRow: {flexDirection: 'row', alignItems: 'center', gap: 6},
   name: {flexShrink: 1},
-  verified: {
-    width: 16,
-    height: 16,
-    borderRadius: 8,
-    backgroundColor: colors.accent,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   bio: {lineHeight: 19, marginTop: 2},
   links: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6},
   linkChip: {
@@ -302,6 +300,11 @@ const styles = StyleSheet.create({
     marginBottom: space.s,
   },
   allBtn: {flexDirection: 'row', alignItems: 'center', gap: 2},
-  row: {paddingHorizontal: space.screenPadding, gap: space.m},
+  row: {
+    paddingHorizontal: CARD_GEOMETRY.rowPadH,
+    justifyContent: 'space-between',
+    /* 与首页 `gridRow` 同一份上下间隙（以前是 0，所以作者页卡片贴在一起）。 */
+    marginBottom: CARD_GEOMETRY.rowGap,
+  },
   empty: {paddingHorizontal: space.xl, paddingTop: space.l},
 });

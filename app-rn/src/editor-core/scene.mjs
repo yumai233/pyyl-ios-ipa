@@ -175,13 +175,23 @@ export function buildScene(project, options = {}) {
 
 /** 画布坐标（已按 scale 映射到 target）→ 命中的 layer（最上层优先）。 */
 export function hitTest(scene, x, y) {
-  const ordered = [...scene.layers].filter((layer) => layer.visible).sort((a, b) => b.order - a.order);
-  for (const layer of ordered) {
-    const box = layer.box;
-    if (!box) continue;
-    if (boundsContainsPoint({ x0: box.x, y0: box.y, x1: box.x + box.w, y1: box.y + box.h }, x, y)) return layer;
-  }
-  return null;
+  const hits = scene.layers
+    .filter((layer) => layer.visible)
+    .filter((layer) => {
+      const box = layer.box;
+      if (!box) return false;
+      return boundsContainsPoint({ x0: box.x, y0: box.y, x1: box.x + box.w, y1: box.y + box.h }, x, y);
+    });
+  if (!hits.length) return null;
+  /* 2026-12-14（站长）：「选完时间样式后选不中别的元素」。
+     时间被拆成时/分/秒后盒子仍然很大，按 z 取最上层会把整片画布都判给时间层。
+     这里改成**点中的元素里取面积最小的那个**（更具体的优先），同面积再按 z 从上到下。 */
+  hits.sort((a, b) => {
+    const area = (layer) => Math.max(1, Number(layer.box?.w) || 1) * Math.max(1, Number(layer.box?.h) || 1);
+    const byArea = area(a) - area(b);
+    return byArea !== 0 ? byArea : b.order - a.order;
+  });
+  return hits[0];
 }
 
 /** 选中框（含旋转后的包围盒只用于显示，编辑仍按未旋转盒子，和 Web 端一致）。 */

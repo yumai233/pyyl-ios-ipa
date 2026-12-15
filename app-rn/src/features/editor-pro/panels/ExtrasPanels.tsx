@@ -21,18 +21,14 @@ import {SIMULATION_SCENES} from '../../../../../src/watchfaces/editor/EditorSimu
 import {AOD_LIVE_VALUE_LIMIT, aodLiveValueCount} from '../../../../../src/watchfaces/editor/AodLimits.mjs';
 import {publishRightsOf} from '../../../../../src/watchfaces/editor/PublishRights.mjs';
 import {aodDiffers} from '../../../../../src/watchfaces/editor/DesignModes.mjs';
-import {withFontIds, renderDesignFontAssets} from '../../../../../src/watchfaces/editor/DesignFontExport.mjs';
-import {renderDesignPreview, compilePackage as compilePackageWithBake} from '../../../engine/bridge';
-import {buildRenderPayload} from '../renderPayload';
-import {decodeBase64} from '../../../data/local/base64';
 import {files} from '../../../data/local/files';
+import {rememberPackage} from '../../../data/local/library';
+import {enforceCacheLimit} from '../../../data/local/cachePolicy';
+import {enqueuePublishFailure} from '../../../data/local/outboxRunner';
 import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../../data/local/downloadProgress';
 import {kv} from '../../../data/local/kv';
-import {normalizeOfficialFont} from '../../../engine/bridge';
 import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
-import {compilePackage} from '../../../engine/bridge';
-import {publishBin} from '../../../data/remote/binPublish';
-import {buildPublishZip} from '../projectPackage';
+import {publishPackage} from '../../../data/remote/binPublish';
 import {prepareDesignFonts} from '../../../data/local/fonts';
 import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
 import {accountCall} from '../../../web/account/client';
@@ -44,6 +40,9 @@ import type {ProEditor} from '../useProEditor';
 import {ConfigPanel} from './ConfigPanel';
 import {PUBLISH_MODELS, DEFAULT_PUBLISH_MODEL, type PublishModel} from '../../../domain/publishModels';
 import {PublishActions} from '../../publish/PublishActions';
+import {compileFullProject} from '../../publish/compilePipeline';
+import {renderDesignPreview} from '../../../engine/bridge';
+import {buildRenderPayload} from '../renderPayload';
 
 /** 导出文件到 App 沙盒（工程 ZIP / BIN）：路径回传给界面显示，失败如实抛出。 */
 async function saveBlob(name: string, bytes: Uint8Array): Promise<string> {
@@ -66,14 +65,6 @@ function Notice({text, tone = 'info'}: {text: string; tone?: 'info' | 'warn'}) {
 
 /* ---------------- AOD ---------------- */
 
-/* FX-2223：编译链里「静态层」的定义（text/image/shape），只在烘焙时保留这些，
-   动态数值交给固件画，避免把时间/步数冻进背景。 */
-function staticOnlyDesign(design: Record<string, any>): Record<string, any> {
-  const STATIC = new Set(['text', 'image', 'shape']);
-  const components = (design.components ?? []).filter((component: any) =>
-    component && component.visible !== false && STATIC.has(String(component.type)));
-  return {...design, components};
-}
 export function AodPanel({editor}: {editor: ProEditor}) {
   const count = aodLiveValueCount(editor.project.design);
   const differs = aodDiffers(editor.project.design);
@@ -140,14 +131,40 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
   const nav = useNavigation<any>();
   const [busy, setBusy] = useState<'' | 'compile' | 'install' | 'publish'>('');
   const [message, setMessage] = useState('');
-  /** FX-2237v：编辑阶段不选机型；点发布/安装时才选，编译按所选机型的分辨率组。 */
-  const initialModel = useMemo(() => {
+  /** FX-2237v/2026-12-15：默认已连接手表/最高分辨率；发布/安装页里可以切机型。 */
+  const connectedModel = useMemo(() => {
     const connected = bleSession.connected?.target?.id;
-    return PUBLISH_MODELS.find(item => item.targetId === connected) ?? DEFAULT_PUBLISH_MODEL;
+    return PUBLISH_MODELS.find(item => item.targetId === connected) ?? null;
   }, []);
+  const initialModel = connectedModel ?? DEFAULT_PUBLISH_MODEL;
   const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
   const [bins, setBins] = useState<{targetId: string; bytes: Uint8Array; magic: string; sha256: string}[]>([]);
+  /* FX-2303：发布的是设计源包 ZIP（本轮编译同一次生成）；BIN 只用于安装。 */
+  const [packageZip, setPackageZip] = useState<Uint8Array | null>(null);
   const [shareUrl, setShareUrl] = useState('');
+  const [capturedCover, setCapturedCover] = useState('');
+  /* 封面永远取当前画布亮屏最新一帧；旧 coverUri 只作渲染失败时的兜底。 */
+  const projectCover = String(capturedCover || (editor.project.design as Record<string, any> | undefined)?.coverUri || '');
+  const ensureCover = async (): Promise<string> => {
+    try {
+      const fresh = await editor.renderCover();
+      if (fresh) {
+        setCapturedCover(fresh);
+        await editor.save(true, {coverUri: fresh}).catch(() => false);
+        return fresh;
+      }
+    } catch { /* 封面失败不拦安装 */ }
+    if (projectCover) return projectCover;
+    try {
+      const payload = buildRenderPayload(editor.project as any, 800, 'bright', editor.sample);
+      const out = await renderDesignPreview(payload);
+      if (out.dataUrl) {
+        setCapturedCover(out.dataUrl);
+        return out.dataUrl;
+      }
+    } catch { /* 封面失败不拦安装 */ }
+    return '';
+  };
   const rights = useMemo(() => {
     try {
       return publishRightsOf(editor.project.design);
@@ -161,7 +178,6 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
     setMessage('');
     try {
       const targetId = model.targetId;
-      const targetScreen = model.resolution;
       /* 字体库：编译前把用到的字体下载并注册进引擎（与网页 prepareDesignFonts 同一条）。 */
       const fontFailures = await prepareDesignFonts({
         layers: (editor.project.design.components ?? []).map((component: any) => ({
@@ -170,95 +186,37 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
           fontWeight: Number(component.style?.fontWeight) || 400,
         })),
       });
-      /* FX-2169：官方字模也要进包 —— 组件 style.officialFont 与选中的帧对应，
-         这里用同一个 DesignFontExport 生成 assets/fonts/<fontId>/，否则编译会回退模板字体。 */
       const officialFrames = (editor as unknown as {officialFontFrames?: {dataUrl: string; w: number; h: number}[]}).officialFontFrames;
       const officialId = (editor as unknown as {officialFontId?: string}).officialFontId;
-      let fonts: {id: string; frames: {name: string; bytes: Uint8Array}[]}[] = [];
-      if (officialFrames?.length && officialId) {
-        const byComponent = new Map<string, {dataUrls: string[]; w: number; h: number; kind: string}>();
-        for (const component of (editor.project.design as Record<string, any>).components ?? []) {
-          if (String(component?.style?.officialFont?.id || '') !== officialId) continue;
-          const fontSize = Number(component?.style?.fontSize) || 40;
-          /* FX-2222：fontSize 是 **800 母版 px**（design 里存的就是母版），目标高度 = fontSize × 目标屏 / 800。
-             以前除以 466 ⇒ 字模比布局大约 1.7 倍：表上字形过大、盒子错位。与网页 ensureOfficialFonts({heightScale: screen/800}) 同一条。 */
-          const height = Math.max(8, Math.round((fontSize * targetScreen) / 800));
-          /* 官方帧原尺寸各不相同：按组件字号归一化到目标高度，再交给 DesignFontExport。 */
-          const norm = await normalizeOfficialFont(officialFrames.map(frame => frame.dataUrl), height);
-          byComponent.set(String(component.id), {
-            dataUrls: norm.dataUrls,
-            w: norm.w,
-            h: norm.h,
-            kind: String(component?.style?.officialFont?.kind || 'digits'),
-          });
-        }
-        if (byComponent.size) {
-          const rendered = renderDesignFontAssets(withFontIds(editor.project.design as Record<string, any>), {
-            screen: targetScreen,
-            officialFonts: byComponent,
-          });
-          const toBytes = (url: string) => {
-            const comma = String(url).indexOf(',');
-            return decodeBase64(comma >= 0 ? String(url).slice(comma + 1) : String(url));
-          };
-          fonts = (rendered.fonts || []).map((font: any) => ({
-            id: String(font.id),
-            frames: (font.frames || []).map((frame: any) => ({name: String(frame.name), bytes: toBytes(String(frame.dataUrl))})),
-          }));
-        }
-      }
-
       const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string}[] = [];
       beginDownloadProgress('正在打包表盘…', null);
-      /* 每个机型各打一份设计包（manifest.model 必须与机型一致）。 */
-      /* FX-2222：与网页同一条 —— 发布前先 withFontIds，把 fontId 写进组件；
-         否则包里带了字模，编译也找不到它（会退回模板字体）。 */
-      const publishProject = {
-        ...editor.project,
-        design: withFontIds(editor.project.design as Record<string, any>, {fallbackToCustom: true}),
-      };
-      const packaged = await buildPublishZip(publishProject, {targetId, name: editor.project.name, author: '', fonts});
-      if (!packaged.ok || !packaged.zip) {
-        throw new Error(packaged.message || '打包失败');
-      }
-      /* FX-2223（站长 2026-12-12「必须和 Link 一致」）：静态层不再让编译链凭空重画，
-         而是用**同一个引擎渲染器**烘出目标分辨率 + 800 两张背景，交给编译链 ——
-         混排设计（静态文字/图片 + 动态数值）因此不会错位，字体也与预览同源。 */
-      const staticDesign = staticOnlyDesign(editor.project.design);
-      const bakeProject = {...editor.project, design: staticDesign};
-      const [bgTarget, bg800] = await Promise.all([
-        renderDesignPreview(buildRenderPayload(bakeProject, targetScreen)),
-        renderDesignPreview(buildRenderPayload({...bakeProject}, 800)),
-      ]);
-      const bake = {
-        backgroundPngBase64: String(bgTarget.dataUrl.split(',')[1] || ''),
-        background800PngBase64: String(bg800.dataUrl.split(',')[1] || ''),
-      };
-      const result = await compilePackageWithBake(
-        packaged.zip,
+      /* 2026-12-15（站长：导入官方表盘/模板后表上布局全是乱的）：
+         统一走 compileFullProject —— 与网页 getPublishPayload 同口径：
+         ① 静态层用同一个 DesignRender 烘焙成目标屏/800 背景；
+         ② 源包官方字模在引擎 WebView 里归一化并生成随包位图字库（RN 线程没有 document）；
+         ③ 原始源包条目拼成底稿交给编译链，模板字体/图标/配置原文不再丢；
+         ④ 打包前 normalizeDesignForPublish 清掉 targetId / coverUri 等非 R01 键。 */
+      const result = await compileFullProject(
+        editor.project as any,
         targetId,
         (ratio, stage) => updateDownloadProgress(ratio ?? 0, stage || '正在打包表盘…'),
-        bake,
-        (editor.project.design as Record<string, any>).publishMeta ?? null,
+        {
+          extraOfficialFont: officialId && officialFrames?.length ? {id: officialId, frames: officialFrames} : undefined,
+          publishMeta: (editor.project.design as Record<string, any>).publishMeta ?? null,
+        },
       );
       compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
-      /* FX-2222：动态数值由手表固件画，**只能用字模帧**；没有字模就会用固件字体，
-         与预览（真实字体）不完全一致。这里如实提醒，不假装一致。 */
-      const dynamicTypes = new Set(['time', 'number', 'date', 'battery', 'heartRate']);
-      const missingGlyph = (editor.project.design.components ?? []).filter((component: any) =>
-        component && component.visible !== false && dynamicTypes.has(String(component.type))
-        && !String(component?.style?.officialFont?.id || '').trim());
-      if (missingGlyph.length) {
-        setMessage(`提示：${missingGlyph.length} 个动态数值没有官方字模，表上会用固件字体（字形与预览可能不同）。`);
-      }
+      if (result.warnings?.length) setMessage(`编译提示：${result.warnings.slice(0, 2).join('；')}`);
       if (fontFailures.length) setMessage(`字体提示：${fontFailures.join('；')}（会回退内置字体）`);
       endDownloadProgress();
       setBins(compiled);
+      setPackageZip(result.packageZip ?? null);
       setCompiledModel(model);
       editor.setBin({bytes: compiled[0].bytes, sha256: compiled[0].sha256, magic: compiled[0].magic, model: compiled[0].targetId});
       /* FX-2237r：编译成功就落一份「我的表盘」（本机草稿 + 工程），但**不上云**。 */
       await editor.save().catch(() => {});
-      setMessage(`编译完成：${model.label}（${targetId}）${compiled[0].magic} ${compiled[0].bytes.length}B`);
+      await ensureCover();
+      setMessage(`编译完成：${compiled[0].magic} ${compiled[0].bytes.length}B`);
       return compiled;
     } catch (error) {
       hideDownloadProgress();
@@ -273,20 +231,34 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
     setBusy('publish');
     setMessage('');
     try {
-      if (!bins.length) throw new Error('先编译 BIN');
-      const result = await publishBin({
+      if (rights.ok === false) throw new Error(String((rights as {message?: string}).message || '改编或导入的表盘只能自己用，不能投稿到社区。'));
+      if (!bins.length || !packageZip?.length) throw new Error('先编译设计包');
+      const result = await publishPackage({
         name: meta.name || editor.project.name,
         authorName: meta.author,
         description: meta.description,
         targetId: model.targetId,
+        zip: packageZip,
         coverDataUrl: meta.coverDataUrl,
-        bins: bins.map(item => ({targetId: item.targetId, bytes: item.bytes})),
       });
       const url = `${API_BASE}/user#d=${encodeURIComponent(result.key || result.id)}`;
       setShareUrl(url);
       setMessage(`已提交：${result.key || result.id} · ${result.message}`);
     } catch (error) {
-      setMessage(`发布失败：${String((error as Error).message ?? error)}`);
+      const message = String((error as Error).message ?? error);
+      setMessage(`发布失败：${message}`);
+      /* 2026-12-15：断网/服务器抖动时入待上传队列；打开「离线内容」会自动重试。 */
+      if (packageZip?.length) {
+        await editor.save().catch(() => {});
+        await enqueuePublishFailure({
+          draftId: String((editor as any).draftId || (editor.project as any)?.design?.id || ''),
+          editorMode: 'advanced',
+          name: meta.name || editor.project.name,
+          author: meta.author,
+          description: meta.description,
+          targetId: model.targetId,
+        }, message).catch(() => {});
+      }
     } finally {
       setBusy('');
     }
@@ -296,12 +268,19 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
     setBusy('install');
     setMessage('');
     try {
-      const designId = String((editor.project as any)?.design?.id || (editor.project as any)?.id || `pro-${Date.now()}`);
+      /* 2026-12-15：designId 必须用完整编辑器真正的 draftId（以前是随机 pro-xxx，
+         导致草稿/槽位封面/已装标记对不上）；安装前再确保草稿与工程已落盘。 */
+      await editor.save().catch(() => {});
+      const designId = String((editor as any).draftId || (editor.project as any)?.design?.id || (editor.project as any)?.id || `pro-${Date.now()}`);
+      const coverUrl = await ensureCover();
       await files.savePackage(designId, bin.bytes);
       try { await kv.set(`package:target:${designId}`, bin.targetId); } catch { /* 目标机型缓存失败不拦安装 */ }
+      /* 2026-12-14：记下名字（离线中心会显示，而不是一串 id）。 */
+      await rememberPackage({id: designId, name: editor.project?.name, targetId: bin.targetId, coverUrl}).catch(() => {});
+      void enforceCacheLimit(undefined, {keepId: designId}).catch(() => {});
       /* FX-2237ck：先关掉整屏发布页，再去装机页（否则 Modal 会盖在装机页上面）。 */
       onClose?.();
-      nav.navigate('Install', {designId, name: editor.project.name});
+      nav.navigate('Install', {designId, name: editor.project.name, coverUrl});
     } catch (error) {
       setMessage(`准备安装包失败：${String((error as Error).message ?? error)}`);
     } finally {
@@ -331,11 +310,11 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
       <PublishActions
         fill
         onClose={onClose}
-        connectedModel={initialModel}
+        connectedModel={connectedModel}
         initialModel={initialModel}
         compiled={bins.length && compiledModel
           ? {
-              label: `已为 ${compiledModel.label}（${compiledModel.resolution}px）编译`,
+              label: '已编译',
               detail: bins.map(item => `${item.magic} ${item.bytes.length}B`).join(' · '),
             }
           : null}
@@ -352,6 +331,7 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
           setTimeout(() => nav.navigate('Drafts'), 260);
         }}
         defaultName={editor.project.name}
+        coverUri={projectCover || undefined}
         publishMeta={(editor.project.design as Record<string, any>).publishMeta ?? {}}
         onPublishMetaChange={patch => editor.setPublishMeta(patch)}
       />

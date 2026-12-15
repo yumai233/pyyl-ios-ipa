@@ -1,4 +1,4 @@
-import type {Design, DesignModel, DesignStats, MarketGroup} from '../../domain/types';
+import type {Design, DesignModel, DesignPackageInfo, DesignStats, MarketGroup} from '../../domain/types';
 import type {ListParams, MarketRepository} from '../../domain/repository';
 import {downloadBytesWithProgress} from '../local/downloadBytes';
 
@@ -84,6 +84,44 @@ export function normalizeDesign(raw: unknown): Design | null {
   if (downloads !== undefined) stats.downloads = downloads;
   if (installs !== undefined) stats.installs = installs;
 
+  /* FX-2303：公开目录的「一作品多包」元数据（C-LINK 同形）。 */
+  const packagesRaw = pick(raw, ['packages']);
+  let packages: DesignPackageInfo[] | undefined;
+  if (Array.isArray(packagesRaw)) {
+    packages = packagesRaw.flatMap((p): DesignPackageInfo[] => {
+      if (!isObject(p)) return [];
+      const id = str(pick(p, ['id', 'packageId', 'package_id']));
+      if (!id) return [];
+      const pModelsRaw = pick(p, ['models']);
+      const pModels = Array.isArray(pModelsRaw)
+        ? pModelsRaw.flatMap(mm => {
+            if (typeof mm === 'string') return [{targetId: mm}];
+            if (!isObject(mm)) return [];
+            const targetId = str(pick(mm, ['targetId', 'model', 'modelCode']));
+            if (!targetId) return [];
+            return [{
+              targetId,
+              label: str(pick(mm, ['label', 'modelLabel', 'name'])),
+              modelCode: str(pick(mm, ['modelCode'])),
+              firmwareType: str(pick(mm, ['firmwareType'])),
+              resolution: str(pick(mm, ['resolution'])),
+            }];
+          })
+        : undefined;
+      return [{
+        id,
+        name: str(pick(p, ['name'])),
+        format: str(pick(p, ['format'])),
+        bytes: num(pick(p, ['bytes'])),
+        sha256: str(pick(p, ['sha256'])),
+        sourceResolution: str(pick(p, ['sourceResolution'])),
+        models: pModels?.length ? pModels : undefined,
+        createdAt: str(pick(p, ['createdAt'])),
+      }];
+    });
+    if (!packages.length) packages = undefined;
+  }
+
   const modelsRaw = pick(raw, ['models', 'targets']);
   let models: DesignModel[] | undefined;
   if (Array.isArray(modelsRaw)) {
@@ -93,7 +131,8 @@ export function normalizeDesign(raw: unknown): Design | null {
         const label = str(pick(m, ['modelLabel', 'label', 'name'])) ?? '';
         const firmware = str(pick(m, ['firmwareType', 'modelCode'])) ?? '';
         const res = resolutionOf(pick(m, ['sharedResolution', 'resolution']));
-        const targetId = targetIdOf(label, '');
+        const explicit = str(pick(m, ['targetId', 'model', 'id']));
+        const targetId = targetIdOf(label, explicit ? targetIdOf(explicit, explicit.toLowerCase() === explicit ? explicit : '') : '');
         if (!targetId) return null;
         return {
           id: targetId,
@@ -110,6 +149,28 @@ export function normalizeDesign(raw: unknown): Design | null {
     const seen = new Set<string>();
     models = models.filter(m => (seen.has(m.targetId) ? false : (seen.add(m.targetId), true)));
     if (!models.length) models = undefined;
+  }
+  /* 只有 packages 声明了机型时，也从包里推导 models（否则 App 详情拿不到机型列表）。 */
+  if ((!models || !models.length) && packages?.length) {
+    const derived: DesignModel[] = [];
+    const seen = new Set<string>();
+    for (const p of packages) {
+      for (const m of p.models || []) {
+        const id = String(m.targetId || '').toLowerCase();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const res = resolutionOf(m.resolution);
+        derived.push({
+          id,
+          targetId: id,
+          label: m.label || m.firmwareType || id,
+          width: res?.width ?? 466,
+          height: res?.height ?? 466,
+          installable: true,
+        });
+      }
+    }
+    if (derived.length) models = derived;
   }
 
   const cover = str(pick(raw, ['coverUrl', 'cover', 'cover_url']));
@@ -138,6 +199,12 @@ export function normalizeDesign(raw: unknown): Design | null {
   const binTargets = Array.isArray(binTargetsRaw) ? binTargetsRaw.map(x => String(x)).filter(Boolean) : undefined;
   const rawMode = str(pick(raw, ['installMode', 'install_mode']));
   const installMode = rawMode === 'zip' || rawMode === 'legacy-bin' || rawMode === 'none' ? rawMode : undefined;
+  const rawNumId = pick(raw, ['numId', 'num_id', 'workId']);
+  const numId = typeof rawNumId === 'number' && Number.isFinite(rawNumId)
+    ? rawNumId
+    : typeof rawNumId === 'string' && rawNumId.trim()
+      ? rawNumId.trim()
+      : undefined;
 
   return {
     id,
@@ -166,11 +233,15 @@ export function normalizeDesign(raw: unknown): Design | null {
       ? [groups]
       : undefined,
     createdAt: str(pick(raw, ['createdAt', 'created_at'])),
+    updatedAt: str(pick(raw, ['updatedAt', 'updated_at'])),
     listedAt: str(pick(raw, ['listedAt', 'listed_at'])),
+    numId,
     hasPackage: packageBytes !== undefined ? packageBytes > 0 : bool(pick(raw, ['hasPackage'])),
     packageBytes,
     packageSha256: str(pick(raw, ['packageSha256', 'sha256'])),
     installMode,
+    packages,
+    hasPackages: bool(pick(raw, ['hasPackages'])) ?? Boolean(packages?.length),
   };
 }
 
@@ -264,16 +335,74 @@ export class RemoteMarketRepository implements MarketRepository {
         d.name.toLowerCase().includes(q) ||
         (d.author ?? '').toLowerCase().includes(q) ||
         (d.tags ?? []).some(t => t.toLowerCase().includes(q)) ||
-        String((d as unknown as {numId?: number}).numId ?? '') === q
+        (d.numId !== undefined && String(d.numId) === q) ||
+        String(d.key ?? '').toLowerCase().includes(q)
       );
     });
     return {items: filtered.slice(p.offset, p.offset + p.limit), total: filtered.length};
   }
 
-  async getDesign(id: string): Promise<Design | null> {
+  async getDesign(id: string, opts?: {fresh?: boolean}): Promise<Design | null> {
     /* FX-2172：详情先用已有目录**立刻**显示（哪怕缓存已过期），
        过期就后台刷新 —— 用户从瀑布流点进来不该等一次 500 条的整表重拉。 */
     const cached = this.allCache?.items.find(d => d.id === id || d.key === id);
+    /* FX-2288（站长：App 与网页两端数据必须完全一致）：
+       详情页带 fresh 打开时，按 key 向服务端同一份公开目录（designs ∪ binWorks）核一次当前状态：
+       · 200 ⇒ 用最新元数据（上传时间/更新时间/ID 与网页同一份），并回写目录缓存；
+       · 404 ⇒ 服务端说它已下架/不存在 ⇒ 从缓存剔除、App 也如实报没有（不再出现 App 能看、网页说已下架）；
+       · 网络失败 ⇒ 回退本地缓存，不把断网误判成下架。 */
+    if (opts?.fresh) {
+      const probeKey = cached?.key || cached?.id || id;
+      try {
+        const res = await fetch(`${API_BASE}/api/public/catalog/work?key=${encodeURIComponent(probeKey)}`, {
+          headers: {Accept: 'application/json'},
+        });
+        if (res.status === 404) {
+          /* 2026-12-15（站长：瀑布流点进去全部「没有找到这款表盘」，网页却有）：
+             `/catalog/work` 单条查不到（或云端还是旧版只查 binWorks）时，不能直接判死 ——
+             再走**与瀑布流/网页同一份** `/api/public/catalog` 列表找一次；找到就用它。
+             列表也确认没有（真下架）才从缓存剔除并返回 null；列表网络失败则保留缓存。 */
+          let confirmedMissing = false;
+          try {
+            const listJson = await getJson('/api/public/catalog?limit=500&offset=0');
+            const list = itemsOf(listJson).items.map(normalizeDesign).filter((d): d is Design => d !== null);
+            const hit = list.find(d =>
+              d.id === id || d.key === id || d.key === probeKey || d.id === probeKey,
+            );
+            if (hit) {
+              this.allCache = {at: Date.now(), items: list};
+              return hit;
+            }
+            confirmedMissing = true;
+          } catch {
+            /* 列表也拉不到：按网络失败处理，下面回退缓存，不误杀本地能看的表盘 */
+          }
+          if (confirmedMissing) {
+            if (this.allCache) {
+              this.allCache = {
+                at: this.allCache.at,
+                items: this.allCache.items.filter(d => d.id !== id && d.key !== id && d.key !== probeKey),
+              };
+            }
+            return null;
+          }
+        } else if (res.ok) {
+          const json = (await res.json()) as Json;
+          const fresh = normalizeDesign(json?.item ?? json);
+          if (fresh) {
+            if (this.allCache) {
+              const items = this.allCache.items;
+              const hit = items.findIndex(d => d.id === id || d.key === id || d.id === fresh.id || (fresh.key && d.key === fresh.key));
+              if (hit >= 0) items[hit] = fresh;
+              else items.unshift(fresh);
+            }
+            return fresh;
+          }
+        }
+      } catch {
+        /* 断网/超时：继续用缓存（离线中心需要还能看已缓存内容） */
+      }
+    }
     if (cached) {
       if (Date.now() - (this.allCache?.at ?? 0) >= 60_000) void this.loadAll().catch(() => {});
       return cached;

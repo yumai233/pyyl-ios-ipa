@@ -31,34 +31,48 @@ export function DownloadProgressBar() {
     return () => loop.stop();
   }, [active, ratio, pulse]);
 
-  if (!active) return null;
   const percent = ratio == null ? null : Math.round(ratio * 100);
+
+  /* 2026-12-14（真机闪退）：
+     `IllegalStateException: SafeAreaProvider contains null child at index 2 …` ——
+     本组件就挂在 SafeAreaProvider 的直接子层，过去 `if (!active) return null` 会让
+     **原生子视图从 3 个变成 2 个**；Android 15/16 在一次绘制中删子视图会直接抛这个异常。
+     现在外层容器**永远挂载**（隐藏时 0×0、透明、不接事件），只切换里面的内容。 */
   return (
-    <View pointerEvents="none" style={styles.wrap} accessibilityLiveRegion="polite">
-      <View style={styles.card}>
-        <View style={styles.head}>
-          <Text variant="caption" weight="700" numberOfLines={1} style={styles.label}>
-            {label || '正在下载'}
-          </Text>
-          <Text variant="label" color="muted2" style={styles.percent}>
-            {percent == null ? '处理中…' : `${percent}%`}
-          </Text>
+    <View pointerEvents="none" style={active ? styles.wrap : styles.hiddenHost} accessibilityLiveRegion="polite">
+      {active ? (
+        <View style={styles.card}>
+          <View style={styles.head}>
+            <Text variant="caption" weight="700" numberOfLines={1} style={styles.label}>
+              {label || '正在下载'}
+            </Text>
+            <Text variant="label" color="muted2" style={styles.percent}>
+              {percent == null ? '处理中…' : `${percent}%`}
+            </Text>
+          </View>
+          <View style={styles.track}>
+            <Animated.View
+              style={[
+                styles.fill,
+                {width: percent == null ? '36%' : `${Math.max(3, percent)}%`},
+                percent == null && {opacity: pulse},
+              ]}
+            />
+          </View>
         </View>
-        <View style={styles.track}>
-          <Animated.View
-            style={[
-              styles.fill,
-              {width: percent == null ? '36%' : `${Math.max(3, percent)}%`},
-              percent == null && {opacity: pulse},
-            ]}
-          />
-        </View>
-      </View>
+      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  hiddenHost: {
+    position: 'absolute',
+    width: 0,
+    height: 0,
+    opacity: 0,
+    overflow: 'hidden',
+  },
   wrap: {
     position: 'absolute',
     left: space.l,

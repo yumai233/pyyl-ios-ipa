@@ -1,8 +1,7 @@
 import {BackButton} from '../../ui/BackButton';
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
   FlatList,
-  ScrollView,
   StyleSheet,
   TextInput,
   View,
@@ -16,19 +15,15 @@ import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
 import {dur, easing, motionMs} from '../../design/motion';
 import type {Design} from '../../domain/types';
-import {WATCH_TARGETS} from '../../domain/fixtures';
-import {Chip} from '../../ui/Chip';
 import {Icon} from '../../ui/Icon';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
-import {Sheet} from '../../ui/Sheet';
-import {Skeleton} from '../../ui/Skeleton';
 import {CardSkeleton} from '../../ui/CardSkeleton';
 import {CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
 import {EmptyState} from '../../ui/EmptyState';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
-import {Divider} from '../../ui/Divider';
+import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {DesignCard} from './DesignCard';
@@ -38,15 +33,6 @@ import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
-const FILTERS = [
-  {id: undefined, label: '全部'},
-  {id: 'fav', label: '我的收藏'},
-  {id: 'new', label: '新品'},
-  {id: 'minimal', label: '简约'},
-  {id: 'data', label: '数据流'},
-  {id: 'race', label: '赛事'},
-] as const;
-
 export function MarketScreen() {
   const {width} = useWindowDimensions();
   /* 两列卡片：左右各 12、列间 8 ⇒ 与首页同一个算法（CARD_GEOMETRY）。 */
@@ -55,128 +41,61 @@ export function MarketScreen() {
   const nav = useNavigation<Nav>();
   const route = useRoute<RouteProp<RootStackParamList, 'Market'>>();
   const {repo, isExample, offline} = useDataSource();
-  const {isFavorite, toggle, favorites} = useFavorites();
+  const {isFavorite, toggle} = useFavorites();
 
   const [q, setQ] = useState(route.params?.q ?? '');
-  const [filter, setFilter] = useState<string | undefined>(route.params?.groupId);
-  const [modelSheet, setModelSheet] = useState(false);
-  const [modelId, setModelId] = useState<string | null>(null);
   const [emptyMode, setEmptyMode] = useState<MarketEmptyMode>(devFlags.emptyMode);
 
-  const isFavFilter = filter === 'fav';
-  const list = useDesignList({
-    repo,
-    q,
-    groupId: isFavFilter ? undefined : filter,
-    // 收藏页要一次拿够，避免只筛到第一页的 8 条。
-    pageSize: isFavFilter ? 100 : 8,
-  });
+  /* 2026-12-15（站长）：搜索就是搜索 —— 去掉分类/我的收藏/机型等所有筛选胶囊，
+     只按关键词搜全库（未来所有机型都能编译，不再按机型过滤）。 */
+  const list = useDesignList({repo, q, pageSize: 12});
+  const items = list.items;
 
-  const items = useMemo(() => {
-    let out: Design[] = isFavFilter ? list.items.filter(d => favorites.includes(d.id)) : list.items;
-    if (modelId) {
-      out = out.filter(d => d.models?.some(m => m.targetId === modelId));
-    }
-    return out;
-  }, [isFavFilter, list.items, favorites, modelId]);
+  const openDetail = useCallback(
+    (id: string) => nav.navigate('Detail', {designId: id, ids: list.items.map(d => d.id)}),
+    [nav, list.items],
+  );
 
   const renderItem: ListRenderItem<Design> = useCallback(
-    ({item, index}) => {
-      return (
-        <DesignCard
-          design={item}
-          index={index}
-          width={cardWidth}
-          favorite={isFavorite(item.id)}
-          onPress={() => nav.navigate('Detail', {designId: item.id, ids: items.map(d => d.id)})}
-          onToggleFavorite={() => void toggle(item.id)}
-        />
-      );
-    },
-    [width, isFavorite, toggle, nav],
+    ({item, index}) => (
+      <DesignCard
+        design={item}
+        index={index}
+        width={cardWidth}
+        favorite={isFavorite(item.id)}
+        onPress={() => openDetail(item.id)}
+        onToggleFavorite={() => void toggle(item.id)}
+      />
+    ),
+    [cardWidth, isFavorite, toggle, openDetail],
   );
 
   const blank = emptyMode !== 'off';
   const showLoading = list.loading && !blank;
-  const modelLabel = WATCH_TARGETS.find(t => t.id === modelId)?.label;
 
-  /* 搜索词 / 筛选 / 机型一变就把列表拉回顶部：
+  /* 搜索词一变就把列表拉回顶部：
      否则列表会保留上一次的滚动位置，看起来就是「上面空一大块」。 */
   const listRef = useRef<FlatList<Design>>(null);
   useEffect(() => {
     listRef.current?.scrollToOffset({offset: 0, animated: false});
-  }, [q, filter, modelId]);
+  }, [q]);
 
+  /* 2026-12-15（站长）：同样的顶部渐进式模糊 —— 顶栏 + 搜索框悬浮（zIndex 3），
+     模糊层放它们下面（zIndex 2），列表从下方起步、滚动时从模糊层下面穿过。 */
+  const headerH = 108;
+  const showingList =
+    !showLoading &&
+    emptyMode !== 'offline' &&
+    emptyMode !== 'search' &&
+    !(q && !items.length) &&
+    !(emptyMode === 'none' && !items.length) &&
+    !(list.error && !items.length) &&
+    items.length > 0;
   return (
     <Animated.View
       entering={ZoomIn.duration(motionMs(dur.accent)).easing(easing.standard)}
-      style={[styles.root, {paddingTop: insets.top}]}>
-      <OfflineBanner visible={offline} />
-      <View style={styles.topbar}>
-        <BackButton onPress={() => nav.goBack()} />
-        <Pressable
-          onPress={() => {
-            const next = emptyMode === 'off' ? 'none' : emptyMode === 'none' ? 'search' : emptyMode === 'search' ? 'offline' : 'off';
-            setEmptyMode(next);
-            devFlags.emptyMode = next;
-          }}
-          scaleTo={0.98}
-          accessibilityLabel="市场标题（长按切换空态示例）">
-          <Text variant="headline" weight="700">
-            市场
-          </Text>
-        </Pressable>
-        <View style={styles.back} />
-      </View>
-
-      <View style={styles.searchWrap}>
-        <View style={styles.search}>
-          <Icon name="search" size={18} color="muted2" />
-          <TextInput
-            value={q}
-            onChangeText={setQ}
-            placeholder="搜表盘、作者或标签"
-            placeholderTextColor={colors.muted2}
-            style={styles.input}
-            returnKeyType="search"
-            accessibilityLabel="搜索表盘"
-            autoCorrect={false}
-          />
-          {q ? (
-            <Animated.View
-              entering={FadeIn.duration(motionMs(dur.fast)).easing(easing.standard)}
-              exiting={FadeOut.duration(motionMs(dur.fast)).easing(easing.standard)}>
-              <Pressable onPress={() => setQ('')} scaleTo={0.9} accessibilityLabel="清除搜索">
-                <Icon name="close" size={16} color="muted2" />
-              </Pressable>
-            </Animated.View>
-          ) : null}
-        </View>
-      </View>
-
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        style={styles.filtersScroll}
-        contentContainerStyle={styles.filters}>
-        {FILTERS.map(f => (
-          <Chip
-            key={f.label}
-            label={f.label}
-            selected={filter === f.id}
-            onPress={() => setFilter(f.id)}
-            style={styles.chip}
-          />
-        ))}
-        <Chip
-          label={modelLabel ?? '机型'}
-          selected={Boolean(modelId)}
-          onPress={() => setModelSheet(true)}
-          style={styles.chip}
-          icon={<Icon name="sliders" size={13} color={modelId ? 'onAccent' : 'muted'} />}
-        />
-      </ScrollView>
-
+      style={styles.root}>
+      <View style={[styles.body, showingList ? null : {paddingTop: insets.top + headerH}]}>
       {emptyMode !== 'off' ? (
         <Animated.View
           entering={FadeIn.duration(motionMs(dur.normal)).easing(easing.standard)}
@@ -197,7 +116,7 @@ export function MarketScreen() {
         </Animated.View>
       ) : null}
 
-      {showLoading && !isFavFilter ? (
+      {showLoading ? (
         <View style={styles.grid}>
           {Array.from({length: 6}, (_, i) => (
             <CardSkeleton key={i} width={cardWidth} />
@@ -248,21 +167,27 @@ export function MarketScreen() {
             renderItem={renderItem}
             numColumns={2}
             columnWrapperStyle={styles.column}
-            contentContainerStyle={{paddingBottom: insets.bottom + 96}}
+            contentContainerStyle={{paddingTop: insets.top + headerH + space.s, paddingBottom: insets.bottom + 96}}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="on-drag"
-            onEndReachedThreshold={0.4}
-            onEndReached={list.loadMore}
+            initialNumToRender={4}
+            maxToRenderPerBatch={6}
+            updateCellsBatchingPeriod={50}
+            windowSize={11}
+            removeClippedSubviews={false}
             ListFooterComponent={
               <View style={styles.footer}>
-                {list.loadingMore ? (
-                  <Skeleton width={120} height={12} />
-                ) : (
-                  <Text variant="caption" color="muted2">
-                    {list.hasMore ? '继续下滑加载' : `已经到底了 · 共 ${list.total} 款`}
-                  </Text>
-                )}
+                {list.hasMore ? (
+                  <Pressable
+                    onPress={list.loadMore}
+                    accessibilityLabel="加载更多"
+                    style={styles.loadMoreBtn}>
+                    <Text variant="label" weight="700" color="accent">
+                      加载更多
+                    </Text>
+                  </Pressable>
+                ) : null}
                 {isExample ? (
                   <Text variant="label" color="warn" style={styles.example}>
                     示例数据
@@ -273,39 +198,62 @@ export function MarketScreen() {
           />
         </View>
       )}
-
-      <Sheet visible={modelSheet} onClose={() => setModelSheet(false)} heightRatio={0.6}>
-        <View style={styles.sheetBody}>
-          <Text variant="headline" weight="700" style={styles.sheetTitle}>
-            按机型筛选
-          </Text>
-          <View style={styles.modelGrid}>
-            <Chip label="全部机型" selected={!modelId} onPress={() => { setModelId(null); setModelSheet(false); }} style={styles.modelChip} />
-            {WATCH_TARGETS.map(t => (
-              <Chip
-                key={t.id}
-                label={t.label}
-                selected={modelId === t.id}
-                onPress={() => {
-                  setModelId(t.id);
-                  setModelSheet(false);
-                }}
-                style={styles.modelChip}
-              />
-            ))}
-          </View>
-          <Divider style={styles.sheetDivider} />
-          <Text variant="caption" color="muted2">
-            机型尺寸来自网页 targetId 约定；未真机核对的机型已在 UNKNOWNS 记录。
-          </Text>
+      </View>
+      <TopBarBackdrop height={insets.top + headerH} />
+      <View style={[styles.headerOverlay, {top: insets.top}]}>
+        <View style={styles.topbar}>
+          <BackButton onPress={() => nav.goBack()} />
+          <Pressable
+            onPress={() => {
+              const next = emptyMode === 'off' ? 'none' : emptyMode === 'none' ? 'search' : emptyMode === 'search' ? 'offline' : 'off';
+              setEmptyMode(next);
+              devFlags.emptyMode = next;
+            }}
+            scaleTo={0.98}
+            accessibilityLabel="市场标题（长按切换空态示例）">
+            <Text variant="headline" weight="700">
+              市场
+            </Text>
+          </Pressable>
+          <View style={styles.back} />
         </View>
-      </Sheet>
+        <View style={styles.searchWrap}>
+          <View style={styles.search}>
+            <Icon name="search" size={18} color="muted2" />
+            <TextInput
+              value={q}
+              onChangeText={setQ}
+              placeholder="搜表盘、作者或标签"
+              placeholderTextColor={colors.muted2}
+              style={styles.input}
+              returnKeyType="search"
+              accessibilityLabel="搜索表盘"
+              autoCorrect={false}
+            />
+            {q ? (
+              <Animated.View
+                entering={FadeIn.duration(motionMs(dur.fast)).easing(easing.standard)}
+                exiting={FadeOut.duration(motionMs(dur.fast)).easing(easing.standard)}>
+                <Pressable onPress={() => setQ('')} scaleTo={0.9} accessibilityLabel="清除搜索">
+                  <Icon name="close" size={16} color="muted2" />
+                </Pressable>
+              </Animated.View>
+            ) : null}
+          </View>
+        </View>
+      </View>
+      <View style={[styles.offlineFloat, {top: insets.top + headerH}]}>
+        <OfflineBanner visible={offline} />
+      </View>
     </Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+  body: {flex: 1},
+  headerOverlay: {position: 'absolute', left: 0, right: 0, zIndex: 3},
+  offlineFloat: {position: 'absolute', left: 0, right: 0, zIndex: 4},
   topbar: {
     height: 52,
     paddingHorizontal: space.l,
@@ -324,10 +272,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.l,
   },
   input: {flex: 1, marginLeft: space.s, fontSize: 15, color: colors.text, paddingVertical: 0},
-  filters: {flexDirection: 'row', paddingHorizontal: space.screenPadding, paddingBottom: space.m},
-  /* 横向 ScrollView 是 flex 列的直接子级时会纵向撑开，吃掉半屏 —— 必须把高度钉死。 */
-  filtersScroll: {flexGrow: 0, height: 44},
-  chip: {marginRight: space.s},
+
   devBar: {
     marginHorizontal: space.screenPadding,
     marginBottom: space.m,
@@ -352,10 +297,13 @@ const styles = StyleSheet.create({
     marginBottom: CARD_GEOMETRY.rowGap,
   },
   footer: {alignItems: 'center', paddingVertical: space.xl},
+  loadMoreBtn: {
+    paddingHorizontal: space.l,
+    paddingVertical: 10,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
   example: {marginTop: space.xs},
-  sheetBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xxl},
-  sheetTitle: {marginBottom: space.l},
-  modelGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
-  modelChip: {marginRight: space.s, marginBottom: space.s},
-  sheetDivider: {marginVertical: space.l},
 });

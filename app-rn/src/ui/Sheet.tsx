@@ -1,5 +1,5 @@
-import React, {useEffect} from 'react';
-import {Modal, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
+import React, {useEffect, useMemo} from 'react';
+import {Modal, PanResponder, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector, GestureHandlerRootView} from 'react-native-gesture-handler';
 import {colors, radius, space} from '../design/tokens';
@@ -35,6 +35,13 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
   const {height} = useWindowDimensions();
   const sheetHeight = Math.round(height * heightRatio);
   const fullHeight = Math.max(sheetHeight, Math.min(Math.round(height * expandedRatio), height - 32));
+  /* FX-2265（2026-12-14 真机闪退）：手势回调是 **UI 线程 worklet**，里面只能调用
+     `'worklet'` 函数 / Math / runOnJS。`motionMs()` 是普通 JS（还要读模块级动效强度），
+     在 worklet 里就是 `Object is not a function`，跨 JSI 直接 abort（诊断日志里的
+     `SheetTsx5 → useAnimatedGesture → CppException`）。
+     ⇒ 时长在这里（JS 线程）先算成数字常量，worklet 只读数字。 */
+  const tNormal = motionMs(dur.normal);
+  const tDetail = motionMs(dur.detail);
   const translateY = useSharedValue<number>(distance.sheet);
   const opacity = useSharedValue(0);
   const backdrop = useSharedValue(0);
@@ -57,7 +64,7 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
       opacity.value = 0;
       backdrop.value = 0;
       backdrop.value = withTiming(1, {duration: motionMs(dur.normal), easing: easing.standard});
-      translateY.value = withTiming(0, {duration: motionMs(dur.detail), easing: easing.spring});
+      translateY.value = withTiming(0, {duration: tDetail, easing: easing.spring});
       opacity.value = withTiming(1, {duration: motionMs(dur.detail), easing: easing.spring});
     } else {
       translateY.value = withTiming(distance.sheet, {duration: motionMs(dur.normal), easing: easing.decel});
@@ -101,13 +108,13 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
       const current = expandHeight.value;
       const mid = (sheetHeight + fullHeight) / 2;
       if (e.velocityY > 900 || current < sheetHeight * 0.82) {
-        expandHeight.value = withTiming(sheetHeight, {duration: motionMs(dur.normal), easing: easing.decel});
+        expandHeight.value = withTiming(sheetHeight, {duration: tNormal, easing: easing.decel});
         runOnJS(onClose)();
         return;
       }
       const goFull = e.velocityY < -450 || (e.velocityY <= 450 && current > mid);
       expandHeight.value = withTiming(goFull ? fullHeight : sheetHeight, {
-        duration: motionMs(dur.detail),
+        duration: tDetail,
         easing: easing.spring,
       });
     });
@@ -121,10 +128,60 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
       if (!success) return;
       const mid = (sheetHeight + fullHeight) / 2;
       const to = expandHeight.value > mid ? sheetHeight : fullHeight;
-      expandHeight.value = withTiming(to, {duration: motionMs(dur.detail), easing: easing.spring});
+      expandHeight.value = withTiming(to, {duration: tDetail, easing: easing.spring});
     });
 
   const grabGesture = Gesture.Race(expandPan, grabTap);
+
+  /* 2026-12-15（站长）：热区不加在横条那一小块上 ——
+     顶部横条热区放大到整行 44~48px 高、整宽都能按住往上推；同时抽屉空白处
+     （没有可点按钮 / 没被 ScrollView 接管的区域）向上滑也能把半弹窗推到全屏。
+     · 用 RN PanResponder 只做「移动时接管」：按钮/列表/输入框等子级先成为响应者时不抢，
+       所以不会把长列表的上下滚动或输入框点击吃掉；
+     · 拖动中复用同一个 expandHeight 值，松手阈值与横条手势一致（上滑速度/过半即全屏，
+       下滑超过 18% 或快速下滑关闭）。 */
+  const blankPan = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onStartShouldSetPanResponderCapture: () => false,
+        onMoveShouldSetPanResponder: (_evt, g) =>
+          expandable && Math.abs(g.dy) > 8 && Math.abs(g.dy) > Math.abs(g.dx) * 1.2,
+        onMoveShouldSetPanResponderCapture: () => false,
+        onPanResponderTerminationRequest: () => true,
+        onPanResponderGrant: () => {
+          dragStart.value = expandHeight.value;
+        },
+        onPanResponderMove: (_evt, g) => {
+          const next = Math.max(sheetHeight, Math.min(fullHeight, dragStart.value - g.dy));
+          expandHeight.value = next;
+        },
+        onPanResponderRelease: (_evt, g) => {
+          const current = expandHeight.value;
+          const mid = (sheetHeight + fullHeight) / 2;
+          if (g.vy > 0.9 || current < sheetHeight * 0.82) {
+            expandHeight.value = withTiming(sheetHeight, {duration: tNormal, easing: easing.decel});
+            onClose();
+            return;
+          }
+          const goFull = g.vy < -0.45 || (g.vy <= 0.45 && current > mid);
+          expandHeight.value = withTiming(goFull ? fullHeight : sheetHeight, {
+            duration: tDetail,
+            easing: easing.spring,
+          });
+        },
+        onPanResponderTerminate: () => {
+          const current = expandHeight.value;
+          const mid = (sheetHeight + fullHeight) / 2;
+          const goFull = current > mid;
+          expandHeight.value = withTiming(goFull ? fullHeight : sheetHeight, {
+            duration: tDetail,
+            easing: easing.spring,
+          });
+        },
+      }),
+    [expandable, sheetHeight, fullHeight, tNormal, tDetail, onClose, dragStart, expandHeight],
+  );
 
   const pan = Gesture.Pan()
     .enabled(panEnabled && !expandable)
@@ -135,7 +192,7 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
       if (e.translationY > sheetHeight * 0.25 || e.velocityY > 900) {
         runOnJS(onClose)();
       } else {
-        translateY.value = withTiming(0, {duration: motionMs(dur.detail), easing: easing.spring});
+        translateY.value = withTiming(0, {duration: tDetail, easing: easing.spring});
       }
     });
 
@@ -169,16 +226,18 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
             <RNPressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭面板" />
           </Animated.View>
           <GestureDetector gesture={pan}>
-            <Animated.View style={[styles.sheet, animStyle]}>
+            <Animated.View
+              style={[styles.sheet, animStyle]}
+              {...(expandable ? blankPan.panHandlers : null)}>
               {grabber ? (
                 expandable ? (
                   <GestureDetector gesture={grabGesture}>
                     <View
                       style={styles.grabberWrap}
-                      hitSlop={{top: 10, bottom: 10, left: 48, right: 48}}
+                      hitSlop={{top: 14, bottom: 14, left: 0, right: 0}}
                       accessibilityRole="button"
                       accessibilityLabel="上拉全屏，下拉收起"
-                      accessibilityHint="向上拖横条可全屏，点一下也能切换">
+                      accessibilityHint="向上拖动空白处或横条可全屏，点一下也能切换">
                       <View style={styles.grabber} />
                     </View>
                   </GestureDetector>
@@ -213,8 +272,17 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     backgroundColor: colors.line2,
   },
-  /* FX-2237cl：横条自己的触控区（比 4px 高得多，方便往上拉）。 */
-  grabberWrap: {alignItems: 'center', justifyContent: 'center', paddingVertical: 10, marginTop: -space.s, marginBottom: space.xs},
+  /* FX-2237cl + 2026-12-15（站长热区）：整行整宽都是拖拽热区（48px 高），
+     不必点中那根 4px 横条；向上推整块空白区域也能把半弹窗推到全屏。 */
+  grabberWrap: {
+    alignSelf: 'stretch',
+    minHeight: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 12,
+    marginTop: -space.s,
+    marginBottom: 0,
+  },
 });
 
 Sheet.displayName = 'AppSheet';

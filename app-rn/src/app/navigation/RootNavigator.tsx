@@ -1,5 +1,5 @@
 import React from 'react';
-import {BackHandler, Platform, StyleSheet, useWindowDimensions, View} from 'react-native';
+import {Platform, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useNavigation, useNavigationState} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -8,18 +8,17 @@ import {createBottomTabNavigator, type BottomTabBarProps} from '@react-navigatio
 import {colors} from '../../design/tokens';
 import {nav} from '../../design/platform';
 import {ErrorBoundary} from '../../ui/ErrorBoundary';
+import {setAppVersion} from '../appVersion';
 import {Icon, type IconName} from '../../ui/Icon';
 import {BlurView} from '@react-native-community/blur';
 import {Pressable} from '../../ui/Pressable';
 import {Text, textChildren} from '../../ui/Text';
-import {TopProgressiveBlur} from '../../ui/TopProgressiveBlur';
 import type {RootStackParamList, TabParamList} from './types';
 import {HomeScreen} from '../../features/market/HomeScreen';
 import {MarketScreen} from '../../features/market/MarketScreen';
 import {EngageScreen} from '../../features/engage/EngageScreen';
 import {DetailScreen} from '../../features/detail/DetailScreen';
 import {TabFade} from '../../ui/TabFade';
-import {EnterFade} from '../../ui/EnterFade';
 import {AuthorScreen} from '../../features/author/AuthorScreen';
 import {EditorProScreen} from '../../features/editor-pro/EditorProScreen';
 import {LoginPromptHost} from '../LoginPromptHost';
@@ -28,16 +27,19 @@ import {WizardScreen} from '../../features/editor/WizardScreen';
 import {DeviceScreen} from '../../features/device/DeviceScreen';
 import {InstallScreen} from '../../features/install/InstallScreen';
 import {ProfileScreen} from '../../features/profile/ProfileScreen';
+import {CreateOverlay} from '../../features/create/CreateOverlay';
 import {CreateTabScreen} from '../../features/create/CreateTabScreen';
 import {DraftsScreen} from '../../features/drafts/DraftsScreen';
 import {FavoritesScreen} from '../../features/profile/FavoritesScreen';
 import {OfflineCenterScreen} from '../../features/profile/OfflineCenterScreen';
 import {SettingsScreen} from '../../features/profile/SettingsScreen';
+import {ThanksScreen} from '../../features/profile/ThanksScreen';
 import {DiagnosticsScreen} from '../../features/profile/DiagnosticsScreen';
 import {MeCenterScreen} from '../../features/profile/MeCenterScreen';
 import {SessionsScreen} from '../../features/profile/SessionsScreen';
 import {AuthorHomeScreen} from '../../features/profile/AuthorHomeScreen';
 import {SubmissionsScreen} from '../../features/profile/SubmissionsScreen';
+import {SubmissionDetailScreen} from '../../features/profile/SubmissionDetailScreen';
 import {CollectionsScreen} from '../../features/profile/CollectionsScreen';
 import {CollectionDetailScreen} from '../../features/profile/CollectionDetailScreen';
 import {GroupDetailScreen} from '../../features/profile/GroupDetailScreen';
@@ -97,61 +99,6 @@ const ProfileTab = () => (
     <ProfileScreen />
   </TabScene>
 );
-
-/**
- * 点底栏加号：橙色圆钮先轻弹一下，创作中心随即淡入。
- *
- * FX-2180：旧实现把一个**覆盖全屏**的橙色圆做 scale（`diameter` 是屏幕对角线的两倍），
- * 还开了硬件纹理；同时内容要等动画过半才挂载 ⇒
- * 大幅纹理 + 挂载整棵创作页一起卡，用户看到的就是「停在橙色圆很久才进界面」。
- * 现在只动一个 52px 的小圆（不生成大纹理），内容**立刻挂载**、200ms 淡入。
- */
-/**
- * 点底栏加号：创作中心直接全屏盖上；进入时只在内容层做轻量淡入。
- */
-function CreateLaunchOverlay({visible, onClose}: {visible: boolean; onClose: () => void; origin?: {x: number; y: number} | null}) {
-  const [mounted, setMounted] = React.useState(visible);
-
-  React.useEffect(() => {
-    if (visible) setMounted(true);
-  }, [visible]);
-
-  const close = React.useCallback(() => {
-    setMounted(false);
-    onClose();
-  }, [onClose]);
-
-  /* 父级直接把 visible 设回 false（没走 close）时，也要卸载，不能留一层半透明内容。 */
-  React.useEffect(() => {
-    if (visible || !mounted) return;
-    setMounted(false);
-  }, [visible, mounted]);
-
-  /* 没有 Modal，Android 返回键要自己拦截，否则会直接退出 App。 */
-  const closeRef = React.useRef(close);
-  closeRef.current = close;
-  React.useEffect(() => {
-    if (!mounted) return;
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      closeRef.current();
-      return true;
-    });
-    return () => sub.remove();
-  }, [mounted]);
-
-  if (!mounted) return null;
-
-  return (
-    <View style={styles.revealRoot} pointerEvents={visible ? 'auto' : 'none'}>
-      <View style={[StyleSheet.absoluteFill, styles.revealBg]} />
-      <View style={[StyleSheet.absoluteFill, styles.revealContent]}>
-        <EnterFade>
-          <CreateTabScreen embedded onClose={close} />
-        </EnterFade>
-      </View>
-    </View>
-  );
-}
 
 const FLOATING_BAR_HEIGHT = nav.height;
 
@@ -306,13 +253,14 @@ function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {  const [launch,
         <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
         <Tab.Screen name="Profile" component={ProfileTab} options={{title: '我的'}} />
       </Tab.Navigator>
-      <CreateLaunchOverlay visible={launch} onClose={() => setLaunch(false)} />
+      <CreateOverlay visible={launch} onClose={() => setLaunch(false)} />
     </>
   );
 }
 
 export function RootNavigator({appVersion, initialTab}: {appVersion: string; initialTab?: keyof TabParamList}) {
   currentAppVersion = appVersion;
+  setAppVersion(appVersion);
   return (
     <ErrorBoundary>
       <View style={styles.root}>
@@ -380,16 +328,18 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       <Stack.Screen name="Sessions" component={SessionsScreen} />
       <Stack.Screen name="AuthorHome" component={AuthorHomeScreen} />
       <Stack.Screen name="Submissions" component={SubmissionsScreen} />
+      <Stack.Screen name="SubmissionDetail" component={SubmissionDetailScreen} />
       <Stack.Screen name="Collections" component={CollectionsScreen} />
       <Stack.Screen name="CollectionDetail" component={CollectionDetailScreen} />
       <Stack.Screen name="GroupDetail" component={GroupDetailScreen} />
       <Stack.Screen name="Register" component={RegisterScreen} />
       <Stack.Screen name="Forgot" component={ForgotScreen} />
       <Stack.Screen name="Settings" component={SettingsScreenWithVersion} />
+      <Stack.Screen name="Thanks" component={ThanksScreen} />
       <Stack.Screen name="Diagnostics" component={DiagnosticsScreen} />
       </Stack.Navigator>
-      {/* 2026-12-14（站长）：整个界面最上面一层「渐进式模糊」（iOS；安卓不渲染）。 */}
-      <TopProgressiveBlur />
+      {/* 2026-12-15（站长）：渐进式模糊不再挂在这层盖住所有顶栏（iOS 那一版不透明材质把顶栏盖成空白、
+          安卓直接不渲染）；改由各主页面把顶栏悬浮在内容之上，模糊层放顶栏下面（见 HomeScreen/MarketScreen）。 */}
       {/* FX-2237an：登录卡片必须挂在 NavigationContainer **里面**（它自己要用 useNavigation 去注册/找回密码）。
           以前挂在 App 根部，iOS 上一弹就崩「Couldn't find a navigation object」。 */}
       <LoginPromptHost />
@@ -456,9 +406,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   centerFabInner: {alignItems: 'center', justifyContent: 'center'},
-  revealRoot: {...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60},
-  revealBg: {backgroundColor: colors.bg},
-  revealContent: {backgroundColor: colors.bg},
   centerFab: {
     width: 52,
     height: 52,

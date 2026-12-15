@@ -42,6 +42,11 @@ const styles = StyleSheet.create({
     height: 52,
     flexDirection: 'row',
     alignItems: 'center',
+    /* 2026-12-14（站长：「分享 / 刷新按钮放在正中央，挡住作者主页的字」）：
+       `center` 是绝对定位、不占流，左右两个 72 槽在 flex 行里会**挨在一起**，
+       右侧那颗「分享 / 刷新」因此落在标题旁边 —— 看起来就是"在正中央"。
+       两槽必须被推到两端。 */
+    justifyContent: 'space-between',
     paddingHorizontal: space.l,
     backgroundColor: colors.bg,
   },

@@ -40,6 +40,10 @@ export function openDraftInEditor(nav: Nav, id: string, design: unknown, fromCre
  */
 export async function openMarketDesignAsDraft(nav: Nav, design: Design, targetId?: string): Promise<void> {
   const seed = designIdForListing(design, targetId || 'pace-4');
+  /* 2026-12-14：从社区作品「改编」得到的稿子不是自己做的 —— 安装自用可以，不能投稿。
+     `origin` 是 PublishRights（Link G17）唯一判据的输入，不能只在界面藏按钮。 */
+  seed.origin = 'import';
+  seed.importMeta = {source: 'community', faceId: String(design.id || '')};
   const id = `simple-${Date.now().toString(36)}`;
   await saveDraft({
     id,

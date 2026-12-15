@@ -10,9 +10,7 @@ import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
 import {Button} from '../../ui/Button';
 import {Slider} from '../../ui/Slider';
-import {Divider} from '../../ui/Divider';
 import {kv} from '../../data/local/kv';
-import {getMotionLevel, setMotionLevel, type MotionLevel} from '../../design/motion';
 import {files} from '../../data/local/files';
 import {clearCache} from '../../data/local/cache';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -20,13 +18,14 @@ import {bleSession} from '../../ble/session';
 import {OnboardingScreen} from '../onboarding/OnboardingScreen';
 import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../../app/follow-links';
 import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
+import {enforceCacheLimit, getCacheLimitMb} from '../../data/local/cachePolicy';
 import {corosUserStatus} from '../../data/remote/corosAccount';
 import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
+import {photoDataUrl} from '../editor/panels/photoData';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 const LIMIT_KEY = 'settings:cacheLimitMb';
-const MOTION_KEY = 'settings:motionLevel';
 const DEV_KEY = 'settings:developerMode';
 
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -35,7 +34,6 @@ export function SettingsScreen({version}: {version: string}) {
   const nav = useNavigation<Nav>();
   const [limit, setLimit] = useState(300);
   const [usage, setUsage] = useState({files: 0, bytes: 0});
-  const [motionLevel, setLevel] = useState<MotionLevel>(getMotionLevel());
   const [devMode, setDevMode] = useState(false);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
   const [corosBound, setCorosBound] = useState<boolean | null>(null);
@@ -47,15 +45,7 @@ export function SettingsScreen({version}: {version: string}) {
   }, []);
 
   useEffect(() => {
-    void kv.get<number>(LIMIT_KEY).then(v => {
-      if (typeof v === 'number') setLimit(v);
-    });
-    void kv.get<MotionLevel>(MOTION_KEY).then(v => {
-      if (v === 'standard' || v === 'minimal' || v === 'off') {
-        setMotionLevel(v);
-        setLevel(v);
-      }
-    });
+    void getCacheLimitMb().then(setLimit);
     void files.storageUsage().then(setUsage);
   }, []);
 
@@ -83,36 +73,35 @@ export function SettingsScreen({version}: {version: string}) {
     ]);
   }, [mb]);
 
+  /* 2026-12-15（站长）：设置页文案写着“开发者模式可以导入公众号二维码”，
+     但这里一直没有那颗按钮（setWechatOaQr / 相册选择都没接），二维码永远导不进来。
+     现在补上：选一张图 → 存本机 data URI → 设置页立即显示。 */
+  const importWechatQr = useCallback(async () => {
+    try {
+      const result = await launchImageLibrary({
+        mediaType: 'photo',
+        selectionLimit: 1,
+        maxWidth: 1200,
+        maxHeight: 1200,
+        quality: 0.9,
+      });
+      if (result.didCancel) return;
+      const asset = result.assets?.[0];
+      const dataUrl = await photoDataUrl(asset);
+      if (!dataUrl) throw new Error('没有读到图片内容');
+      await setWechatOaQr(dataUrl);
+      setWechatQr(dataUrl);
+      Alert.alert('已保存', '公众号二维码已保存在这台手机上，设置页会直接显示。');
+    } catch (error) {
+      Alert.alert('导入失败', String((error as Error)?.message || error || '请重试'));
+    }
+  }, []);
+
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <PageHeader title="设置" onBack={() => nav.goBack()} />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
-        <View style={styles.card}>
-          <Text variant="caption" weight="600" style={styles.cardTitle}>
-            主题
-          </Text>
-          <View style={styles.themeRow}>
-            <View style={[styles.swatch, {backgroundColor: colors.bg}]} />
-            <View style={styles.themeMeta}>
-              <Text variant="secondary">暖象牙</Text>
-              <Text variant="label" color="muted2">
-                与网页端唯一可达主题一致
-              </Text>
-            </View>
-            <Icon name="check" size={18} color="accent" strokeWidth={2.2} />
-          </View>
-          <Divider style={styles.divider} />
-          <View style={styles.themeRowDisabled}>
-            <Text variant="caption" color="muted2">
-              深色 / 跟随系统
-            </Text>
-            <Text variant="label" color="muted2">
-              即将支持
-            </Text>
-          </View>
-        </View>
-
         <View style={styles.card}>
           <Text variant="caption" weight="600" style={styles.cardTitle}>
             离线缓存上限
@@ -127,6 +116,12 @@ export function SettingsScreen({version}: {version: string}) {
               onCommit={v => {
                 setLimit(v);
                 void kv.set(LIMIT_KEY, v);
+                void enforceCacheLimit(v).then(result => {
+                  void files.storageUsage().then(setUsage);
+                  if (result.removed.length) {
+                    Alert.alert('已按上限清理缓存', `删除了 ${result.removed.length} 款最旧的缓存表盘（保留刚安装的那款）。`);
+                  }
+                });
               }}
               accessibilityLabel="离线缓存上限"
             />
@@ -135,7 +130,7 @@ export function SettingsScreen({version}: {version: string}) {
             </Text>
           </View>
           <Text variant="label" color="muted2">
-            当前已用 {mb} MB / {usage.files} 个文件。上限只做展示与后续清理策略，本期不自动删。
+            当前已用 {mb} MB / {usage.files} 个文件。超过上限会自动删最旧的缓存；刚安装/刚下载的那款保留。
           </Text>
         </View>
 
@@ -214,8 +209,6 @@ export function SettingsScreen({version}: {version: string}) {
           </View>
           {devMode ? (
             <>
-              <Divider style={styles.divider} />
-              <Divider style={styles.divider} />
               <Pressable
                 onPress={() => {
                   const options: {id: FollowTargetId; label: string}[] = [
@@ -279,6 +272,23 @@ export function SettingsScreen({version}: {version: string}) {
                 </View>
                 <Icon name="chevronRight" size={18} color="muted2" />
               </Pressable>
+
+              <Pressable
+                onPress={() => void importWechatQr()}
+                scaleTo={0.98}
+                style={styles.themeRow}
+                accessibilityRole="button"
+                accessibilityLabel="导入公众号二维码">
+                <View style={styles.themeMeta}>
+                  <Text variant="secondary" weight="600">
+                    导入公众号二维码
+                  </Text>
+                  <Text variant="label" color="muted2">
+                    从相册选一张二维码，只保存在这台手机上
+                  </Text>
+                </View>
+                <Icon name="chevronRight" size={18} color="muted2" />
+              </Pressable>
             </>
           ) : null}
         </View>
@@ -333,10 +343,7 @@ const styles = StyleSheet.create({
     paddingVertical: space.s,
   },
   themeRow: {flexDirection: 'row', alignItems: 'center'},
-  themeRowDisabled: {flexDirection: 'row', justifyContent: 'space-between', opacity: 0.7},
-  swatch: {width: 32, height: 32, borderRadius: 16, borderWidth: 1, borderColor: colors.line2},
   themeMeta: {flex: 1, marginLeft: space.m},
-  divider: {marginVertical: space.m},
   qrImage: {width: 180, height: 180, alignSelf: 'center', marginVertical: space.m, borderRadius: radius.md, backgroundColor: colors.panel},
   followRow: {flexDirection: 'row', gap: space.s, marginTop: space.s},
   devRow: {paddingVertical: space.s, gap: 2},

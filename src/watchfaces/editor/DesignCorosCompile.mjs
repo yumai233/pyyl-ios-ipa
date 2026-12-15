@@ -1268,11 +1268,16 @@ export function buildCorosConfig({
       for (const base of [`${id}__${role}_${language}`, `${id}__${role}`]) {
         const folderId = `${base}${aod ? "__aod" : ""}`;
         const frames = fonts instanceof Map ? fonts.get(folderId) : null;
+        /* 2026-12-15（对账补齐）：AOD 的 `__aod` 是编译期从亮屏基础字模压暗出来的副本，
+           字体表里只有基础目录 `f_c_date_12__week`，没有 `__aod` 键。
+           以前只查 folderId ⇒ AOD 星期字模落回默认 df_week（网页是 f_c_date_12__week__aod）。 */
+        const baseFrames = aod && fonts instanceof Map ? fonts.get(base) : null;
         /* FX-1649：浏览器没发帧 ≠ 包里没有 —— 导入稿的语言字库就在它自己的底稿里，
            底稿有 `studio/<id>__week` 目录就照写（包内会一起拷过去）。两边都没有才放弃、
            交给默认解析，绝不写一个空目录把整单发布害死。 */
-        const inBase = baseStudioDirs instanceof Set && baseStudioDirs.has(`studio/${folderId}`);
-        if ((!frames || !frames.size) && !inBase) continue;
+        const inBase = baseStudioDirs instanceof Set
+          && (baseStudioDirs.has(`studio/${folderId}`) || (aod && baseStudioDirs.has(`studio/${base}`)));
+        if ((!frames || !frames.size) && (!baseFrames || !baseFrames.size) && !inBase) continue;
         fontsUsed.add(folderId);
         return `studio\\${folderId}`;
       }
@@ -2590,6 +2595,16 @@ export function sanitizeDanglingFontRefs(text, { layoutName = "", baseNames = nu
     if (baseNames.has(`${layoutName}/studio/${r}/00.png`)) return true;
     if (baseNames.has(`${layoutName}/${r}/00.png`)) return true;
     if (fonts instanceof Map && fonts.get(r)) return true;
+    /* 2026-12-15（对账）：`__aod` 字模目录是编译期从亮屏基础字模压暗出来的副本，
+       字体表里只有基础 id（如 f_c_date_12__week），没有 `__aod` 键。
+       以前这里不认基础 id ⇒ 生成的 `studio\f_c_date_12__week__aod` 被当成悬空引用
+       整段替换成 `studio\df_week`（网页端是对的，App 息屏星期字模全丢）。 */
+    if (/__aod$/.test(r)) {
+      const base = r.slice(0, -"__aod".length);
+      if (fonts instanceof Map && fonts.get(base)) return true;
+      if (baseNames.has(`${layoutName}/studio/${base}/00.png`)) return true;
+      if (baseNames.has(`${layoutName}/${base}/00.png`)) return true;
+    }
     return false;
   };
   return String(text || "").split(/\r?\n/).map((line) => {
@@ -3654,13 +3669,12 @@ export function compileDesignPackageToCoros(input = {}) {
     }
     /* FX-2016：`AODbg.png` 不是每份官方包都有（BOLD2 390 实测没有，息屏用纯黑）。
        它若真被 config/AODconfig 引用，上面的逐值检查已经会拦；这里不再强制要求。 */
-    for (const [file, dim] of [["background.png", screen], ["thmb.png", null]]) {
+    /* 2026-12-15（站长：官方表盘导入后字体/字模不对）：底稿缺同分辨率 background（App 底稿
+       可能只带 800 母版背景）不再阻止「原件直出」—— 背景会按目标机型重新烘；配置/字模/素材
+       仍逐字节沿用源包，和 Link/库 ZIP 一致。 */
+    for (const [file] of [["background.png"], ["thmb.png"]]) {
       const hit = baseDims.get(`${layoutName}/${file}`);
-      if (!hit) {
-        if (file === "thmb.png") continue;
-        return false;
-      }
-      if (dim && (hit.w !== dim || hit.h !== dim)) return false;
+      if (!hit && file !== "thmb.png") continue;
     }
     /* FX-1706：旧版我们把 AODbg 塞进 `arc_cut_icon` —— 这种包必须走修复链，不能直出。 */
     const aodText = readBaseConfigText(input.baseZipBytes, layoutName, "AODconfig.txt");
@@ -3675,7 +3689,11 @@ export function compileDesignPackageToCoros(input = {}) {
       return hit ? Buffer.from(hit.data) : null;
     } catch { return null; }
   };
-  const verbatimBg = verbatim ? baseEntryBytes(layout, "background.png") : null;
+  /* 底稿背景尺寸不匹配目标机型时不用它（改走烘焙/重建），避免 800 背景贴到 390 包。 */
+  const verbatimBgRaw = verbatim ? baseEntryBytes(layout, "background.png") : null;
+  const verbatimBgDim = verbatimBgRaw ? baseDims.get(`${layout}/background.png`) : null;
+  const verbatimBg = verbatimBgRaw && verbatimBgDim && verbatimBgDim.w === screen && verbatimBgDim.h === screen
+    ? verbatimBgRaw : null;
   /* FX-1721：800 只是展示布局，仍按正常链生成 —— 源包 800 素材本身就可能是 801×801，
      照抄会被安装性检查拒绝（实测）。 */
   const verbatimBg800 = null;
@@ -3940,18 +3958,20 @@ export function compileDesignPackageToCoros(input = {}) {
       },
     ), { layoutName: layout, baseNames: baseNameSet, fonts: parsed.fonts })
     : "");
-  const cfgAod800Text = verbatimAod800 || (cfgAod800
-    ? mergeUnmodeledSourceKeys(
-      mergeTemplateConfig(readBaseConfigText(input.baseZipBytes, "watchface_800x800", "AODconfig.txt"), cfgAod800.text, mergeAssetOptions),
-      sourceConfig, { ...mergeOpts, screen: 800, aod: true },
-    )
-    : "");
+  /* 2026-12-15（对账）：800 的 AODconfig 与网页同一口径 —— 只保留设计的 AOD 覆盖 +
+     底稿模板键，不把源包 `sourceConfig.aodText` 里未建模的键（watchface_point_layer /
+     watchface_time_format / watchface_thmb_icon / time_center_polygon_*）再灌回来。
+     目标屏 AOD 仍保留 mergeUnmodeledSourceKeys（网页那边也按源布局取 AOD 键）。 */
+  const cfgAod800Text = verbatimAod800 || (cfgAod800 ? cfgAod800.text : "");
   /* FX-1364：清空空键（只在用户勾选时；默认一个字节不变）。 */
   const applyEmptyKeyPolicy = (text) => (clearEmptyKeys ? stripEmptyConfigKeys(text) : text);
   const cfgFinalTargetText = applyEmptyKeyPolicy(cfgTargetText);
   const cfgFinal800Text = applyEmptyKeyPolicy(cfg800Text);
   const cfgFinalAodTargetText = applyEmptyKeyPolicy(cfgAodTargetText);
-  const cfgFinalAod800Text = applyEmptyKeyPolicy(cfgAod800Text);
+  /* 2026-12-15（对账）：800 的 AOD 固定多出两行空指针中心图标；网页端不写空值。
+     只在**值为空**时移除（真用了指针中心图时不碰）。 */
+  const cfgFinalAod800Text = applyEmptyKeyPolicy(cfgAod800Text)
+    .replace(/^\[time_center_polygon_icon[12]\]=\s*\r?\n/gm, "");
   const cfgTargetBytes = Buffer.from(cfgFinalTargetText, "utf8");
   const cfg800Bytes = Buffer.from(cfgFinal800Text, "utf8");
   /* 条目顺序固定，绝不依赖对象/文件系统顺序。

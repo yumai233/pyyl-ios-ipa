@@ -1,6 +1,6 @@
 import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, ScrollView, Share, StyleSheet, View} from 'react-native';
+import {Alert, Platform, ScrollView, Share, StyleSheet, View} from 'react-native';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
@@ -12,6 +12,7 @@ import {EmptyState} from '../../ui/EmptyState';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {clearCrashLog, readCrashLog, type CrashEntry} from '../../app/crashLog';
 import {readCrumbs} from '../../app/breadcrumb';
+import {getAppVersion} from '../../app/appVersion';
 import {exitInfoTitle, readExitInfo, readJavaCrashFile, clearJavaCrashFile, type ExitInfo} from '../../data/local/exitInfo';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -64,6 +65,56 @@ export function DiagnosticsScreen() {
     ]);
   };
 
+  /**
+   * 2026-12-14（站长：截图效率太低、信息还丢）：一次性把屏幕上这些区块**全部**导出成文本分享。
+   * 不联网、不上传，只走系统分享面板（微信 / 文件 / 邮件都由用户自己选）。
+   * 每段堆栈限量，避免整条消息超过系统 intent 的传递上限。
+   */
+  const shareAll = () => {
+    const cap = (s: string, n = 20000) => (s.length > n ? `${s.slice(0, n)}\n…（已截断，原长 ${s.length}）` : s);
+    const lines: string[] = [];
+    lines.push('跑有引力 · 诊断日志');
+    lines.push(`导出时间：${new Date().toISOString()}`);
+    const v = getAppVersion();
+    if (v) lines.push(`App 版本：${v}`);
+    lines.push(`平台：${Platform.OS} ${String(Platform.Version ?? '')}`);
+    const c: Record<string, unknown> = (Platform.constants as Record<string, unknown>) || {};
+    const model = [c.Brand, c.Model].filter(Boolean).join(' ');
+    if (model) lines.push(`设备：${model}`);
+
+    lines.push(`\n## 最近走过的步骤（${crumbs.length}）`);
+    if (crumbs.length) lines.push(cap(crumbs.join('\n')));
+    else lines.push('（无）');
+
+    lines.push(`\n## 系统记录的退出原因（${exits.length}）`);
+    if (exits.length) {
+      lines.push(cap(exits.map((row, i) => [
+        `[${i + 1}] ${exitInfoTitle(row)}`,
+        row.description ? row.description : '',
+        row.trace ? `---\n${row.trace}` : '',
+      ].filter(Boolean).join('\n')).join('\n\n')));
+    } else lines.push('（无）');
+
+    lines.push('\n## 原生崩溃堆栈（Java）');
+    lines.push(javaCrash ? cap(javaCrash) : '（无）');
+
+    lines.push(`\n## JS 异常 / Promise / 卡死（${list.length}）`);
+    if (list.length) {
+      lines.push(cap(list.map((e, i) => [
+        `[${i + 1}] ${KIND_LABEL[e.kind] || e.kind} · ${e.at}`,
+        e.message,
+        e.stack ? `---\n${e.stack}` : '',
+      ].filter(Boolean).join('\n')).join('\n\n')));
+    } else lines.push('（无）');
+
+    const message = lines.join('\n');
+    void Share.share({title: '跑有引力 · 诊断日志', message}).catch(() => {
+      Alert.alert('分享没打开', '系统分享面板没有响应。可以再点一次；若仍不行，把这一段文本复制到任意聊天窗口发给我们。');
+    });
+  };
+
+  const hasAnything = Boolean(list.length || crumbs.length || exits.length || javaCrash);
+
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <PageHeader title="诊断日志" onBack={() => nav.goBack()} />
@@ -75,6 +126,15 @@ export function DiagnosticsScreen() {
 
         {!loading && !list.length ? (
           <EmptyState title="还没有记录" body="如果 App 出过错，这里会出现最近 20 条。" />
+        ) : null}
+
+        {hasAnything ? (
+          <View style={styles.shareAll}>
+            <Button label="一键分享全部日志" onPress={shareAll} />
+            <Text variant="label" color="muted2" style={styles.shareHint}>
+              会把面包屑、系统退出原因、原生堆栈和 JS 异常合成一份文本，走系统分享面板；不联网、不上传。
+            </Text>
+          </View>
         ) : null}
 
         {crumbs.length ? (
@@ -201,4 +261,6 @@ const styles = StyleSheet.create({
   exitRow: {gap: 4},
   shareBtn: {alignSelf: 'flex-start', paddingVertical: 4, paddingRight: 8},
   actions: {marginTop: space.s},
+  shareAll: {gap: 6},
+  shareHint: {lineHeight: 16},
 });

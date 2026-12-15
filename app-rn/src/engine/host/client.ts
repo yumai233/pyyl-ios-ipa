@@ -16,7 +16,9 @@ export type EngineKind =
   | 'bindProfile'
   | 'normalizeFont'
   | 'renderDesign'
-  | 'linkRender';
+  | 'linkRender'
+  | 'renderIcon'
+  | 'extractImageColors';
 
 type Pending = {
   resolve: (value: Record<string, unknown>) => void;
@@ -99,6 +101,8 @@ const FN: Record<EngineKind, string> = {
   normalizeFont: '__pyylNormalizeFont',
   renderDesign: '__pyylRenderDesign',
   linkRender: '__pyylLinkRender',
+  renderIcon: '__pyylRenderIcon',
+  extractImageColors: '__pyylExtractImageColors',
 };
 
 /** 发一个请求；timeoutMs 到了就 reject（编译 90KB 级 BIN 本机约 1~3 秒，留 60 秒）。 */

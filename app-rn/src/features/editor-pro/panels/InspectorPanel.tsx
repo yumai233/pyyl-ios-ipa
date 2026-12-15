@@ -8,7 +8,7 @@
  * 这里按「一屏能改完」重排：一行一个字段（标签在左、控件在右），只留用户看得懂的中文；
  * 开发用的路径 / 命令名不再显示。
  */
-import React from 'react';
+import React, {useState} from 'react';
 import {ScrollView, StyleSheet, View} from 'react-native';
 import Slider from '@react-native-community/slider';
 import {space} from '../../../design/tokens';
@@ -21,6 +21,9 @@ import {colors, radius} from '../../../design/tokens';
 import {IconGlyph} from '../IconGlyph';
 import {getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {isInspectorTextType, supportsRotation} from '../../../../../src/watchfaces/editor/DesignComponents.mjs';
+import {resolveImportSourceAssets} from '../../../../../src/watchfaces/editor/ImportSourceAssets.mjs';
+import {extractImageColors} from '../../../engine/bridge';
+import {Button} from '../../../ui/Button';
 
 const LANGUAGE_LABELS: Record<string, string> = {
   english: '英文',
@@ -71,6 +74,10 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
      根因日志拿不到，所以这里把每一处取值都做**保命处理**：
      组件缺失 / 行表不是数组 / 数值是 NaN / 选项为空，都退化成可读文本，不再抛。 */
   const component = (editor.findLayer(layer.id)?.component ?? {}) as Record<string, any>;
+  /* 2026-12-15：图片取色（与引擎同一个 canvas 采样；只存本次结果，不写设计稿直到用户点套用）。 */
+  const [photoColors, setPhotoColors] = useState<string[]>([]);
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [photoError, setPhotoError] = useState('');
   const rows = (() => {
     try {
       const list = inspectorRows();
@@ -104,7 +111,7 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
       return null;
     }
   })();
-  const iconTyped = ['number', 'heartRate', 'battery', 'progress', 'stateIcon'].includes(typeKey);
+  const iconTyped = ['number', 'heartRate', 'battery', 'progress', 'stateIcon', 'complication'].includes(typeKey);
   const canPick = Boolean(onPickIcon && (paint || iconAssetId || iconTyped));
   /* FX-2237cj：图标渐变 / 发光（网页「更多效果」= style.iconGradient / glow*）。 */
   const iconGrad = (component.style || {}).iconGradient as Record<string, any> | undefined;
@@ -115,6 +122,64 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
      固件类元素（时间/日期/数字/心率/电量/进度）不能整块旋转、也没有不透明度键。
      这些判断都来自同一份注册表（`DesignComponents.mjs`），不在界面里另写一份类型清单。 */
   const st = (component.style || {}) as Record<string, any>;
+  const imageDataUrlOfSelection = (): string => {
+    const direct = String((component.binding || {}).imageData || st.imageData || st.imageUrl || '');
+    if (direct.startsWith('data:image/')) return direct;
+    const id = String((component.binding || {}).imageId || st.imageId || component.imageId || '').trim();
+    try {
+      const resolved = resolveImportSourceAssets({
+        design: editor.project.design as Record<string, any>,
+        entries: editor.project.entries,
+      }) as {assets?: Map<string, {frames?: string[]}>};
+      const keys = [id, id && `image-${id}`, id && id.replace(/^image-/, '')].filter(Boolean) as string[];
+      for (const key of keys) {
+        const frames = resolved.assets?.get(key)?.frames;
+        if (Array.isArray(frames) && frames.length && String(frames[0]).startsWith('data:image/')) return String(frames[0]);
+      }
+    } catch {
+      /* 没有源包素材就退回空；不阻断属性面板。 */
+    }
+    return '';
+  };
+  const extractPhotoColors = async () => {
+    setPhotoError('');
+    const dataUrl = imageDataUrlOfSelection();
+    if (!dataUrl) {
+      setPhotoError('当前图片没有可读取的源文件（可能是只画在画布上的旧稿）。');
+      return;
+    }
+    setPhotoBusy(true);
+    try {
+      const colors = await extractImageColors(dataUrl);
+      if (!colors.length) throw new Error('图片里没有抽到可用颜色');
+      setPhotoColors(colors);
+    } catch (error) {
+      setPhotoColors([]);
+      setPhotoError(String((error as Error)?.message || error));
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+  const applyPhotoPalette = () => {
+    if (!photoColors.length) return;
+    const rgb = (hex: string) => {
+      const m = /^#([0-9a-f]{6})$/i.exec(hex);
+      if (!m) return {r: 0, g: 0, b: 0, lum: 0, sat: 0};
+      const n = parseInt(m[1], 16);
+      const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+      return {r, g, b, lum: 0.2126 * r + 0.7152 * g + 0.0722 * b, sat: Math.max(r, g, b) - Math.min(r, g, b)};
+    };
+    const sorted = [...photoColors].sort((a, b) => rgb(b).lum - rgb(a).lum);
+    const light = sorted[0];
+    const dark = sorted[sorted.length - 1];
+    const mid = sorted[1] || light;
+    const accent = [...photoColors].sort((a, b) => rgb(b).sat - rgb(a).sat)[0] || light;
+    editor.setBackground({color: dark});
+    editor.setRoleColor('Clock', light);
+    editor.setRoleColor('Date', mid);
+    editor.setRoleColor('Live data', accent);
+    editor.setRoleColor('Icon', accent);
+  };
   const textLike = isInspectorTextType(typeKey);
   const officialFont = Boolean(st.officialFont?.id);
   const fontSource = String(st.fontSource || '');
@@ -169,9 +234,6 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
         </View>
       </View>
       <View style={styles.actions}>
-        <Pressable accessibilityRole="button" onPress={editor.centerSelected} style={styles.action}>
-          <Text variant="caption" weight="700">居中</Text>
-        </Pressable>
         <Pressable accessibilityRole="button" onPress={() => editor.toggleVisible(layer.id)} style={styles.action}>
           <Text variant="caption" weight="700">{component.visible === false ? '显示' : '隐藏'}</Text>
         </Pressable>
@@ -402,6 +464,83 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
               </View>
             );
           })}
+          <SectionTitle title="取色" />
+          <Text variant="label" color="muted2" style={styles.photoHint}>
+            从当前图片抽一组主色；抽到后可一键套成表盘背景 / 时间 / 日期 / 实时数据配色。
+          </Text>
+          <View style={styles.photoActions}>
+            <Button
+              label={photoBusy ? '取色中…' : '从当前图片取色'}
+              variant="secondary"
+              size="small"
+              loading={photoBusy}
+              disabled={photoBusy}
+              onPress={() => void extractPhotoColors()}
+            />
+            {photoColors.length ? (
+              <Button label="一键套用为表盘配色" size="small" onPress={applyPhotoPalette} />
+            ) : null}
+          </View>
+          {photoColors.length ? (
+            <View style={styles.photoSwatches}>
+              {photoColors.map(hex => (
+                <View key={hex} style={[styles.photoSwatch, {backgroundColor: hex}]} accessibilityLabel={hex} />
+              ))}
+            </View>
+          ) : null}
+          {photoError ? <Text variant="label" color="err" style={styles.photoHint}>{photoError}</Text> : null}
+        </>
+      ) : null}
+
+      <SectionTitle title="位置" />
+      {/* 2026-12-15（站长）：对齐网页 `fw-subcap 上下` + `fw-actions` / `fw-seg` 布局，
+          不再只有一颗「居中」。坐标按网页 data-fw-pos 同一口径（800 母版 12% / 88%）。 */}
+      <Text variant="label" color="muted2" style={styles.insSubcap}>上下</Text>
+      <View style={styles.insRow}>
+        {(() => {
+          const h = numberOr(box.h, 100);
+          const w = numberOr(box.w, 200);
+          const x = numberOr(box.x, 0);
+          const spots: ['上面' | '中间' | '下面', number][] = [
+            ['上面', Math.round(800 * 0.12)],
+            ['中间', Math.round((800 - h) / 2)],
+            ['下面', Math.round(800 * 0.88 - h)],
+          ];
+          return spots.map(([label, y]) => {
+            const on = Math.abs(numberOr(box.y, 0) - y) < 4;
+            return (
+              <Pressable
+                key={label}
+                accessibilityRole="button"
+                onPress={() => editor.command('移动位置', [
+                  {op: 'update_component', id: layer.id, patch: {box: {x, y, w, h}}},
+                ])}
+                style={[styles.insBtn, on && styles.insBtnOn]}>
+                <Text variant="caption" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>{label}</Text>
+              </Pressable>
+            );
+          });
+        })()}
+      </View>
+      {can.align ? (
+        <>
+          <Text variant="label" color="muted2" style={styles.insSubcap}>左右</Text>
+          <View style={styles.insRow}>
+            {(['left', 'center', 'right'] as const).map(a => {
+              const on = (String(st.align || 'center') === a);
+              return (
+                <Pressable
+                  key={a}
+                  accessibilityRole="button"
+                  onPress={() => patchStyle({align: a})}
+                  style={[styles.insBtn, on && styles.insBtnOn]}>
+                  <Text variant="caption" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
+                    {a === 'left' ? '靠左' : a === 'center' ? '居中' : '靠右'}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
         </>
       ) : null}
 
@@ -439,6 +578,10 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
 
 const styles = StyleSheet.create({
   content: {paddingHorizontal: space.l},
+  photoHint: {lineHeight: 18, marginBottom: 8},
+  photoActions: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 8},
+  photoSwatches: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingBottom: 8},
+  photoSwatch: {width: 34, height: 34, borderRadius: radius.sm, borderWidth: 1, borderColor: colors.line},
   /* 当前对象抬头（图标预览 / 名称 / 类型·尺寸）。 */
   head: {flexDirection: 'row', alignItems: 'center', gap: 10, paddingTop: 2, paddingBottom: 8},
   headIcon: {
@@ -453,6 +596,19 @@ const styles = StyleSheet.create({
   },
   headIconPick: {borderColor: colors.accent},
   headMain: {flex: 1, minWidth: 0, gap: 1},
+  insSubcap: {marginTop: 4, marginBottom: 6},
+  insRow: {flexDirection: 'row', gap: 8, marginBottom: 8},
+  insBtn: {
+    flex: 1,
+    minHeight: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radius.md,
+    backgroundColor: colors.sand,
+    borderWidth: 1,
+    borderColor: colors.line,
+  },
+  insBtnOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
   actions: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingBottom: 4},
   action: {
     paddingHorizontal: 11,

@@ -85,7 +85,7 @@ const BLE_STATE_MESSAGE: Record<string, string> = {
    8KB 从未真正发出过（就是这次被拦下的），等真机验证通过再打开。 */
 const BLOCK = 4096;
 const BLOCK_FALLBACK = 4096;
-const VERIFY_ATTEMPTS = 12;
+const VERIFY_ATTEMPTS = 8;
 const VERIFY_INTERVAL = 500;
 /* FX-2237x：装表盘偶发「停在一个百分比」的应急机制。
    C-LINK 的做法是单块失败就整单失败；站长要求必须装进去，所以这里：
@@ -93,7 +93,10 @@ const VERIFY_INTERVAL = 500;
      · 还是不行 ⇒ 断开重连、重新授权，从第 0 块整单重来（最多 3 趟）；
      · 重连后先看槽位：如果表盘其实已经写进去了，直接算成功。 */
 const BLOCK_ATTEMPTS = 3;
-const TRANSFER_PASSES = 3;
+/* 2026-12-15（站长）：「Link 一次性就装成功，我们核对两次后还要 12 次核对。」——
+   Link（网页 ble-transport）只传一趟、核对 8 次；这里以前失败后还会整单重连重传 3 趟，
+   看起来就是「反复核对、最后仍失败」。现在与 Link 同口径：只传一趟。 */
+const TRANSFER_PASSES = 1;
 const READY_TIMEOUT = 10000;
 const BLOCK_DONE_TIMEOUT = 15000;
 const RETRY_DELAY = 400;
@@ -514,9 +517,24 @@ export class BleTransport {
   }
 
   async readSlots(): Promise<number[]> {
-    /* FX-2193：10 秒没回应就明确报错（未登录高驰时手表不会回 0x96）。 */
+    /* 2026-12-15（站长）：读槽位前先做 SystemBind 认证（0xA5）。以前 DeviceScreen 直接调 readSlots，
+       手表没认证就不回 0x96，界面却提示「还没绑定高驰」—— 其实账号早就登录了。
+       认证流程会先尝试用本机固化凭据恢复登录；真的没登录才抛 BLE_AUTH_REQUIRED 让 UI 弹登录框。 */
+    try {
+      await this.ensureAuthenticated();
+    } catch (e) {
+      if (e instanceof BleTransportError) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      throw new BleTransportError(
+        /COROS_LOGIN|还没有登录|未登录|PROFILE/i.test(msg) ? 'BLE_AUTH_REQUIRED' : 'BLE_AUTH_FAILED',
+        /COROS_LOGIN|还没有登录|未登录|PROFILE/i.test(msg)
+          ? '读取手表槽位需要先登录高驰账号（登录一次后会永久保存在本机）。'
+          : `手表认证失败：${msg}`,
+      );
+    }
+    /* FX-2193：10 秒没回应就明确报错。 */
     const res = await this.controlExchange(new Uint8Array([0]), OPCODE_WATCHFACE_INVENTORY, 20, 10000);
-    if (!res) throw new BleTransportError('BLE_SLOTS_FAILED', '手表没有回应槽位查询：通常是还没绑定/登录高驰账号（SystemBind 认证没做），或手表不在表盘页。');
+    if (!res) throw new BleTransportError('BLE_SLOTS_FAILED', '手表没有回应槽位查询：请确认手表在表盘页、蓝牙已连接后重试。');
     try {
       return normalizeSlots(decodeInventory(res));
     } catch {

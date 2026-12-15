@@ -1,5 +1,5 @@
 import React from 'react';
-import {Platform, StyleSheet} from 'react-native';
+import {Platform, StyleSheet, View} from 'react-native';
 import {Pressable as RNPressable, type PressableProps, type StyleProp, type ViewStyle} from 'react-native';
 import Animated, {useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import {motion} from '../design/motion';
@@ -25,11 +25,33 @@ type Props = PressableProps & {
  *   · iOS：缩放（0.965 / 100ms / 200ms 弹簧，与网页 FlexFX 一致）；
  *   · Android：系统水波纹（`android_ripple`），不再额外做 transform ——
  *     这既是 Android 用户预期的反馈，也省掉每个可点元素一层变换/合成。
+ *
+ * 2026-12-15（站长：快速滑动卡顿/白屏）：Android + ripple 的路径拆成独立组件，
+ * 不再为列表里每个可点卡片调用 useSharedValue/useAnimatedStyle（之前即使走
+ * Android 水波纹，也会给每张卡挂一套 Reanimated 节点，几十张卡滚动时很卡）。
  */
-export function Pressable({style, containerStyle, ripple, scaleTo, children, ...rest}: Props) {
+export function Pressable(props: Props) {
+  if (Platform.OS === 'android' && props.ripple === true) return <RipplePressable {...props} />;
+  return <ScalePressable {...props} />;
+}
+
+function RipplePressable({style, containerStyle, ripple, scaleTo, children, ...rest}: Props) {
   void scaleTo;
+  void ripple;
+  return (
+    <RNPressable
+      {...rest}
+      style={containerStyle}
+      android_ripple={{color: colors.ripple, borderless: false, foreground: false}}>
+      <View style={[styles.base, style]}>{textChildren(children)}</View>
+    </RNPressable>
+  );
+}
+
+function ScalePressable({style, containerStyle, ripple, scaleTo, children, ...rest}: Props) {
+  void scaleTo;
+  void ripple;
   const scale = useSharedValue(1);
-  const useRipple = Platform.OS === 'android' && ripple === true;
   const animatedStyle = useAnimatedStyle(() => {
     try {
       return {transform: [{scale: scale.value}]};
@@ -42,18 +64,15 @@ export function Pressable({style, containerStyle, ripple, scaleTo, children, ...
     <RNPressable
       {...rest}
       style={containerStyle}
-      android_ripple={
-        useRipple ? {color: colors.ripple, borderless: false, foreground: false} : undefined
-      }
       onPressIn={e => {
-        if (!useRipple) scale.value = motion.press.in();
+        scale.value = motion.press.in();
         rest.onPressIn?.(e);
       }}
       onPressOut={e => {
-        if (!useRipple) scale.value = motion.press.out();
+        scale.value = motion.press.out();
         rest.onPressOut?.(e);
       }}>
-      <Animated.View style={[styles.base, style, useRipple ? null : animatedStyle]}>{textChildren(children)}</Animated.View>
+      <Animated.View style={[styles.base, style, animatedStyle]}>{textChildren(children)}</Animated.View>
     </RNPressable>
   );
 }

@@ -389,8 +389,31 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
     addFont(String(component.id), style.officialFont, component);
     const slots = style.slotFonts && typeof style.slotFonts === "object" ? style.slotFonts : null;
     if (slots) {
-      addFont(`${component.id}:high`, slots.high, component);
-      addFont(`${component.id}:low`, slots.low, component);
+      /* 与网页 ensureOfficialFonts 同一条：槽位字模 id 与主字模 id 相同时不另出一套
+         （否则 App 会多出 `<id>__high/__low` 目录，config 也改用它，和网页/预览不一致）。 */
+      const mainId = String(style.officialFont?.id || "").trim();
+      if (String(slots.high?.id || "").trim() && String(slots.high?.id || "").trim() !== mainId) {
+        addFont(`${component.id}:high`, slots.high, component);
+      }
+      if (String(slots.low?.id || "").trim() && String(slots.low?.id || "").trim() !== mainId) {
+        addFont(`${component.id}:low`, slots.low, component);
+      }
+    }
+    /* 2026-12-15（对账）：AOD 自己的字模（`style.aodFont`）与按语言的星期/月份字模
+       （`style.langFonts`）也要进 officialFonts —— 与网页 ensureOfficialFonts 同一组键，
+       否则 App 编译时 `__aod` / `__week_<lang>` 目录拿不到源帧，只能退回 df_* 默认字。 */
+    if (style.aodFont && typeof style.aodFont === "object") {
+      addFont(`${component.id}:aod`, style.aodFont, component);
+    }
+    const langFonts = style.langFonts && typeof style.langFonts === "object" ? style.langFonts : null;
+    if (langFonts) {
+      for (const [role, byLang] of Object.entries(langFonts)) {
+        if (byLang && typeof byLang === "object" && !byLang.id) {
+          for (const [lang, info] of Object.entries(byLang)) addFont(`${component.id}:${role}:${lang}`, info, component);
+        } else {
+          addFont(`${component.id}:${role}`, byLang, component);
+        }
+      }
     }
   }
 

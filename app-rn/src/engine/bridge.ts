@@ -89,9 +89,26 @@ export function assertWatchfaceBin(bytes: Uint8Array, expectedMagic?: string): s
 
 function validate(design: EditorDesign): string[] {
   const errors: string[] = [];
-  const timeLayers = design.layers.filter(l => l.kind === 'time' && l.visible);
-  if (!timeLayers.length) errors.push('时间必须有一份：先放一份时间再继续');
-  if (timeLayers.length > 1) errors.push('时间只能有一份，删掉多余的那一个');
+  const visible = design.layers.filter(l => l.visible);
+  /**
+   * 2026-12-14（站长）：时间在简易编辑器里**永远是拆开的**（时 / 分 / 冒号，带秒再有一块秒）。
+   * 以前这里只认整段时间 `kind === 'time'` ⇒ 第 3 步放了「时 + 分」，第 8 步却报
+   * 「时间必须有一份」、也不允许编译。判据改成「有一份完整时间」：
+   *   · 整段时间 `time`；或
+   *   · 小时 + 分钟两块都在（秒可有可无）。
+   */
+  const wholeTime = visible.filter(l => l.kind === 'time');
+  const hours = visible.filter(l => l.kind === 'hours');
+  const minutes = visible.filter(l => l.kind === 'minutes');
+  const hasSplitTime = hours.length > 0 && minutes.length > 0;
+  if (!wholeTime.length && !hasSplitTime) {
+    errors.push('时间必须有一份：先放一份时间（时 / 分）再继续');
+  }
+  if (wholeTime.length > 1) errors.push('时间只能有一份，删掉多余的那一个');
+  if (wholeTime.length && (hours.length || minutes.length)) {
+    errors.push('整段时间和「时 / 分」只能留一种：删掉其中一套');
+  }
+  if (hours.length > 1 || minutes.length > 1) errors.push('时 / 分各只能有一块，删掉多余的');
   for (const layer of design.layers) {
     if (layer.x < -0.2 || layer.x > 1.2 || layer.y < -0.2 || layer.y > 1.2) {
       errors.push(`「${layer.name}」跑到表盘外面了`);
@@ -222,10 +239,31 @@ export type CompileBake = {
   backgroundPngBase64?: string;
   /** 同一张图的 800 版本（编译链两档都要）。 */
   background800PngBase64?: string;
+  /** 息屏烘焙背景（目标 / 800）。 */
+  aodBackgroundPngBase64?: string;
+  aodBackground800PngBase64?: string;
   /** 源模板 ID（来自工程自己的底包，缺省由引擎决定）。 */
   srcTemplateId?: string;
   /** 工程自带底包（starter.dat），编译时优先用它。 */
   baseZipBase64?: string;
+  /** 字模原生分辨率（字模帧是按哪一档屏栅格化的）。 */
+  fontsNativeScreen?: number;
+  /** 字模扩边表（fonts[].pad）。 */
+  fontPad?: Record<string, number>;
+  /** 未建模键引用的额外 PNG 名。 */
+  extraFileNames?: string[];
+  sourceFileNames?: string[];
+  configAssetsNative?: Record<string, unknown>;
+  verbatimConfig?: boolean;
+  /**
+   * 在引擎 WebView（有 canvas/document）里生成随包位图字库。
+   * RN JS 线程没有 document，不能调 renderDesignFontAssets。
+   */
+  fontPlan?: {
+    screen: number;
+    fallbackToCustom?: boolean;
+    officialFonts: Record<string, {kind: string; dataUrls: string[]; w?: number; h?: number}>;
+  };
 };
 
 export async function compilePackage(
@@ -303,8 +341,28 @@ export async function compileCover(
 export async function normalizeOfficialFont(
   frames: string[],
   height: number,
+  options?: {
+    recolor?: string;
+    maskKey?: boolean;
+    effects?: Record<string, unknown>;
+    effectScale?: number;
+    /** 2026-12-15：旧服务端把黑色已上色字模也标 mask=true 时，引擎先看源帧亮度，
+        暗色字模保留原色不再被 `recolor` 洗白。 */
+    autoMask?: boolean;
+  },
 ): Promise<{w: number; h: number; dataUrls: string[]}> {
-  const res = await callEngine('normalizeFont', {frames, height}, 45000);
+  const res = await callEngine(
+    'normalizeFont',
+    {
+      frames,
+      height,
+      ...(options?.recolor ? {recolor: options.recolor} : null),
+      ...(options?.maskKey ? {maskKey: true} : null),
+      ...(options?.autoMask ? {autoMask: true} : null),
+      ...(options?.effects ? {effects: options.effects, effectScale: options.effectScale} : null),
+    },
+    45000,
+  );
   if (res.ok === false) throw new Error(String(res.message || '字模归一化失败'));
   const dataUrls = Array.isArray(res.dataUrls) ? res.dataUrls.map(String) : [];
   if (!dataUrls.length) throw new Error('字模归一化没有输出');
@@ -369,6 +427,30 @@ export async function renderLinkStudio(payload: LinkRenderPayload): Promise<{dat
   return {dataUrl};
 }
 
+/** 2026-12-15：把一枚图标 paint / 官方 PNG 在引擎 canvas 里画成目标屏大小的 PNG（控件槽图标进固件包用）。 */
+export async function renderIconPng(payload: {
+  paint?: {viewBox?: string; paths?: Array<Record<string, unknown>>} | null;
+  imageDataUrl?: string;
+  color?: string;
+  size: number;
+}): Promise<Uint8Array> {
+  const res = await callEngine('renderIcon', payload as Record<string, unknown>, 20000);
+  if (res.ok === false) throw new Error(String(res.message || '图标渲染失败'));
+  const dataUrl = String(res.dataUrl || '');
+  if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('图标没有生成 PNG');
+  return decodeBase64(dataUrl.slice('data:image/png;base64,'.length));
+}
+
+/** 2026-12-15：从图片抽一组主色（编辑器「图片取色」用）。 */
+export async function extractImageColors(dataUrl: string): Promise<string[]> {
+  const res = await callEngine('extractImageColors', {dataUrl}, 20000);
+  if (res.ok === false) throw new Error(String(res.message || '取色失败'));
+  const colors = Array.isArray(res.colors) ? res.colors : [];
+  return colors
+    .map((item: any) => (typeof item === 'string' ? item : String(item?.hex || '')))
+    .filter((hex: string) => /^#[0-9A-F]{6}$/i.test(hex));
+}
+
 /** 把网页字体库的 WOFF2 注册进引擎舱（文字层烘焙时用它画字）。 */
 export async function registerFont(
   family: string,
@@ -401,6 +483,7 @@ export function editorDesignFromPackage(
   design: Record<string, unknown>,
   targetId: string,
   entries?: {name?: string; path?: string; dataUrl?: string; data?: Uint8Array; width?: number; height?: number}[],
+  extras?: {fonts?: any[]; aodBackgroundDataUrl?: string},
 ): EditorDesign {
   const components = Array.isArray(design.components) ? (design.components as Record<string, unknown>[]) : [];
   /* FX-2237u：简单编辑器导入官方包时，尽量把官方字模和背景图带过去。
@@ -409,33 +492,53 @@ export function editorDesignFromPackage(
   const sourceDir = String((design.importMeta as Record<string, any> | undefined)?.sourceDir || '').replace(/\/+$/, '');
   const normPath = (value: unknown) => String(value || '').replace(/\\/g, '/').replace(/^\/+/, '');
   const allEntries = Array.isArray(entries) ? entries : [];
+  /* 2026-12-15（站长：导入官方表盘到简易编辑器布局全乱）：
+     服务端 sourceFiles 的名字是相对布局目录的（`studio/xxx/00.png`，不带 `watchface_390x390/`），
+     旧查找只认 `${sourceDir}/${dir}/` 或 `/${dir}/` ⇒ 官方字模帧、图片、槽图标一个都找不到，
+     整个字模退回系统字体、图片层没有数据。这里统一按「去掉 sourceDir 前缀后的相对路径」匹配。 */
+  const relPathOf = (entry: {name?: string; path?: string}) => {
+    let p = normPath(entry.name || entry.path);
+    if (sourceDir && p.startsWith(`${sourceDir}/`)) p = p.slice(sourceDir.length + 1);
+    return p;
+  };
+  const dimsOfEntry = (entry: {width?: number; height?: number; dataUrl?: string} | null) => {
+    if (!entry) return {w: 0, h: 0};
+    const w = Number(entry.width) || 0;
+    const h = Number(entry.height) || 0;
+    if (w > 0 && h > 0) return {w, h};
+    const m = String(entry.dataUrl || '').match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
+    if (!m) return {w, h};
+    try {
+      const head = decodeBase64(m[1]).slice(0, 24);
+      if (head.length >= 24) {
+        const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
+        return {w: view.getUint32(16), h: view.getUint32(20)};
+      }
+    } catch {
+      /* 读不到就当没有尺寸 */
+    }
+    return {w, h};
+  };
   const fontFramesFor = (dirValue: unknown) => {
-    const rel = normPath(dirValue).replace(/\/+$/, '');
+    const rel = normPath(dirValue).replace(new RegExp(`^${sourceDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`), '').replace(/\/+$/, '');
     if (!rel) return [];
     const png = (entry: {name?: string; path?: string}) => {
       const path = normPath(entry.name || entry.path);
       return /\.png$/i.test(path) ? path : '';
     };
-    const pick = (prefix: string) => allEntries.filter(entry => {
+    const matched = allEntries.filter(entry => {
       const path = png(entry);
-      return Boolean(path) && path.startsWith(prefix);
+      if (!path) return false;
+      const relp = relPathOf(entry);
+      return relp === rel || relp.startsWith(`${rel}/`);
     });
-    /* 源包目录（importMeta.sourceDir）优先；缺了它时退回「路径里含 <官方字模目录>/」，
-       老草稿 / 其它导入入口也能找到帧。 */
-    const primary = sourceDir ? pick(`${sourceDir}/${rel}/`) : [];
-    const matched = primary.length
-      ? primary
-      : allEntries.filter(entry => {
-          const path = png(entry);
-          return Boolean(path) && path.includes(`/${rel}/`);
-        });
     return matched
-      .sort((a, b) => normPath(a.name || a.path).localeCompare(normPath(b.name || b.path), undefined, {numeric: true}))
-      .map(entry => ({
-        dataUrl: String(entry.dataUrl || `data:image/png;base64,${encodeBase64(entry.data || new Uint8Array())}`),
-        w: Number(entry.width) || 0,
-        h: Number(entry.height) || 0,
-      }));
+      .sort((a, b) => relPathOf(a).localeCompare(relPathOf(b), undefined, {numeric: true}))
+      .map(entry => {
+        const dataUrl = String(entry.dataUrl || `data:image/png;base64,${encodeBase64(entry.data || new Uint8Array())}`);
+        const dim = dimsOfEntry({...entry, dataUrl});
+        return {dataUrl, w: dim.w, h: dim.h};
+      });
   };
   /* FX-2237am：控件槽的**源包图标**（`control_<metric>_icon`）。
      官方 Link 的表上是「一枚原图 + 读数」，图标尺寸就是帧图本身。
@@ -450,9 +553,10 @@ export function editorDesignFromPackage(
     let best: (typeof allEntries)[number] | null = null;
     let bestLen = Infinity;
     for (const entry of allEntries) {
-      const path = normPath(entry.name || entry.path);
+      const path = relPathOf(entry);
+      const full = normPath(entry.name || entry.path);
       if (!path) continue;
-      if (path === rel || path.endsWith(`/${rel}`) || path.includes(`/${rel}`)) {
+      if (path === rel || path.endsWith(`/${rel}`) || full === rel || full.endsWith(`/${rel}`)) {
         if (path.length < bestLen) {
           best = entry;
           bestLen = path.length;
@@ -461,26 +565,7 @@ export function editorDesignFromPackage(
     }
     return best;
   };
-  const assetSize = (entry: {width?: number; height?: number; dataUrl?: string} | null) => {
-    if (!entry) return {w: 0, h: 0};
-    let size = {w: Number(entry.width) || 0, h: Number(entry.height) || 0};
-    if (size.w && size.h) return size;
-    const key = String(entry.dataUrl || '');
-    if (key && pngSizeCache.has(key)) return pngSizeCache.get(key)!;
-    /* entries 一般带 width/height；没有就按 dataUrl 里 PNG 头（IHDR）读一次。 */
-    const m = key.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
-    if (m) {
-      try {
-        const head = decodeBase64(m[1]).slice(0, 24);
-        const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
-        if (head.length >= 24) size = {w: view.getUint32(16), h: view.getUint32(20)};
-      } catch {
-        /* 读不到就当没有尺寸，退回字号 */
-      }
-    }
-    if (key) pngSizeCache.set(key, size);
-    return size;
-  };
+  const assetSize = (entry: {width?: number; height?: number; dataUrl?: string} | null) => dimsOfEntry(entry);
   /**
    * FX-2237bp（站长：「导入官方模板到简易编辑器会错位，整个表盘跟实际尺寸不符合」）：
    *
@@ -531,6 +616,11 @@ export function editorDesignFromPackage(
      指针这类我们还没建模的组件**原样带着走**（`rawComponents`），
      引擎渲染与发布都还能画出来，只是暂时不能在简易编辑器里拖/改。 */
   const rawComponents: Record<string, any>[] = [];
+  /* 2026-12-15（对账）：简易编辑器导入稿保留源组件 id（c_time_1 / c_date_12 …），
+     这样编译出的 studio\f_c_* 字模目录、assets/fonts 与网页/官方包同 id；以前一律 imp-i
+     ⇒ 字体目录变成 f_imp-*、id 对不上源模板。 */
+  const usedLayerIds = new Set<string>();
+  const sourceModeledIds: string[] = [];
   for (let i = 0; i < components.length; i++) {
     const c = components[i];
     const type = String(c.type ?? '');
@@ -558,8 +648,11 @@ export function editorDesignFromPackage(
     })();
     if (type === 'time') {
       const part = String(binding.part ?? 'hourMinute');
-      kind = part === 'hours' ? 'hours' : part === 'minutes' ? 'minutes' : 'time';
-    } else if (type === 'date') kind = binding.part === 'weekday' ? 'weekday' : 'date';
+      kind = part === 'hours' ? 'hours' : part === 'minutes' ? 'minutes' : part === 'seconds' ? 'seconds' : 'time';
+    } else if (type === 'date') {
+      const part = String(binding.part ?? (binding.showWeekday ? 'weekday' : 'monthDay'));
+      kind = part === 'weekday' ? 'weekday' : 'date';
+    }
     else if (type === 'number') {
       /* 状态类（久坐 / 睡眠 HRV）是**图形**，不是数字：有原图就按图片层带进来。 */
       const metric = String(binding.metric || '');
@@ -585,9 +678,27 @@ export function editorDesignFromPackage(
     const h = Number(box.h ?? 80) / master;
     const x = (Number(box.x ?? 0) + Number(box.w ?? 200) / 2) / master;
     const y = (Number(box.y ?? 0) + Number(box.h ?? 80) / 2) / master;
+    const imageEntry = kind === 'image' && binding.imageId ? findAssetEntry(binding.imageId) : null;
+    const localUri = kind === 'image' ? String((style as Record<string, unknown>).localUri || '') : '';
+    const resolvedImageData = kind === 'image'
+      ? (stateIconEntry
+          ? entryDataUrl(stateIconEntry)
+          : statusFill
+            ? statusFill
+            : imageEntry
+              ? entryDataUrl(imageEntry)
+              : localUri)
+      : '';
+    const sourceId = String(c.id ?? '').replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80);
+    const layerId = sourceId && !usedLayerIds.has(sourceId) ? sourceId : `imp-${i}`;
+    usedLayerIds.add(layerId);
+    if (typeof c.id === 'string' && c.id) sourceModeledIds.push(c.id);
     layers.push({
-      id: `imp-${i}`,
+      id: layerId,
       kind,
+      /* 2026-12-15：导入稿的颜色是源包官方设计，不参与「壁纸明暗自动黑/白字」重刷；
+         以前没写 autoContrast:false ⇒ Wizard 载入时把官方白字改成黑字，装到表上像黑块/像素糊字。 */
+      autoContrast: false,
       name: String(c.name ?? kind),
       x: Math.min(1, Math.max(0, x)),
       y: Math.min(1, Math.max(0, y)),
@@ -598,6 +709,7 @@ export function editorDesignFromPackage(
       fontSize: Number(style.fontSize ?? 32) * geomScale,
       color: String(style.color ?? '#1A1A1A'),
       align: (style.align === 'left' || style.align === 'right' ? style.align : 'center') as Layer['align'],
+      ...(style.alignV === 'top' || style.alignV === 'bottom' ? {alignV: style.alignV as Layer['alignV']} : null),
       strokeWidth: (Number(style.strokeWidth ?? 0) || 0) * geomScale,
       strokeColor: typeof style.strokeColor === 'string' ? style.strokeColor : undefined,
       fontWeight: Number(style.fontWeight ?? 0) || undefined,
@@ -627,6 +739,12 @@ export function editorDesignFromPackage(
               w: officialFrames[0]?.w || 0,
               h: officialFrames[0]?.h || 0,
               frames: officialFrames,
+              /* 2026-12-15：保留源包字模的 mask / source（zip-import）标记 ——
+                 以前丢了它们，编译时不会把「黑底白字/透明底黑字」的源字模按亮度当 alpha 染成组件颜色，
+                 装到表上字模是黑的/像点阵块。 */
+              mask: officialStyle?.mask === true,
+              source: String(officialStyle?.source || 'zip-import'),
+              ...(officialStyle?.sourceDir ? {sourceDir: String(officialStyle.sourceDir)} : null),
             },
           }
         : null),
@@ -637,6 +755,16 @@ export function editorDesignFromPackage(
       timeFormat: binding.timeFormat === '12' ? '12' : '24',
       dateFormat: typeof binding.dateFormat === 'string' ? binding.dateFormat : undefined,
       showWeekday: binding.showWeekday === true ? true : undefined,
+      /* 2026-12-15：官方稿的日期部件 / 语言 / 月份格式必须保留 —— 以前月份、日两层都变成
+         「一整段日期」，预览里两层叠在同一处，看起来日期全乱。 */
+      ...(type === 'date'
+        ? {
+            datePart: String(binding.part ?? (binding.showWeekday ? 'weekday' : 'monthDay')),
+            ...(typeof binding.monthFormat === 'string' ? {monthFormat: binding.monthFormat} : null),
+            ...(typeof binding.language === 'string' ? {dateLanguage: binding.language} : null),
+            ...(typeof style.labelStyle === 'string' ? {dateLabelStyle: style.labelStyle} : null),
+          }
+        : null),
       ...(kind === 'slot'
         ? (() => {
             /* 图标按 metric 合并：显式选择（binding.controlIcons）> 样式里的源包图标（style.controlIcons）
@@ -667,6 +795,29 @@ export function editorDesignFromPackage(
                   : null),
               };
             }
+            /* 2026-12-15：官方模板的控件槽图标在 binding.controlSlots[].icon（{pos,file}），
+               不一定规范成 style.controlIcons。这里补读，否则简易画布 / 预览少图标。 */
+            if (Array.isArray(binding.controlSlots)) {
+              for (const slot of binding.controlSlots as Record<string, any>[]) {
+                const metric = String(slot?.id || '').trim();
+                if (!metric || slotIcons[metric]) continue;
+                const icon = slot?.icon && typeof slot.icon === 'object' ? slot.icon : null;
+                if (!icon) continue;
+                const file = String(icon.file || '').replace(/\\/g, '/').replace(/^\/+/, '');
+                const pos = icon.pos && typeof icon.pos === 'object' ? icon.pos : null;
+                const entry = file ? findAssetEntry(file) : null;
+                const image = entry ? entryDataUrl(entry) : '';
+                const frame = assetSize(entry);
+                const size = Math.max(6, Math.round(Math.max(frame.w, frame.h) * geomScale));
+                slotIcons[metric] = {
+                  ...(image ? {image} : null),
+                  size,
+                  ...(pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y))
+                    ? {x: Number(pos.x) * geomScale, y: Number(pos.y) * geomScale}
+                    : null),
+                };
+              }
+            }
             return {
               slotMetrics: Array.isArray(binding.controlMetrics) ? binding.controlMetrics.map(String) : ['steps', 'heartRate', 'calories'],
               slotPreview: String(binding.controlPreview || 'steps'),
@@ -686,10 +837,19 @@ export function editorDesignFromPackage(
             };
           })()
         : null),
+      ...(kind === 'shape'
+        ? {
+            shape: (binding.shape === 'circle' || binding.shape === 'ellipse') ? 'circle' : 'rect',
+            fillColor: typeof binding.fillColor === 'string' ? binding.fillColor : String(style.color ?? '#FFFFFF'),
+            radius: (Number(binding.radius) || 0) * geomScale || undefined,
+            shapeStrokeWidth: (Number(binding.strokeWidth) || 0) * geomScale || undefined,
+            shapeStrokeColor: typeof binding.strokeColor === 'string' ? binding.strokeColor : undefined,
+          }
+        : null),
       ...(kind === 'image'
         ? {
             imageId: String(binding.imageId ?? `imp-img-${i}`),
-            ...(stateIconEntry ? {imageData: entryDataUrl(stateIconEntry)} : statusFill ? {imageData: statusFill} : null),
+            ...(resolvedImageData && /^(data:|file:)/.test(resolvedImageData) ? {imageData: resolvedImageData} : null),
             imageLayer: binding.layer === 'foreground' ? 'foreground' : 'background',
           }
         : null),
@@ -698,17 +858,189 @@ export function editorDesignFromPackage(
       ...(binding.gradient && typeof binding.gradient === 'object' ? {shapeGradient: binding.gradient as Layer['shapeGradient']} : null),
     });
   }
+  /* 2026-12-15（站长）：导入官方模板/官方表盘后，息屏不是一张空白黑画布重建 ——
+     先读源包自己的 AOD（`modeOverrides.aod` 覆盖组件 + AOD 字模 + AOD 底色），
+     把原来的息屏样式照样还原成可编辑的 AOD 层。 */
+  const aodOverrideComponents = Array.isArray((design.modeOverrides as Record<string, any> | undefined)?.aod?.components)
+    ? ((design.modeOverrides as Record<string, any>).aod.components as Record<string, any>[])
+    : [];
+  const aodLayers: Layer[] = [];
+  const baseById = new Map<string, Record<string, any>>();
+  for (const component of components) {
+    if (component && typeof component.id === 'string' && component.id) baseById.set(component.id, component);
+  }
+  const aodSeenIds = new Set<string>();
+  for (let oi = 0; oi < aodOverrideComponents.length; oi++) {
+    const override = aodOverrideComponents[oi];
+    if (!override || typeof override !== 'object') continue;
+    const id = String(override.id ?? '');
+    const base = baseById.get(id) || null;
+    const merged: Record<string, any> = {
+      ...(base || {}),
+      ...override,
+      box: {...((base?.box as Record<string, unknown>) || {}), ...((override.box as Record<string, unknown>) || {})},
+      style: {...((base?.style as Record<string, unknown>) || {}), ...((override.style as Record<string, unknown>) || {})},
+      binding: {...((base?.binding as Record<string, unknown>) || {}), ...((override.binding as Record<string, unknown>) || {})},
+    };
+    const type = String(merged.type ?? '');
+    if (!type) continue;
+    const box = (merged.box as Record<string, unknown>) || {};
+    const style = (merged.style as Record<string, unknown>) || {};
+    const binding = (merged.binding as Record<string, unknown>) || {};
+    let kind: Layer['kind'] | null = null;
+    if (type === 'time') {
+      const part = String(binding.part ?? 'hourMinute');
+      kind = part === 'hours' ? 'hours' : part === 'minutes' ? 'minutes' : part === 'seconds' ? 'seconds' : 'time';
+    } else if (type === 'date') {
+      const part = String(binding.part ?? (binding.showWeekday ? 'weekday' : 'monthDay'));
+      kind = part === 'weekday' ? 'weekday' : 'date';
+    }
+    else if (type === 'number') {
+      const metric = String(binding.metric || '');
+      kind = metric === 'complication' ? 'slot' : metric === 'calories' ? 'calories' : 'steps';
+    } else if (type === 'heartRate') kind = 'heart';
+    else if (type === 'battery') kind = 'battery';
+    else if (type === 'progress') kind = 'progress';
+    else if (type === 'text') kind = 'text';
+    else if (type === 'shape') kind = 'shape';
+    else if (type === 'image') kind = 'image';
+    if (!kind) continue;
+    const aodFontStyle = style.aodFont && typeof style.aodFont === 'object' ? style.aodFont as Record<string, any> : null;
+    const genericFont = style.officialFont && typeof style.officialFont === 'object' ? style.officialFont as Record<string, any> : null;
+    /* AOD 自己的字模（源包 AODconfig 的目录，如 recovered/group-25）；没有才退回亮屏官方字模。 */
+    const fontMeta = aodFontStyle?.sourceDir ? aodFontStyle : genericFont;
+    const fontFrames = fontMeta?.sourceDir ? fontFramesFor(fontMeta.sourceDir) : [];
+    const layerId = id && !aodSeenIds.has(id) ? id : `aod-${id || oi}`;
+    aodSeenIds.add(layerId);
+    const lw = Number(box.w ?? 200) / master;
+    const lh = Number(box.h ?? 80) / master;
+    const lx = (Number(box.x ?? 0) + Number(box.w ?? 200) / 2) / master;
+    const ly = (Number(box.y ?? 0) + Number(box.h ?? 80) / 2) / master;
+    aodLayers.push({
+      id: layerId,
+      kind,
+      autoContrast: false,
+      name: String(merged.name ?? kind),
+      x: Math.min(1, Math.max(0, lx)),
+      y: Math.min(1, Math.max(0, ly)),
+      scale: 1,
+      rotation: Number(merged.rotation ?? 0),
+      opacity: Number(merged.opacity ?? 1),
+      visible: merged.visible !== false,
+      fontSize: Number(style.fontSize ?? 32) * geomScale,
+      color: String(style.color ?? '#ffffff'),
+      align: (style.align === 'left' || style.align === 'right' ? style.align : 'center') as Layer['align'],
+      ...(style.alignV === 'top' || style.alignV === 'bottom' ? {alignV: style.alignV as Layer['alignV']} : null),
+      strokeWidth: (Number(style.strokeWidth ?? 0) || 0) * geomScale,
+      strokeColor: typeof style.strokeColor === 'string' ? style.strokeColor : undefined,
+      fontWeight: Number(style.fontWeight ?? 0) || undefined,
+      letterSpacing: (Number(style.letterSpacing ?? 0) || 0) * geomScale || undefined,
+      shadowBlur: (Number(style.shadowBlur ?? 0) || 0) * geomScale || undefined,
+      shadowColor: typeof style.shadowColor === 'string' ? style.shadowColor : undefined,
+      shadowAlpha: Number(style.shadowAlpha ?? 0) || undefined,
+      glow: (Number(style.glow ?? 0) || 0) * geomScale || undefined,
+      glowColor: typeof style.glowColor === 'string' ? style.glowColor : undefined,
+      glowAlpha: Number(style.glowAlpha ?? 0) || undefined,
+      iconColor: typeof style.iconColor === 'string' ? style.iconColor : undefined,
+      iconScale: Number(style.iconScale ?? 1) || 1,
+      fontSource: (style.fontSource === 'official' || style.fontSource === 'upload' || style.fontSource === 'template'
+        ? style.fontSource
+        : 'open') as Layer['fontSource'],
+      ...(fontMeta && fontFrames.length
+        ? {
+            officialFont: {
+              id: String(fontMeta.id || `zipfont-aod-${oi}`),
+              kind: String(fontMeta.kind || 'digits'),
+              name: String(fontMeta.name || fontMeta.id || '官方字模'),
+              w: fontFrames[0]?.w || 0,
+              h: fontFrames[0]?.h || 0,
+              frames: fontFrames,
+              mask: fontMeta?.mask === true,
+              source: String(fontMeta?.source || genericFont?.source || 'zip-import'),
+              ...(fontMeta?.sourceDir ? {sourceDir: String(fontMeta.sourceDir)} : null),
+            },
+          }
+        : null),
+      text: typeof binding.content === 'string' ? binding.content : undefined,
+      w: lw,
+      h: lh,
+      showSeconds: binding.showSeconds === true ? true : undefined,
+      timeFormat: binding.timeFormat === '12' ? '12' : '24',
+      dateFormat: typeof binding.dateFormat === 'string' ? binding.dateFormat : undefined,
+      showWeekday: binding.showWeekday === true ? true : undefined,
+      ...(type === 'date'
+        ? {
+            datePart: String(binding.part ?? (binding.showWeekday ? 'weekday' : 'monthDay')),
+            ...(typeof binding.monthFormat === 'string' ? {monthFormat: binding.monthFormat} : null),
+            ...(typeof binding.language === 'string' ? {dateLanguage: binding.language} : null),
+            ...(typeof style.labelStyle === 'string' ? {dateLabelStyle: style.labelStyle} : null),
+          }
+        : null),
+      ...(kind === 'shape'
+        ? {
+            shape: (binding.shape === 'circle' || binding.shape === 'ellipse') ? 'circle' : 'rect',
+            fillColor: typeof binding.fillColor === 'string' ? binding.fillColor : String(style.color ?? '#FFFFFF'),
+            radius: (Number(binding.radius) || 0) * geomScale || undefined,
+            shapeStrokeWidth: (Number(binding.strokeWidth) || 0) * geomScale || undefined,
+            shapeStrokeColor: typeof binding.strokeColor === 'string' ? binding.strokeColor : undefined,
+          }
+        : null),
+    });
+  }
+  const aodBgMeta = (design.modeOverrides as Record<string, any> | undefined)?.aod?.background;
+  const aodColor = typeof aodBgMeta?.color === 'string' && /^#[0-9a-f]{6}$/i.test(aodBgMeta.color)
+    ? aodBgMeta.color
+    : '#000000';
+  /* 2026-12-15（站长：官方表盘导入后字体/字模/很多元素丢失）：
+     保留官方源稿快照 + 源文件清单 + 源组件映射表，简易编辑器编译时在原稿上叠加用户改动
+     （未改元素/未建模元素/多语言字模/槽位字模全部保留），不再从简化图层模型重造整张表。 */
+  const sourceCopy = (() => {
+    try {
+      const clone = JSON.parse(JSON.stringify(design)) as Record<string, any>;
+      if (clone.background && typeof clone.background === 'object') delete clone.background.dataUri;
+      delete clone.targetId;
+      delete clone.coverUri;
+      return clone;
+    } catch { return null; }
+  })();
+  const sourceEntries = (() => {
+    if (!Array.isArray(entries) || !entries.length) return null;
+    const out: {name: string; dataUrl: string; width: number; height: number}[] = [];
+    for (const entry of entries) {
+      const entryName = String((entry as any)?.name || (entry as any)?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!entryName) continue;
+      let dataUrl = String((entry as any)?.dataUrl || '');
+      if (!dataUrl && (entry as any)?.data?.length) {
+        dataUrl = `data:image/png;base64,${encodeBase64((entry as any).data)}`;
+      }
+      if (!dataUrl) continue;
+      out.push({
+        name: entryName.replace(/^watchface_\d+x\d+\//, ''),
+        dataUrl,
+        width: Number((entry as any)?.width) || 0,
+        height: Number((entry as any)?.height) || 0,
+      });
+    }
+    return out.length ? out : null;
+  })();
   return {
     id: `draft-${Date.now()}`,
     name: String(manifest.name ?? design.name ?? '导入的表盘'),
     targetId,
+    ...(design.importMeta && typeof design.importMeta === 'object'
+      ? {origin: 'import' as const, importMeta: JSON.parse(JSON.stringify(design.importMeta)) as Record<string, unknown>}
+      : null),
     palette: [bgColor, bgColor],
     layers: layers.length ? layers : [],
     ...(typeof background.dataUri === 'string' && /^(data:|file:)/.test(background.dataUri)
       ? {backgroundImage: background.dataUri}
       : null),
-    aod: {mode: 'follow', backgroundColor: '#000000', layers: []},
+    aod: {mode: 'custom', backgroundColor: aodColor, layers: aodLayers},
     ...(rawComponents.length ? {rawComponents} : null),
+    ...(design.importMeta && sourceEntries && sourceCopy
+      ? {sourceEntries, sourceModeledIds, sourceAodIds: aodLayers.map(l => String(l.id)), sourceDesign: sourceCopy}
+      : null),
+    ...(extras?.aodBackgroundDataUrl ? {sourceAodBackgroundDataUrl: extras.aodBackgroundDataUrl} : null),
     updatedAt: new Date().toISOString(),
   };
 }

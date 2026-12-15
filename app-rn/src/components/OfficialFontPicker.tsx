@@ -1,15 +1,12 @@
 /**
  * OfficialFontPicker.tsx — 官方字模选择器（唯一一份 UI）
  *
- * 站长 2026-12-14（网页截图 4）：
- *   「官方字库要有搜索、分类计数（时间 / 日期 / 电量 / 数据指标 / 控件 / 温度）、
- *    同款只留一套 / 按表盘展开、只看收藏、加载更多。」
- *
- * 数据来自网页同一套接口：`GET /api/editor/official-fonts`
- * （支持 kind / role / view / q / offset / limit / ids，服务端同时返回分类计数）。
+ * 2026-12-14（站长，晚些改口）：「官方字模 / 官方字体一行放两个就差不多，三个太局促」；分类只留
+ * 数字 / 星期 / 月份 + 收藏，别的内部视图开关不再露给用户。数据仍来自网页同一套接口：
+ * `GET /api/editor/official-fonts`（kind / q / offset / limit / ids）。
  */
 import React, {useCallback, useEffect, useState} from 'react';
-import {Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {ActivityIndicator, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {Sheet} from '../ui/Sheet';
 import {Text} from '../ui/Text';
 import {Pressable} from '../ui/Pressable';
@@ -135,18 +132,22 @@ export function OfficialFontPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [favs.length]);
 
+  /* 2026-12-15（站长）：「官方字模一列不是 4 个而是两个」——
+     页面上的 items 已经按两列算宽（48.5%），但被直接铺进 flexWrap 容器时外层约束让
+     一行溢出成 4 个。这里显式按每行 2 个分组，保证永远两列。 */
+  const sortedFonts = [...items].sort((a, b) => Number(favs.includes(b.id)) - Number(favs.includes(a.id)));
+  const fontRows: OfficialFontItem[][] = [];
+  for (let i = 0; i < sortedFonts.length; i += 2) fontRows.push(sortedFonts.slice(i, i + 2));
+
   return (
     <Sheet visible={visible} onClose={onClose} heightRatio={0.88} expandable>
       <View style={styles.body}>
         <Text variant="headline" weight="800">官方字模</Text>
-        <Text variant="caption" color="muted" style={styles.hint}>
-          和网页端同一套字库：搜索 / 分类计数 / 同款只留一套 / 按表盘展开 / 只看收藏。同一套字模会按当前机型分辨率归一化。
-        </Text>
 
         <TextInput
           value={query}
           onChangeText={setQuery}
-          placeholder="搜索名称 / 来源 / 目录"
+          placeholder="搜索名称 / 来源"
           placeholderTextColor={colors.muted2}
           style={styles.search}
           autoCapitalize="none"
@@ -172,49 +173,17 @@ export function OfficialFontPicker({
               </Pressable>
             );
           })}
-        </View>
-
-        {roles.length ? (
-          <View style={styles.chipsWrap}>
-            <Pressable onPress={() => setRole('')} style={[styles.chipSmall, !role && styles.chipSmallOn]}>
-              <Text variant="label" weight="700" color={!role ? 'accent' : 'muted'}>全部 {total}</Text>
-            </Pressable>
-            {roles.map(item => (
-              <Pressable
-                key={item.id}
-                onPress={() => setRole(item.id)}
-                style={[styles.chipSmall, role === item.id && styles.chipSmallOn]}>
-                <Text variant="label" weight="700" color={role === item.id ? 'accent' : 'text'}>
-                  {item.label} {item.count}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        ) : null}
-
-        <View style={styles.viewRow}>
-          <Text variant="label" color="muted2">显示</Text>
-          {[
-            ['unique', '同款只留一套'],
-            ['face', '按表盘展开'],
-          ].map(([id, label]) => (
-            <Pressable
-              key={id}
-              onPress={() => setView(id as 'unique' | 'face')}
-              style={[styles.chipSmall, view === id && styles.chipSmallOn]}>
-              <Text variant="label" weight="700" color={view === id ? 'accent' : 'text'}>{label}</Text>
-            </Pressable>
-          ))}
-          <Pressable onPress={() => setFavOnly(v => !v)} style={[styles.chipSmall, favOnly && styles.chipSmallOn]}>
-            <Icon name="star" size={12} color={favOnly ? 'accent' : 'muted'} filled={favOnly} />
-            <Text variant="label" weight="700" color={favOnly ? 'accent' : 'muted'}>只看收藏 {favs.length || ''}</Text>
+          <Pressable onPress={() => setFavOnly(v => !v)} style={[styles.chip, favOnly && styles.chipOn]}>
+            <Icon name="star" size={12} color={favOnly ? 'onAccent' : 'muted'} filled={favOnly} />
+            <Text variant="caption" weight={favOnly ? '800' : '600'} color={favOnly ? 'onAccent' : 'text'}>
+              收藏{favs.length ? ` ${favs.length}` : ''}
+            </Text>
           </Pressable>
         </View>
 
         <Text variant="label" color="muted2" style={styles.sum}>
-          {total} 套{role ? ` · ${roles.find(item => item.id === role)?.label ?? role}` : ''}
+          {total} 套
           {favOnly ? ' · 收藏' : ''}
-          {view === 'face' ? ' · 按表盘展开' : ' · 同款只留一套'}
         </Text>
 
         {needLogin ? (
@@ -237,9 +206,9 @@ export function OfficialFontPicker({
           <Text variant="label" color="warn">{error}</Text>
         ) : items.length ? (
           <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
-            {[...items]
-              .sort((a, b) => Number(favs.includes(b.id)) - Number(favs.includes(a.id)))
-              .map(font => (
+            {fontRows.map((row, rowIndex) => (
+              <View key={rowIndex} style={styles.fontRow}>
+                {row.map(font => (
                 <Pressable
                   key={font.id}
                   onPress={async () => {
@@ -255,34 +224,37 @@ export function OfficialFontPicker({
                   style={[styles.card, picking === font.id && styles.cardOn]}>
                   {font.previews && font.previews.length ? (
                     <View style={styles.previewRow}>
-                      {font.previews.slice(0, 4).map((src, index) => (
+                      {font.previews.slice(0, 2).map((src, index) => (
                         <Image key={`${font.id}-${index}`} source={{uri: src}} style={styles.previewGlyph} resizeMode="contain" />
                       ))}
                     </View>
                   ) : (
                     <View style={[styles.previewRow, styles.previewEmpty]} />
                   )}
-                  <Text variant="label" weight="700" numberOfLines={1}>{font.name}</Text>
+                  <View style={styles.cardFoot}>
+                    <Text variant="label" weight="700" numberOfLines={1} style={styles.cardName}>
+                      {font.name || font.roleLabel || font.id}
+                    </Text>
+                    <Pressable
+                      onPress={() => void toggleFav(font.id)}
+                      hitSlop={10}
+                      accessibilityLabel={favs.includes(font.id) ? '取消收藏' : '收藏这套字模'}>
+                      <Icon name="star" size={14} color={favs.includes(font.id) ? 'accent' : 'muted2'} filled={favs.includes(font.id)} />
+                    </Pressable>
+                  </View>
                   <Text variant="label" color="muted2" numberOfLines={1}>
-                    {font.kindLabel || font.kind}{font.roleLabel ? ` · ${font.roleLabel}` : ''}
+                    {font.kindLabel || font.kind}
                   </Text>
                   {picking === font.id ? (
-                    <View style={styles.pickingBox}>
-                      <Text variant="label" color="accent">正在下载字模…</Text>
-                      <View style={styles.pickingTrack}>
-                        <View style={styles.pickingFill} />
-                      </View>
+                    <View style={styles.pickingRow}>
+                      <ActivityIndicator size="small" color={colors.accent} />
+                      <Text variant="label" color="accent">下载中…</Text>
                     </View>
                   ) : null}
-                  <Pressable
-                    onPress={() => void toggleFav(font.id)}
-                    hitSlop={8}
-                    accessibilityLabel={favs.includes(font.id) ? '取消收藏' : '收藏这套字模'}
-                    style={styles.fav}>
-                    <Icon name="star" size={14} color={favs.includes(font.id) ? 'accent' : 'muted2'} filled={favs.includes(font.id)} />
-                  </Pressable>
                 </Pressable>
-              ))}
+                ))}
+              </View>
+            ))}
             {hasMore ? (
               <Button
                 label={loading ? '加载中…' : '加载更多'}
@@ -297,7 +269,10 @@ export function OfficialFontPicker({
             ) : null}
           </ScrollView>
         ) : loading ? (
-          <Text variant="label" color="muted2">正在加载官方字模…</Text>
+          <View style={styles.loadingRow}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Text variant="label" color="muted2">正在加载官方字模…</Text>
+          </View>
         ) : (
           <Text variant="label" color="muted2">没有匹配的官方字模。</Text>
         )}
@@ -323,8 +298,13 @@ const styles = StyleSheet.create({
   viewRow: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 6},
   sum: {paddingBottom: 6},
   chip: {
-    paddingHorizontal: space.m, paddingVertical: 7,
-    borderRadius: radius.pill, backgroundColor: colors.panel2,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel2,
   },
   chipOn: {backgroundColor: colors.accent, },
   chipSmall: {
@@ -334,17 +314,26 @@ const styles = StyleSheet.create({
   },
   chipSmallOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
   loginBox: {gap: 8, paddingVertical: 8},
-  grid: {paddingBottom: 24, gap: 10},
+  grid: {flexDirection: 'column', gap: 10, paddingBottom: 24},
+  fontRow: {flexDirection: 'row', justifyContent: 'space-between', width: '100%'},
+  loadingRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 18},
+  pickingRow: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 2},
   card: {
-    padding: space.m, borderRadius: radius.lg, backgroundColor: colors.panel,
-    borderWidth: 1, borderColor: colors.line, gap: 4,
+    width: '48.5%',
+    padding: 8,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel,
+    borderWidth: 1,
+    borderColor: colors.line,
+    gap: 2,
   },
   cardOn: {borderColor: colors.accent, backgroundColor: colors.accentPill},
-  previewRow: {flexDirection: 'row', gap: 6, alignItems: 'center', paddingBottom: 4},
-  previewEmpty: {height: 40},
-  previewGlyph: {width: 46, height: 46, borderRadius: 8, backgroundColor: colors.sand},
+  cardFoot: {flexDirection: 'row', alignItems: 'center', gap: 4},
+  cardName: {flex: 1, minWidth: 0},
+  previewRow: {flexDirection: 'row', gap: 4, alignItems: 'center', justifyContent: 'center', paddingBottom: 2},
+  previewEmpty: {height: 34},
+  previewGlyph: {width: 30, height: 30, borderRadius: 6, backgroundColor: colors.sand},
   pickingBox: {gap: 4, paddingTop: 4},
   pickingTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, overflow: 'hidden'},
   pickingFill: {height: 4, width: '42%', borderRadius: 2, backgroundColor: colors.accent, opacity: 0.7},
-  fav: {position: 'absolute', right: 10, top: 10},
 });

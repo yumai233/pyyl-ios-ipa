@@ -29,7 +29,8 @@ import RNFS from 'react-native-fs';
 import {mark} from '../../app/breadcrumb';
 import {getDraft, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
 import {decodeBase64} from '../../data/local/base64';
-import {registerFont} from '../../engine/bridge';
+import {registerFont, renderDesignPreview} from '../../engine/bridge';
+import {buildRenderPayload} from './renderPayload';
 import {loadFontBytesWithProgress, loadNativeFont} from '../../data/local/fonts';
 import {hasIconPaint, registerIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {fetchOfficialIconBytes} from '../../data/remote/iconLibrary';
@@ -71,6 +72,57 @@ const TARGETS: {id: string; resolution: number; label: string}[] = [
 
 export function targetOptions() {
   return TARGETS;
+}
+
+/* 2026-12-14（站长）：「添加日期后再加步数，会把日期撞倒」。
+   新元素的默认盒子都落在表盘中间，直接叠加就会互相盖住。
+   这里只做一件纯几何事：找第一个不与已有可见元素相交的位置（先下、再上、再左右），
+   坐标是设计稿 800 母版空间（与 `createComponent` 的 box 同一套）。 */
+const DESIGN_SPACE = 800;
+const PLACE_GAP = 8;
+
+function boxHit(a: Record<string, number>, b: Record<string, number>) {
+  return a.x < b.x + b.w + PLACE_GAP
+    && b.x < a.x + a.w + PLACE_GAP
+    && a.y < b.y + b.h + PLACE_GAP
+    && b.y < a.y + a.h + PLACE_GAP;
+}
+
+function placeFreeBox(box: Record<string, number>, existing: Array<Record<string, any>>) {
+  const w = Math.max(8, Number(box?.w) || 8);
+  const h = Math.max(8, Number(box?.h) || 8);
+  const clamp = (value: number, size: number) => Math.max(0, Math.min(DESIGN_SPACE - size, Math.round(value)));
+  const taken = existing
+    .filter(item => item && item.visible !== false && item.box)
+    .map(item => ({
+      x: Number(item.box.x) || 0,
+      y: Number(item.box.y) || 0,
+      w: Math.max(1, Number(item.box.w) || 1),
+      h: Math.max(1, Number(item.box.h) || 1),
+    }));
+  const start = {
+    x: clamp(Number(box?.x) || 0, w),
+    y: clamp(Number(box?.y) || 0, h),
+    w,
+    h,
+  };
+  const candidates: Array<{x: number; y: number}> = [{x: start.x, y: start.y}];
+  for (let i = 1; i <= 8; i += 1) {
+    candidates.push({x: start.x, y: start.y + i * (h + PLACE_GAP)});
+    candidates.push({x: start.x, y: start.y - i * (h + PLACE_GAP)});
+  }
+  for (let i = 1; i <= 4; i += 1) {
+    candidates.push({x: start.x + i * (w + PLACE_GAP), y: start.y});
+    candidates.push({x: start.x - i * (w + PLACE_GAP), y: start.y});
+  }
+  for (const point of candidates) {
+    const next = {...start, x: clamp(point.x, w), y: clamp(point.y, h)};
+    if (!taken.some(item => boxHit(next, item))) return next;
+    if (next.x !== point.x || next.y !== point.y) {
+      if (!taken.some(item => boxHit(next, item))) return next;
+    }
+  }
+  return start;
 }
 
 function resolutionFor(targetId: string): number {
@@ -121,6 +173,8 @@ export function useProEditor(options: Options = {}) {
   const [sample, setSample] = useState<SimulationSample>(DEFAULT_SAMPLE);
   const [toast, setToast] = useState('');
   const [saving, setSaving] = useState(false);
+  /* 2026-12-15（站长）：顶栏第二行显示保存时间（绿点 = 存储状态）。 */
+  const [savedAt, setSavedAt] = useState<Date>(() => new Date());
   const [loading, setLoading] = useState(Boolean(options.designId));
   const [bin, setBin] = useState<{bytes: Uint8Array; sha256: string; magic: string; model: string} | null>(null);
   /* FX-2237：已经注册进引擎舱的字体家族（避免每次选字体都重下字节）。 */
@@ -211,11 +265,20 @@ export function useProEditor(options: Options = {}) {
   const commit = useCallback(
     (label: string, mutate: Parameters<CommandHost['run']>[1]) => {
       const result = host.run(label, mutate);
-      if (result.ok) bump();
-      else if (!result.unchanged) say(`${label}：没有生效`);
+      if (result.ok) {
+        /* 2026-12-15：与网页 markImportEdited 同一口径 —— 第一次真正编辑就退出「原件直出」，
+           之后按设计稿重新生成 config；没编辑过的官方导入稿保持源包逐字节直出。 */
+        try {
+          const d = project.design as Record<string, any>;
+          if (d?.importMeta?.verbatimConfig === true) {
+            d.importMeta = {...d.importMeta, verbatimConfig: false};
+          }
+        } catch { /* 只读稿忽略 */ }
+        bump();
+      } else if (!result.unchanged) say(`${label}：没有生效`);
       return result;
     },
-    [host, bump, say],
+    [host, bump, say, project],
   );
 
   const command = useCallback(
@@ -348,6 +411,11 @@ export function useProEditor(options: Options = {}) {
   const applyClockStyle = useCallback(
     (id: string, style: string) => {
       if (style === 'analog') {
+        const existing = (project.design.components ?? []).find((c: any) => c?.type === 'analog');
+        if (existing) {
+          setSelection(existing.id);
+          return {ok: true as const};
+        }
         const analog = createComponent({type: 'analog', existing: (project.design.components ?? []) as any[]});
         if (!analog) return {ok: false as const};
         return command('添加指针', [{op: 'add_component', component: analog}]);
@@ -370,6 +438,73 @@ export function useProEditor(options: Options = {}) {
       return commit(`时钟版式：${style}`, ({applyCommands}) => applyCommands(commands as any[]).ok);
     },
     [project, commit, command, say],
+  );
+
+  /**
+   * 2026-12-14（站长）：「添加时分秒 / 时针分针，它们应该完全独立」。
+   * 把当前时间层拆成 **时 / 分（/ 秒）三个可独立拖动、独立改样式的元素**，并补一个独立冒号层。
+   * 用的是网页同一条 `buildSplitTimeCommands`（唯一实现），不在这里另算几何。
+   */
+  const splitTime = useCallback(
+    (withSeconds = false) => {
+      const design = project.design as any;
+      const components = Array.isArray(design?.components) ? design.components : [];
+      const selectedComponent = selection ? (findLayer(project, selection)?.component as any) : null;
+      const source = (selectedComponent?.type === 'time' ? selectedComponent : null)
+        ?? components.find((c: any) => c?.type === 'time');
+      if (!source) {
+        say('先加一个时间');
+        return {ok: false as const};
+      }
+      const used = new Set(components.map((c: any) => String(c?.id ?? '')));
+      const pickId = (prefix: string) => {
+        let index = 1;
+        while (used.has(`c_${prefix}_${index}`)) index += 1;
+        const id = `c_${prefix}_${index}`;
+        used.add(id);
+        return id;
+      };
+      const newId = pickId('time');
+      const newIdSeconds = withSeconds ? pickId('time') : '';
+      const commands = buildSplitTimeCommands(design, String(source.id), {
+        newId,
+        newIdSeconds,
+        withSeconds,
+      }) as any[] | null;
+      if (!commands || !commands.length) {
+        say('这个时间层拆不开（缺时 / 分信息）');
+        return {ok: false as const};
+      }
+      /* 独立冒号：没有就补一个文字层（有就沿用并让它跟着时间几何走）。 */
+      const colon = components.find((c: any) => c?.type === 'text' && (c.name === '冒号' || c.binding?.content === ':'));
+      if (!colon) {
+        const template = createComponent({type: 'text', existing: components as any[]});
+        const sourceBox = source.box ?? {x: 0, y: 0, w: 200, h: 80};
+        const sourceStyle = source.style ?? {};
+        if (template) {
+          const colonComponent = {
+            ...template,
+            id: pickId('text'),
+            name: '冒号',
+            box: {
+              x: Math.round(Number(sourceBox.x) + Number(sourceBox.w) / 2 - 20),
+              y: Math.round(Number(sourceBox.y)),
+              w: 40,
+              h: Math.max(16, Math.round(Number(sourceBox.h) || 80)),
+            },
+            style: {
+              ...(template.style ?? {}),
+              ...(sourceStyle.fontSize ? {fontSize: sourceStyle.fontSize} : {}),
+              ...(sourceStyle.color ? {color: sourceStyle.color} : {}),
+            },
+            binding: {...(template.binding ?? {}), content: ':', followTime: true},
+          };
+          commands.push({op: 'add_component', component: colonComponent});
+        }
+      }
+      return commit(withSeconds ? '拆分时 / 分 / 秒' : '拆分时 / 分', ({applyCommands}) => applyCommands(commands).ok);
+    },
+    [project, selection, commit, say],
   );
 
   /** 样式补丁：走内核 set_style（与 Web 检查器同一条路）。 */
@@ -782,6 +917,7 @@ export function useProEditor(options: Options = {}) {
       if (patch?.name) component.name = patch.name;
       if (patch?.binding) component.binding = {...(component.binding ?? {}), ...patch.binding};
       if (patch?.box) component.box = {...(component.box ?? {}), ...patch.box};
+      else component.box = placeFreeBox(component.box as Record<string, number>, (project.design.components ?? []) as any[]);
       if (patch?.style) component.style = {...(component.style ?? {}), ...patch.style};
       const label = ({time: '时间', text: '文字', image: '图片', shape: '形状', date: '日期', battery: '电量', heartRate: '心率', number: '数字', progress: '进度', stateIcon: '状态图标', analog: '指针'} as Record<string, string>)[type] ?? type;
       const result = command(`添加${label}`, [{op: 'add_component', component}]);
@@ -794,7 +930,8 @@ export function useProEditor(options: Options = {}) {
   /** 图标目标：选中的数据元素；没有就第一个数字/心率。 */
   const iconTarget = useCallback(() => {
     const selected = selection ? findLayer(project, selection) : null;
-    const usable = ['number', 'heartRate', 'battery', 'progress', 'stateIcon'];
+    /* 2026-12-14（站长）：控件槽也要能换图标（网页有，这里以前直接排除）。 */
+    const usable = ['number', 'heartRate', 'battery', 'progress', 'stateIcon', 'complication'];
     if (selected && usable.includes(selected.component.type)) return selected.component;
     return (project.design.components ?? []).find((c: any) => c.type === 'number' || c.type === 'heartRate') ?? null;
   }, [project, selection]);
@@ -981,30 +1118,60 @@ export function useProEditor(options: Options = {}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project, version]);
 
-  const save = useCallback(async () => {
+  /** 当前工程亮屏整张图（800，带当前 sample）—— 封面唯一来源。 */
+  const renderCover = useCallback(async (): Promise<string | undefined> => {
+    try {
+      const out = await renderDesignPreview(buildRenderPayload(project as any, 800, 'bright', sample as any));
+      return out.dataUrl || undefined;
+    } catch {
+      return undefined;
+    }
+  }, [project, sample]);
+
+  const save = useCallback(async (silent = false, options?: {withCover?: boolean; coverUri?: string}) => {
     setSaving(true);
     try {
+      const coverUri = String(options?.coverUri || '').trim()
+        || (options?.withCover ? String(await renderCover() || '').trim() : '');
+      const design = coverUri
+        ? {...(project.design as any), coverUri}
+        : project.design as any;
       const draft: Draft = {
         id: draftId,
         name: project.name,
         targetId,
         updatedAt: new Date().toISOString(),
         // 完整模式的草稿 = 内核 design（DesignKernelSchema），与简易模式同一个草稿信封
-        design: project.design as any,
+        design,
         editorMode: 'advanced',
       };
       await saveDraft(draft);
-      await saveProProject(draftId, project);
+      await saveProProject(draftId, coverUri ? {...project, design} : project);
       host.markSaved();
-      say('已保存');
+      setSavedAt(new Date());
+      if (!silent) say('已保存');
       return true;
     } catch (error) {
-      say(`保存失败：${String((error as Error).message ?? error)}`);
+      if (!silent) say(`保存失败：${String((error as Error).message ?? error)}`);
       return false;
     } finally {
       setSaving(false);
     }
-  }, [draftId, project, targetId, host, say]);
+  }, [draftId, project, targetId, host, say, renderCover]);
+
+  /* 2026-12-15（FX-2285 推荐未做项）：完整编辑器自动保存。
+     以前顶栏的「已保存 10:23」只在手动保存/打开时更新，用户画了半天还是旧时间。
+     现在每次真正改动（host.isDirty）后 1.5s 静默落盘并刷新 savedAt；手动保存仍会提示。 */
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => {
+    if (loading || saving) return;
+    if (!host.isDirty?.()) return;
+    const timer = setTimeout(() => {
+      void saveRef.current(true);
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [project, version, loading, saving, host]);
 
   const importPackage = useCallback(
     async (payload: {name: string; design: Record<string, any>; entries?: ProjectEntry[]; manifest?: Record<string, any> | null}) => {
@@ -1060,6 +1227,7 @@ export function useProEditor(options: Options = {}) {
     say,
     loading,
     saving,
+    savedAt,
     validation,
     bin,
     setBin,
@@ -1084,6 +1252,7 @@ export function useProEditor(options: Options = {}) {
     setStyleValue,
     setBindingValue,
     applyClockStyle,
+    splitTime,
     applyTemplate,
     setBackground,
     templates,
@@ -1128,6 +1297,7 @@ export function useProEditor(options: Options = {}) {
     undo,
     redo,
     save,
+    renderCover,
     importPackage,
     writeConfig: (path: string, key: string, value: string | null) => writeConfig(project, path, key, value),
     findLayer: (id: string) => findLayer(project, id),
