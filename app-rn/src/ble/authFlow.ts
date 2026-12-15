@@ -1,31 +1,68 @@
 /**
  * authFlow.ts —— SystemBind（0xA5）编排：challenge → 账号签名 → 响应校验。
  *
- * 为什么要单独一层：真机上 challenge 偶尔不是「干净 17 字节」（有的固件前面多一个
- * 序号/状态字节）。网页在浏览器里拿到的形状没这个问题；App 侧把候选形状都试一遍，
- * 失败时把 challenge 的十六进制打出来，照实报错，不猜也不假装成功。
+ * 2026-12-15（对齐 CorosLink 0.1.76 / C-LINK 的 `corosBleAuth` + `authenticateSystem`）：
+ *   · challenge 必须是干净的 17 字节、状态位=5、flags 低 3 位=5；不再猜 18/20 字节切片
+ *     （切错 nonce 去签名，手表会拒绝认证，甚至清掉它自己保存的账号密钥）；
+ *   · 签名前由 ble-account 比对 challenge 字节 7-8 的手表 key ID（PACE 4 为 0000 代表无密钥，
+ *     必须先让官方 App 连一次）；
+ *   · 认证响应必须是 17 字节且 byte0&7=1；不是就按 Link 的口径把状态/原因/16 进制响应说清。
  */
 import {BleTransport, initialPayload} from './transport';
 import {auth} from './auth';
 import {OPCODE_AUTH, bytesToHex} from './protocol';
 
-function candidates(challenge: Uint8Array): Uint8Array[] {
-  const out: Uint8Array[] = [];
-  const push = (b: Uint8Array) => {
-    if (b.length === 17 && !out.some(x => x.every((v, i) => v === b[i]))) out.push(b);
-  };
-  push(challenge);
-  if (challenge.length > 17) push(challenge.subarray(challenge.length - 17));
-  if (challenge.length > 17) push(challenge.subarray(0, 17));
-  if (challenge.length === 18) push(challenge.subarray(1, 18));
-  if (challenge.length === 20) push(challenge.subarray(3, 20));
-  return out;
+const BIND_STATUS = {success: 1, otherAccount: 2, authFailed: 5} as const;
+const BIND_REASON = {challengeExpired: 1, otherAccount: 3, signatureRejected: 4, nonceMismatch: 9, noKey: 11} as const;
+
+const BIND_MESSAGES = {
+  keyUpdate: '这只手表需要更新 COROS 账号密钥：请先用高驰 App 连接一次这只表，再回来重新登录并重试。',
+  keyMismatch: '手表里保存的账号密钥和当前登录账号不一致。请重新登录这只表绑定的高驰账号；如果仍不行，先用高驰 App 连接一次这只表再回来重试。',
+  otherAccount: '这只手表绑定的是另一个高驰账号。请登录那只表绑定的账号，再重新连接装表。',
+  timedOut: '认证挑战已超时或已失效。请把手表放在手机旁边，重新连接后再试。',
+  keyRejected: '手表拒绝了当前账号密钥并清除了它。请先用高驰 App 连接一次这只手表，再回来重新登录并重试。',
+  rejected: '请确认登录的是绑定这只手表的那个 COROS 账号；如果刚换过账号或密钥，先用高驰 App 连接一次这只手表再回来重试。',
+};
+
+function keyIdHex(value: number): string {
+  return (value & 0xffff).toString(16).toUpperCase().padStart(4, '0');
+}
+
+/** 与 CorosLink `describeBindReply` 同口径（不含账号字节与 nonce）。 */
+export function describeBindReply(reply: Uint8Array): string {
+  if (!reply || reply.length !== 17) {
+    const text = reply ? bytesToHex(reply, 16) : '';
+    return `收到 ${reply ? reply.length : 0} 字节异常应答${text ? `（${text}）` : ''}，不是 17 字节正常应答`;
+  }
+  const status = reply[0] & 7;
+  const flags = reply[9] & 0xff;
+  const reason = reply[10] & 0xff;
+  const keyId = (reply[7] & 0xff) | ((reply[8] & 0xff) << 8);
+  return `status ${status} (0x${(reply[0] & 0xff).toString(16).padStart(2, '0')}), `
+    + `flags 0x${flags.toString(16).padStart(2, '0')}（${flags & 1 ? '有密钥' : '无密钥'}, `
+    + `auth ${(flags >> 1) & 1}, ${flags & 4 ? '含 challenge' : '无 challenge'}）, `
+    + `key ${keyIdHex(keyId)}, reason ${reason}`;
+}
+
+/** 与 CorosLink `bindRefusalMessage` 同口径的中文原因。 */
+export function bindRefusalMessage(reply: Uint8Array): string {
+  if (!reply || reply.length !== 17) return BIND_MESSAGES.rejected;
+  if ((reply[0] & 7) === BIND_STATUS.otherAccount) return BIND_MESSAGES.otherAccount;
+  switch (reply[10]) {
+    case BIND_REASON.otherAccount: return BIND_MESSAGES.otherAccount;
+    case BIND_REASON.challengeExpired:
+    case BIND_REASON.nonceMismatch: return BIND_MESSAGES.timedOut;
+    case BIND_REASON.signatureRejected: return BIND_MESSAGES.keyRejected;
+    case BIND_REASON.noKey: return BIND_MESSAGES.keyUpdate;
+    default: return BIND_MESSAGES.rejected;
+  }
 }
 
 export async function authenticateWatch(
   transport: BleTransport,
   deviceName: string,
   log: (line: string) => void,
+  modelNumber = '',
 ): Promise<void> {
   const profile = await auth.profile(deviceName);
   const first = initialPayload(profile);
@@ -33,28 +70,31 @@ export async function authenticateWatch(
   const challenge = await transport.controlExchange(first, OPCODE_AUTH, 20, 15000);
   if (!challenge) throw new Error('手表没有返回认证挑战值（0xA5 超时）');
   log(`challenge：${bytesToHex(challenge, 32)}`);
+  if (challenge.length === 17 && (challenge[0] & 7) === BIND_STATUS.otherAccount) {
+    throw new Error(`手表拒绝认证：${describeBindReply(challenge)}。${BIND_MESSAGES.otherAccount}`);
+  }
+  if (challenge.length !== 17 || (challenge[0] & 7) !== BIND_STATUS.authFailed || (challenge[9] & 7) !== 5) {
+    throw new Error(`手表拒绝认证：${describeBindReply(challenge)}。${BIND_MESSAGES.keyUpdate}`);
+  }
 
-  const options = candidates(challenge);
-  let signed: Uint8Array | null = null;
-  let lastError: unknown = null;
-  for (const option of options) {
-    try {
-      signed = await auth.signBytes(first, option);
-      log(`签名成功（challenge ${option.length} 字节）`);
-      break;
-    } catch (e) {
-      lastError = e;
+  /* CorosLink `watchReportsKeyId`：模型是 PACE 4 时手表必定报 key checksum，0000=无密钥。 */
+  const keyIdReported = /\bPACE\s*4\b/i.test(`${deviceName} ${modelNumber}`);
+  let signed: Uint8Array;
+  try {
+    signed = await auth.signBytes(first, challenge, {keyIdReported});
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    if (/COROS_LOGIN_REQUIRED/.test(reason)) {
+      throw new Error('装表盘需要先登录高驰账号（手表绑定认证）。');
     }
+    throw new Error(`手表认证失败：${reason}`);
   }
-  if (!signed) {
-    const reason = lastError instanceof Error ? lastError.message : String(lastError);
-    throw new Error(`手表返回的认证挑战值不合预期（${bytesToHex(challenge, 32)}）：${reason}`);
-  }
+  log(`签名成功（challenge ${challenge.length} 字节）`);
 
-  const resp = await transport.controlExchange(signed, OPCODE_AUTH, 237, 15000);
+  const resp = await transport.controlExchange(signed, OPCODE_AUTH, 240, 15000);
   if (!resp) throw new Error('手表没有回应认证结果（0xA5 超时）');
-  if ((resp[0] & 7) !== 1) {
-    throw new Error(`手表拒绝认证（响应 ${bytesToHex(resp, 16)}）。确认登录的是手表绑定的那个 COROS 账号`);
+  if (resp.length !== 17 || (resp[0] & 7) !== BIND_STATUS.success) {
+    throw new Error(`手表拒绝认证：${describeBindReply(resp)}。${bindRefusalMessage(resp)}`);
   }
   log('认证通过');
 }

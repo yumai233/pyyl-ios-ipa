@@ -68,7 +68,8 @@ export function InstallScreen() {
   const [bindOpen, setBindOpen] = useState(false);
   /* FX-2199：我们装过的槽位自己记（手表只回 faceId，读不出封面）。 */
   const [savedFaces, setSavedFaces] = useState<Record<number, SlotFace>>({});
-  const started = useRef(false);
+  /* 2026-12-15：读槽位会做 SystemBind 认证，只允许最后一次读取写回状态（避免旧请求覆盖新结果）。 */
+  const loadSeq = useRef(0);
 
   useEffect(() => {
     if (name) return;
@@ -84,20 +85,25 @@ export function InstallScreen() {
 
   const loadSlots = useCallback(async () => {
     if (!bleSession.connected) return;
+    const seq = ++loadSeq.current;
     setLoadingSlots(true);
     setSlotsError('');
     try {
       const ids = await transport.readSlots();
+      if (seq !== loadSeq.current) return;
       setSlots(ids);
       const firstEmpty = ids.findIndex(slotEmpty);
       setSelected(firstEmpty >= 0 ? firstEmpty : 0);
       const deviceId = bleSession.connected?.id || '';
       setSavedFaces(await listSlotFaces(deviceId).catch(() => ({})));
     } catch (e) {
-      setSlots(Array.from({length: 10}, () => EMPTY));
+      if (seq !== loadSeq.current) return;
+      /* 2026-12-15（对齐 Link）：读槽位失败时绝不能造 10 个假空槽让用户乱装 ——
+         用户会以为槽位 1 是空的，实际覆盖了别的表盘；现在保留错误原因并要求重试。 */
+      setSlots(null);
       setSlotsError(e instanceof Error ? e.message : '读不到手表上的槽位');
     } finally {
-      setLoadingSlots(false);
+      if (seq === loadSeq.current) setLoadingSlots(false);
     }
   }, [transport]);
 
@@ -135,8 +141,13 @@ export function InstallScreen() {
       try {
         const bin = await files.readPackage(designId);
         if (!bin) throw new Error('安装包不在了，请回作品页重新下载');
+        /* 2026-12-15（对齐 Link）：把加载槽位时的 faceId 作为预期值交给传输层，
+           写入前再读一次槽位，若期间被手表/别的 App 改了就不覆盖；占用槽必须确认覆盖。 */
+        const slotId = (slots?.[slot] ?? EMPTY) >>> 0;
         const result = await transport.syncWatchface(bin, {
           replaceSlot: slot,
+          expectedFaceId: slotId === EMPTY ? null : slotId,
+          replaceExisting: slotId !== EMPTY,
           onPhase: setPhase,
           onProgress: (sent, total) => {
             setPct(Math.min(100, Math.round((sent / total) * 100)));
@@ -159,16 +170,12 @@ export function InstallScreen() {
       } catch (e) {
         setError(e instanceof Error ? e.message : '安装失败');
         setStage('choose');
+        /* 如果还没开始写块就失败（认证 / 槽位已变），链路还在：立即重读槽位让用户看到最新状态。 */
+        if (bleSession.connected) void loadSlots();
       }
     },
-    [cleanName, designId, loadSlots, nameReady, stage, transport],
+    [cleanName, designId, loadSlots, nameReady, slots, stage, transport],
   );
-
-  useEffect(() => {
-    if (!connected || started.current) return;
-    started.current = true;
-    void loadSlots();
-  }, [connected, loadSlots]);
 
   /** FX-2203：覆盖确认交给系统对话框（Android Material / iOS 原生 Alert），不再自绘一层 Sheet。 */
   const confirmOverwrite = (index: number) => {
@@ -361,35 +368,57 @@ export function InstallScreen() {
                     })}
                   </View>
                 ))
-              ) : (
+              ) : loadingSlots ? (
                 <View style={styles.slotLoading}>
                   <ActivityIndicator size="small" color={colors.accent} />
                   <Text variant="label" color="muted2" style={styles.slotLoadingText}>
                     正在读取手表槽位…
                   </Text>
                 </View>
+              ) : (
+                <View style={styles.slotLoading}>
+                  <WatchIcon size={24} color={colors.muted2} />
+                  <Text variant="label" color="err" style={styles.slotLoadingText}>
+                    暂时读不到手表槽位，请先重试读取
+                  </Text>
+                </View>
               )}
             </View>
 
-            <Text variant="caption" color={selectedEmpty ? 'muted' : 'warn'} style={styles.slotNote}>
-              {slotsError
-                ? slotsError
-                : selectedEmpty
+            {slotsError ? (
+              <>
+                <Text variant="caption" color="err" style={styles.slotNote}>
+                  {slotsError}
+                </Text>
+                {!loadingSlots ? (
+                  <Button
+                    label="重试读取槽位"
+                    full
+                    variant="secondary"
+                    onPress={() => void loadSlots()}
+                    style={styles.retrySlots}
+                  />
+                ) : null}
+              </>
+            ) : slots ? (
+              <Text variant="caption" color={selectedEmpty ? 'muted' : 'warn'} style={styles.slotNote}>
+                {selectedEmpty
                   ? `槽位 ${selected + 1} 为空，不会替换手表上的任何表盘。`
                   : `槽位 ${selected + 1} 已经有表盘，安装会覆盖它。`}
-            </Text>
-            {slots && usedCount >= slots.length ? (
+              </Text>
+            ) : null}
+            {slots && !slotsError && usedCount >= slots.length ? (
               <Text variant="label" color="muted2" style={styles.fullNote}>
                 10 个槽位都占满了 —— 直接点一个槽位就能用新表盘替换它，不需要先删表盘。
               </Text>
             ) : null}
-
-            {error ? (
-              <Text variant="label" color="err" style={styles.error}>
-                {error}
-              </Text>
-            ) : null}
           </>
+        ) : null}
+
+        {error ? (
+          <Text variant="label" color="err" style={styles.error}>
+            {error}
+          </Text>
         ) : null}
       </ScrollView>
 
@@ -399,11 +428,11 @@ export function InstallScreen() {
             label={selectedEmpty ? `安装到槽位 ${selected + 1}` : `覆盖槽位 ${selected + 1} 的表盘`}
             full
             loading={loadingSlots}
-            disabled={!slots || loadingSlots || !nameReady}
+            disabled={!slots || Boolean(slotsError) || loadingSlots || !nameReady}
             onPress={() => (selectedEmpty ? void install(selected) : confirmOverwrite(selected))}
           />
         </View>
-      ) : null}
+        ) : null}
 
 
       <WatchConnectSheet
@@ -597,6 +626,7 @@ const styles = StyleSheet.create({
   slotLoading: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: space.l},
   slotLoadingText: {marginLeft: space.s},
   slotNote: {marginTop: space.m, lineHeight: 20},
+  retrySlots: {marginTop: space.s},
   fullNote: {marginTop: space.xs, lineHeight: 18},
   error: {marginTop: space.s},
   footer: {

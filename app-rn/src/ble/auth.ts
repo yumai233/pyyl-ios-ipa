@@ -196,12 +196,16 @@ export const auth = {
   },
 
   /** 手表挑战签名：返回可直接写回控制通道的完整 payload 字节。 */
-  async signBytes(base: Uint8Array, challenge: Uint8Array): Promise<Uint8Array> {
+  async signBytes(base: Uint8Array, challenge: Uint8Array, options?: {keyIdReported?: boolean}): Promise<Uint8Array> {
     if (!session) await this.restore().catch(() => false);
     if (!session) throw new Error('COROS_LOGIN_REQUIRED');
     const res = await callEngine(
       'sign',
-      {base: encodeBase64(base), challenge: encodeBase64(challenge)},
+      {
+        base: encodeBase64(base),
+        challenge: encodeBase64(challenge),
+        ...(options?.keyIdReported ? {keyIdReported: true} : null),
+      },
       20000,
     );
     const out = String(res.base64 ?? '');

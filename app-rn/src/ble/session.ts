@@ -95,8 +95,16 @@ class BleSession {
     tr.setAuthHandler(async () => {
       if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
       if (!auth.isLoggedIn()) throw new Error('COROS_LOGIN_REQUIRED');
-      await authenticateWatch(tr, watchInfo.deviceName, () => {});
+      await authenticateWatch(tr, watchInfo.deviceName, () => {}, watchInfo.modelNumber);
     });
+    /* 2026-12-15（对齐 Link：传输失败后 Link 会断开链路）：装表失败/被手表断开时，
+       同步层也要立刻把连接状态清掉，避免界面还显示已连接、用户接着往半截包上重试。 */
+    tr.onLost = () => {
+      if (this.info?.id === id) {
+        this.info = null;
+        this.emit();
+      }
+    };
     /* 电量只是锦上添花：读不到不影响连接（以前这里会一起卡住）。 */
     const battery = await this.transport.readBattery().catch(() => null);
     const resolved = resolveWatchModel(watchInfo.deviceName, watchInfo.modelNumber);
