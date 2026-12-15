@@ -59,6 +59,7 @@ import {ensureSlotIconPaints} from '../../components/IconPickerSheet';
 import {FeedbackSheet} from '../editor-pro/panels/FeedbackSheet';
 import {BackgroundStep} from './panels/BackgroundStep';
 import {StyleStep} from './panels/StyleStep';
+import {fixLayout} from './wizard/layoutIssues';
 import {AodStep} from './panels/AodStep';
 import {AodBackgroundStep} from './panels/AodBackgroundStep';
 import {EditorCanvas} from './canvas/EditorCanvas';
@@ -535,6 +536,13 @@ export function WizardScreen() {
     toast.show('已把亮屏元素铺到息屏，之后可以单独调', 'ok');
   }, [design, commit, toast]);
 
+
+  const fixLayoutNow = useCallback((scope: 'light' | 'aod') => {
+    if (!design) return;
+    const next = fixLayout(design, scope);
+    commit(next);
+    toast.show('已一键修复：越界 / 重叠 / 重复时间', 'ok');
+  }, [design, commit, toast]);
 
   const patchDesign = useCallback(
     (patch: Partial<EditorDesign>) => {
@@ -1624,6 +1632,7 @@ export function WizardScreen() {
             onDelete={id => removeLayer('light', id)}
             onToggleVisible={id => toggleVisible('light', id)}
             onMove={(id, dir) => moveLayer('light', id, dir)}
+            onFixLayout={() => fixLayoutNow('light')}
           />
         ) : null}
         {step === 'aodBackground' ? (
@@ -1656,6 +1665,7 @@ export function WizardScreen() {
               onDelete={id => removeLayer('aod', id)}
               onToggleVisible={id => toggleVisible('aod', id)}
               onMove={(id, dir) => moveLayer('aod', id, dir)}
+              onFixLayout={() => fixLayoutNow('aod')}
             />
           ) : (
             <View style={styles.aodEmpty}>

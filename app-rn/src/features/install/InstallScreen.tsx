@@ -9,7 +9,7 @@
  */
 import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActivityIndicator, Alert, Image, ScrollView, StyleSheet, View} from 'react-native';
+import {ActivityIndicator, Alert, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -50,7 +50,11 @@ export function InstallScreen() {
   const conn = useWatchConnection();
   const transport = bleSession.transport;
 
-  const [name, setName] = useState(String(route.params?.name || ''));
+  const initialName = String(route.params?.name || '').trim();
+  const [name, setName] = useState(initialName === '未命名表盘' ? '' : initialName);
+  /* 2026-12-15（站长）：安装前必须让用户填写表盘名字，绝不允许「未命名表盘」装进去。 */
+  const cleanName = name.trim();
+  const nameReady = Boolean(cleanName) && cleanName !== '未命名表盘';
   const coverUrl = route.params?.coverUrl;
   const [slots, setSlots] = useState<number[] | null>(null);
   const [slotsError, setSlotsError] = useState('');
@@ -69,7 +73,10 @@ export function InstallScreen() {
   useEffect(() => {
     if (name) return;
     void getDraft(designId)
-      .then(d => setName(String(d?.design?.name || '')))
+      .then(d => {
+        const loaded = String(d?.design?.name || '').trim();
+        if (loaded && loaded !== '未命名表盘') setName(loaded);
+      })
       .catch(() => {});
   }, [designId, name]);
 
@@ -109,6 +116,10 @@ export function InstallScreen() {
   const install = useCallback(
     async (slot: number) => {
       if (stage === 'sending') return;
+      if (!nameReady) {
+        setError('请先在「表盘名称」里填一个名字，再安装到手表。');
+        return;
+      }
       /* 2026-12-15：会话可能还在从本机固化凭据恢复（冷启动/刚连上）——
          先等 restore 再判断，别明明登录过了还弹「登录高驰」。 */
       if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
@@ -139,7 +150,7 @@ export function InstallScreen() {
           const fromDraft = String((draft?.design as Record<string, any> | undefined)?.coverUri || '');
           if (fromDraft) coverForSlot = fromDraft;
         }
-        await rememberSlotFace(deviceId, slot, {designId, name, coverUrl: coverForSlot, faceId: result.faceId}).catch(() => null);
+        await rememberSlotFace(deviceId, slot, {designId, name: cleanName, coverUrl: coverForSlot, faceId: result.faceId}).catch(() => null);
         /* FX-2237al：「已装到手表」标记只在这里写（简易编辑器回来时据此显示），
            以前写完被别的重构删掉了，徽章就再也没出现过。 */
         await kv.set(`installed:design:${designId}`, new Date().toISOString()).catch(() => {});
@@ -150,7 +161,7 @@ export function InstallScreen() {
         setStage('choose');
       }
     },
-    [designId, loadSlots, stage, transport],
+    [cleanName, designId, loadSlots, nameReady, stage, transport],
   );
 
   useEffect(() => {
@@ -161,6 +172,10 @@ export function InstallScreen() {
 
   /** FX-2203：覆盖确认交给系统对话框（Android Material / iOS 原生 Alert），不再自绘一层 Sheet。 */
   const confirmOverwrite = (index: number) => {
+    if (!nameReady) {
+      setError('请先在「表盘名称」里填一个名字，再覆盖安装。');
+      return;
+    }
     Alert.alert(
       `覆盖槽位 ${index + 1} 上的表盘？`,
       '那个槽位现在的表盘会被新表盘替换，无法撤销。',
@@ -181,7 +196,7 @@ export function InstallScreen() {
     confirmOverwrite(index);
   };
 
-  const title = name ? `安装 ${name}` : '安装表盘';
+  const title = nameReady ? `安装 ${cleanName}` : '安装表盘';
 
   if (stage === 'sending' || stage === 'done') {
     return (
@@ -200,7 +215,7 @@ export function InstallScreen() {
           {stage === 'done' ? (
             <>
               <Text variant="title" weight="700" align="center" style={styles.sendingTitle}>
-                已安装{name ? `「${name}」` : '表盘'}
+                已安装{nameReady ? `「${cleanName}」` : '表盘'}
               </Text>
               <Text variant="caption" color="muted" align="center" style={styles.sendingMeta}>
                 快去手表上看看吧
@@ -240,6 +255,38 @@ export function InstallScreen() {
       <ScrollView
         contentContainerStyle={{paddingHorizontal: space.screenPadding, paddingBottom: insets.bottom + 120}}
         showsVerticalScrollIndicator={false}>
+        {/* 2026-12-15（站长）：安装前必须填写表盘名称；不允许「未命名表盘」直接装表。 */}
+        <View style={styles.nameCard}>
+          <View style={styles.nameHead}>
+            <Icon name="text" size={18} color={nameReady ? colors.accent : colors.err} />
+            <Text variant="secondary" weight="700">
+              表盘名称
+            </Text>
+            {!nameReady ? (
+              <Text variant="label" weight="700" color="err">
+                必填
+              </Text>
+            ) : null}
+          </View>
+          <TextInput
+            value={name}
+            onChangeText={value => {
+              setName(value);
+              if (error) setError('');
+            }}
+            placeholder="安装前给这块表盘起个名字"
+            placeholderTextColor={colors.muted2}
+            maxLength={40}
+            style={[styles.nameInput, !nameReady && styles.nameInputMissing]}
+            accessibilityLabel="表盘名称，必填"
+          />
+          <Text variant="label" color={nameReady ? 'muted2' : 'err'} style={styles.nameHint}>
+            {nameReady
+              ? '安装后，手表槽位和「我的表盘」都会用这个名字。'
+              : '请填一个名字再安装；装完后这个名字会留在手表槽位记录里。'}
+          </Text>
+        </View>
+
         {conn.connected ? (
           <Text variant="caption" color="muted" style={styles.lead}>
             选择在 {conn.connected.target?.label || conn.connected.name} 上的安装位置。
@@ -352,7 +399,7 @@ export function InstallScreen() {
             label={selectedEmpty ? `安装到槽位 ${selected + 1}` : `覆盖槽位 ${selected + 1} 的表盘`}
             full
             loading={loadingSlots}
-            disabled={!slots || loadingSlots}
+            disabled={!slots || loadingSlots || !nameReady}
             onPress={() => (selectedEmpty ? void install(selected) : confirmOverwrite(selected))}
           />
         </View>
@@ -492,6 +539,25 @@ const styles = StyleSheet.create({
   headTitle: {flex: 1, textAlign: 'center', marginHorizontal: space.s},
   backBtn: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
   lead: {marginTop: space.s, lineHeight: 20},
+  nameCard: {
+    marginTop: space.s,
+    padding: space.m,
+    borderRadius: radius.lg,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  nameHead: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginBottom: space.s},
+  nameInput: {
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    color: colors.text,
+    paddingHorizontal: space.m,
+    paddingVertical: 10,
+    fontSize: 15,
+  },
+  nameInputMissing: {borderWidth: 1, borderColor: colors.err},
+  nameHint: {marginTop: space.s, lineHeight: 18},
   connectCard: {
     marginTop: space.l,
     padding: space.l,

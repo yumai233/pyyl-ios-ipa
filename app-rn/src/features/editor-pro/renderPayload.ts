@@ -113,6 +113,13 @@ export function buildRenderPayload(
   for (const [key, frames] of Object.entries(assets)) {
     if (referenced(key)) slim[key] = frames;
   }
+  /* 2026-12-15（对账）：透传图标（control_*_icon 等）的 assetId 是 `pt:<path>`，
+     不在 design JSON 文本里 ⇒ 上面的 referenced() 会把它筛掉，App 预览少画源包图标。
+     透传计划里列出的 assetId 必须全部随 payload 带上。 */
+  for (const plan of Array.isArray(resolved.passthrough) ? resolved.passthrough : []) {
+    const id = String((plan as {assetId?: string})?.assetId || "");
+    if (id && assets[id]) slim[id] = assets[id];
+  }
   const assetsOut = Object.keys(slim).length ? slim : assets;
   const batteryFrames: Record<string, string[]> = {};
   for (const [key, value] of resolved.batteryFrames) batteryFrames[key] = value;

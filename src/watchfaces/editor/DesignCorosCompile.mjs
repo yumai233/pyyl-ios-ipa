@@ -2925,13 +2925,26 @@ function configAssetEntriesForLayout(design, layout, screen, templateFonts = nul
      导入稿「原件直出」时 config 是源包原文，编译侧仍可能生成 fallback 冒号 ——
      那份 PNG 没有键引用（或键指向源包 recovered\group-*），审计会判「多出来的素材」。
      以最终 config 的**值**为准：只有等于本次计划生成路径的才落包。 */
-  const cfgValues = new Map([...String(cfgText || "").matchAll(/^\s*\[([^\]]+)\]\s*=(.*)$/gm)]
-    .map((m) => [m[1].trim(), m[2].trim()]));
+  /* 目标布局与 800 布局的亮屏/AOD 两份配置会拼在一起查引用：同一个键可能在 AOD 里
+     仍是源包值（例如 recovered\group-08\00.png），在亮屏里已经换成 studio\config-…；
+     以前用 Map 后者覆盖前者，导致亮屏真正引用的配置图标 PNG 被漏掉（装表 390 缺冒号）。
+     现在按「任意一份配置引用了这次生成的路径」判定。 */
+  const cfgLines = [...String(cfgText || "").matchAll(/^\s*\[([^\]]+)\]\s*=(.*)$/gm)]
+    .map((m) => [m[1].trim(), m[2].trim()]);
+  const hasCfgLines = cfgLines.length > 0;
+  const referencedByCfg = (key, value) => {
+    if (!hasCfgLines) return true;
+    const wanted = String(value || "").trim();
+    return cfgLines.some(([lineKey, lineValue]) => lineKey === key && lineValue === wanted);
+  };
   const entries = [];
   for (const item of plan.items) {
     if (item.action !== "replace") continue;
-    if (cfgValues.size && cfgValues.get(item.key) !== String(item.value).trim()) continue;
-    const native = nativeFrames && typeof nativeFrames === "object" ? nativeFrames[item.key] : null;
+    if (!referencedByCfg(item.key, item.value)) continue;
+    const nativeLookup = nativeFrames && typeof nativeFrames === "object"
+      ? [nativeFrames[item.key], nativeFrames[`${item.key}__${screen}`]]
+      : [];
+    const native = nativeLookup.find((entry) => entry && Number(entry.screen) === Number(screen)) || null;
     const nativeRaw = native && Number(native.screen) === Number(screen)
       && Number(native.width) === Number(item.width) && Number(native.height) === Number(item.height)
       ? configAssetPngBytes(native.dataUrl) : null;
@@ -3661,8 +3674,10 @@ export function compileDesignPackageToCoros(input = {}) {
         } else if (/\/[^/]+\.png$/i.test(value)) {
           if (!baseNameSet.has(`${layoutName}/${value}`)) return false;
         /* FX-1724：`*_font` 写的是裸目录名（真包实测：`english_week` / `de_week`）——
-           必须能在机型目录或 studio/ 下找到目录；内置码 01/02/03 由兜底字库负责，不拦。 */
-        } else if (/_font$/.test(key) && /^[A-Za-z0-9._-]+$/.test(value) && !/^0[1-9][A-Z]?$/.test(value)) {
+           必须能在机型目录或 studio/ 下找到目录。
+           2026-12-15（对账）：裸数字内置码（01/02/03）若源包没有该目录，不应“原件直出”——
+           否则会把固件内置码原样带进包；改走正常重建（与网页端同一条 studio/df_* 兜底）。 */
+        } else if (/_font$/.test(key) && /^[A-Za-z0-9._-]+$/.test(value)) {
           if (!baseHasDir(`${layoutName}/studio/${value}`) && !baseHasDir(`${layoutName}/${value}`)) return false;
         }
       }
@@ -3790,6 +3805,12 @@ export function compileDesignPackageToCoros(input = {}) {
   const fontPad800 = scalePadMap(fontPadNative, 800 / fontsNativeScreen);
   const planTarget = templateFontPlan(input.baseZipBytes, layout);
   const plan800 = templateFontPlan(input.baseZipBytes, "watchface_800x800");
+  /* 目标布局没有可保留的源模板值冒号、按默认画出两个圆点时，800 预览布局也走同一份
+     生成帧 —— 否则 390 用 studio\config-control_colon_icon-*、800 仍指向源包 recovered
+     图标，两份布局的配置与素材不一致。 */
+  if (screen !== 800 && controlColonFallback(design, screen, planTarget) && !String(planTarget.colonIcon || "").trim()) {
+    plan800.colonIcon = "";
+  }
   /* FX-1721（站长 2026-11-30）：「导进去什么样，导出来什么样」——
      没改过的导入稿直接沿用源包的 config / AODconfig（只在同分辨率发布时）。
      源包自己就是权威；我们不再用它「重新生成」一份看起来差不多的配置。 */

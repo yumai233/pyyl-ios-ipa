@@ -323,7 +323,7 @@ export function renderBatteryFrames({ fontSize, color, box, opacity = 1, iconSca
     const canvas = document.createElement("canvas");
     canvas.width = w;
     canvas.height = h;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) throw new Error("这个浏览器拿不到 2D 画布，无法导出电量图标。");
     const charging = index === 0;
     const percent = index <= 1 ? 0 : ((index - 1) / 10) * 100;

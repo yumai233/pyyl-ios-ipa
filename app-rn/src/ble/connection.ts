@@ -21,6 +21,35 @@ import {hasBlePermissions, requestBlePermissions} from './permissions';
 import {listKnownDevices, rememberDevice, type KnownDevice} from './knownDevices';
 import {listBondedDevices, isCorosLike} from './bonded';
 
+/**
+ * 2026-12-15（站长：「只显示英文超时，不说发生了什么、该怎么做」）：
+ * 把 BLE 原始错误翻成用户能行动的中文。保留原始信息只放在句尾括号里，
+ * 主要信息必须是「可能原因 + 下一步」。
+ */
+export function friendlyConnectError(error: unknown, deviceName = ''): string {
+  const raw = error instanceof Error ? error.message : String(error || '');
+  const label = deviceName ? `「${deviceName}」` : '这只手表';
+  if (/permission|not authorized|denied|unauthor/i.test(raw)) {
+    return `没有蓝牙权限，连不上${label}。请到系统设置里允许本 App 使用「附近设备/蓝牙」，再回来重试。`;
+  }
+  if (/powered off|bluetooth.*(off|disabled)|BLE.*off|state.*off/i.test(raw)) {
+    return `手机蓝牙没打开，连不上${label}。请先打开手机蓝牙，再点「重试上次的手表」。`;
+  }
+  if (/COROS_LOGIN|AUTH_REQUIRED|没登录|需要先登录/i.test(raw)) {
+    return `连接${label}需要先登录高驰账号（手表绑定认证）。请登录绑定这只手表的高驰账号，再重试。`;
+  }
+  if (/AUTH_FAILED|认证|key|账号不|different|otherAccount|rejected/i.test(raw)) {
+    return `${label}没有通过高驰账号认证：它可能绑定了另一个高驰账号。请登录那只表绑定的账号；如果刚换过账号，先打开高驰 App 连一次这只表，再回来重试。`;
+  }
+  if (/超时|timeout|timed out/i.test(raw)) {
+    return `没连上${label}：可能没开机、离手机太远，或正被另一台手机/高驰 App 占用。请把手表放在手机旁边，退出高驰 App、关掉另一台手机的蓝牙，再点「重试上次的手表」；如果还不行，点「扫描附近手表」重新找。`;
+  }
+  if (/not found|device not found|not connected|133|GATT|connection|connect failed|failed to connect/i.test(raw)) {
+    return `系统找不到或连不上${label}：可能已经关机、离开范围，或蓝牙被别的设备占用。请确认手表已开机并在附近；还不行就扫描一次，确认它现在是否在广播。`;
+  }
+  return `没连上${label}：${raw || '蓝牙没有响应'}。请确认手表已开机、在手机旁边，并且没有被另一台手机/高驰 App 占用；再试一次或扫描附近手表。`;
+}
+
 export type ConnectionSnapshot = {
   scanning: boolean;
   /** 12 秒扫描窗口是否已经结束（决定空列表提示用哪一句）。 */
@@ -114,18 +143,20 @@ class WatchConnection {
     if (this.autoTried || this.snapshot.connected) return;
     this.autoTried = true;
     let ok = false;
+    let last: KnownDevice | undefined;
     try {
       if (!(await hasBlePermissions())) return;
       await this.refreshKnown();
-      const last = this.snapshot.known[0];
+      last = this.snapshot.known[0];
       if (!last) return;
       this.patch({autoConnecting: true, error: ''});
       const info = await timeout(bleSession.connect(last.id, last.name), AUTO_CONNECT_MS);
       await rememberDevice(last.id, info.name || last.name);
       await this.refreshKnown();
       ok = true;
-    } catch {
-      /* 上次那只不在附近 / 蓝牙没开：安静失败，等用户手动连 */
+    } catch (error) {
+      /* 静默只是不弹 toast；错误要留给设备页，解释清楚发生了什么。 */
+      this.patch({error: friendlyConnectError(error, last?.name || '')});
     } finally {
       /* 2026-12-15：没权限 / 那次不在范围不是永久失败 —— 之前 autoTried 卡在 true，
          回前台或进设备页永远不会再自动连上次那只表。失败后允许下一次再试。 */
@@ -155,8 +186,9 @@ class WatchConnection {
       const info = await timeout(bleSession.connect(last.id, last.name), AUTO_CONNECT_MS);
       await rememberDevice(last.id, info.name || last.name);
       await this.refreshKnown();
-    } catch {
-      /* 静默连接失败：不打扰用户，装机时仍会给出明确提示。 */
+    } catch (error) {
+      /* 静默连接失败不弹窗，但设备页/装机页要能解释原因。 */
+      this.patch({error: friendlyConnectError(error, last.name)});
     } finally {
       this.patch({autoConnecting: false});
     }
@@ -277,7 +309,7 @@ class WatchConnection {
     } catch (e) {
       this.patch({
         connectingId: null,
-        error: e instanceof Error ? e.message : '连接失败',
+        error: friendlyConnectError(e, 'name' in device ? device.name : ''),
       });
       return null;
     }

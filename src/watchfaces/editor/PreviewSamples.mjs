@@ -15,6 +15,11 @@
      · 导入官方包：ImportCorosPackage 的 METRIC_SAMPLE
    ============================================================ */
 
+/* 2026-12-15（对账）：发布用的预览图（封面来源）固定一个时刻，网页与 App
+   各自在几秒内跑完时才不会因为「当前秒数不同」把时间/秒针画成两张图。
+   只影响发布预览 PNG，不改编辑器画布（画布仍按 previewAt() 走实时时间）。 */
+export const PUBLISH_PREVIEW_AT = "2026-01-01T12:34:00.000Z";
+
 /** CorosLink 编辑器画布用的样例读数（逐条对照上游表，不猜）。 */
 export const PREVIEW_SAMPLES = Object.freeze({
   battery: 82,        // watchfaceStudio.ts:3958

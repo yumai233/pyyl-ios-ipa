@@ -78,6 +78,14 @@ function resolutionOf(layout) {
   return (/(\d+x\d+)/.exec(String(layout || "")) || [])[1] || "";
 }
 
+function sideOfLayout(layout) {
+  const m = /^watchface_(\d+)x(\d+)$/.exec(String(layout || ""));
+  if (!m) return 0;
+  const w = Number(m[1]);
+  const h = Number(m[2]);
+  return w === h ? w : 0;
+}
+
 /**
  * 这个源包能给哪些机型出 BIN。
  *
@@ -90,11 +98,14 @@ export function planModels({ packBytes, project = null }) {
   const layouts = (plan?.layouts || []).map((x) => String(x).replace(/\/$/, ""));
   const targets = binTargets();
   const layoutOf = (t) => `watchface_${t.resolution}`;
-  /* C-LINK 的工程包以 800×800 为作者坐标系（CREATOR_CANVAS_SIZE=800），
-     跨机型转换从 800 主稿向下缩放；只有“恢复出来的官方原生包”才从原生尺寸导出。
-     以前这里优先取非 800 的布局，会把 800 主稿降成 390 再放大 —— 与 C-LINK 不一致。 */
-  const hasMaster = layouts.includes("watchface_800x800");
-  const sourceLayout = hasMaster ? "watchface_800x800" : (layouts[0] || "");
+  /* 2026-12-15：`watchface_800x800` 是分享页/定制页大图目录，**不是**表盘屏，
+     TargetZipBuilder 明确拒绝它作为转换源（CONVERT_SOURCE_RES_MISSING）。
+     这里必须从真实表盘分辨率目录里挑最大的一张做源；只有 800 的包如实报缺源，
+     不能把预览大图当表盘缩放下去。 */
+  const nativeLayouts = layouts
+    .filter((name) => name && name !== "watchface_800x800")
+    .sort((a, b) => (sideOfLayout(a) || 0) - (sideOfLayout(b) || 0));
+  const sourceLayout = nativeLayouts[nativeLayouts.length - 1] || "";
   const sourceRes = resolutionOf(sourceLayout);
   const sourceSide = Number((/^(\d+)/.exec(sourceRes) || [])[1]) || 0;
 
@@ -112,7 +123,7 @@ export function planModels({ packBytes, project = null }) {
     const has = layouts.includes(layoutOf(t));
     const side = Number((/^(\d+)/.exec(String(t.resolution || "")) || [])[1]) || 0;
     const ratio = sourceSide && side ? side / sourceSide : 0;
-    const mode = has ? "direct" : hasMaster || (ratio > 0 && ratio <= MAX_UPSCALE) ? "convert" : "unsupported";
+    const mode = has ? "direct" : sourceSide > 0 && ratio > 0 && ratio <= MAX_UPSCALE ? "convert" : "unsupported";
     return {
       targetId: t.model,
       label: t.label,

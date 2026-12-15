@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Image, Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
+import {Alert, Image, Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
 import Animated, {FadeInDown} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
@@ -19,6 +19,8 @@ import {bleSession} from '../../ble/session';
 import {useWatchConnection} from '../../ble/useWatchConnection';
 import {watchConnection} from '../../ble/connection';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
+import {useToast} from '../../ui/Toast';
+import {forgetDevice} from '../../ble/knownDevices';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import {listSlotFaces, type SlotFace} from '../../data/local/slotFaces';
 import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
@@ -35,6 +37,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const transport = bleSession.transport;
   const conn = useWatchConnection();
+  const toast = useToast();
   const connected = conn.connected;
   const connectedName = connected?.name ?? null;
 
@@ -56,6 +59,37 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [savedFaces, setSavedFaces] = useState<Record<number, SlotFace>>({});
 
   const hasWatch = Boolean(connectedName);
+
+  /* 2026-12-15（站长）：连接上次的手表失败时必须说清原因和下一步，而不是只弹一句英文超时。 */
+  const retryLastWatch = useCallback(async () => {
+    const last = conn.known[0];
+    if (!last) {
+      setScanVisible(true);
+      return;
+    }
+    const info = await watchConnection.connect({id: last.id, name: last.name});
+    if (info) toast.show(`已连接 ${info.name}`, 'ok');
+    else toast.show(watchConnection.getSnapshot().error || '没有连上，请重新扫描', 'err');
+  }, [conn.known, toast]);
+
+  const forgetLastWatch = useCallback(() => {
+    const last = conn.known[0];
+    if (!last) return;
+    Alert.alert(
+      '忘记这只手表？',
+      `只会删掉本机记录的「${last.name || last.id}」，不会解绑手表或删除表盘。`,
+      [
+        {text: '取消', style: 'cancel'},
+        {
+          text: '忘记',
+          style: 'destructive',
+          onPress: () => {
+            void forgetDevice(last.id).then(() => watchConnection.refreshKnown());
+          },
+        },
+      ],
+    );
+  }, [conn.known]);
 
   /* FX-2201：只列**真的读到**的字段；读不到就不出现（不再显示一排「—」）。
      常用三个（固件/软件/电量）常驻，其余收在「更多」里。 */
@@ -330,7 +364,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                     label={`连接上次的手表${conn.known[0].name ? ` · ${conn.known[0].name}` : ''}`}
                     full
                     style={{marginTop: space.m}}
-                    onPress={() => void watchConnection.connect({id: conn.known[0].id, name: conn.known[0].name})}
+                    onPress={() => void retryLastWatch()}
                   />
                   <Button
                     label="查找其他手表"
@@ -358,6 +392,31 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             </Text>
           ) : null}
         </View>
+
+        {/* 2026-12-15：连接失败原因 + 下一步。以前只在 WatchConnectSheet 里一闪而过，
+            设备页点「连接上次的手表」失败时用户什么都看不到。 */}
+        {!hasWatch && conn.error ? (
+          <View style={styles.connErrorCard}>
+            <View style={styles.connErrorHead}>
+              <Icon name="info" size={18} color="err" />
+              <Text variant="secondary" weight="700" style={styles.connErrorTitle}>
+                这次没连上
+              </Text>
+            </View>
+            <Text variant="caption" color="muted" style={styles.connErrorText}>
+              {conn.error}
+            </Text>
+            <View style={styles.connErrorActions}>
+              {conn.known[0] ? (
+                <Button label="重试上次的手表" variant="secondary" size="small" onPress={() => void retryLastWatch()} />
+              ) : null}
+              <Button label="扫描附近手表" size="small" onPress={() => setScanVisible(true)} />
+              {conn.known[0] ? (
+                <Button label="忘记这只表" variant="ghost" size="small" onPress={forgetLastWatch} />
+              ) : null}
+            </View>
+          </View>
+        ) : null}
 
         {/* 手表上的表盘：如实列出 10 个位置。 */}
         <View style={styles.card}>
@@ -550,6 +609,19 @@ const styles = StyleSheet.create({
     padding: space.l,
     alignItems: 'center',
   },
+  connErrorCard: {
+    marginHorizontal: space.screenPadding,
+    marginTop: space.m,
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    padding: space.l,
+    borderWidth: 1,
+    borderColor: colors.err,
+  },
+  connErrorHead: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginBottom: space.s},
+  connErrorTitle: {flex: 1},
+  connErrorText: {lineHeight: 20},
+  connErrorActions: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.m},
   watchRing: {width: 104, height: 104, alignItems: 'center', justifyContent: 'center'},
   confettiWrap: {position: 'absolute', top: -20, left: 0, right: 0, alignItems: 'center', zIndex: 2},
   batteryLabel: {marginTop: space.s},

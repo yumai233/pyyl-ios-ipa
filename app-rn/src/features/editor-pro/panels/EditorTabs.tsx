@@ -551,17 +551,19 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
 
       {showInspector ? (
         <Card>
-          <InspectorPanel
-            editor={editor}
-            layer={editor.selectedLayer!}
-            embedded
-            onPickIcon={() => setPeek('icons')}
-            onPickFont={() => setPeek('clock')}
-            onOpenFaceSettings={() => {
-              editor.setSelection(null);
-              onChangeTab('home');
-            }}
-          />
+          <ErrorBoundary>
+            <InspectorPanel
+              editor={editor}
+              layer={editor.selectedLayer!}
+              embedded
+              onPickIcon={() => setPeek('icons')}
+              onPickFont={() => setPeek('clock')}
+              onOpenFaceSettings={() => {
+                editor.setSelection(null);
+                onChangeTab('home');
+              }}
+            />
+          </ErrorBoundary>
         </Card>
       ) : null}
 

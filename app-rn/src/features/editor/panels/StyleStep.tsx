@@ -25,6 +25,7 @@ type Props = {
   onToggleVisible: (id: string) => void;
   onMove: (id: string, dir: -1 | 1) => void;
   onOpenFonts?: (kind: 'official' | 'open' | 'upload') => void;
+  onFixLayout?: () => void;
 };
 
 export function StyleStep({
@@ -38,6 +39,7 @@ export function StyleStep({
   onToggleVisible,
   onMove,
   onOpenFonts,
+  onFixLayout,
 }: Props) {
   const layers = scope === 'aod' ? design.aod.layers : design.layers;
   const selected = layers.find(l => l.id === selectedId) ?? null;
@@ -69,6 +71,7 @@ export function StyleStep({
         onCommit={patch => selected && onCommit(selected.id, patch)}
         onOpenFonts={onOpenFonts}
         onDelete={selected ? () => onDelete(selected.id) : undefined}
+        onFixLayout={onFixLayout}
         screen={targetById(design.targetId)?.width || 466}
       />
     </View>

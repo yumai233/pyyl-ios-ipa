@@ -30,12 +30,14 @@ import {filterHiddenGroupsForPublish} from '../../../../src/watchfaces/editor/Ed
 import {fontIdForComponent, officialKindFor, withFontIds} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {getIconPaint, registerIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {defaultControlIconGlyph} from '../../../../src/watchfaces/editor/DesignRenderIcons.mjs';
-import {DESIGN_CONTROL_METRICS} from '../../../../src/watchfaces/editor/DesignComponentDefaults.mjs';
+import {DESIGN_CONTROL_METRICS, DESIGN_TYPE_DEFAULTS} from '../../../../src/watchfaces/editor/DesignComponentDefaults.mjs';
+import {configAssetPlan} from '../../../../src/watchfaces/editor/ConfigAssets.mjs';
 import {metricIconSlot} from '../../../../src/watchfaces/editor/IconSlot.mjs';
 import {toAuthoringCoords, toEditorCoords} from '../../../../src/watchfaces/editor/EditorMaster.mjs';
 import {fetchIconsByIds} from '../../data/remote/iconLibrary';
-import {compilePackage, normalizeOfficialFont, normalizeTargetId, renderDesignPreview, renderIconPng} from '../../engine/bridge';
+import {compilePackage, normalizeOfficialFont, normalizeTargetId, renderDesignPreview, renderIconPng, renderScaledPngs} from '../../engine/bridge';
 import {buildWizardPayload} from '../editor/wizard/wizardPreview';
+import {PUBLISH_PREVIEW_AT} from '../../../../src/watchfaces/editor/PreviewSamples.mjs';
 import {buildRenderPayload} from '../editor-pro/renderPayload';
 import {buildPublishZip} from '../editor-pro/projectPackage';
 
@@ -532,8 +534,12 @@ function buildHybridDesignFromSource(design: EditorDesignLike): Record<string, a
   }
   hybrid.components = out;
   /* 息屏：保留源包 AOD 覆盖（官方 AOD 字模/字段），把简易编辑器对 AOD 层的改动叠回去。 */
-  if (design.aod && Array.isArray(design.aod.layers)) {
-    const srcAod = hybrid.modeOverrides?.aod || {};
+  const srcAodEarly = hybrid.modeOverrides?.aod || {};
+  if (design.aod && Array.isArray(design.aod.layers)
+    && (design.aod.layers.length > 0
+      || (Array.isArray(srcAodEarly.components) && srcAodEarly.components.length > 0)
+      || srcAodEarly.background)) {
+    const srcAod = srcAodEarly;
     const srcAodComps: any[] = Array.isArray(srcAod.components) ? srcAod.components : [];
     const aodById = new Map<string, any>(srcAodComps.map((c: any) => [String(c?.id || ''), c]));
     const aodLayerById = new Map<string, any>();
@@ -575,10 +581,15 @@ function buildHybridDesignFromSource(design: EditorDesignLike): Record<string, a
       ...(hybrid.modeOverrides || {}),
       aod: {
         ...srcAod,
-        background: {
-          ...(srcAod.background || {}),
-          color: String(design.aod.backgroundColor || srcAod.background?.color || '#000000'),
-        },
+        /* 源稿本来没有 AOD 背景覆盖（没有 AODbg / background_icon）时不要凭空补一条
+           modeOverrides.aod.background —— 否则 App 会把息屏背景从「纯黑」改成圆裁黑图
+           （小样对账实测 web 1357B vs App 6734B）。 */
+        ...(srcAod.background
+          ? {background: {
+              ...srcAod.background,
+              color: String(design.aod.backgroundColor || srcAod.background?.color || '#000000'),
+            }}
+          : null),
         components: nextAod,
       },
     };
@@ -619,6 +630,10 @@ async function simpleSourceEntries(design: EditorDesignLike, screen: number): Pr
   if (comma >= 0) {
     const bytes = decodeBase64(aodBgUrl.slice(comma + 1));
     if (bytes?.length) {
+      /* 与完整编辑器 recon/导入一致：AOD 背景既落到目标布局，也登记成 design 引用的
+         `assets/images/aod_bg_import.png`（否则 resolveImportSourceAssets 取不到 AOD 背景，
+         简易编辑器编出来 AODbg 退回纯黑方块）。 */
+      entries.push({path: 'assets/images/aod_bg_import.png', data: bytes});
       entries.push({path: `${dir}/AODbg.png`, data: bytes});
       const aodBgRef = /\[background_icon\]\s*=\s*([^\r\n]+)/.exec(String(srcCfg.aodText || ''));
       const aodBgRel = aodBgRef ? String(aodBgRef[1]).trim().replace(/\\/g, '/').replace(/^\/+/, '') : '';
@@ -705,6 +720,7 @@ export async function compileSimpleDesign(
   const hasSourceTemplate = /^\d{1,20}$/.test(srcTemplateId);
   const fontSources = await collectSimpleFontSources(design);
   const fontPlan = await buildFontPlan(built.design, fontSources, screen, !hasSourceTemplate);
+  const configAssetsNative = await collectConfigAssetsNative(built.design as Record<string, any>, screen).catch(() => ({}));
 
   onProgress?.(null, '正在烘焙静态层…');
   const bake = await renderSimpleBake(design, screen);
@@ -721,8 +737,26 @@ export async function compileSimpleDesign(
   };
   let previewPng: Uint8Array | undefined;
   try {
-    const full = await buildWizardPayload(design as any, 800, {});
+    const full = await buildWizardPayload(design as any, 800, {at: PUBLISH_PREVIEW_AT, values: {}});
     if (full) {
+      /* 同完整编辑器：预览字模按 800 归一化 + arc 圆裁（对账与网页 makePreviewPng 一致）。
+         设计用编译同款 authoring 800（built.design，已做 800→466→800 往返），
+         不用 buildWizardPayload 里那份简化层直接映射的几何/字体引用。 */
+      try {
+        const previewPlan = await buildFontPlan(built.design, fontSources, 800, !hasSourceTemplate);
+        const previewOfficial: Record<string, {kind: string; images: string[]; w: number; h: number; normalized?: boolean; baseWidth?: number}> = {};
+        for (const [key, entry] of Object.entries(previewPlan.officialFonts || {})) {
+          if (!entry?.dataUrls?.length) continue;
+          /* 2026-12-15（对账）：这里给引擎的是**已归一化**的字模（蒙版/上色/描边已烘进去），
+           标记 normalized=true，引擎预览直接按原生格子画 —— 否则会对已上色的蒙版帧
+           再走一次 maskKey（亮度再乘一层 alpha），预览变暗（official-91f144… 实测）。 */
+        previewOfficial[key] = {kind: entry.kind, images: entry.dataUrls, w: entry.w, h: entry.h, normalized: true, baseWidth: 800};
+        }
+        if (Object.keys(previewOfficial).length) (full.payload as any).officialFonts = previewOfficial;
+      } catch { /* 预览字模失败保留原始帧 */ }
+      (full.payload as any).design = previewDesignWithoutSourceControlIcons(built.design);
+      (full.payload as any).roundMode = 'arc';
+      (full.payload as any).sourceScreen = 800;
       const rendered = await renderDesignPreview(full.payload);
       previewPng = decodeBase64(dataUrlBase64(rendered.dataUrl));
     }
@@ -746,8 +780,10 @@ export async function compileSimpleDesign(
     {
       backgroundPngBase64: bake.backgroundPngBase64,
       background800PngBase64: bake.background800PngBase64,
+      ...(previewPng ? {coverPngBase64: encodeBase64(previewPng)} : null),
       fontsNativeScreen: screen,
       fontPlan,
+      ...(Object.keys(configAssetsNative).length ? {configAssetsNative} : null),
       ...(hasSourceTemplate ? {srcTemplateId} : null),
     },
   );
@@ -918,6 +954,61 @@ function collectFullFontSources(
   return sources;
 }
 
+/** 动态组件里有没有要烘进背景的静态图标（与网页 face-editor.js#needsIconBake 同一判据）。 */
+function needsIconBake(components: any[]): boolean {
+  return components.some((c) => {
+    if (!c || c.visible === false) return false;
+    if (!['number', 'heartRate', 'battery'].includes(String(c.type))) return false;
+    if (c.type === 'battery' && String(c.binding?.iconMode || '') !== 'static') return false;
+    const defaults = (DESIGN_TYPE_DEFAULTS as Record<string, any>)[c.type] || {binding: {}};
+    const binding = {...(defaults.binding || {}), ...(c.binding || {})};
+    if (String(binding.metric || '') === 'complication') return false;
+    return binding.showIcon === true;
+  });
+}
+
+/** 时间冒号 / 单位文本（与网页 face-editor.js#needsExtrasBake 同一判据）。 */
+/** 预览图用：去掉 ImportSourceAssets 给源包控件槽图标补的 `controlIcons` 条目，
+ *  让源包图标走 passthrough 那一层（网页 makePreviewPng 的 doc.design 没有 controlIcons，
+ *  先 renderDesign 再 drawPassthrough；App 若两处都画会叠成两枚）。用户自选图标保留。 */
+function previewDesignWithoutSourceControlIcons(design: Record<string, any>): Record<string, any> {
+  const components = Array.isArray(design?.components) ? design.components : [];
+  let touched = false;
+  const next = components.map((component: any) => {
+    const icons = component?.style?.controlIcons;
+    if (!icons || typeof icons !== "object") return component;
+    const kept: Record<string, any> = {};
+    let removed = false;
+    for (const [metric, entry] of Object.entries(icons)) {
+      const assetId = String((entry as any)?.iconAssetId || "");
+      const glyph = String((entry as any)?.iconGlyph || "");
+      if (entry && typeof entry === "object" && !glyph.trim() && assetId.startsWith("recovered/")) {
+        removed = true;
+        continue;
+      }
+      kept[metric] = entry;
+    }
+    if (!removed) return component;
+    touched = true;
+    return {...component, style: {...component.style, controlIcons: kept}};
+  });
+  return touched ? {...design, components: next} : design;
+}
+
+function needsExtrasBake(components: any[]): boolean {
+  return components.some((c) => {
+    if (!c || c.visible === false) return false;
+    if (c.type === 'time') {
+      const defaults = (DESIGN_TYPE_DEFAULTS as Record<string, any>).time || {binding: {}};
+      const binding = {...(defaults.binding || {}), ...(c.binding || {})};
+      const part = binding.part === 'hours' || binding.part === 'minutes' || binding.part === 'seconds' ? binding.part : 'hourMinute';
+      return part === 'hourMinute';
+    }
+    if (c.type === 'number' || c.type === 'heartRate') return c.binding?.showUnit === true;
+    return false;
+  });
+}
+
 async function renderFullBake(
   project: FullProject,
   design: Record<string, any>,
@@ -929,12 +1020,34 @@ async function renderFullBake(
   aodBackgroundPngBase64?: string;
   aodBackground800PngBase64?: string;
 }> {
-  const allComponents = Array.isArray(design.components) ? design.components : [];
+  /* 与网页 bakeStaticForPublish 逐项同口径：隐藏组过滤 → 投影三层 → 分 baked/dynamic/foreground；
+     有 baked / 图标烘焙 / 单位烘焙 / 控件槽自定义图时，浏览器 canvas 烘 目标 + 800 两张背景。 */
+  const visibleDesign = filterHiddenGroupsForPublish(design);
+  const all = withProjectedLayers(visibleDesign) as Record<string, any>;
+  const withoutLayerArrays = (value: Record<string, any>) => {
+    const out = {...value};
+    delete out.sprites;
+    delete out.backgroundElements;
+    delete out.nativeData;
+    return out;
+  };
+  const allComponents = Array.isArray(all.components) ? all.components : [];
   const isStatic = (c: any) => c && c.visible !== false && c.binding?.previewOnly !== true
     && BAKE_TYPES.has(String(c.type));
   const isForeground = (c: any) => c && String(c.type) === 'image'
     && (String(c.binding?.layer || '') === 'foreground' || c.style?.foreground === true);
-  const baked = allComponents.filter((c: any) => isStatic(c) && !isForeground(c));
+  const baked: any[] = [];
+  const dynamic: any[] = [];
+  const foreground: any[] = [];
+  for (const c of allComponents) {
+    if (c?.binding?.previewOnly === true) continue;
+    if (isForeground(c)) foreground.push(c);
+    else if (BAKE_TYPES.has(String(c?.type))) baked.push(c);
+    else dynamic.push(c);
+  }
+  const iconBake = needsIconBake(dynamic);
+  const slotImageBake = dynamic.some((c: any) => Boolean(c?.style?.slotImage?.imageId));
+  const extraBake = needsExtrasBake(dynamic);
   const out: {
     backgroundPngBase64: string;
     background800PngBase64: string;
@@ -958,18 +1071,24 @@ async function renderFullBake(
     const rendered = await renderDesignPreview(payload);
     return dataUrlBase64(rendered.dataUrl);
   };
-  const foreground = allComponents.filter((c: any) => isForeground(c) && c.visible !== false);
   if (foreground.length) out.foregroundPngBase64 = await renderTransparent(foreground);
-  if (baked.length) {
-    const bakeDesign = {
-      ...design,
-      components: baked,
-      sprites: [],
-      backgroundElements: [],
-      nativeData: [],
-    };
+  if (baked.length || foreground.length || iconBake || extraBake || slotImageBake) {
+    /* bakeDesign ?????????????????????? bakedDesign? */
+    const bakedDesign = withoutLayerArrays({...all, components: baked});
+    const bakeDesign = withoutLayerArrays({...all});
+    const overlayDesign = withoutLayerArrays({...all, components: dynamic});
     const renderAt = async (size: number): Promise<string> => {
       const payload = buildRenderPayload({...project, design: bakeDesign} as any, size);
+      payload.design = bakedDesign;
+      payload.bakeMode = true;
+      if (iconBake || extraBake) {
+        payload.bakeOverlay = {
+          drawIcons: iconBake,
+          drawExtras: extraBake,
+          design: overlayDesign,
+          templateFonts: null,
+        };
+      }
       const rendered = await renderDesignPreview(payload);
       return dataUrlBase64(rendered.dataUrl);
     };
@@ -980,18 +1099,14 @@ async function renderFullBake(
      同一口径烘成 aodBackgroundPng —— 以前 App 不烘 AOD 背景，息屏静态文字/图片装表后消失。 */
   try {
     const aodBase = applyModeOverrides(filterHiddenGroupsForPublish(design), 'aod');
-    const aodAll = withProjectedLayers(aodBase);
+    const aodAll = withProjectedLayers(aodBase) as Record<string, any>;
     const aodBaked = ((aodAll.components || []) as any[]).filter((c: any) => isStatic(c) && !isForeground(c));
     if (aodBaked.length) {
-      const aodDesign = {
-        ...aodAll,
-        components: aodBaked,
-        sprites: [],
-        backgroundElements: [],
-        nativeData: [],
-      };
+      const aodDesign = withoutLayerArrays({...aodAll, components: aodBaked});
       const renderAodAt = async (size: number): Promise<string> => {
-        const payload = buildRenderPayload({...project, design: aodDesign} as any, size);
+        const payload = buildRenderPayload({...project, design: {...aodAll}} as any, size);
+        payload.design = aodDesign;
+        payload.bakeMode = true;
         const rendered = await renderDesignPreview(payload);
         return dataUrlBase64(rendered.dataUrl);
       };
@@ -1001,6 +1116,42 @@ async function renderFullBake(
   } catch {
     /* AOD 烘焙失败不拦整单：退回无 AOD 静态层（与以前行为一致）。 */
   }
+  return out;
+}
+
+/** 2026-12-15（对账）：配置图标替换帧 —— 与网页 buildConfigAssetNativeFrames 同口径。
+    目标布局与 800 各出一份（engine canvas drawImage 默认 smoothing，编译原字节拷贝）。 */
+async function collectConfigAssetsNative(
+  design: Record<string, any>,
+  screen: number,
+): Promise<Record<string, {screen: number; width: number; height: number; dataUrl: string}>> {
+  const screens = screen === 800 ? [800] : [screen, 800];
+  const requests: {key: string; screen: number; width: number; height: number; dataUrl: string}[] = [];
+  for (const px of screens) {
+    let plan: any;
+    try {
+      plan = configAssetPlan(design, {screen: px});
+    } catch {
+      continue;
+    }
+    for (const item of Array.isArray(plan?.items) ? plan.items : []) {
+      if (item.action !== 'replace' || !item.replacement?.dataUrl) continue;
+      const width = Math.max(1, Math.round(Number(item.width) || 0));
+      const height = Math.max(1, Math.round(Number(item.height) || 0));
+      if (!width || !height) continue;
+      requests.push({key: String(item.key || ''), screen: px, width, height, dataUrl: String(item.replacement.dataUrl)});
+    }
+  }
+  if (!requests.length) return {};
+  const urls = await renderScaledPngs(requests.map(r => ({dataUrl: r.dataUrl, width: r.width, height: r.height})));
+  const out: Record<string, {screen: number; width: number; height: number; dataUrl: string}> = {};
+  requests.forEach((req, index) => {
+    const dataUrl = String(urls[index] || '');
+    if (!req.key || !dataUrl.startsWith('data:image/png;base64,')) return;
+    const entry = {screen: req.screen, width: req.width, height: req.height, dataUrl};
+    if (req.screen === screen) out[req.key] = entry;
+    else out[`${req.key}__${req.screen}`] = entry;
+  });
   return out;
 }
 
@@ -1238,6 +1389,7 @@ export async function compileFullProject(
   const fontSources = collectFullFontSources(clean, cleanProject, options.extraOfficialFont);
   const fontPlan = await buildFontPlan(clean, fontSources, screen, !hasSourceTemplate);
   const extras = await collectFullCompileExtras(clean, cleanProject, screen);
+  const configAssetsNative = await collectConfigAssetsNative(clean, screen).catch(() => ({}));
   /* 2026-12-15：官方字模在 App 侧直接进设计包（不依赖引擎页版本认不认 fontPlan）。 */
   const officialFonts = materializeOfficialFontsForPackage(clean, fontPlan.officialFonts, !hasSourceTemplate);
   const designWithFonts = officialFonts.design;
@@ -1247,7 +1399,33 @@ export async function compileFullProject(
   const bake = await renderFullBake(cleanProject, clean, screen);
   let previewPng: Uint8Array | undefined;
   try {
-    const rendered = await renderDesignPreview(buildRenderPayload({...cleanProject, design: clean} as any, 800));
+    /* 2026-12-15（对账）：发布预览图与网页 makePreviewPng 同一口径：
+       · 固定预览时刻 PUBLISH_PREVIEW_AT（不再各取 new Date()，否则秒数不同）；
+       · 官方字模在预览 800 口径先归一化（蒙版/上色/同格子）；
+       · 圆形裁切走 canvas arc clip（roundMode:'arc'），与网页 round canvas 同路径。 */
+    const previewPayload = buildRenderPayload(
+      {...cleanProject, design: clean} as any,
+      800,
+      'bright',
+      {at: PUBLISH_PREVIEW_AT, values: {}},
+    ) as any;
+    try {
+      const previewPlan = await buildFontPlan(clean, fontSources, 800, !hasSourceTemplate);
+      const previewOfficial: Record<string, {kind: string; images: string[]; w: number; h: number; normalized?: boolean; baseWidth?: number}> = {};
+      for (const [key, entry] of Object.entries(previewPlan.officialFonts || {})) {
+        if (!entry?.dataUrls?.length) continue;
+        /* 2026-12-15（对账）：这里给引擎的是**已归一化**的字模（蒙版/上色/描边已烘进去），
+           标记 normalized=true，引擎预览直接按原生格子画 —— 否则会对已上色的蒙版帧
+           再走一次 maskKey（亮度再乘一层 alpha），预览变暗（official-91f144… 实测）。 */
+        previewOfficial[key] = {kind: entry.kind, images: entry.dataUrls, w: entry.w, h: entry.h, normalized: true, baseWidth: 800};
+      }
+      if (Object.keys(previewOfficial).length) previewPayload.officialFonts = previewOfficial;
+      else delete previewPayload.officialFonts;
+    } catch { /* 预览字模失败保留原始帧 */ }
+    previewPayload.design = previewDesignWithoutSourceControlIcons(previewPayload.design);
+    previewPayload.roundMode = 'arc';
+    previewPayload.sourceScreen = 800;
+    const rendered = await renderDesignPreview(previewPayload);
     previewPng = decodeBase64(dataUrlBase64(rendered.dataUrl));
   } catch {
     /* 预览图失败不拦编译，退回占位。 */
@@ -1340,10 +1518,12 @@ export async function compileFullProject(
     {
       backgroundPngBase64: bake.backgroundPngBase64,
       background800PngBase64: bake.background800PngBase64,
+      ...(previewPng ? {coverPngBase64: encodeBase64(previewPng)} : null),
       ...(bake.aodBackgroundPngBase64 ? {aodBackgroundPngBase64: bake.aodBackgroundPngBase64} : null),
       ...(bake.aodBackground800PngBase64 ? {aodBackground800PngBase64: bake.aodBackground800PngBase64} : null),
       ...(extraFileNames.length ? {extraFileNames} : null),
       ...(sourceFileNames.length ? {sourceFileNames} : null),
+      ...(Object.keys(configAssetsNative).length ? {configAssetsNative} : null),
       /* 2026-12-15：没编辑过的官方导入稿按源包 config/AODconfig 原件直出（与网页/Link 一致），
          防止我们重建配置时丢语言字模/图标/对齐方式。
          注意：App 的 importMeta.sourceConfig 是源母版（800）那份配置文本；只有目标屏与源屏

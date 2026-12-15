@@ -20,6 +20,8 @@ type Props = {
   aod?: boolean;
   onOpenFonts?: (kind: 'official' | 'open' | 'upload') => void;
   onDelete?: () => void;
+  /** 一键修复：越界 / 重叠 / 重复时间。 */
+  onFixLayout?: () => void;
   /** 官方图标按目标机型屏取帧。 */
   screen?: number;
 };
@@ -135,6 +137,7 @@ export function StyleControls({
   aod = false,
   onOpenFonts,
   onDelete,
+  onFixLayout,
   screen = 466,
 }: Props) {
   const [more, setMore] = useState(false);
@@ -693,6 +696,15 @@ export function StyleControls({
             </>
           ) : null}
         </>
+      ) : null}
+
+      {onFixLayout ? (
+        <Section title="排版">
+          <Text variant="label" color="muted2" style={styles.note}>
+            元素越界、互相重叠或放了多个时间时，可以一次夹回画布并错开。
+          </Text>
+          <Button label="一键修复" variant="secondary" full onPress={onFixLayout} style={styles.fixBtn} />
+        </Section>
       ) : null}
 
       <IconPickerSheet

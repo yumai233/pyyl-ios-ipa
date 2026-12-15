@@ -120,6 +120,11 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
               <Text variant="caption" color="muted" align="center" style={styles.connectHint}>
                 点下面的按钮就能找到附近的手表。
               </Text>
+              {conn.error ? (
+                <Text variant="label" color="err" align="center" style={styles.connectError}>
+                  {conn.error}
+                </Text>
+              ) : null}
               <Button label="查找我的手表" full onPress={() => setScanVisible(true)} />
               <Button label="先逛逛" variant="ghost" size="small" onPress={onDone} />
             </View>
@@ -284,6 +289,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   regionRowOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  connectError: {lineHeight: 19, marginTop: space.xs, marginBottom: space.xs},
   error: {marginTop: -space.xs},
   footnote: {marginTop: space.xs},
   connectCard: {

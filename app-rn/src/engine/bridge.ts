@@ -242,6 +242,8 @@ export type CompileBake = {
   /** 息屏烘焙背景（目标 / 800）。 */
   aodBackgroundPngBase64?: string;
   aodBackground800PngBase64?: string;
+  /** 发布预览图（与网页发布口 coverPng 同一个入口；服务端按它生成封面/缩略图）。 */
+  coverPngBase64?: string;
   /** 源模板 ID（来自工程自己的底包，缺省由引擎决定）。 */
   srcTemplateId?: string;
   /** 工程自带底包（starter.dat），编译时优先用它。 */
@@ -386,6 +388,14 @@ export type RenderDesignPayload = {
   passthrough?: Array<{assetId: string; x: number; y: number; width: number; height: number; masterScale?: number; configKey?: string}>;
   values?: Record<string, number>;
   at?: string;
+  /** 2026-12-15（对账）：发布烘焙模式（与网页 bakeStaticForPublish 同链：追加图标/单位 + 圆形路径裁切）。 */
+  bakeMode?: boolean;
+  bakeOverlay?: {
+    drawIcons?: boolean;
+    drawExtras?: boolean;
+    design?: Record<string, unknown>;
+    templateFonts?: Record<string, unknown> | null;
+  };
 };
 
 export async function renderDesignPreview(payload: RenderDesignPayload): Promise<{dataUrl: string; warnings: string[]}> {
@@ -394,6 +404,16 @@ export async function renderDesignPreview(payload: RenderDesignPayload): Promise
   const dataUrl = String(res.dataUrl || '');
   if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('画布没有生成 PNG');
   return {dataUrl, warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : []};
+}
+
+/** 2026-12-15：配置图标替换帧（与网页 buildConfigAssetNativeFrames 同口径：drawImage 到目标尺寸）。 */
+export async function renderScaledPngs(
+  items: {dataUrl: string; width: number; height: number}[],
+): Promise<string[]> {
+  if (!items.length) return [];
+  const res = await callEngine('renderScaledPngs', {items}, 45000);
+  if (res.ok === false) throw new Error(String(res.message || '配置图标缩放失败'));
+  return Array.isArray(res.dataUrls) ? res.dataUrls.map(String) : [];
 }
 
 /** FX-2186：CorosLink Studio 模型（`describeCorosWatchfaceTemplate` 同形）。 */

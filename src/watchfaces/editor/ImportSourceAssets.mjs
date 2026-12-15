@@ -346,6 +346,34 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
     };
   }
 
+  /* 3b) 电量百分比符号（`battery_level_percent_icon` / control 家族同名键）：
+     网页 createDraftFromImport 会把这张原图挂到电量层 style.percentIconAssetId；
+     这里补同一条，App 预览/烘焙才画得出「82%」的 % 图标（否则只有数字没有百分号）。 */
+  const pctRef = config.control_battery_level_percent_icon || config.battery_level_percent_icon;
+  const pctRecord = pctRef ? lookup(pctRef) : null;
+  if (pctRecord) {
+    const pctSize = pngSizeOf(pctRecord.entry);
+    const pctW = Math.max(1, Math.round((Number(pctSize.width) || 1) * masterScale));
+    const pctH = Math.max(1, Math.round((Number(pctSize.height) || 1) * masterScale));
+    const pctAssetId = pctRecord.rel;
+    addAsset(pctAssetId, urlOf(pctRecord), pctRecord.entry);
+    design = {
+      ...design,
+      components: (design.components || []).map((component) =>
+        component?.type === "battery"
+          ? {
+              ...component,
+              style: {
+                ...(component.style || {}),
+                percentIconAssetId: pctAssetId,
+                percentIconSize: { w: pctW, h: pctH },
+              },
+            }
+          : component,
+      ),
+    };
+  }
+
   /* 4) 电量 12 帧（`battery_icon_dir`，与固件同一条目录）。 */
   const batteryFrames = new Map();
   const batteryDir = config.control_battery_icon_dir || config.battery_icon_dir;

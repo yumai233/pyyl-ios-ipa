@@ -122,6 +122,16 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
             </View>
           ) : null}
 
+          {!conn.connected && conn.error ? (
+            <View style={styles.connError}>
+              <Text variant="caption" color="err" style={styles.connErrorText}>{conn.error}</Text>
+              <View style={styles.connErrorActions}>
+                <Button label="重新扫描" variant="secondary" size="small" onPress={() => void watchConnection.startScan()} />
+                <Button label="关闭" variant="ghost" size="small" onPress={close} />
+              </View>
+            </View>
+          ) : null}
+
           {conn.known.length ? (
             <View style={styles.knownBox}>
               <Text variant="label" color="muted2">
@@ -257,6 +267,9 @@ const styles = StyleSheet.create({
   },
   connectedText: {flex: 1, minWidth: 0},
   permBox: {marginTop: space.s, padding: space.m, borderRadius: radius.md, backgroundColor: colors.panel2},
+  connError: {marginTop: space.s, padding: space.m, borderRadius: radius.md, backgroundColor: colors.panel2, borderWidth: 1, borderColor: colors.err},
+  connErrorText: {lineHeight: 19},
+  connErrorActions: {flexDirection: 'row', gap: space.s, marginTop: space.s},
   permActions: {flexDirection: 'row', gap: space.s, marginTop: space.s},
   knownBox: {marginTop: space.s, gap: 2},
   row: {
