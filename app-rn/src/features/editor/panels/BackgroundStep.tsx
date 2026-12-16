@@ -31,6 +31,7 @@ export function BackgroundStep({
     patch({
       palette: [color, color],
       backgroundImage: undefined,
+      backgroundOverscan: false,
       backgroundGradient: {enabled: false, from: color, to: color, angle: 135, type: 'linear'},
     });
   };
@@ -42,6 +43,8 @@ export function BackgroundStep({
         if (!data) return;
         patch({
           backgroundImage: data,
+          /* FX-2322：用户新选的照片默认带 15% 拖动余量（第 2 步预览 / 第 3 步画布 / 打包同倍率）。 */
+          backgroundOverscan: true,
           backgroundZoom: 1,
           backgroundX: 0,
           backgroundY: 0,
@@ -85,7 +88,7 @@ export function BackgroundStep({
               直接在表盘上拖动照片调整位置；双指可以放大缩小。
             </Text>
             <Button label="换一张" variant="secondary" size="small" onPress={pickPhoto} />
-            <Button label="移除照片" variant="ghost" size="small" onPress={() => patch({backgroundImage: undefined})} />
+            <Button label="移除照片" variant="ghost" size="small" onPress={() => patch({backgroundImage: undefined, backgroundOverscan: false})} />
           </View>
         </View>
       ) : (

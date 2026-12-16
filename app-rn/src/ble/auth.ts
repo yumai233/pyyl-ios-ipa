@@ -1,38 +1,44 @@
 /**
- * auth.ts —— COROS 会话（FX-2198：登录**固化**到本机）。
+ * auth.ts — COROS 账号（对齐 CorosLink 0.1.76 的「云会话」与「手表认证密钥」分离）。
  *
- * 站长 2026-12-12：
- *   「不管是在哪里登录，引力号 / 高驰账号 / 蓝牙状态，登录之后都要永远保存在那里，
- *    不要因为下次进入软件或清缓存就失效。」
+ * 站长 2026-12-16：「高驰账号管理 / 被挤下线 / 密钥保留逻辑完全照着 CorosLink 实现」。
+ * CorosLink 的事实（study/coroslink-src/CorosLink-0.1.76/.../corosWatchfaceService.ts）：
+ *   · 云端会话（userId / accessToken / region）与蓝牙认证密钥（RSA 私钥 + unit + dataCollectSwitch）
+ *     是两份独立存储；
+ *   · `logoutCorosWatchfaces()` 只清云端会话，**绝不删手表密钥**——退出/被踢后仍能蓝牙直连手表；
+ *   · `forgetCorosWatchKey()` 才删手表密钥（云端会话仍保持登录）；
+ *   · 换另一个账号登录时覆盖旧账号的密钥（旧账号的密钥不会留着）；
+ *   · 登录返回 1115（账号已在别处登录）时用 checkStatus=0 重试一次拿 token（引擎里同口径）；
+ *   · 密钥记录 savedAt / issuedAt / accountEmail / keyId，以及最近一次手表认证的
+ *     lastUsed / problem（mismatch / rejected），管理页只展示摘要，不显示密钥材料；
+ *   · 业务接口返回 1019（会话失效）只丢云端会话，手表密钥保留。
  *
- * 做法：
- *   · 引力号 token：本来就在 `kv`（AsyncStorage）里（`web/account/client.ts`）；
- *   · 高驰凭据：登录成功后让引擎舱导出**不含密码**的一小包（userId / 私钥 DER / accessToken /
- *     unit 等），存进本机 `kv`；启动时 `restore()` 让引擎重新 import 私钥，直接恢复会话，
- *     不需要用户再输一次账号密码；
- *   · 蓝牙：`knownDevices` 一直存在 kv 里，启动时 `watchConnection.bootstrap()` 自动连回。
+ * 本机存储拆成：
+ *   · `coros:watchKey`    + backup：手表认证密钥（没有 accessToken）
+ *   · `coros:session`     ：云端会话（没有私钥）
+ *   · `coros:watchKeyCheck`：最近一次手表认证结果（lastUsed / problem）
+ * 旧版 `coros:credential`（主 + 备份，混在一起）首次读取时自动拆分并清理。
  *
  * 安全边界（如实写在这里，别自己骗自己）：
- *   · 密码与密码哈希**从不落盘**（登录成功当场丢弃），落盘的只有「手表认证要用的私钥」；
+ *   · 密码与密码哈希**从不落盘**（登录成功当场丢弃），落盘的只有私钥与 accessToken；
  *   · 数据放在 App 私有目录（AsyncStorage），不经过我们的服务器、不会出现在日志里；
- *   · 设备被 root / 拿到备份时可能读到 —— 这是「不再让用户反复登录」的代价，
- *     彻底防住需要 Android Keystore（要加原生依赖），等有真机验证条件再换。
+ *   · 设备被 root / 拿到备份时可能读到——这是「不再让用户反复登录」的代价。
  */
 import {callEngine, isEngineReady} from '../engine/host/client';
+import {requestEngineHost} from '../engine/host/mount';
 import {bindProfile} from '../engine/bridge';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {kv} from '../data/local/kv';
-import {corosUserAdopt} from '../data/remote/corosAccount';
+import {corosUserAdopt, corosUserLogout} from '../data/remote/corosAccount';
 
 export type CorosSession = {userId: string; unit: number};
 
 /**
  * 登录地区（2026-12-12，对着 CorosLink 的账号页）：
  * 高驰的账号分区域，登录请求要打到对应区域的域名。
- * 证据只有三个域名（CorosLink 桌面端 MOBILE_API_BASE_URLS，
- * 我方 `src/coros/CorosAuth.mjs` 同一份）：
+ * 证据只有三个域名（CorosLink 桌面版 MOBILE_API_BASE_URLS / 我方 `src/coros/CorosAuth.mjs` 同一份）：
  *   us = api.coros.com（全球）、eu = apieu.coros.com（欧洲）、cn = apicn.coros.com（中国）。
- * C-LINK 手机端还有「新加坡」，但我们没有它的域名证据 —— 按协议不猜，先不出现。
+ * C-LINK 手机端还有「新加坡」，但我们没有它的域名证据——按协议不猜，先不出现。
  */
 export const COROS_LOGIN_REGIONS = [
   {id: 'cn', label: '中国'},
@@ -42,32 +48,323 @@ export const COROS_LOGIN_REGIONS = [
 
 export type CorosRegion = (typeof COROS_LOGIN_REGIONS)[number]['id'];
 
-/** 落盘的凭据键（值里没有密码）。FX-2237j：主 + 备份两份，绝不因为一次恢复失败就丢登录。 */
+export type CorosWatchKey = {
+  userId: string;
+  unit: number;
+  dataCollectSwitch: number;
+  accountType: number;
+  privateKeyDer: string;
+  /** 4 位十六进制 key ID（大写）；旧凭据可能为空，恢复时引擎会补算。 */
+  keyId?: string;
+  accountEmail?: string;
+  /** 本机保存时间（ms）。 */
+  savedAt?: number;
+  /** COROS 签发时间（ms，来自 userKey.createTime）。 */
+  issuedAt?: number;
+};
+
+export type CorosCloudSession = {
+  userId: string;
+  accessToken: string;
+  region: CorosRegion;
+  accountEmail?: string;
+  savedAt: number;
+};
+
+export type CorosWatchCheck = {
+  lastUsed?: {at: number; watch: string; keyId: string};
+  problem?: {at: number; watch: string; keyId: string; result: 'mismatch' | 'rejected'; watchKeyId?: string};
+};
+
+export type CorosAccountSummary = {
+  /** 云端会话是否仍在（官方目录 / 同步用）。 */
+  hasSession: boolean;
+  /** 手表蓝牙认证密钥是否已保存（不依赖云端会话）。 */
+  hasWatchKey: boolean;
+  region?: CorosRegion;
+  /** 脱敏账号（如 ru•••@example.com / •••• 1234）。 */
+  accountEmail?: string;
+  accountIdTail?: string;
+  keyId?: string;
+  savedAt?: number;
+  issuedAt?: number;
+  sessionSavedAt?: number;
+  lastUsed?: {at: number; watch: string};
+  problem?: {at: number; watch: string; result: 'mismatch' | 'rejected'; watchKeyId?: string};
+};
+
+/** 旧版混合凭据键（保留名字用于一次性迁移/清理）。 */
 const CRED_KEY = 'coros:credential';
 const CRED_BACKUP_KEY = 'coros:credential:backup';
+const WATCH_KEY = 'coros:watchKey';
+const WATCH_KEY_BACKUP = 'coros:watchKey:backup';
+const SESSION_KEY = 'coros:session';
+const CHECK_KEY = 'coros:watchKeyCheck';
 
 let session: CorosSession | null = null;
+let watchKey: CorosWatchKey | null = null;
+let cloudSession: CorosCloudSession | null = null;
+let keyCheck: CorosWatchCheck = {};
+/* FX-2320：所有页面共用同一份「高驰已登录」状态。登录 / 恢复 / 退出时通知 UI。 */
+const authListeners = new Set<() => void>();
+function notifyAuth(): void {
+  for (const listener of [...authListeners]) {
+    try {
+      listener();
+    } catch {
+      /* 单个订阅者异常不影响其它页面 */
+    }
+  }
+}
+let authEpoch = 0;
+let restorePromise: Promise<boolean> | null = null;
+let adoptPromise: Promise<boolean> | null = null;
 
+function normalizeRegion(value: unknown): CorosRegion {
+  return value === 'us' || value === 'eu' || value === 'cn' ? value : 'cn';
+}
+
+function normalizeKeyId(value: unknown): string {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return (value & 0xffff).toString(16).toUpperCase().padStart(4, '0');
+  }
+  const text = String(value ?? '').trim();
+  if (/^[0-9A-Fa-f]{4}$/.test(text)) return text.toUpperCase();
+  if (/^\d+$/.test(text)) {
+    const n = Number(text);
+    if (Number.isSafeInteger(n)) return (n & 0xffff).toString(16).toUpperCase().padStart(4, '0');
+  }
+  return '';
+}
+
+function maskEmail(email: unknown): string | undefined {
+  const text = String(email ?? '').trim();
+  if (!text) return undefined;
+  const at = text.indexOf('@');
+  if (at > 0) {
+    const local = text.slice(0, at);
+    return `${local.slice(0, local.length > 2 ? 2 : 1)}•••@${text.slice(at + 1)}`;
+  }
+  if (/^\+?\d{5,}$/.test(text)) return `••• ${text.slice(-4)}`;
+  if (/^[^@\s]+@[^@\s]+$/.test(text)) return text;
+  return text.length > 2 ? `${text.slice(0, 1)}•••` : text;
+}
+
+function sanitizeWatchKey(src: unknown): CorosWatchKey | null {
+  if (!src || typeof src !== 'object') return null;
+  const raw = src as Record<string, unknown>;
+  const userId = String(raw.userId ?? '').trim();
+  const privateKeyDer = String(raw.privateKeyDer ?? '').trim();
+  if (!userId || !privateKeyDer) return null;
+  const keyId = normalizeKeyId(raw.keyId ?? raw.keyIdHex ?? raw.keyIdNum);
+  const savedAt = Number(raw.savedAt);
+  const issuedAt = Number(raw.issuedAt);
+  return {
+    userId,
+    unit: Number(raw.unit) || 0,
+    dataCollectSwitch: Number(raw.dataCollectSwitch) || 0,
+    accountType: Number(raw.accountType) || 2,
+    privateKeyDer,
+    ...(keyId ? {keyId} : null),
+    ...(typeof raw.accountEmail === 'string' && raw.accountEmail.trim() ? {accountEmail: raw.accountEmail.trim()} : null),
+    ...(Number.isFinite(savedAt) && savedAt > 0 ? {savedAt} : null),
+    ...(Number.isFinite(issuedAt) && issuedAt > 0 ? {issuedAt} : null),
+  };
+}
+
+function sanitizeCloudSession(src: unknown): CorosCloudSession | null {
+  if (!src || typeof src !== 'object') return null;
+  const raw = src as Record<string, unknown>;
+  const userId = String(raw.userId ?? '').trim();
+  const accessToken = String(raw.accessToken ?? '').trim();
+  if (!userId || !accessToken) return null;
+  const savedAt = Number(raw.savedAt);
+  return {
+    userId,
+    accessToken,
+    region: normalizeRegion(raw.region),
+    ...(typeof raw.accountEmail === 'string' && raw.accountEmail.trim() ? {accountEmail: raw.accountEmail.trim()} : null),
+    savedAt: Number.isFinite(savedAt) && savedAt > 0 ? savedAt : Date.now(),
+  };
+}
+
+function sanitizeCheck(raw: unknown): CorosWatchCheck {
+  if (!raw || typeof raw !== 'object') return {};
+  const src = raw as Record<string, any>;
+  const entry = (v: any) => {
+    if (!v || typeof v !== 'object') return undefined;
+    const at = Number(v.at);
+    const watch = typeof v.watch === 'string' ? v.watch.slice(0, 128) : '';
+    const keyId = normalizeKeyId(v.keyId);
+    if (!Number.isFinite(at) || at <= 0 || !watch || !keyId) return undefined;
+    return {at, watch, keyId};
+  };
+  const lastUsed = entry(src.lastUsed);
+  const problemRaw = entry(src.problem);
+  const result = src.problem?.result === 'mismatch' || src.problem?.result === 'rejected' ? src.problem.result : null;
+  const watchKeyId = normalizeKeyId(src.problem?.watchKeyId);
+  return {
+    ...(lastUsed ? {lastUsed} : null),
+    ...(problemRaw && result
+      ? {problem: {...problemRaw, result, ...(result === 'mismatch' && watchKeyId ? {watchKeyId} : null)}}
+      : null),
+  };
+}
+
+function watchKeyFromCredential(credential: Record<string, unknown> | null): CorosWatchKey | null {
+  return sanitizeWatchKey(credential);
+}
+
+function cloudSessionFromCredential(credential: Record<string, unknown> | null): CorosCloudSession | null {
+  return sanitizeCloudSession(credential);
+}
+
+async function saveWatchKey(key: CorosWatchKey): Promise<void> {
+  await kv.set(WATCH_KEY, key).catch(() => {});
+  await kv.set(WATCH_KEY_BACKUP, key).catch(() => {});
+}
+
+async function saveCloudSession(cloud: CorosCloudSession): Promise<void> {
+  await kv.set(SESSION_KEY, cloud).catch(() => {});
+}
+
+/** 兼容旧测试/旧调用：把一包凭据拆成手表密钥 + 云端会话分别落盘（不写混合键）。 */
 async function saveCredential(credential: Record<string, unknown>): Promise<void> {
-  await kv.set(CRED_KEY, credential).catch(() => {});
-  await kv.set(CRED_BACKUP_KEY, credential).catch(() => {});
+  const wk = watchKeyFromCredential(credential);
+  const cs = cloudSessionFromCredential(credential);
+  if (wk) {
+    watchKey = wk;
+    session = {userId: wk.userId, unit: wk.unit};
+    await saveWatchKey(wk);
+  }
+  if (cs) {
+    cloudSession = cs;
+    await saveCloudSession(cs);
+  }
+  await kv.remove(CRED_KEY).catch(() => {});
+  await kv.remove(CRED_BACKUP_KEY).catch(() => {});
+}
+
+/**
+ * 读取两份独立存储；老版混合凭据只在第一次读到新键缺失时迁移一次，然后清掉旧键。
+ * 不同账号的手表密钥与云端会话不许并存（对齐 CorosLink：另一账号的 session 先退出）。
+ */
+async function loadStoredState(): Promise<{watchKey: CorosWatchKey | null; cloudSession: CorosCloudSession | null}> {
+  let wk = sanitizeWatchKey(await kv.get(WATCH_KEY));
+  if (!wk) {
+    const backup = sanitizeWatchKey(await kv.get(WATCH_KEY_BACKUP));
+    if (backup) {
+      wk = backup;
+      await kv.set(WATCH_KEY, backup).catch(() => {});
+    }
+  }
+  let cs = sanitizeCloudSession(await kv.get(SESSION_KEY));
+  if (!wk) {
+    const primary = await kv.get<Record<string, unknown>>(CRED_KEY);
+    const backup = primary && primary.userId ? null : await kv.get<Record<string, unknown>>(CRED_BACKUP_KEY);
+    const legacy = primary && primary.userId ? primary : backup && backup.userId ? backup : null;
+    if (legacy) {
+      const splitKey = watchKeyFromCredential(legacy);
+      const splitSession = cloudSessionFromCredential(legacy);
+      if (splitKey) {
+        wk = splitKey;
+        await saveWatchKey(splitKey);
+      }
+      if (!cs && splitSession) {
+        cs = splitSession;
+        await saveCloudSession(splitSession);
+      }
+      await kv.remove(CRED_KEY).catch(() => {});
+      await kv.remove(CRED_BACKUP_KEY).catch(() => {});
+    }
+  }
+  if (wk && cs && wk.userId !== cs.userId) {
+    /* 一个账号的密钥不跟另一个账号的云端会话并排（CorosLink saveRestoredCorosWatchKey 同口径）。 */
+    cs = null;
+    await kv.remove(SESSION_KEY).catch(() => {});
+  }
+  return {watchKey: wk, cloudSession: cs};
 }
 
 async function readSavedCredential(): Promise<Record<string, unknown> | null> {
-  const primary = await kv.get<Record<string, unknown>>(CRED_KEY);
-  if (primary && primary.userId) return primary;
-  const backup = await kv.get<Record<string, unknown>>(CRED_BACKUP_KEY);
-  if (backup && backup.userId) {
-    await kv.set(CRED_KEY, backup).catch(() => {});
-    return backup;
+  const stored = await loadStoredState();
+  const wk = stored.watchKey;
+  const cs = stored.cloudSession;
+  if (!wk && !cs) return null;
+  return {
+    ...(wk
+      ? {
+          userId: wk.userId,
+          unit: wk.unit,
+          dataCollectSwitch: wk.dataCollectSwitch,
+          accountType: wk.accountType,
+          privateKeyDer: wk.privateKeyDer,
+          ...(wk.keyId ? {keyId: wk.keyId, keyIdHex: wk.keyId} : null),
+          ...(wk.accountEmail ? {accountEmail: wk.accountEmail} : null),
+          ...(wk.savedAt ? {savedAt: wk.savedAt} : null),
+          ...(wk.issuedAt ? {issuedAt: wk.issuedAt} : null),
+        }
+      : null),
+    ...(cs
+      ? {
+          userId: cs.userId,
+          accessToken: cs.accessToken,
+          region: cs.region,
+          savedAt: cs.savedAt,
+          ...(cs.accountEmail && !wk?.accountEmail ? {accountEmail: cs.accountEmail} : null),
+        }
+      : null),
+  } as Record<string, unknown>;
+}
+
+async function readKeyCheck(): Promise<CorosWatchCheck> {
+  return sanitizeCheck(await kv.get<CorosWatchCheck>(CHECK_KEY).catch(() => null));
+}
+
+/** 兼容当前线上旧引擎：没有 clearSession/forgetWatchKey 时用 forget + restore 达到同样分离效果。 */
+async function syncEngineAfterSplit(key: CorosWatchKey | null, cloud: CorosCloudSession | null): Promise<void> {
+  try {
+    await callEngine('forgetCredential', {}, 5000);
+    if (key) {
+      await callEngine(
+        'restoreCredential',
+        {
+          credential: {
+            userId: key.userId,
+            unit: key.unit,
+            dataCollectSwitch: key.dataCollectSwitch,
+            accountType: key.accountType,
+            privateKeyDer: key.privateKeyDer,
+            accessToken: '',
+            region: cloud?.region || 'cn',
+            ...(key.issuedAt ? {issuedAt: key.issuedAt} : null),
+          },
+        },
+        5000,
+      );
+    } else if (cloud) {
+      /* 新引擎支持只恢复云端会话；旧引擎会立即返回「凭据不可用」，忽略即可（本机云端会话/服务端会话仍在）。 */
+      await callEngine(
+        'restoreCredential',
+        {credential: {userId: cloud.userId, accessToken: cloud.accessToken, region: cloud.region}},
+        5000,
+      ).catch(() => {});
+    }
+  } catch {
+    /* 引擎没挂上也照样保持本机两份存储的语义 */
   }
-  return null;
 }
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-/** 引擎舱是隐藏 WebView，启动时比 RN 慢一拍：等它就绪再恢复登录。 */
-async function waitEngine(timeoutMs = 15000): Promise<boolean> {
+/**
+ * 引擎舱是隐藏 WebView，启动时比 RN 慢一拍：等它就绪再恢复登录。
+ * FX-2320：引擎舱是按需挂载的（EngineHost 只有第一次 callEngine 才创建 WebView）——
+ * 旧实现只轮询 isEngineReady() 却不请求挂载，冷启动永远等不到 ready ⇒ restore 必然失败。
+ * 现在先 requestEngineHost() 再等 ready。
+ */
+async function waitEngine(timeoutMs = 20000): Promise<boolean> {
+  requestEngineHost();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (isEngineReady()) return true;
@@ -84,6 +381,7 @@ function friendly(message: string): string {
     return '账号或密码不对，请检查邮箱/手机号和密码后重试。';
   }
   if (code === '1028') return '这个账号还没有注册过高驰，请先在 COROS App 里注册。';
+  if (code === '1115') return '账号在别处登录的会话冲突还在，请稍后再试一次（或先在 COROS App 里操作后重试）。';
   if (/Failed to fetch|Network request failed|网络/i.test(text)) return '网络不通，请检查手机网络';
   if (/HTTP\s*\d+/i.test(text)) return `COROS 服务返回 ${(text.match(/HTTP\s*\d+/i) ?? ['HTTP 错误'])[0]}`;
   if (/账号|密码|account|password/i.test(text)) return `账号或密码不对（${text}）`;
@@ -94,9 +392,9 @@ function friendly(message: string): string {
  * FX-2200：把本机固化的高驰 accessToken 交给服务器，建立这个用户自己的服务器侧会话。
  * 官方模板 / 官方表盘目录需要它；没有引力号登录（401）时静默失败，等用户登录后再调。
  */
-async function adoptBackend(): Promise<boolean> {
+async function adoptBackendOnce(): Promise<boolean> {
   try {
-    const saved = await kv.get<Record<string, unknown>>(CRED_KEY);
+    const saved = await readSavedCredential();
     const userId = String(saved?.userId || "");
     const accessToken = String(saved?.accessToken || "");
     if (!userId || !accessToken) return false;
@@ -107,7 +405,31 @@ async function adoptBackend(): Promise<boolean> {
   }
 }
 
+/** 把本机高驰密钥对应的 accessToken 同步给服务器（官方模板 / 官方表盘目录用）；并发调用共用一份。 */
+async function adoptBackend(): Promise<boolean> {
+  if (adoptPromise) return adoptPromise;
+  const run = adoptBackendOnce();
+  adoptPromise = run;
+  void run.finally(() => {
+    if (adoptPromise === run) adoptPromise = null;
+  });
+  return run;
+}
+
 export const auth = {
+  /** 订阅高驰登录态变化（React 的 useCorosLoggedIn）。 */
+  subscribe(fn: () => void): () => void {
+    authListeners.add(fn);
+    return () => {
+      authListeners.delete(fn);
+    };
+  },
+
+  /** 蓝牙认证是否可用（有手表密钥就算；退出云端会话不会让它变 false）。 */
+  getSnapshot(): boolean {
+    return session !== null;
+  },
+
   isLoggedIn(): boolean {
     return session !== null;
   },
@@ -116,12 +438,56 @@ export const auth = {
     return session;
   },
 
-  /** 有没有落盘过凭据（登录成功一次之后就应该一直为 true）。 */
+  /** 云端会话是否仍在（官方目录 / 模板同步用）。 */
+  hasCloudSession(): boolean {
+    return Boolean(cloudSession?.accessToken);
+  },
+
+  /** 当前手表密钥的 4 位 key ID（大写；没有密钥返回空串）。 */
+  keyIdHex(): string {
+    return watchKey?.keyId || '';
+  },
+
+  /** 有没有落盘过凭据（手表密钥或云端会话任一即可）。 */
   /** 官方目录报「高驰未登录/过期」时，UI 可以主动再绑定一次（需要引力号已登录）。 */
   adoptBackend,
 
   async hasSaved(): Promise<boolean> {
-    return Boolean(await readSavedCredential());
+    const stored = await loadStoredState();
+    return Boolean(stored.watchKey || stored.cloudSession);
+  },
+
+  /** 管理页 / 设置页只读摘要：不返回任何私钥或 accessToken。 */
+  getSummary(): CorosAccountSummary {
+    const wk = watchKey;
+    const cs = cloudSession;
+    const keyId = wk?.keyId || '';
+    const lastUsed = keyCheck.lastUsed && keyCheck.lastUsed.keyId === keyId ? keyCheck.lastUsed : undefined;
+    const problem = keyCheck.problem && keyCheck.problem.keyId === keyId ? keyCheck.problem : undefined;
+    const accountIdTail = (wk?.userId || cs?.userId || '').slice(-4);
+    const masked = maskEmail(wk?.accountEmail || cs?.accountEmail);
+    return {
+      hasSession: Boolean(cs?.accessToken),
+      hasWatchKey: Boolean(wk),
+      ...(cs?.region ? {region: cs.region} : null),
+      ...(masked ? {accountEmail: masked} : null),
+      ...(accountIdTail ? {accountIdTail} : null),
+      ...(keyId ? {keyId} : null),
+      ...(wk?.savedAt ? {savedAt: wk.savedAt} : null),
+      ...(wk?.issuedAt ? {issuedAt: wk.issuedAt} : null),
+      ...(cs?.savedAt ? {sessionSavedAt: cs.savedAt} : null),
+      ...(lastUsed ? {lastUsed: {at: lastUsed.at, watch: lastUsed.watch}} : null),
+      ...(problem
+        ? {
+            problem: {
+              at: problem.at,
+              watch: problem.watch,
+              result: problem.result,
+              ...(problem.watchKeyId ? {watchKeyId: problem.watchKeyId} : null),
+            },
+          }
+        : null),
+    };
   },
 
   async login(account: string, password: string, region: CorosRegion = 'cn'): Promise<CorosSession> {
@@ -130,19 +496,51 @@ export const auth = {
       const res = await callEngine('login', {account: account.trim(), password, region}, 30000);
       const userId = String(res.userId ?? '');
       if (!userId) throw new Error('登录返回里没有用户 ID');
+      const epoch = ++authEpoch;
       session = {userId, unit: Number(res.unit) || 0};
+      const now = Date.now();
+      const accountEmail = account.trim();
+      const previousUserId = watchKey?.userId || '';
+      let savedForCurrent = false;
       /* 立刻固化：下次打开 App 不用再登。失败重试 3 次；仍失败也不影响本次使用。 */
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
           const exported = await callEngine('exportCredential', {}, 15000);
           const credential = (exported?.credential ?? null) as Record<string, unknown> | null;
           if (credential && credential.userId) {
-            await saveCredential(credential);
+            const full = {
+              ...credential,
+              accountEmail,
+              savedAt: now,
+              region: normalizeRegion(credential.region || region),
+            };
+            if (epoch === authEpoch) {
+              await saveCredential(full);
+              savedForCurrent = true;
+            }
             break;
           }
         } catch {
           if (attempt < 2) await sleep(800);
         }
+      }
+      if (epoch === authEpoch) {
+        /* 换账号登录：旧账号的手表密钥已经被覆盖（saveCredential）；它不会留在新账号旁边。
+           若导出失败且换了账号，宁可删掉旧账号的落盘密钥（本次运行仍可凭引擎内存里的新密钥使用）。 */
+        if (previousUserId && previousUserId !== userId) {
+          keyCheck = {};
+          await kv.remove(CHECK_KEY).catch(() => {});
+          if (!savedForCurrent) {
+            watchKey = null;
+            await kv.remove(WATCH_KEY).catch(() => {});
+            await kv.remove(WATCH_KEY_BACKUP).catch(() => {});
+          }
+        }
+        /* 即使 export 全部失败，也先用登录返回值建立云端会话（密钥仍在引擎内存里）。 */
+        if (!cloudSession || cloudSession.userId !== userId) {
+          cloudSession = {userId, accessToken: '', region: normalizeRegion(region), accountEmail, savedAt: now};
+        }
+        notifyAuth();
       }
       /* 顺手把这个用户的高驰会话交给服务器（官方模板目录要用）；没有引力号就跳过。 */
       void adoptBackend();
@@ -152,43 +550,135 @@ export const auth = {
     }
   },
 
-  /** 启动/回前台时恢复上次的登录；失败重试，**绝不因为一次失败删凭据**。 */
+  /** 启动/回前台时恢复上次的登录；失败重试，**绝不因为一次失败删凭据**。并发调用共用一份恢复。 */
   async restore(): Promise<boolean> {
-    if (session) return true;
-    const saved = await readSavedCredential();
-    if (!saved) return false;
-    if (!(await waitEngine())) return false;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        const res = await callEngine('restoreCredential', {credential: saved}, 20000);
-        const userId = String(res.userId ?? saved.userId ?? '');
-        if (!userId) throw new Error('恢复登录失败');
-        session = {userId, unit: Number(res.unit) || 0};
-        await saveCredential(saved);
-        void adoptBackend();
-        return true;
-      } catch {
-        if (attempt < 2) await sleep(1200);
+    if (session && watchKey) return true;
+    if (restorePromise) return restorePromise;
+    const epoch = authEpoch;
+    const run = (async (): Promise<boolean> => {
+      const stored = await loadStoredState();
+      const wk = stored.watchKey;
+      const cs = stored.cloudSession;
+      if (!wk && !cs) return false;
+      if (!(await waitEngine())) return false;
+      const saved = {
+        userId: wk?.userId || cs?.userId || '',
+        unit: wk?.unit ?? 0,
+        dataCollectSwitch: wk?.dataCollectSwitch ?? 0,
+        accountType: wk?.accountType ?? 2,
+        privateKeyDer: wk?.privateKeyDer || '',
+        accessToken: cs?.accessToken || '',
+        region: cs?.region || 'cn',
+        ...(wk?.issuedAt ? {issuedAt: wk.issuedAt} : null),
+      };
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          if (epoch !== authEpoch) return session !== null;
+          const res = await callEngine('restoreCredential', {credential: saved}, 20000);
+          const userId = String(res.userId ?? saved.userId ?? '');
+          if (!userId) throw new Error('恢复登录失败');
+          if (epoch !== authEpoch) return session !== null;
+          const restoredKeyId = normalizeKeyId(res.keyIdHex ?? res.keyId);
+          watchKey = wk ? {...wk, ...(restoredKeyId ? {keyId: restoredKeyId} : null)} : null;
+          cloudSession = cs;
+          session = watchKey ? {userId: watchKey.userId, unit: watchKey.unit} : null;
+          keyCheck = await readKeyCheck();
+          if (watchKey) await saveWatchKey(watchKey);
+          notifyAuth();
+          void adoptBackend();
+          return true;
+        } catch {
+          if (attempt < 2) await sleep(1200);
+        }
       }
+      /* 凭据可能真的失效，但不清：用户下次手动登录会覆盖；保留才能避免“闪退一次就退登录”。 */
+      return false;
+    })();
+    restorePromise = run;
+    try {
+      return await run;
+    } finally {
+      if (restorePromise === run) restorePromise = null;
     }
-    /* 凭据可能真的失效，但不清：用户下次手动登录会覆盖；保留才能避免“闪退一次就退登录”。 */
-    return false;
   },
 
+  /**
+   * 退出高驰账号 = CorosLink `logoutCorosWatchfaces()`：只清云端会话，
+   * **保留手表认证密钥**（仍可蓝牙直连手表 / 读槽位 / 装表）。
+   */
   async logout(): Promise<void> {
-    session = null;
+    authEpoch += 1;
+    const keptKey = watchKey;
+    cloudSession = null;
+    notifyAuth();
+    await kv.remove(SESSION_KEY).catch(() => {});
     await kv.remove(CRED_KEY).catch(() => {});
     await kv.remove(CRED_BACKUP_KEY).catch(() => {});
-    try {
-      await callEngine('forgetCredential', {}, 5000);
-    } catch {
-      /* 引擎没挂上也照样退出 */
+    await corosUserLogout().catch(() => {});
+    await syncEngineAfterSplit(keptKey, null);
+  },
+
+  /** 被挤下线 / 会话失效：只丢云端会话，保留手表密钥（与 logout 同口径，不再请求服务器）。 */
+  async dropCloudSession(): Promise<void> {
+    authEpoch += 1;
+    const keptKey = watchKey;
+    cloudSession = null;
+    notifyAuth();
+    await kv.remove(SESSION_KEY).catch(() => {});
+    await syncEngineAfterSplit(keptKey, null);
+  },
+
+  /**
+   * 移除手表密钥 = CorosLink `forgetCorosWatchKey()`：只删私钥 + 认证检查记录，
+   * 云端会话保持登录；下次登录会重新保存一把密钥。
+   */
+  async forgetWatchKey(): Promise<void> {
+    authEpoch += 1;
+    const keptCloud = cloudSession;
+    watchKey = null;
+    session = null;
+    keyCheck = {};
+    notifyAuth();
+    await kv.remove(WATCH_KEY).catch(() => {});
+    await kv.remove(WATCH_KEY_BACKUP).catch(() => {});
+    await kv.remove(CHECK_KEY).catch(() => {});
+    await kv.remove(CRED_KEY).catch(() => {});
+    await kv.remove(CRED_BACKUP_KEY).catch(() => {});
+    await syncEngineAfterSplit(null, keptCloud);
+  },
+
+  /**
+   * 记录一次手表认证结果（CorosLink `nextWatchKeyCheck`）：
+   * ok 清 problem 并写 lastUsed；mismatch / rejected 只写 problem。
+   * 只保存摘要，不保存任何密钥材料。
+   */
+  async recordWatchKeyCheck(outcome: 'ok' | 'mismatch' | 'rejected', watch: string, watchKeyId?: string): Promise<void> {
+    const keyId = watchKey?.keyId || '';
+    if (!keyId) return;
+    const at = Date.now();
+    const name = String(watch || 'COROS watch').slice(0, 128);
+    if (outcome === 'ok') {
+      keyCheck = {lastUsed: {at, watch: name, keyId}};
+    } else {
+      const watchId = normalizeKeyId(watchKeyId);
+      keyCheck = {
+        ...keyCheck,
+        problem: {
+          at,
+          watch: name,
+          keyId,
+          result: outcome,
+          ...(outcome === 'mismatch' && watchId ? {watchKeyId: watchId} : null),
+        },
+      };
     }
+    await kv.set(CHECK_KEY, keyCheck).catch(() => {});
+    notifyAuth();
   },
 
   /** SystemBind 用：17 字节 profile（ble-account.buildBindProfile）。 */
   async profile(deviceName: string): Promise<Uint8Array> {
-    /* 2026-12-15：session 还空着（重启后 restore 还没跑完 / 刚连上表就调用）不代表没登录 ——
+    /* 2026-12-15：session 还空着（重启后 restore 还没跑完 / 刚连上表就调用）不代表没登录——
        先用本机固化凭据恢复一次，真的没有才报 COROS_LOGIN_REQUIRED。 */
     if (!session) await this.restore().catch(() => false);
     if (!session) throw new Error('COROS_LOGIN_REQUIRED');
@@ -213,3 +703,14 @@ export const auth = {
     return decodeBase64(out);
   },
 };
+
+/* 仅测试/诊断用：不暴露密钥材料，只重置模块内存状态。 */
+export function __resetAuthForTests(): void {
+  session = null;
+  watchKey = null;
+  cloudSession = null;
+  keyCheck = {};
+  authEpoch += 1;
+  restorePromise = null;
+  adoptPromise = null;
+}

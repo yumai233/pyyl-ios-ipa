@@ -8,7 +8,7 @@
  *
  * 分类的**唯一依据**是两条真实证据，不是经验也不是直觉：
  *   ① 材料包 `01-zip-to-bin调用链.md` §9.2「编译期警告（不中断）」逐条列出上游行为；
- *   ② 上游实现 `source/compiler/compiler.ts`（本项目 `bincompiler/*.mjs` 的转译源）
+ *   ② 上游实现 `source/compiler/compiler.ts`（本项目 `clink/compiler.mjs`（CorosLink vendor）的对应实现）
  *      与 CorosLink `electron/corosCompiledWatchface.ts` 的对应注释。
  *
  * ⚠ 本文件**只做分类与文案**，绝不改编译结果 —— 它不参与任何一处编译/写盘路径。

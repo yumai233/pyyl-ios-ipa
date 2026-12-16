@@ -27,7 +27,7 @@ export function EngineHost() {
      避免在一次绘制中增删原生子视图触发 `contains null child`。 */
   /* 2026-12-15：带版本查询串 —— 云端 engine.html 更新后 WebView 立刻拿新引擎，
      不会因旧的 max-age=60 缓存继续跑旧编译链（旧引擎不认 fontPlan ⇒ 表上全是像素字体）。 */
-  const source = {uri: 'https://pyyl.club/download/engine.html?rev=20261215-fx2300'};
+  const source = {uri: 'https://pyyl.club/download/engine.html?rev=20261216-fx2326'};
 
   return (
     <View style={styles.host} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">

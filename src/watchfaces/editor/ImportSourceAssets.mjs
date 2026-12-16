@@ -142,7 +142,10 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
     const raw = String(value == null ? "" : value).trim();
     if (!raw) return null;
     const slash = normPath(raw);
-    const candidates = [slash, normPath(`${resolutionDir}/${slash}`), slash.replace(/^\.\//, "")];
+    const stripped = resolutionDir && slash.startsWith(`${resolutionDir}/`)
+      ? slash.slice(resolutionDir.length + 1)
+      : "";
+    const candidates = [slash, normPath(`${resolutionDir}/${slash}`), slash.replace(/^\.\//, ""), stripped].filter(Boolean);
     for (const key of candidates) {
       const hit = byRel.get(key);
       if (hit) return hit;
@@ -187,14 +190,37 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
     });
   };
 
-  /* 1) 背景（亮屏 / 息屏）。App 草稿的封面底图在 `background.dataUri`，优先用它。 */
+  /* 1) 背景（亮屏 / 息屏）。App 草稿的封面底图在 `background.dataUri`，优先用它。
+     2026-12-16：混合稿背景用 `bgphoto`（简易编辑器换过照片）或 `aod_bg_import`（源包 AOD 背景），
+     素材必须登记在**设计真正引用的 imageId** 上，否则整张背景被渲染成纯黑（官方表盘编出来黑底）。 */
+  const bgImageId = String(design?.background?.imageId || "bg_import").trim() || "bg_import";
   const bgRecord = lookup(config.background_icon);
-  if (bgRecord) addAsset("bg_import", urlOf(bgRecord), bgRecord.entry);
-  if (bgDataUri.startsWith("data:")) addAsset("bg_import", bgDataUri);
-  const aodDataUri = String(design?.background?.aodDataUri || "");
-  if (aodDataUri.startsWith("data:")) addAsset("aod_bg_import", aodDataUri);
-  const aodBgRecord = lookup(config.aod_background_icon);
-  if (aodBgRecord) addAsset("aod_bg_import", urlOf(aodBgRecord), aodBgRecord.entry);
+  /* dataUri（用户换过照片 / 草稿自带）优先于源包旧 background.png。 */
+  if (bgDataUri.startsWith("data:")) {
+    addAsset(bgImageId, bgDataUri);
+    addAsset("bg_import", bgDataUri);
+  }
+  if (bgRecord) {
+    addAsset(bgImageId, urlOf(bgRecord), bgRecord.entry);
+    addAsset("bg_import", urlOf(bgRecord), bgRecord.entry);
+  }
+  const aodBgMeta = design?.modeOverrides?.aod?.background && typeof design.modeOverrides.aod.background === "object"
+    ? design.modeOverrides.aod.background
+    : {};
+  const aodImageId = String(aodBgMeta.imageId || "aod_bg_import").trim() || "aod_bg_import";
+  const aodDataUri = String(design?.background?.aodDataUri || aodBgMeta.dataUri || "");
+  if (aodDataUri.startsWith("data:")) {
+    addAsset(aodImageId, aodDataUri);
+    addAsset("aod_bg_import", aodDataUri);
+  }
+  const aodBgRecord = lookup(config.aod_background_icon)
+    || lookup(`assets/images/${aodImageId}.png`)
+    || lookup(`${aodImageId}.png`)
+    || lookup(aodImageId);
+  if (aodBgRecord) {
+    addAsset(aodImageId, urlOf(aodBgRecord), aodBgRecord.entry);
+    addAsset("aod_bg_import", urlOf(aodBgRecord), aodBgRecord.entry);
+  }
 
   /* 2) 天气图标（日 / 夜 两套，可能来自 control_* 家族）。 */
   const weatherDay = framesInDir(config.weather_icon_dir || config.control_weather_icon_dir);
@@ -374,6 +400,54 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
     };
   }
 
+  /* 3c) 时间冒号（源包 `colon_icon`）：Link 预览按源图贴在「小时低位右缘 ↔ 分钟高位左缘」
+     的中点（watchfaceStudio.ts drawStudioPreview）。以前 DesignRender 不画源包冒号——
+     官方表盘在编辑器里少一根冒号，或退回自己画的系统字体 `:`；这里按同一算式挂到小时层。 */
+  {
+    const colonRef = String(config.colon_icon || "").trim();
+    const parsePair = (value) => {
+      const m = /^\{\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\}$/.exec(String(value || "").trim());
+      return m ? { x: Number(m[1]), y: Number(m[2]) } : null;
+    };
+    const colonRecord = colonRef ? lookup(colonRef) : null;
+    const hourLowPos = parsePair(config.time_hour_low_pos);
+    const minuteHighPos = parsePair(config.time_minute_high_pos);
+    const hourRecs = framesInDir(config.time_hour_low_font);
+    const minuteRecs = framesInDir(config.time_minute_high_font);
+    const hoursComp = (design?.components || []).find((c) => c && c.type === "time" && String(c.binding?.part || "") === "hours");
+    if (colonRecord && hourLowPos && minuteHighPos && hourRecs.length && minuteRecs.length && hoursComp) {
+      const srcScreen = Number(design?.importMeta?.sourceConfig?.screen) || 0;
+      const k = srcScreen > 0 ? 800 / srcScreen : 1;
+      const hourSize = pngSizeOf(hourRecs[0].entry);
+      const minuteSize = pngSizeOf(minuteRecs[0].entry);
+      const colonSize = pngSizeOf(colonRecord.entry);
+      const hourW = Math.max(1, hourSize.width * k);
+      const hourH = Math.max(1, hourSize.height * k);
+      const minuteH = Math.max(1, minuteSize.height * k);
+      const colonW = Math.max(1, colonSize.width * k);
+      const colonH = Math.max(1, colonSize.height * k);
+      const gapX = (hourLowPos.x * k + hourW + minuteHighPos.x * k) / 2;
+      const gapY = ((hourLowPos.y * k + hourH / 2) + (minuteHighPos.y * k + minuteH / 2)) / 2;
+      const assetId = `colon:${colonRecord.rel}`;
+      addAsset(assetId, urlOf(colonRecord), colonRecord.entry);
+      const sourceColon = {
+        assetId,
+        x: gapX - colonW / 2,
+        y: gapY - colonH / 2,
+        w: colonW,
+        h: colonH,
+      };
+      design = {
+        ...design,
+        components: (design.components || []).map((component) =>
+          component === hoursComp || String(component?.id || "") === String(hoursComp.id || "")
+            ? { ...component, style: { ...(component.style || {}), sourceColon } }
+            : component,
+        ),
+      };
+    }
+  }
+
   /* 4) 电量 12 帧（`battery_icon_dir`，与固件同一条目录）。 */
   const batteryFrames = new Map();
   const batteryDir = config.control_battery_icon_dir || config.battery_icon_dir;
@@ -445,23 +519,98 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
     }
   }
 
-  /* 6) 状态帧：设计里直接带 dataURL（`design.stateFrameFills.sedentary`），
-     键与网页编辑器缓存一致 —— `iconset:<状态图 id>:<帧号>`。 */
+  /* 6) 状态帧：设计里直接带 dataURL（`design.stateFrameFills.<kind>`），
+     或者源包 config 的目录键里有帧（recovered/group-NN 等）。
+     键与网页编辑器缓存一致 —— `iconset:<状态图 id>:<帧号>`；FX-2627 同时登记 assets，
+     让编译链按同一高度重组 studio/<stateId>/… 字库（UV / AQI / 睡眠 HRV / 风向 / 久坐全覆盖）。 */
   const iconFrames = {};
   const fills = design?.stateFrameFills && typeof design.stateFrameFills === "object"
     ? design.stateFrameFills : null;
-  if (fills) {
-    for (const component of design?.components || []) {
-      const set = component?.style?.iconSet;
-      if (!set || !String(set.kind || "").startsWith("status_")) continue;
-      const kind = String(set.kind).slice("status_".length);
-      const frames = Array.isArray(fills[kind]) ? fills[kind] : null;
-      if (!frames || !frames.length) continue;
-      const stateId = String(set.states?.[kind]?.id || "");
-      if (!stateId) continue;
-      frames.forEach((url, index) => {
-        if (url) iconFrames[`iconset:${stateId}:${index}`] = String(url);
+  const statusKindOf = (setKind) => {
+    const raw = String(setKind || "");
+    if (raw.startsWith("status_")) {
+      const k = raw.slice("status_".length);
+      if (k === "weather_uv" || k === "uv") return "uv";
+      if (k === "weather_aqi" || k === "aqi") return "aqi";
+      return k;
+    }
+    if (raw === "uv" || raw === "aqi") return raw;
+    return "";
+  };
+  const statusDirKeyOf = (kind) => kind === "sedentary" ? config.sedentary_icon_dir
+    : kind === "uv" ? (config.weather_uv_level_icon || config.weather_uv_level_icon_dir)
+      : kind === "aqi" ? (config.weather_aqi_level_icon || config.weather_aqi_level_icon_dir)
+        : kind === "sleep_hrv" ? (config.sleep_hrv_level_icon || config.sleep_hrv_level_icon_dir)
+          : kind === "weather_direction" ? (config.weather_direction_icon_dir || config.weather_direction_icon)
+            : "";
+  const statusFrameSetCache = new Map();
+  const statusFrameSetOf = (kind) => {
+    if (statusFrameSetCache.has(kind)) return statusFrameSetCache.get(kind);
+    const fillFrames = fills && Array.isArray(fills[kind])
+      ? fills[kind].map((url) => String(url || "")).filter(Boolean) : [];
+    const dirKey = statusDirKeyOf(kind);
+    const records = dirKey ? framesInDir(dirKey) : [];
+    let out;
+    if (fillFrames.length) {
+      out = {
+        frames: fillFrames,
+        width: Number(records[0]?.entry?.width) || 0,
+        height: Number(records[0]?.entry?.height) || 0,
+      };
+    } else if (records.length) {
+      out = {
+        frames: records.map(urlOf),
+        width: Number(records[0].entry?.width) || 0,
+        height: Number(records[0].entry?.height) || 0,
+      };
+    } else {
+      out = { frames: [], width: 0, height: 0 };
+    }
+    statusFrameSetCache.set(kind, out);
+    return out;
+  };
+  for (const component of design?.components || []) {
+    const set = component?.style?.iconSet;
+    if (!set) continue;
+    const kind = statusKindOf(set.kind);
+    if (!kind) continue;
+    const states = set.states && typeof set.states === "object" ? set.states : {};
+    const stateKey = kind === "sedentary"
+      ? "sedentary"
+      : (states.level ? "level" : (states[kind] ? kind : (Object.keys(states)[0] || "level")));
+    const stateId = String(states?.[stateKey]?.id || states?.[kind]?.id || "");
+    if (!stateId) continue;
+    const info = statusFrameSetOf(kind);
+    if (!info.frames.length) continue;
+    info.frames.forEach((url, index) => {
+      if (url) iconFrames[`iconset:${stateId}:${index}`] = String(url);
+    });
+    /* FX-2626 / FX-2627：状态帧集（久坐 7 帧、UV 6 帧、AQI 7 帧、HRV 5 帧、风向 8 帧等）
+       登记到 assets，发布链才能按同一高度重组 studio/<stateId>/… 字库进包。 */
+    if (!assets.has(stateId)) {
+      assets.set(stateId, { frames: info.frames.slice(), width: info.width, height: info.height });
+    }
+  }
+  /* 兜底：旧稿把状态帧放在 stateFrameFills 但组件 states 没填 id 时，按约定 id
+     （与 OfficialStatusIcons.statusStateId 同表）登记，保证发布链拿得到 7 帧目录。 */
+  if (fills && typeof fills === "object") {
+    const fallbackIds = {
+      sedentary: "wi_status_sedentary",
+      sleep_hrv: "wi_status_sleep_hrv_level",
+      weather_direction: "wi_status_weather_direction_level",
+      uv: "wi_status_uv_level",
+      aqi: "wi_status_aqi_level",
+    };
+    for (const [kind, stateId] of Object.entries(fallbackIds)) {
+      const info = statusFrameSetOf(kind);
+      if (!info.frames.length) continue;
+      info.frames.forEach((url, index) => {
+        const key = `iconset:${stateId}:${index}`;
+        if (url && !iconFrames[key]) iconFrames[key] = String(url);
       });
+      if (!assets.has(stateId)) {
+        assets.set(stateId, { frames: info.frames.slice(), width: info.width, height: info.height });
+      }
     }
   }
 

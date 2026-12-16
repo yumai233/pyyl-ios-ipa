@@ -19,7 +19,7 @@ import { scaleDesignCoords } from "./EditorMaster.mjs";
 /* FX-1520n：天气图标集的帧数与 id 规则（与编辑器本机存储同一份契约）。 */
 import { WEATHER_FRAME_COUNT, importedWeatherId } from "./WeatherIconFrames.mjs";
 /* FX-1520q：判「原包字模是不是白色/灰色蒙版」要真解像素（颜色靠 config 的 `_font_color`）。 */
-import { decodePng } from "../bincompiler/png.mjs";
+import { decodePng } from "../PngCodec.mjs";
 
 const toPath = (s) => String(s || "").replace(/\\/g, "/").trim();
 const baseName = (p) => toPath(p).split("/").pop();
@@ -165,9 +165,11 @@ const KINDS = {
 };
 
 /**
- * @param {{entries:Array<{name:string,data:Buffer}>, watchfaceName?:string, firmwareType?:string}} input
+ * @param {{entries:Array<{name:string,data:Buffer}>, watchfaceName?:string, firmwareType?:string, forceSourceScreen?:number}} input
+ *   `forceSourceScreen`（FX-2325）：仅本地版迁移批次使用 —— 强制按指定设备分辨率目录（如 466 =
+ *   PACE 4 Pro）做设计母版，**不使用 watchface_800x800 预览目录**；其他作品不传，逻辑不变。
  */
-export function importCorosPackage({ entries, watchfaceName = "", firmwareType = "" } = {}) {
+export function importCorosPackage({ entries, watchfaceName = "", firmwareType = "", forceSourceScreen = 0 } = {}) {
   const list = Array.isArray(entries) ? entries : [];
   const byName = new Map(list.map((e) => [String(e.name), e]));
   /* FX-1502（站长 2026-11-23；同日用**真实成品包**复核）：
@@ -213,14 +215,44 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
      防止把分享页那种只有几张占位图的 800 目录当母版；完整就直接用 800。
      ⚠ 已知个例：有些包的 800 与真机目录是两套排版（FX-1696 的「大迫杰」）。按站长 2026-12-14
        的口径，这种也跟随 Link 用 800 —— 保持两边同一套编辑几何。 */
-  const scaledPreview800 = eightUsable;
-  if (!deviceFirst.length && !eightUsable) {
+  /* FX-2325（站长 2026-12-16，仅本地版迁移批次）：
+     本地版迁移的作品必须按 466（PACE 4 Pro）真机目录缩放打包，**不许走 800 预览目录**；
+     其他作品不传 forceSourceScreen ⇒ 下面行为与之前逐字一致。 */
+  const forcedSide = Number(forceSourceScreen) > 0 ? Math.round(Number(forceSourceScreen)) : 0;
+  const forcedDir = forcedSide > 0
+    ? dirsWithConfig.find((dir) => new RegExp(`^watchface_${forcedSide}x${forcedSide}$`, "i").test(dir)) || ""
+    : "";
+  if (forcedSide > 0 && !forcedDir) {
+    throw Object.assign(
+      new Error(`ZIP 里没有 watchface_${forcedSide}x${forcedSide} 目录（本地版迁移批次必须按 ${forcedSide} 分辨率目录缩放打包，不用 800 预览目录）。`),
+      { code: "PACKAGE_FORCED_RESOLUTION_MISSING" },
+    );
+  }
+  /* FX-2626（对齐 CorosLink）：恢复包（recovery/source.bin / layout.json）的 800 目录只是
+     我们为高清视图另存的等比放大副本，不是 CorosLink 的编辑母版。原包里本来就有真机
+     分辨率布局（如 P4P 的 watchface_466x466）时，必须直接用它当源稿/编译底稿，不能再从
+     800 副本缩回去（会引入取整/重采样差异）。官方模板（无 recovery 标记）仍按既有口径。 */
+  /* FX-2627：编译/发布再导入的恢复稿可能已不带 recovery/ 目录（发布包只保留可用布局，
+     但 info.json 仍保留 coroslinkRecovery.partial=true）——也按恢复稿识别，仍选原生目录。 */
+  const recoveredFromInfo = (() => {
+    const infoEntry = byName.get("info.json");
+    if (!infoEntry) return false;
+    try {
+      const raw = Buffer.from(infoEntry.data).toString("utf8");
+      return /"coroslinkRecovery"\s*:\s*\{[^}]*"partial"\s*:\s*true/.test(raw);
+    } catch { return false; }
+  })();
+  const recoveredArchive = recoveredFromInfo
+    || list.some((e) => /^recovery\/(?:source\.bin|layout\.json)$/i.test(String(e.name || "")));
+  const preferRecoveredNative = recoveredArchive && deviceFirst.length > 0;
+  const scaledPreview800 = !forcedDir && !preferRecoveredNative && eightUsable;
+  if (!forcedDir && !deviceFirst.length && !eightUsable) {
     throw Object.assign(
       new Error("ZIP 里只有 watchface_800x800（分享页预览目录），而且它不像一套完整设计（缺 config/背景/素材）—— 这份包不能当设计源导入。"),
       { code: "PACKAGE_NO_DEVICE_DIR" },
     );
   }
-  const masterDir = scaledPreview800 ? eightDir : deviceFirst[0];
+  const masterDir = forcedDir || (preferRecoveredNative ? deviceFirst[0] : (scaledPreview800 ? eightDir : deviceFirst[0]));
   /* 目录名里的分辨率（如 watchface_390x390 → 390）；解析不出就按 800 处理。 */
   const dirScreen = Number((/^watchface_(\d+)x\d+$/i.exec(masterDir) || [])[1]) || 800;
 

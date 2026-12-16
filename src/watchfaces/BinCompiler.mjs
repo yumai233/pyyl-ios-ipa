@@ -2,8 +2,8 @@
  * BinCompiler —— 「ZIP → 按目标机型的 BIN」的服务端唯一入口（FX-426）。
  *
  * 纯逻辑来自材料包 `source/compiler/*.ts`（COROS 4.9.9 编译器的 TypeScript 重实现），
- * 经 esbuild 转译为 `./bincompiler/*.mjs`（**生成物，勿手工编辑**），本文件是它在
- * 本项目里的适配层：把「按目录跑的 .bat 脚本」换成「按目标机型编译一个 BIN 的函数」。
+ * 旧 `bincompiler/` 已删除（FX-2626），现在统一走 `./clink/compiler.mjs`（CorosLink vendor）；
+ * 本文件是它在服务端发布链里的适配层：把「按目录跑的 .bat 脚本」换成「按目标机型编译一个 BIN 的函数」。
  *
  * 三条不可退让的红线（站长要求，逐条都有测试钉住）：
  *   ① **不和稀泥**：只认精确路径 `<prefix>watchface_<W>x<H>/config.txt`。
@@ -19,17 +19,20 @@
  */
 import crypto from "node:crypto";
 import { listZipEntries, readZipEntryBytes, ZipFormatError } from "../backup/ZipReader.mjs";
-import { compileWatchface } from "./bincompiler/compiler.mjs";
+/* 2026-12-16（对齐 CorosLink）：服务端 ZIP→BIN 与 App 本地引擎同源，统一走 clink 编译器
+   （CorosLink 0.1.80 vendor + P12 MIP 指针预旋转表）；不再走旧 bincompiler 分叉实现。 */
+import { compileWatchface } from "./CompileWatchface.mjs";
+import { prepareWatchfaceArchive } from "./clink/prepareLocal.mjs";
 import {
   WATCHFACE_TARGETS,
   getWatchfaceTarget,
   watchfaceBinTarget,
   watchfaceTargetHardware,
-} from "./bincompiler/watchfaceTargets.mjs";
+} from "./watchfaceTargets.mjs";
 import { deviceOf } from "../coros/CorosDeviceRegistry.mjs";
 
 /** 编译器版本：参与产物新鲜度指纹（ZIP 哈希 + 目标配置 + 编译器版本三者一起变才算过期）。 */
-export const BIN_COMPILER_VERSION = "1.0.0+matpkg";
+export const BIN_COMPILER_VERSION = "2.0.0+clink";
 
 /** ZIP 解析的硬上限（超限直接失败，不尝试继续）。 */
 export const ZIP_LIMITS = Object.freeze({
@@ -279,27 +282,24 @@ export function compileZipToBin({ zipBytes, targetModel, plan = null } = {}) {
     );
   }
   const { files, anomalous } = collectFiles(zipBytes, list, p.prefix, target);
-  let info;
+  /* 2026-12-16：与 CorosLink prepareLocalWatchfaceZip 逐字节同口径（只保留目标 layout +
+     info.json + watchface_customize.png，按规范化 store ZIP 的 sha256 算 faceId）。 */
+  let prepared;
   try {
-    info = JSON.parse(files.get("info.json").toString("utf8"));
-  } catch {
-    throw new BinCompileError("INFO_JSON_INVALID", "info.json 不是合法 JSON。");
+    prepared = prepareWatchfaceArchive(files, watchfaceBinTarget(getWatchfaceTarget(target.model)));
+  } catch (e) {
+    if (/info\.json/i.test(String(e?.message || ""))) {
+      throw new BinCompileError("INFO_JSON_INVALID", "info.json 不是合法 JSON。");
+    }
+    throw new BinCompileError("COMPILE_FAILED", String(e?.message || e));
   }
-  info.m_app = target.layout;
-  if (typeof info.m_preview !== "string") {
-    info.m_preview = files.has("watchface_customize.png") ? "watchface_customize.png" : "";
-  }
-  files.set("info.json", Buffer.from(JSON.stringify(info)));
-
-  /* faceId 与材料包口径逐字一致：拼接后文件字节的 sha256 低 32 位，取 30 位并置最高位。 */
-  const joined = Buffer.concat([...files.values()].map((v) => Buffer.from(v)));
-  const faceId = (crypto.createHash("sha256").update(joined).digest().readUInt32LE(0) & 0x3fffffff) | 0x40000000;
+  const faceId = prepared.faceId;
 
   let result;
   try {
-    result = compileWatchface(files, {
+    result = compileWatchface(prepared.files, {
       faceId,
-      target: watchfaceBinTarget(getWatchfaceTarget(target.model)),
+      target: prepared.target,
     });
   } catch (e) {
     throw new BinCompileError("COMPILE_FAILED", String(e?.message || e));

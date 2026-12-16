@@ -46,6 +46,11 @@ export const colors = {
   overlay: 'rgba(26,26,26,0.28)',
   /** 图片上的轻遮罩（下载环 / 载入态），保证文字在任何封面上都读得清。 */
   veil: 'rgba(255,248,239,0.88)',
+  /** 分享面板里的各 App 品牌色（只用于圆形图标底，不参与页面配色）。 */
+  shareWechat: '#07C160',
+  shareMoments: '#2BA245',
+  shareQq: '#12B7F5',
+  shareWeibo: '#E6162D',
 } as const;
 
 export type ColorName = keyof typeof colors;

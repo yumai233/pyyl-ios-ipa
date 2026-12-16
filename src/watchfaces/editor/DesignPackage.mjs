@@ -193,14 +193,19 @@ export function buildDesignPackage({ manifest, design, previewPng = null, assets
   /* FX-1288：随包的**固件用原始素材**（目前只有指针手部 `hands/*.png`）。
      这些图**不烘进背景**，而是原样落在各分辨率目录下，由 config 键指向它们。
      名字必须严格受限（防目录穿越）；未知顶层目录一律不收。 */
+  /* 2026-12-16 · FX-2622：同一随包素材可能同时来自组件帧和源包未建模素材；
+     ZIP 重名条目会让编译器判 DESIGN_ZIP_DUPLICATE_ENTRY（多轮改编第 2 轮直接失败）。按文件名去重。 */
+  const extraSeen = new Set();
   for (const file of Array.isArray(extraFiles) ? extraFiles : []) {
     const name = String(file?.name || "");
     /* FX-1288：手部 `hands/*.png`；FX-1520l：未建模键引用的图标/目录文件（同样只收 PNG，
        名字不许出现 `..` 或绝对路径）。 */
     if (!/^(?:hands\/[A-Za-z0-9._-]{1,80}|[A-Za-z0-9][A-Za-z0-9._/-]{0,160})\.png$/i.test(name)) continue;
     if (name.includes("..") || name.startsWith("/")) continue;
+    if (extraSeen.has(name)) continue;
     const bytes = file?.bytes;
     if (!bytes || !bytes.length) continue;
+    extraSeen.add(name);
     entries.push({ name, bytes });
   }
 

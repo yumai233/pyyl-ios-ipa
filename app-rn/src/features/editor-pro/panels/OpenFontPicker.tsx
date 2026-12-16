@@ -23,11 +23,6 @@ const FAV_KEY = 'open-fonts:fav';
 const RECENT_KEY = 'open-fonts:recent';
 const SAMPLE = '10:08 跑有引力 Grun';
 
-function sizeLabel(bytes: number): string {
-  if (!bytes) return '';
-  return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-}
-
 export function OpenFontPicker({
   visible,
   onClose,
@@ -236,9 +231,6 @@ export function OpenFontPicker({
                 </Pressable>
               </View>
               <Text style={[styles.sample, {fontFamily: previewFontFamily(font.family)}]} numberOfLines={1}>{SAMPLE}</Text>
-              <Text variant="label" color="muted2" numberOfLines={1}>
-                {[font.coverage, font.weight, sizeLabel(font.bytes), font.license].filter(Boolean).join(' · ')}
-              </Text>
               <View style={styles.actions}>
                 <Pressable
                   accessibilityRole="button"

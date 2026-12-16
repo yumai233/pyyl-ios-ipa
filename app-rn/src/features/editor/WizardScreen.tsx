@@ -7,7 +7,6 @@ import {
   Image,
   Modal,
   ScrollView,
-  Share,
   StyleSheet,
   View,
   useWindowDimensions,
@@ -19,6 +18,7 @@ import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-na
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
+import {dur, motionMs} from '../../design/motion';
 import type {EditorDesign, Draft, Layer, LayerKind} from '../../domain/types';
 import {WATCH_TARGETS} from '../../domain/fixtures';
 import {Text} from '../../ui/Text';
@@ -49,6 +49,8 @@ import {registerFont, renderDesignPreview, validationErrors, normalizeTargetId} 
 import {compileSimpleDesign} from '../publish/compilePipeline';
 import {buildWizardPayload} from './wizard/wizardPreview';
 import {publishPackage} from '../../data/remote/binPublish';
+import {API_BASE} from '../../data/remote/RemoteMarketRepository';
+import {ShareSheet} from '../../components/ShareSheet';
 import {publishRightsOf} from '../../../../src/watchfaces/editor/PublishRights.mjs';
 import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {bleSession} from '../../ble/session';
@@ -89,6 +91,7 @@ import {
   withAutoContrast,
   type WallpaperTone,
 } from './wizard/wallpaperTone';
+import {simpleBackgroundOverscan} from '../../editor-core/designFromEditor.mjs';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -146,12 +149,75 @@ function simulationValuesOf(
 /**
  * 七步向导（与网页 face-wizard.js 同一套步骤 / 同一套硬闸）。
  *
- * 网页的规矩（2026-12-01 站长）：
+ * 网页的规矩（2026-12-01 站长；2026-12-16 改：不再要求必须有时间）：
  *   · 一页一页往下走；
  *   · 第 5 步也能回跳第 2 步换壁纸；
- *   · 只有第 1 步（必须有机型）和第 3 步（必须有时间）是硬闸。
+ *   · 只有第 1 步（必须有机型）是硬闸。
  * App 这里不产生第二套数据：每一步改的都是同一个 EditorDesign，存下来的还是普通草稿。
  */
+function isPublishStep(stepId: StepId): boolean {
+  return stepId === 'publish';
+}
+
+function canvasSizeOfStep(stepId: StepId, width: number): number {
+  return Math.min(
+    width - space.screenPadding * 2 - space.m,
+    ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle'].includes(stepId) ? 236 : 280,
+  );
+}
+
+function engineValuesOf(sceneValues: Record<string, number> | undefined): Record<string, number> | undefined {
+  return sceneValues
+    ? {...sceneValues, ...(typeof sceneValues.heart === 'number' ? {heartRate: sceneValues.heart} : {})}
+    : undefined;
+}
+
+function previewKeyOf({
+  design,
+  stepId: step,
+  bgKey,
+  bgOnlyPreview,
+  stageAod,
+  previewOverride,
+  editingLayer,
+  canvasSize,
+  previewMinutes,
+  sceneValues,
+}: {
+  design: EditorDesign | null;
+  stepId: StepId;
+  bgKey: string;
+  bgOnlyPreview: boolean;
+  stageAod: boolean;
+  previewOverride: boolean;
+  editingLayer: string | null;
+  canvasSize: number;
+  previewMinutes: number;
+  sceneValues: Record<string, number> | undefined;
+}): string {
+  return [
+    design ? 'd' : 'null',
+    design?.id ?? '',
+    /* FX-2322：元素/样式步骤的引擎图只有背景：只跟背景本身变化（bgKey）重出，
+       选中哪层、改样式、拖元素都不会让背景图失效/闪一下；其它步骤仍跟整稿 updatedAt。 */
+    bgOnlyPreview ? bgKey : (design?.updatedAt ?? ''),
+    bgOnlyPreview ? '' : (design?.layers?.length ?? 0),
+    bgOnlyPreview ? '' : (design?.aod?.layers?.length ?? 0),
+    /* 元素/样式两步共用同一张纯背景预览（只有背景没元素），切换 3↔4 不必重出/闪一下。 */
+    bgOnlyPreview ? 'bgEdit' : step,
+    stageAod ? 'aod' : 'bright',
+    previewOverride ? 'override' : '',
+    bgOnlyPreview ? '' : (editingLayer ?? ''),
+    canvasSize,
+    /* 时间 / 模拟读数变了，引擎图也要重出（否则第 8 步的滑杆与随机填充没有效果）。 */
+    bgOnlyPreview ? '' : previewMinutes,
+    step === 'publish' ? JSON.stringify(sceneValues ?? null) : '',
+  ].join('|');
+}
+
+/* 第 8 步初次进入的默认模拟值（daily / 不随机）——预渲染与进入时同一份，防字体/布局闪一下。 */
+const PUBLISH_DEFAULT_SCENE_VALUES = simulationValuesOf('daily', null);
+
 export function WizardScreen() {
   const nav = useNavigation<Nav>();
   const route = useRoute<RouteProp<RootStackParamList, 'Wizard'>>();
@@ -179,6 +245,7 @@ export function WizardScreen() {
      已经到过的步骤会记在 reached 里，之后可以随时点回去（例如到第 7 步后回看第 4 步）。 */
   const [reached, setReached] = useState<Set<StepId>>(() => new Set<StepId>(['model']));
   const [savedAt, setSavedAt] = useState<Date | null>(null);
+  const [loadError, setLoadError] = useState('');
 
   const [busy, setBusy] = useState(false);
   const [compilePercent, setCompilePercent] = useState<number | null>(null);
@@ -192,8 +259,12 @@ export function WizardScreen() {
   const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
   const [compiledBin, setCompiledBin] = useState<{bytes: Uint8Array; targetId: string; magic: string; sha256: string; packageZip?: Uint8Array} | null>(null);
   const [publishing, setPublishing] = useState(false);
+  const [publishedUrl, setPublishedUrl] = useState('');
+  const [shareOpen, setShareOpen] = useState(false);
   /* FX-2237aq：最后一步先只做「模拟」，点右下角「发布」才切到发布页（同一屏两态）。 */
   const [publishOpen, setPublishOpen] = useState(false);
+  /* FX-2319（站长）：发布/安装整屏 Modal 会盖住根级 Toast —— 编译/安装报错必须显示在这个页面里。 */
+  const [publishError, setPublishError] = useState('');
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   /* FX-2237ac：测试页的模拟状态放到页面级 —— 圆形预览固定在顶部，下面的控件单独滚动。 */
   const [simAod, setSimAod] = useState(false);
@@ -215,13 +286,13 @@ export function WizardScreen() {
     if (!footerHiddenRef.current) return;
     footerHiddenRef.current = false;
     setFooterHidden(false);
-    footerShown.value = withTiming(1, {duration: animate ? 180 : 0});
+    footerShown.value = withTiming(1, {duration: motionMs(animate ? dur.normal : 0)});
   }, [footerShown]);
   const hideFooter = useCallback(() => {
     if (footerHiddenRef.current) return;
     footerHiddenRef.current = true;
     setFooterHidden(true);
-    footerShown.value = withTiming(0, {duration: 180});
+    footerShown.value = withTiming(0, {duration: motionMs(dur.normal)});
   }, [footerShown]);
   const onBodyScroll = useCallback((event: any) => {
     const y = Math.max(0, Number(event?.nativeEvent?.contentOffset?.y) || 0);
@@ -258,6 +329,30 @@ export function WizardScreen() {
   const [fontScope, setFontScope] = useState<'light' | 'aod'>('light');
   /* FX-2237：壁纸明暗（自动配色）与「上一次的壁纸签名」，换壁纸时重算。 */
   const [wallpaperTone, setWallpaperTone] = useState<WallpaperTone>('dark');
+  /* FX-2628：壁纸长宽比（让 zoom<1 缩放预览与引擎/发布同一张几何，不把非方图裁成小方块）。 */
+  const [photoAspect, setPhotoAspect] = useState<number | null>(null);
+  useEffect(() => {
+    const uri = design?.backgroundImage;
+    if (!uri) {
+      setPhotoAspect(null);
+      return;
+    }
+    let alive = true;
+    try {
+      Image.getSize(
+        uri,
+        (w, h) => {
+          if (alive && w > 0 && h > 0) setPhotoAspect(w / h);
+        },
+        () => {},
+      );
+    } catch {
+      /* 拿不到尺寸时沿用 1:1 cover，不阻断编辑 */
+    }
+    return () => {
+      alive = false;
+    };
+  }, [design?.backgroundImage]);
 
   const latest = useRef<{design: EditorDesign | null; step: StepId}>({design: null, step: 'model'});
   /* renderCoverB64 定义在 previewUri state 之前，用 ref 取当前引擎预览图（避免 TDZ）。 */
@@ -277,6 +372,7 @@ export function WizardScreen() {
     mark('wizard:load:start');
     let alive = true;
     (async () => {
+      setLoadError('');
       const id = route.params?.designId;
       /* FX-2237u：官方导入的简易工程先吃内存，超大字体帧/背景不必等 AsyncStorage。 */
       const pending = id ? takePendingSimpleDesign(id) : null;
@@ -284,21 +380,33 @@ export function WizardScreen() {
       const draft = pending ? null : (id ? await getDraft(id).catch(() => null) : null);
       const tooBig = takeDraftTooBig();
       mark('wizard:load:draft-ok');
+      if (!alive) return;
+      /* 2026-12-16（站长：草稿退出重进变成默认形态）：
+         有 designId 却读不到原稿时，绝不能塞一份全新的默认稿进去——那会在 900ms 后自动保存、
+         把原稿覆盖成默认稿。这里只报错，保持 design=null（不触发任何保存）。 */
+      if (id && !pending && !draft) {
+        const message = tooBig
+          ? '这份草稿是旧版存法、太大读不出来，请重新导入一次'
+          : '这份草稿没有读到（可能还在写入或本机存储暂时不可用），请返回创作中心重试。';
+        setLoadError(message);
+        if (tooBig) toast.show(message, 'err');
+        return;
+      }
       const baseRaw = pending ?? draft?.design ?? createBlankDesign(bleSession.connected?.target?.id);
       /* 官方导入的草稿 targetId 可能是 W336 这类硬件码，先收敛成 App 的机型 id。 */
-      /* 2026-12-15（站长）：第 5 步是全新的空白息屏画布 —— 旧稿里的 follow 不再自动沿用亮屏，
-         统一收敛成 custom 空息屏；要沿用就在第 6 步明确点「跟随亮屏」。 */
       const rawAod = baseRaw.aod;
+      /* 如实保留草稿里的息屏模式与图层（follow/custom 不再在载入时被强制改写）。 */
       const base = {
         ...baseRaw,
         targetId: normalizeTargetId(baseRaw.targetId),
-        aod: {
-          mode: 'custom' as const,
-          backgroundColor: rawAod?.backgroundColor || '#000000',
-          layers: Array.isArray(rawAod?.layers) ? rawAod.layers : [],
-        },
+        aod: rawAod && Array.isArray(rawAod.layers)
+          ? rawAod
+          : {
+              mode: 'custom' as const,
+              backgroundColor: rawAod?.backgroundColor || '#000000',
+              layers: [],
+            },
       };
-      if (!alive) return;
       setDesign(base);
       mark('wizard:load:ok');
       const wantedRaw = (route.params?.startStep || (pending ? 'style' : draft?.wizardStep) || 'model') as StepId;
@@ -309,8 +417,6 @@ export function WizardScreen() {
       setReached(new Set(visibleIds.slice(0, wantedAt + 1)));
       const draftTime = draft?.updatedAt ? new Date(draft.updatedAt) : null;
       setSavedAt(draftTime && !Number.isNaN(draftTime.getTime()) ? draftTime : new Date());
-      /* FX-2237bc：旧版存法的超大草稿读不出来 —— 明确说一句，别让人以为稿丢了。 */
-      if (tooBig) toast.show('这份草稿是旧版存法、太大读不出来，请重新导入一次', 'err');
       /* 首帧之后 800ms 还在，说明画布真的挂住了。 */
       setTimeout(() => mark('wizard:render-ok'), 800);
     })();
@@ -760,6 +866,33 @@ export function WizardScreen() {
 
   const go = (id: StepId) => {
     setPublishOpen(false);
+    /* FX-2322：换步骤当帧就把预览亮/息屏切换复位，不再先用上一步的切换态渲染一帧。 */
+    setPreviewAod(null);
+    if (id === 'publish') {
+      /* FX-2322：进入测试页的第一步就用手机当前时间/默认场景，不再先用上一页留下的旧模拟值渲染一帧。 */
+      const d = new Date();
+      const mins = d.getHours() * 60 + d.getMinutes();
+      setSimMinutes(d.getHours() * 60 + d.getMinutes());
+      setSimSceneId('daily');
+      setSimRandomValues(null);
+      /* FX-2622：第 7 步停留时已按同一份默认值预渲染第 8 步；命中就直接带上，避免先用矢量兜底画一帧再换引擎图。 */
+      const pf = publishPrefetchRef.current;
+      if (design && pf && pf.designId === design.id) {
+        const expected = previewKeyOf({
+          design,
+          stepId: 'publish',
+          bgKey: '',
+          bgOnlyPreview: false,
+          stageAod: simAod,
+          previewOverride: false,
+          editingLayer: null,
+          canvasSize: canvasSizeOfStep('publish', width),
+          previewMinutes: mins,
+          sceneValues: simulationValuesOf('daily', null),
+        });
+        if (pf.key === expected) setPreviewResult({key: pf.key, uri: pf.uri});
+      }
+    }
     setStep(id);
     setReached(prev => {
       if (prev.has(id)) return prev;
@@ -802,6 +935,8 @@ export function WizardScreen() {
      改成共享值（在 effect 里同步），worklet 只读共享值。 */
   const canvasSizeSV = useSharedValue(236);
   const photoEnabled = step === 'background' && Boolean(design?.backgroundImage);
+  /* FX-2322：与第 3 步矢量画布、引擎预览、打包同一倍率（用户新选照片 1.15，导入官方壁纸保持源倍率）。 */
+  const photoOverscanFactor = design && simpleBackgroundOverscan(design) > 1 ? PHOTO_OVERSCAN : 1;
 
   useEffect(() => {
     canvasSizeSV.value = canvasSize;
@@ -838,7 +973,7 @@ export function WizardScreen() {
           })
           .onUpdate(e => {
             const size = Math.max(1, canvasSizeSV.value);
-            const lim = Math.max(0, (photoBaseZ.value * PHOTO_OVERSCAN - 1) / 2);
+            const lim = Math.max(0, (photoBaseZ.value * photoOverscanFactor - 1) / 2);
             const nx = photoBaseX.value + e.translationX / size;
             const ny = photoBaseY.value + e.translationY / size;
             photoX.value = Math.min(lim, Math.max(-lim, nx));
@@ -857,18 +992,21 @@ export function WizardScreen() {
             photoBaseY.value = photoY.value;
           })
           .onUpdate(e => {
-            const z = Math.min(2.25, Math.max(1, photoBaseZ.value * e.scale));
-            photoZoom.value = z;
-            const lim = Math.max(0, (z * PHOTO_OVERSCAN - 1) / 2);
-            photoX.value = Math.min(lim, Math.max(-lim, photoBaseX.value));
-            photoY.value = Math.min(lim, Math.max(-lim, photoBaseY.value));
+            // FX-2628：壁纸缩放不夹 1–2.25（站长要无界放大缩小）；只拒绝非正数。
+            const z = photoBaseZ.value * e.scale;
+            if (z > 0 && z !== Infinity) {
+              photoZoom.value = z;
+              const lim = Math.max(0, (z * photoOverscanFactor - 1) / 2);
+              photoX.value = Math.min(lim, Math.max(-lim, photoBaseX.value));
+              photoY.value = Math.min(lim, Math.max(-lim, photoBaseY.value));
+            }
           })
           .onEnd(() => {
             photoDragging.value = 0;
             runOnJS(commitPhoto)(photoX.value, photoY.value, photoZoom.value);
           }),
       ),
-    [commitPhoto, photoEnabled, photoBaseX, photoBaseY, photoBaseZ, photoDragging, photoX, photoY, photoZoom],
+    [commitPhoto, photoEnabled, photoOverscanFactor, photoBaseX, photoBaseY, photoBaseZ, photoDragging, photoX, photoY, photoZoom],
   );
 
   /* 拖动中的照片：整张贴到圆形画布里，跟手的是它，不是整块 SVG。
@@ -883,7 +1021,7 @@ export function WizardScreen() {
         transform: [
           {translateX: photoX.value * size},
           {translateY: photoY.value * size},
-          {scale: photoZoom.value * PHOTO_OVERSCAN},
+          {scale: photoZoom.value * photoOverscanFactor},
         ],
       };
     } catch {
@@ -906,7 +1044,7 @@ export function WizardScreen() {
       await files.savePackage(design.id, result.bytes);
       await kv.set(`package:target:${design.id}`, targetId);
       /* 2026-12-14：记下名字（离线中心会显示，而不是一串 id）。 */
-      await rememberPackage({id: design.id, name: String((design as any).name || ''), targetId}).catch(() => {});
+      await rememberPackage({id: design.id, name: String((design as any).name || ''), coverUrl: design.coverUri, targetId}).catch(() => {});
       void enforceCacheLimit(undefined, {keepId: design.id}).catch(() => {});
       endDownloadProgress();
       setCompilePercent(null);
@@ -1117,8 +1255,11 @@ export function WizardScreen() {
         designId: design.id,
         name: design.name,
         coverUrl: cover ? `data:image/png;base64,${cover}` : undefined,
+        allowRename: true,
       });
     } catch (e) {
+      const message = e instanceof Error ? e.message : String(e ?? '安装失败');
+      setPublishError(`没有准备成功：${message}`);
       toast.show(e instanceof Error ? `没有准备成功：${e.message}` : '没有准备成功', 'err');
     } finally {
       setBusy(false);
@@ -1135,7 +1276,7 @@ export function WizardScreen() {
       const next = {...cur, coverUri: `data:image/png;base64,${b64}`};
       latest.current = {...latest.current, design: next};
       setDesign(next);
-      void saveDraft(draftOf(next, latest.current.step)).catch(() => {});
+      await saveDraft(draftOf(next, latest.current.step)).catch(() => {});
     }
     return b64;
   };
@@ -1173,6 +1314,7 @@ export function WizardScreen() {
         coverDataUrl: coverDataUrl ? `data:image/png;base64,${coverDataUrl}` : undefined,
       });
       toast.show(out.message, 'ok');
+      setPublishedUrl(`${API_BASE}/user#d=${encodeURIComponent(out.key || out.id)}`);
       await persistDraft(false);
     } catch (e) {
       const message = e instanceof Error ? e.message : '上传失败';
@@ -1218,8 +1360,12 @@ export function WizardScreen() {
 
   /* FX-2237bu（站长：「简易编辑器的底图也要和网页 / 完整编辑器同一套像素」）：
      底图改为**引擎渲染的一张 PNG**；出图失败就继续用自绘（下面渲染分支会自动判断）。 */
-  const [previewUri, setPreviewUri] = useState<string | null>(null);
-  previewUriRef.current = previewUri;
+  /* FX-2322：预览图必须带「它是哪一份预览」的 key —— 换步骤/换亮息屏/换尺寸的第一帧
+     不能再拿上一张旧 PNG 顶上去（第 8 步先闪错误布局再跳到正确布局的根因）。 */
+  const [previewResult, setPreviewResult] = useState<{key: string; uri: string} | null>(null);
+  /* FX-2622：第 8 步上一张成功预览（改滑杆/切换模拟时新图没回来前继续显示它，不闪回矢量画布）。 */
+  const [lastPublishPreview, setLastPublishPreview] = useState<{designId: string; uri: string} | null>(null);
+  const publishPrefetchRef = useRef<{designId: string; key: string; uri: string} | null>(null);
   const previewSeq = useRef(0);
   const previewRetry = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aodEditing = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle';
@@ -1239,43 +1385,47 @@ export function WizardScreen() {
   const nowMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
   const previewMinutes = step === 'publish' ? simMinutes : nowMinutes;
   const sceneValues = simulationValuesOf(simSceneId, simRandomValues);
-  const engineValues = sceneValues
-    ? {...sceneValues, ...(typeof sceneValues.heart === 'number' ? {heartRate: sceneValues.heart} : {})}
-    : undefined;
-  const previewKey = [
-    design ? 'd' : 'null',
-    design?.id ?? '',
-    design?.updatedAt ?? '',
-    design?.layers?.length ?? 0,
-    design?.aod?.layers?.length ?? 0,
-    step,
-    stageAod ? 'aod' : 'bright',
-    previewOverride ? 'override' : '',
-    editingLayer ?? '',
+  const engineValues = engineValuesOf(sceneValues);
+  const bgOnlyPreview = step === 'elements' || step === 'style';
+  /* 2026-12-16：官方导入稿（带 sourceDesign）编辑元素/样式时，引擎出「除选中层以外的完整源稿」，
+     未选中元素用源稿真实像素（不叠简化图层）；选中层仍由矢量层即时编辑。
+     旧行为（引擎只出背景 + 所有层矢量）会把背景里烧好的图标再画一套、电量/天气图标错位。 */
+  const sourceBacked = Boolean((design as any)?.sourceDesign && Array.isArray((design as any)?.sourceEntries) && (design as any).sourceEntries.length);
+  const sourceEditPreview = Boolean(sourceBacked && bgOnlyPreview);
+  const previewKey = previewKeyOf({
+    design,
+    stepId: step,
+    bgKey,
+    bgOnlyPreview,
+    stageAod,
+    previewOverride,
+    editingLayer,
     canvasSize,
-    /* 时间 / 模拟读数变了，引擎图也要重出（否则第 8 步的滑杆与随机填充没有效果）。 */
     previewMinutes,
-    step === 'publish' ? JSON.stringify(sceneValues ?? null) : '',
-  ].join('|');
+    sceneValues,
+  }) + (sourceEditPreview ? `|src|${design?.updatedAt ?? ''}|${editingLayer ?? ''}|${design?.layers?.length ?? 0}` : '');
+  const previewUri = previewResult && previewResult.key === previewKey ? previewResult.uri : null;
+  previewUriRef.current = previewUri;
   useEffect(() => {
     if (!design) return;
     if (aodEditing) {
       /* 第 5/6/7 步（息屏）是**可编辑的矢量画布**（纯黑底 + AOD 图层，见下面 WatchCanvas / EditorCanvas）。
          以前这里还去引擎出一张「息屏壁纸」PNG 叠在画布上：出图慢、看起来像被烘焙死，而且会盖住编辑层。 */
-      setPreviewUri(null);
+      setPreviewResult(null);
       return;
     }
+    const key = previewKey;
     let alive = true;
     const seq = ++previewSeq.current;
     const timer = setTimeout(() => {
       const attempt = (n: number) => {
         void buildWizardPayload(design, canvasSize * 2, {
-          excludeLayerId: editingLayer,
+          excludeLayerId: sourceEditPreview ? editingLayer : (step === 'elements' || step === 'style' ? null : editingLayer),
           dropBackground: step === 'background',
           aod: stageAod,
-          /* 2026-12-15：元素/样式步骤也用完整引擎图（不再只出空背景再拿矢量重画所有层）。
-             选中哪一层，引擎图就排除哪一层、只由叠加层画那一层（见下面 EditorCanvas 的 ghost）。 */
-          backgroundOnly: false,
+          /* FX-2322：自建稿的元素/样式步骤引擎只画背景，所有元素都由 EditorCanvas 独立矢量层绘制。
+             官方导入稿例外：引擎出完整源稿并隐藏选中层（sourceEditPreview），选中层由矢量叠加层画。 */
+          backgroundOnly: !sourceEditPreview && (step === 'elements' || step === 'style'),
           at: isoAtLocalMinutes(previewMinutes),
           /* 2026-12-15（站长：第 8 步样式错位、时间不对）：测试步骤也必须走引擎渲染 ——
              与前面几步/网页/编译同一条渲染链，不再回退到自绘矢量画布（字号/字距/位置全不一样）。
@@ -1288,7 +1438,8 @@ export function WizardScreen() {
             if (built.warnings.length) mark(`wiz:warn:${built.warnings.slice(0, 3).join('|').slice(0, 120)}`);
             const out = await renderDesignPreview(built.payload);
             if (!alive || seq !== previewSeq.current) return;
-            setPreviewUri(out.dataUrl);
+            setPreviewResult({key, uri: out.dataUrl});
+            if (step === 'publish') setLastPublishPreview({designId: design.id, uri: out.dataUrl});
             mark('wiz:preview:ok');
           })
           .catch(error => {
@@ -1298,11 +1449,11 @@ export function WizardScreen() {
               previewRetry.current = setTimeout(() => attempt(n + 1), 600 * (n + 1));
               return;
             }
-            setPreviewUri(null);
+            setPreviewResult(null);
           });
       };
       attempt(0);
-    }, 160);
+    }, 80);
     return () => {
       alive = false;
       clearTimeout(timer);
@@ -1314,6 +1465,60 @@ export function WizardScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [previewKey]);
 
+  /* FX-2622：停在第 7 步（息屏样式）时按第 8 步同一份默认时间/场景/画布预渲染；
+     同时跨分钟自动刷新一次，避免进第 8 步时先显示旧的矢量兜底帧（闪一下 + 另一套字体）。 */
+  useEffect(() => {
+    if (!design || step !== 'aodStyle') return;
+    let alive = true;
+    let initialTimer: ReturnType<typeof setTimeout> | null = null;
+    let minuteTimer: ReturnType<typeof setTimeout> | null = null;
+    const run = () => {
+      if (!alive) return;
+      const pubCanvas = canvasSizeOfStep('publish', width);
+      const d = new Date();
+      const mins = d.getHours() * 60 + d.getMinutes();
+      const scene = simulationValuesOf('daily', null);
+      const key = previewKeyOf({
+        design,
+        stepId: 'publish',
+        bgKey: '',
+        bgOnlyPreview: false,
+        stageAod: simAod,
+        previewOverride: false,
+        editingLayer: null,
+        canvasSize: pubCanvas,
+        previewMinutes: mins,
+        sceneValues: scene,
+      });
+      void buildWizardPayload(design, pubCanvas * 2, {
+        excludeLayerId: null,
+        dropBackground: false,
+        aod: simAod,
+        backgroundOnly: false,
+        at: isoAtLocalMinutes(mins),
+        values: engineValuesOf(scene),
+      })
+        .then(async built => {
+          if (!built || !alive) return;
+          const out = await renderDesignPreview(built.payload);
+          if (!alive) return;
+          publishPrefetchRef.current = {designId: design.id, key, uri: out.dataUrl};
+        })
+        .catch(() => { /* 预渲染失败不拦编辑；真正进第 8 步时主链路还会重试 */ });
+    };
+    const scheduleNextMinute = () => {
+      if (!alive) return;
+      const delay = 60_000 - (Date.now() % 60_000) + 120;
+      minuteTimer = setTimeout(() => { run(); scheduleNextMinute(); }, delay);
+    };
+    initialTimer = setTimeout(() => { run(); scheduleNextMinute(); }, 80);
+    return () => {
+      alive = false;
+      if (initialTimer) clearTimeout(initialTimer);
+      if (minuteTimer) clearTimeout(minuteTimer);
+    };
+  }, [step, design, width, simAod]);
+
   /* 2026-12-15（站长）：「上下拖动编辑器会非常快地闪动，菜单内容少的更明显。」
      根因：滚动时改预览的 width/height + transform —— width/height 是布局属性，
      内容高度跟着变 ⇒ ScrollView 的偏移被重新夹取 ⇒ 又触发滚动回调（反馈环）。
@@ -1322,9 +1527,21 @@ export function WizardScreen() {
   if (!design || !current) {
     return (
       <View style={styles.loading}>
-        <Text variant="caption" color="muted">
-          正在打开设计稿…
+        <Text variant="caption" color={loadError ? 'err' : 'muted'} align="center" style={{lineHeight: 20}}>
+          {loadError || '正在打开设计稿…'}
         </Text>
+        {loadError ? (
+          <Button
+            label="返回创作中心"
+            variant="secondary"
+            size="small"
+            onPress={() => {
+              if (route.params?.fromCreate) nav.navigate('Tabs', {screen: 'Create'});
+              else nav.goBack();
+            }}
+            style={{marginTop: space.m}}
+          />
+        ) : null}
       </View>
     );
   }
@@ -1385,11 +1602,8 @@ export function WizardScreen() {
       {showCanvas ? (
         <View style={styles.stage}>
           <View style={styles.brandRow}>
-            <Text variant="label" weight="700" color="accent">
-              高驰表盘 · 引力表盘
-            </Text>
-            <Text variant="label" color="muted2">
-              微信公众号 跑有引力
+            <Text variant="caption" weight="800" color="accent">
+              高驰表盘就是跑有引力
             </Text>
           </View>
           {/* 固定高度的提示槽：亮屏 / 息屏切换时表盘不会上下跳（2026-12-15 站长）。 */}
@@ -1411,9 +1625,14 @@ export function WizardScreen() {
                   collapsable={step === 'publish'}
                   style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
               {/* FX-2237bb：画布改成「分步挂载」——上次挂画布崩过就默认不自动挂（见 canvasStage.ts）。 */}
-              <CanvasStage size={canvasSize}>
+              <CanvasStage size={canvasSize} resetKey={`${design.id}:${step}:${stageAod ? 'aod' : 'bright'}`}>
               {previewUri && !aodEditing ? (
-                <Image source={{uri: previewUri}} style={StyleSheet.absoluteFillObject} resizeMode="contain" fadeDuration={0} />
+                <Image
+                  source={{uri: previewUri}}
+                  style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2}]}
+                  resizeMode="contain"
+                  fadeDuration={0}
+                />
               ) : null}
               {!previewOverride && (step === 'style' || step === 'elements') ? (
                 <>
@@ -1431,7 +1650,7 @@ export function WizardScreen() {
                        叠加层保留所有层的点击热区，但未选中的层透明（ghost）—— 不再把矢量层叠在引擎图上，
                        选中哪一层引擎图排除它，叠加层才真正画出被选中的那一层并带把手。 */
                     onlyLayerId={null}
-                    ghostWhenUnselected={Boolean(previewUri)}
+                    ghostWhenUnselected={sourceEditPreview}
                     selectedId={selectedLight}
                     handles={handles}
                     onSelect={id => {
@@ -1472,13 +1691,39 @@ export function WizardScreen() {
                     <WatchCanvas design={{...design, backgroundImage: undefined}} size={canvasSize} flat />
                   )}
                   <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
-                    <Animated.Image
-                      source={{uri: design.backgroundImage}}
-                      resizeMode="cover"
-                      style={[{position: 'absolute', left: 0, top: 0, width: canvasSize, height: canvasSize}, photoStyle]}
-                    />
+                    {(() => {
+                      const aspect = photoAspect && photoAspect > 0 ? photoAspect : 1;
+                      const baseW = canvasSize * Math.max(1, aspect);
+                      const baseH = canvasSize * Math.max(1, 1 / aspect);
+                      return (
+                        <Animated.Image
+                          source={{uri: design.backgroundImage}}
+                          resizeMode="cover"
+                          onLoad={(e: {nativeEvent?: {source?: {width?: number; height?: number}}}) => {
+                            const src = e?.nativeEvent?.source;
+                            if (src?.width && src?.height && src.width > 0 && src.height > 0) {
+                              setPhotoAspect(src.width / src.height);
+                            }
+                          }}
+                          style={[
+                            {position: 'absolute', left: (canvasSize - baseW) / 2, top: (canvasSize - baseH) / 2, width: baseW, height: baseH},
+                            photoStyle,
+                          ]}
+                        />
+                      );
+                    })()}
                   </View>
                 </>
+              ) : !previewUri && isPublishStep(step) && lastPublishPreview && lastPublishPreview.designId === design.id ? (
+                <Image
+                  source={{uri: lastPublishPreview.uri}}
+                  style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2}]}
+                  resizeMode="contain"
+                  fadeDuration={0}
+                />
+              ) : isPublishStep(step) ? (
+                /* FX-2622：第 8 步的预览只认引擎图（预渲染/上一张真图）；就绪前不退回矢量画布，避免字体/布局闪一下。 */
+                <View style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, backgroundColor: '#000000'}]} />
               ) : !previewUri ? (
                 /* 仅当引擎图还没出/失败时兜底；正常情况下第 8 步也用引擎渲染图，
                    与前面几步、网页预览和编译结果保持同一套像素。 */
@@ -1709,6 +1954,7 @@ export function WizardScreen() {
                 toast.show(verdict.message, 'err');
                 return;
               }
+              setPublishError('');
               setPublishOpen(true);
               void captureCover().then(c => {
                 if (c) setPublishCover(`data:image/png;base64,${c}`);
@@ -1746,6 +1992,14 @@ export function WizardScreen() {
             </Text>
             <View style={styles.publishBack} />
           </View>
+          {publishError ? (
+            <View style={styles.publishErrorBox} accessibilityRole="alert">
+              <Icon name="info" size={16} color="err" />
+              <Text variant="caption" color="err" style={styles.publishErrorText}>
+                {publishError}
+              </Text>
+            </View>
+          ) : null}
           <ScrollView
             contentContainerStyle={{paddingBottom: insets.bottom + 28}}
             showsVerticalScrollIndicator={false}>
@@ -1768,16 +2022,22 @@ export function WizardScreen() {
               onLogin={() => openLoginPrompt('上传到社区需要登录引力号')}
               onCompile={model => {
                 if (errors.length) {
+                  setPublishError(errors[0]);
                   toast.show(errors[0], 'err');
                   return;
                 }
+                setPublishError('');
                 changeModel({targetId: model.targetId});
                 setCompiledModel(null);
                 setBusy(true);
                 setBusyStage('正在编译…');
                 void compileCurrent(model)
                   .then(() => toast.show('编译完成', 'ok'))
-                  .catch(e => toast.show(e instanceof Error ? `编译失败：${e.message}` : '编译失败', 'err'))
+                  .catch(e => {
+                    const message = e instanceof Error ? `编译失败：${e.message}` : '编译失败';
+                    setPublishError(message);
+                    toast.show(message, 'err');
+                  })
                   .finally(() => {
                     setBusy(false);
                     setBusyStage('');
@@ -1785,24 +2045,32 @@ export function WizardScreen() {
               }}
               onInstall={model => {
                 if (errors.length) {
+                  setPublishError(errors[0]);
                   toast.show(errors[0], 'err');
                   return;
                 }
                 /* 2026-12-15：恢复所选机型 —— 切换机型后按该目标编译再安装（不能再用旧 design.targetId）。 */
+                setPublishError('');
                 changeModel({targetId: model.targetId});
                 setBusy(true);
                 setBusyStage('正在编译…');
                 void install(model).catch(e => {
+                  const message = e instanceof Error ? `安装失败：${e.message}` : '安装失败';
+                  setPublishError(message);
                   setBusy(false);
                   setBusyStage('');
-                  toast.show(e instanceof Error ? `安装失败：${e.message}` : '安装失败', 'err');
+                  toast.show(message, 'err');
                 });
               }}
               onPublish={(model, meta) => {
                 changeModel({targetId: model.targetId});
                 void publishAll(meta);
               }}
-              onShare={url => void Share.share({message: url, url})}
+              publishedUrl={publishedUrl}
+              onShare={url => {
+                if (url) setPublishedUrl(url);
+                setShareOpen(true);
+              }}
               onOpenMyFaces={() => {
                 setPublishOpen(false);
                 nav.navigate('Drafts');
@@ -1812,8 +2080,20 @@ export function WizardScreen() {
         </View>
       </Modal>
 
+      <ShareSheet
+        visible={shareOpen}
+        onClose={() => setShareOpen(false)}
+        title="分享表盘"
+        subtitle={design.name}
+        shareTitle={design.name}
+        shareText={`${design.name}\n${publishedUrl}`}
+        url={publishedUrl}
+        qrCaption="手机扫码查看表盘详情并选择机型安装"
+      />
+
       <OfficialFontPicker
         visible={officialFontOpen}
+        initialScreen={Number(target?.screen) || undefined}
         onClose={() => setOfficialFontOpen(false)}
         onPick={applyOfficialFontToLayer}
         onLogin={() => openLoginPrompt('官方字模需要登录引力号')}
@@ -2229,6 +2509,20 @@ const styles = StyleSheet.create({
   },
   publishBack: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
   publishTitle: {flex: 1, textAlign: 'center'},
+  publishErrorBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: space.s,
+    marginHorizontal: space.l,
+    marginTop: space.s,
+    paddingHorizontal: space.m,
+    paddingVertical: space.s,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.err,
+  },
+  publishErrorText: {flex: 1, minWidth: 0, lineHeight: 18},
   footBtn: {minWidth: 84},
   footGrow: {flex: 1},
   sheetBody: {paddingHorizontal: space.screenPadding, paddingTop: space.l, paddingBottom: 40},

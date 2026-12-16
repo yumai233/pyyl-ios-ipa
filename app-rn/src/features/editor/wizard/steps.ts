@@ -42,19 +42,17 @@ export function nextStepId(current: StepId, mip: boolean, dir: 1 | -1): StepId |
 }
 
 /**
- * 这一页能不能往下走。与网页 `wizardCheck` 同两条硬闸：
- *   第 1 步必须有机型；第 3 步必须有时间。
+ * 这一页能不能往下走。与网页 `wizardCheck` 同一条硬闸：
+ *   第 1 步必须有机型。
+ * 2026-12-16（站长）：不再要求「必须有一份时间」—— 没加时间也允许继续、允许安装表盘。
  * 其它页一律放行（都有默认值）。
  */
 export function checkStep(
   id: StepId,
-  {hasModel, hasTime}: {hasModel: boolean; hasTime: boolean},
+  {hasModel}: {hasModel: boolean; hasTime?: boolean},
 ): {ok: boolean; message: string} {
   if (id === 'model' && !hasModel) {
     return {ok: false, message: '先选一块表 —— 屏幕尺寸和息屏都由它决定'};
-  }
-  if (id === 'elements' && !hasTime) {
-    return {ok: false, message: '至少放一份时间（时 / 分），其它都可以以后再加'};
   }
   return {ok: true, message: ''};
 }

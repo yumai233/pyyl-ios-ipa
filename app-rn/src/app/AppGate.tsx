@@ -8,6 +8,7 @@ import {kv} from '../data/local/kv';
 import {RootNavigator} from './navigation/RootNavigator';
 import {appLinking} from './navigation/linking';
 import {setCrashRoute} from './crashLog';
+import {setStatsAppVersion, trackAppLaunch, trackAppLaunchDone, noteAppPage, noteAppForegroundChange} from './appStats';
 import {OnboardingScreen} from '../features/onboarding/OnboardingScreen';
 import {watchConnection} from '../ble/connection';
 import {auth} from '../ble/auth';
@@ -25,6 +26,25 @@ type Policy = {
   updateUrl?: string;
   message: string;
 };
+
+function routeNameOf(state: any): string {
+  try {
+    let r = state?.routes?.[state.index];
+    let name = String(r?.name || '');
+    let guard = 0;
+    while (r?.state && guard < 6) {
+      guard += 1;
+      const nested = r.state;
+      const nr = nested?.routes?.[nested.index];
+      if (!nr) break;
+      r = nr;
+      name = String(nr.name || name);
+    }
+    return name;
+  } catch {
+    return '';
+  }
+}
 
 const navTheme = {
   ...DefaultTheme,
@@ -60,12 +80,27 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
     initialUrlRef.current = Linking.getInitialURL().catch(() => null);
   }
   const pendingUrlRef = useRef<string | null>(null);
+  const navRef = useRef<any>(null);
   useEffect(() => {
     const sub = Linking.addEventListener('url', ({url}) => {
       if (url) pendingUrlRef.current = url;
     });
     return () => sub.remove();
   }, []);
+  /* 2026-12-16: App telemetry lifecycle — launch (cold/warm), foreground dwell flush. Optional, never blocks. */
+  useEffect(() => {
+    setStatsAppVersion(appVersion);
+    trackAppLaunch('cold');
+    const sub = AppState.addEventListener('change', next => {
+      noteAppForegroundChange(next === 'active');
+    });
+    return () => sub.remove();
+  }, [appVersion]);
+  useEffect(() => {
+    if (state !== 'ok' || onboarded !== true) return;
+    const timer = setTimeout(() => trackAppLaunchDone(), 0);
+    return () => clearTimeout(timer);
+  }, [state, onboarded]);
   const linking = useMemo(
     () => ({
       ...appLinking,
@@ -226,12 +261,25 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
 
   return (
     <NavigationContainer
+      ref={navRef}
       theme={navTheme}
       linking={linking}
+      onReady={() => {
+        try {
+          const r = navRef.current?.getCurrentRoute?.();
+          noteAppPage(String(r?.name || 'Home'));
+        } catch {
+          /* 忽略 */
+        }
+      }}
       /* FX-2237au：把「当前页面」记下来当崩溃面包屑（只写本机）。 */
       onStateChange={state => {
         try {
-          setCrashRoute(String(state?.routes?.[state.index]?.name ?? ''));
+          const name = routeNameOf(state);
+          if (name) {
+            setCrashRoute(name);
+            noteAppPage(name);
+          }
         } catch {
           /* 忽略 */
         }

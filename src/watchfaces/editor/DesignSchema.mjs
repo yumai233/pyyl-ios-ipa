@@ -26,7 +26,7 @@ export const DESIGN_MASTER = { width: 800, height: 800 };
 
 /**
  * 机型枚举 —— 值必须与 00.md §三 的 `model` 列**逐字相同**。
- * ⚠ 本仓已有的设备表真源是 `src/watchfaces/bincompiler/watchfaceTargets.mjs`（Node 侧，
+ * ⚠ 本仓已有的设备表真源是 `src/watchfaces/watchfaceTargets.mjs`（Node 侧，
  * 浏览器拿不到：静态白名单只放行 `/editor-core/` 下这几个纯前端模块）。
  * 所以这里是**契约侧的投影**，两份的一致性由 `test/fx749` ③ 双向钉住（漏一行/多一行/显示类型不同都判红）——
  * 与 FX-744 那张「通道表 ⇄ 服务端触发器前缀」对齐判据同一个做法。

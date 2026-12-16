@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {StyleSheet, View, Image, type TextStyle} from 'react-native';
 import Svg, {Circle, ClipPath, Defs, G, Image as SvgImage, LinearGradient, Path, RadialGradient, Rect, Stop, Text as SvgText} from 'react-native-svg';
 import {colors, radius} from '../../../design/tokens';
@@ -8,6 +8,8 @@ import {Text} from '../../../ui/Text';
 import {Icon, type IconName} from '../../../ui/Icon';
 import {IconGlyph} from '../../editor-pro/IconGlyph';
 import {getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
+import {defaultMetricGlyph} from '../../../../../src/watchfaces/editor/DesignRenderIcons.mjs';
+import {simpleBackgroundZoom} from '../../../editor-core/designFromEditor.mjs';
 import {watchfaceDateLabels} from '../../../../../src/watchfaces/editor/WatchfaceLanguages.mjs';
 import {CANVAS_SIZE} from '../../../design/tokens';
 import {previewFontFamily} from '../../../data/local/fonts';
@@ -176,7 +178,31 @@ function WatchCanvasImpl({
   const scale = size / CANVAS_SIZE;
   /* 不传 time 时用手机当前时间；每 20 秒对齐一次（跨分钟才变，秒不实时）。 */
   const [now, setNow] = useState(() => new Date());
-  React.useEffect(() => {
+  /* FX-2628：背景长宽比 —— zoom<1 时按真实比例缩小，和引擎/发布同一张几何。 */
+  const [bgAspect, setBgAspect] = useState<number | null>(null);
+  useEffect(() => {
+    const uri = !aod ? design.backgroundImage : undefined;
+    if (!uri) {
+      setBgAspect(null);
+      return;
+    }
+    let alive = true;
+    try {
+      Image.getSize(
+        uri,
+        (w, h) => {
+          if (alive && w > 0 && h > 0) setBgAspect(w / h);
+        },
+        () => {},
+      );
+    } catch {
+      /* 拿不到尺寸时沿用 1:1 cover，不阻断预览 */
+    }
+    return () => {
+      alive = false;
+    };
+  }, [aod, design.backgroundImage]);
+  useEffect(() => {
     if (time) return;
     const timer = setInterval(() => setNow(new Date()), 20000);
     return () => clearInterval(timer);
@@ -206,9 +232,12 @@ function WatchCanvasImpl({
           本来就有 overflow:hidden + 圆形圆角，用普通 Image 视觉一致、快一个量级。 */}
       {!aod && design.backgroundImage ? (
         (() => {
-          const zoom = Math.max(1, Math.min(2.25, design.backgroundZoom ?? 1));
-          const w = size * zoom;
-          const h = size * zoom;
+          /* FX-2322：与第 2 步拖动预览、引擎打包共用同一倍率（100% 也含 15% 拖动余量）。
+             FX-2628：缩放不再夹 1–2.25；按图片真实长宽比算 cover 基准盒，再乘 zoom。 */
+          const zoom = simpleBackgroundZoom(design);
+          const aspect = bgAspect && bgAspect > 0 ? bgAspect : 1;
+          const w = size * Math.max(1, aspect) * zoom;
+          const h = size * Math.max(1, 1 / aspect) * zoom;
           const x = (size - w) / 2 + (design.backgroundX ?? 0) * size;
           const y = (size - h) / 2 + (design.backgroundY ?? 0) * size;
           return (
@@ -353,11 +382,15 @@ function LayerView({
   now: Date;
   values?: Record<string, number>;
 }) {
-  if (!layer.visible) return null;
+  /* FX-2319（官方模板第 4/5 步画布崩溃根因）：hooks 必须在任何条件 return 之前调用。
+     官方稿的 AOD 层里有不少 visible:false 的组件；以前这一层在 `if (!layer.visible) return null`
+     之后才 useState，亮屏→息屏（同一个层组件被复用）时 hook 数从 2 变 0，React 抛
+     「Rendered fewer hooks than expected」→ CanvasStage 只显示「预览画布出了点问题」并一直卡住。 */
   /* FX-2237bn：模型里 x/y 是**元素中心**（网页渲染器与发布都按中心），
      以前这里直接当左上角用 ⇒ 元素整体偏右下半个身位、与网页对不上。
      现在按实测尺寸居中（onLayout 量一次；量到之前先按 0 偏置，只影响第一帧）。 */
   const [box, setBox] = useState({w: 0, h: 0});
+  if (!layer.visible) return null;
   const left = layer.x * size - box.w / 2;
   const top = layer.y * size - box.h / 2;
   /* FX-2208：网页的斜体是**连续角度**（tan 叠加到 skew），不是 italic 关键字；
@@ -515,6 +548,16 @@ export function SlotIcon({layer, size, scale, dim, centerX = 0, centerY = 0}: {l
   );
 }
 
+/** FX-2322：简易编辑器的指标层（心率/步数/卡路里）默认 showIcon:true，引擎与编译都会在
+    左侧画图标；矢量画布以前只画数字，一选中图层/改成纯矢量画布图标就消失。几何与引擎同源。 */
+function MetricLayerGlyph({kind, color, iconSize}: {kind: string; color: string; iconSize: number}) {
+  const glyph = defaultMetricGlyph(kind);
+  const paint = glyph ? getIconPaint(glyph) : null;
+  if (paint) return <IconGlyph paint={paint} size={iconSize} color={color} />;
+  const fallback: IconName = kind === 'heartRate' ? 'heart' : kind === 'calories' ? 'shape' : 'dial';
+  return <Icon name={fallback} size={iconSize} color={color} />;
+}
+
 /** 单个图层的可见内容（画布 / 编辑器 / 缩略图共用这一份）。 */
 export function LayerVisual({
   layer,
@@ -574,6 +617,45 @@ export function LayerVisual({
       : layer.kind === 'date' || layer.kind === 'weekday'
       ? dateLayerText(layer, now ?? new Date())
       : layer.text ?? DEFAULT_TEXT[layer.kind] ?? '';
+
+  /* 指标数字层：图标在左、数字让位，与 DesignRenderPainters.paintIcon / IconSlot 同一套几何。 */
+  const metricKind = layer.kind === 'heart' ? 'heartRate' : (layer.kind === 'steps' || layer.kind === 'calories') ? layer.kind : '';
+  if (metricKind) {
+    const boxW = (layer.w ?? 0.3) * size;
+    const boxH = (layer.h ?? 0.12) * size;
+    const iconScale = Math.max(0.5, Math.min(8, Number(layer.iconScale) || 1));
+    const iconSize = Math.max(4 * scale, Math.min(boxH * 0.72, boxW * 0.28) * iconScale);
+    const iconX = 2 * scale + (Number(layer.iconOffsetX) || 0) * scale;
+    const iconY = (boxH - iconSize) / 2 + (Number(layer.iconOffsetY) || 0) * scale;
+    const gap = Math.max(2 * scale, Math.round(iconSize * 0.22));
+    const textLeft = Math.min(boxW - 1, iconX + iconSize + gap);
+    const textW = Math.max(1, boxW - textLeft);
+    const iconColor = layer.iconColor || layer.color || '#FFFFFF';
+    return (
+      <View style={{width: boxW, height: boxH, opacity: layer.opacity * dim}}>
+        <View style={{position: 'absolute', left: iconX, top: iconY, width: iconSize, height: iconSize}}>
+          <MetricLayerGlyph kind={metricKind} color={iconColor} iconSize={iconSize} />
+        </View>
+        <Text
+          numberOfLines={1}
+          style={{
+            position: 'absolute',
+            left: textLeft,
+            top: 0,
+            width: textW,
+            height: boxH,
+            lineHeight: boxH,
+            fontSize,
+            color: layer.color,
+            fontWeight: (layer.fontWeight ?? 400) as TextStyle['fontWeight'],
+            fontFamily: previewFontFamily(layer.fontFamily),
+            textAlign: layer.align ?? 'center',
+          }}>
+          {content}
+        </Text>
+      </View>
+    );
+  }
 
   if (layer.kind === 'shape') {
     const w = (layer.w ?? 0.24) * size;
@@ -865,6 +947,8 @@ export const WatchCanvas = React.memo(WatchCanvasImpl, (a, b) => {
     a.size === b.size &&
     a.aod === b.aod &&
     a.flat === b.flat &&
-    a.selectedId === b.selectedId
+    a.selectedId === b.selectedId &&
+    a.time === b.time &&
+    a.values === b.values
   );
 });

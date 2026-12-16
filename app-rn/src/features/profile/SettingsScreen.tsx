@@ -1,6 +1,6 @@
 import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, Image, Modal, ScrollView, StyleSheet, Switch, View, Share} from 'react-native';
+import {Alert, Clipboard, Image, Modal, ScrollView, StyleSheet, Switch, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -10,11 +10,14 @@ import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
 import {Button} from '../../ui/Button';
 import {Slider} from '../../ui/Slider';
+import {useToast} from '../../ui/Toast';
 import {kv} from '../../data/local/kv';
 import {files} from '../../data/local/files';
 import {clearCache} from '../../data/local/cache';
+import {clearLibrary} from '../../data/local/library';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {bleSession} from '../../ble/session';
+import {auth, COROS_LOGIN_REGIONS, type CorosAccountSummary} from '../../ble/auth';
 import {OnboardingScreen} from '../onboarding/OnboardingScreen';
 import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../../app/follow-links';
 import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
@@ -32,11 +35,14 @@ import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function SettingsScreen({version}: {version: string}) {
   const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
+  const toast = useToast();
   const [limit, setLimit] = useState(300);
   const [usage, setUsage] = useState({files: 0, bytes: 0});
   const [devMode, setDevMode] = useState(false);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
   const [corosBound, setCorosBound] = useState<boolean | null>(null);
+  const [corosSummary, setCorosSummary] = useState<CorosAccountSummary | null>(null);
+  const [corosBusy, setCorosBusy] = useState(false);
   const [corosOpen, setCorosOpen] = useState(false);
   const [guide, setGuide] = useState(false);
 
@@ -50,11 +56,94 @@ export function SettingsScreen({version}: {version: string}) {
   }, []);
 
   const mb = (usage.bytes / (1024 * 1024)).toFixed(1);
+  /* 2026-12-16（FX-2330）：按钮写着「复制公众号名」就真的写进剪贴板，不再只打开系统分享面板。 */
+  const copyWechatName = useCallback(() => {
+    Clipboard.setString(DEFAULT_FOLLOW_CONFIG.wechatName);
+    toast.show(`已复制公众号名「${DEFAULT_FOLLOW_CONFIG.wechatName}」`, 'ok');
+  }, [toast]);
 
   useEffect(() => {
     void getWechatOaQr().then(setWechatQr);
-    void corosUserStatus().then(status => setCorosBound(Boolean(status.loggedIn))).catch(() => setCorosBound(false));
+  }, []);
+
+  /* 高驰账号状态：本机密钥（离线可用）+ 云端会话（官方目录同步）分开显示。 */
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      await auth.restore().catch(() => false);
+      const local = auth.getSummary();
+      if (!alive) return;
+      setCorosSummary(local);
+      const status = await corosUserStatus().catch(() => null);
+      if (!alive) return;
+      setCorosBound(Boolean(status?.loggedIn));
+      /* 被挤下线：服务器明确说这个用户的云端会话不在了，只丢云端会话；手表密钥仍保留。 */
+      if (status?.ok && !status.loggedIn && local.hasSession) {
+        await auth.dropCloudSession().catch(() => {});
+        if (alive) setCorosSummary(auth.getSummary());
+      }
+    })();
+    return () => {
+      alive = false;
+    };
   }, [corosOpen]);
+
+  const refreshCoros = useCallback(async () => {
+    await auth.restore().catch(() => false);
+    setCorosSummary(auth.getSummary());
+    const status = await corosUserStatus().catch(() => null);
+    setCorosBound(Boolean(status?.loggedIn));
+  }, []);
+
+  const confirmLogoutCoros = useCallback(() => {
+    Alert.alert(
+      '退出高驰账号',
+      '只退出云端会话；本机保存的手表认证密钥会保留，仍可蓝牙连接手表、读槽位和装表盘。之后要同步官方目录时再重新登录即可。',
+      [
+        {text: '取消', style: 'cancel'},
+        {
+          text: '退出云端会话',
+          style: 'destructive',
+          onPress: () => {
+            setCorosBusy(true);
+            void auth.logout().catch(() => {}).finally(async () => {
+              await refreshCoros();
+              setCorosBusy(false);
+            });
+          },
+        },
+      ],
+    );
+  }, [refreshCoros]);
+
+  const confirmForgetWatchKey = useCallback(() => {
+    Alert.alert(
+      '移除手表密钥',
+      '会删除本机保存的手表认证密钥（云端会话保留）。移除后蓝牙读槽位 / 装表盘前需要重新登录高驰账号；手表上已有的表盘不受影响。',
+      [
+        {text: '取消', style: 'cancel'},
+        {
+          text: '移除密钥',
+          style: 'destructive',
+          onPress: () => {
+            setCorosBusy(true);
+            void auth.forgetWatchKey().catch(() => {}).finally(async () => {
+              await refreshCoros();
+              setCorosBusy(false);
+            });
+          },
+        },
+      ],
+    );
+  }, [refreshCoros]);
+
+  const whenOf = (ms?: number): string => {
+    if (!ms || !Number.isFinite(ms)) return '—';
+    const d = new Date(ms);
+    const p = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const regionLabel = COROS_LOGIN_REGIONS.find(r => r.id === corosSummary?.region)?.label || '中国';
 
   const confirmClear = useCallback(() => {
     Alert.alert('清空缓存', `会释放约 ${mb} MB，已下载的表盘文件也会被删除。`, [
@@ -65,6 +154,7 @@ export function SettingsScreen({version}: {version: string}) {
         onPress: () => {
           void (async () => {
             await files.clearPackages();
+            await clearLibrary();
             await clearCache();
             setUsage({files: 0, bytes: 0});
           })();
@@ -160,7 +250,7 @@ export function SettingsScreen({version}: {version: string}) {
             <Button
               label="复制公众号名"
               variant="ghost"
-              onPress={() => void Share.share({message: DEFAULT_FOLLOW_CONFIG.wechatName, title: '公众号名称'})}
+              onPress={copyWechatName}
             />
           </View>
         </View>
@@ -169,14 +259,91 @@ export function SettingsScreen({version}: {version: string}) {
           <Text variant="caption" weight="600" style={styles.cardTitle}>
             账号与设备
           </Text>
-          <View style={styles.themeRow}>
-            <View style={styles.themeMeta}>
-              <Text variant="secondary">高驰账号</Text>
+          <View style={styles.corosHead}>
+            <View style={styles.corosHeadMeta}>
+              <Text variant="secondary" weight="600">高驰账号</Text>
               <Text variant="label" color="muted2">
-                {corosBound ? '已绑定，可用于官方表盘、官方模板和装机' : '未绑定；官方表盘/模板与装机需要它'}
+                {corosSummary?.accountEmail || (corosSummary?.accountIdTail ? `账号 •••• ${corosSummary.accountIdTail}` : '未登录')}
               </Text>
             </View>
-            <Button label={corosBound ? '管理' : '去绑定'} size="small" onPress={() => setCorosOpen(true)} />
+            <Button
+              label={corosSummary?.hasWatchKey || corosSummary?.hasSession ? '重新登录 / 切换账号' : '登录高驰'}
+              size="small"
+              onPress={() => setCorosOpen(true)}
+            />
+          </View>
+
+          <View style={styles.corosRows}>
+            <View style={styles.corosRow}>
+              <Text variant="label" color="muted2">云端会话</Text>
+              <Text variant="label" weight="600" color={corosSummary?.hasSession ? 'ok' : 'muted2'}>
+                {corosSummary?.hasSession
+                  ? `已登录 · ${regionLabel}区 · ${whenOf(corosSummary.sessionSavedAt)}`
+                  : '未登录 / 已被挤下线（不影响蓝牙直连手表）'}
+              </Text>
+            </View>
+            <View style={styles.corosRow}>
+              <Text variant="label" color="muted2">手表认证密钥</Text>
+              <Text variant="label" weight="600" color={corosSummary?.hasWatchKey ? 'ok' : 'warn'}>
+                {corosSummary?.hasWatchKey
+                  ? `已保存 · 密钥 ID ${corosSummary.keyId || '—'} · ${whenOf(corosSummary.savedAt)}`
+                  : '未保存（读槽位 / 装表盘前需要登录高驰）'}
+              </Text>
+            </View>
+            {corosSummary?.hasWatchKey ? (
+              <View style={styles.corosRow}>
+                <Text variant="label" color="muted2">上次认证</Text>
+                <Text variant="label" weight="600">
+                  {corosSummary.lastUsed ? `${corosSummary.lastUsed.watch} · ${whenOf(corosSummary.lastUsed.at)}` : '还没有用它连过手表'}
+                </Text>
+              </View>
+            ) : null}
+            {corosSummary?.issuedAt ? (
+              <View style={styles.corosRow}>
+                <Text variant="label" color="muted2">密钥签发</Text>
+                <Text variant="label" color="muted2">{whenOf(corosSummary.issuedAt)}</Text>
+              </View>
+            ) : null}
+          </View>
+
+          {corosSummary?.problem ? (
+            <View style={styles.corosWarn}>
+              <Text variant="label" weight="700" color="warn">
+                {corosSummary.problem.result === 'mismatch'
+                  ? `手表里保存的是另一把密钥（手表 ${corosSummary.problem.watchKeyId || '—'}，本机 ${corosSummary.keyId || '—'}）。请重新登录这只表绑定的高驰账号获取当前密钥。`
+                  : '手表没有接受这把密钥。请先用 COROS App 连接一次手表，再回来重新登录高驰账号。'}
+              </Text>
+              <Text variant="label" color="muted2">
+                {corosSummary.problem.watch} · {whenOf(corosSummary.problem.at)}
+              </Text>
+            </View>
+          ) : corosSummary?.hasWatchKey ? (
+            <Text variant="label" color="muted2" style={styles.note}>
+              手表密钥保存在本机，不会过期；在 COROS App 里重新配对或重置手表后，需要重新登录获取新密钥。退出高驰账号不会删它。
+            </Text>
+          ) : null}
+
+          <View style={styles.corosActions}>
+            {corosSummary?.hasSession ? (
+              <Button
+                label="退出高驰账号（保留密钥）"
+                variant="secondary"
+                size="small"
+                loading={corosBusy}
+                disabled={corosBusy}
+                onPress={confirmLogoutCoros}
+              />
+            ) : null}
+            {corosSummary?.hasWatchKey ? (
+              <Button
+                label="移除手表密钥"
+                variant="danger"
+                size="small"
+                loading={corosBusy}
+                disabled={corosBusy}
+                onPress={confirmForgetWatchKey}
+              />
+            ) : null}
           </View>
         </View>
 
@@ -219,7 +386,7 @@ export function SettingsScreen({version}: {version: string}) {
                   const copyName = {
                     text: '复制公众号名称',
                     onPress: () => {
-                      void Share.share({message: DEFAULT_FOLLOW_CONFIG.wechatName, title: '公众号名称'});
+                      copyWechatName();
                     },
                   };
                   Alert.alert(
@@ -309,7 +476,14 @@ export function SettingsScreen({version}: {version: string}) {
         </View>
       </ScrollView>
 
-      <CorosLoginModal visible={corosOpen} onClose={() => setCorosOpen(false)} onBound={() => setCorosBound(true)} />
+      <CorosLoginModal
+        visible={corosOpen}
+        onClose={() => setCorosOpen(false)}
+        onBound={() => {
+          setCorosBound(true);
+          void refreshCoros();
+        }}
+      />
 
       <Modal visible={guide} animationType="slide" onRequestClose={() => setGuide(false)} statusBarTranslucent>
         <OnboardingScreen onDone={() => setGuide(false)} />
@@ -353,4 +527,18 @@ const styles = StyleSheet.create({
   gap: {height: 12},
   row: {flexDirection: 'row', justifyContent: 'space-between', paddingVertical: space.s},
   note: {marginTop: space.s},
+  corosHead: {flexDirection: 'row', alignItems: 'center', gap: space.m},
+  corosHeadMeta: {flex: 1, marginLeft: space.m, minWidth: 0},
+  corosRows: {marginTop: space.m, gap: space.s},
+  corosRow: {gap: 2},
+  corosWarn: {
+    marginTop: space.m,
+    padding: space.m,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.warn,
+    gap: 2,
+  },
+  corosActions: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.m},
 });

@@ -20,7 +20,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 import { readZipEntries } from "../backup/ZipReader.mjs";
-import { decodePng } from "./bincompiler/png.mjs";
+import { decodePng } from "./PngCodec.mjs";
 
 export const ASSET_LIBRARY_VERSION = 1;
 export const ASSET_LIBRARY_DIR = "official-asset-library";

@@ -24,6 +24,7 @@ import {isInspectorTextType, supportsRotation} from '../../../../../src/watchfac
 import {resolveImportSourceAssets} from '../../../../../src/watchfaces/editor/ImportSourceAssets.mjs';
 import {extractImageColors} from '../../../engine/bridge';
 import {Button} from '../../../ui/Button';
+import {LockStatusButton} from '../../../ui/LockStatusButton';
 
 const LANGUAGE_LABELS: Record<string, string> = {
   english: '英文',
@@ -229,16 +230,16 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
           <Text variant="label" color="muted2" numberOfLines={1}>
             {typeLabel} · {Math.round(numberOr(box.w))}×{Math.round(numberOr(box.h))}
             {component.visible === false ? ' · 已隐藏' : ''}
-            {component.locked ? ' · 已锁定' : ''}
           </Text>
         </View>
+        <LockStatusButton
+          locked={Boolean(component.locked)}
+          onPress={() => editor.toggleLock(layer.id)}
+        />
       </View>
       <View style={styles.actions}>
         <Pressable accessibilityRole="button" onPress={() => editor.toggleVisible(layer.id)} style={styles.action}>
           <Text variant="caption" weight="700">{component.visible === false ? '显示' : '隐藏'}</Text>
-        </Pressable>
-        <Pressable accessibilityRole="button" onPress={() => editor.toggleLock(layer.id)} style={styles.action}>
-          <Text variant="caption" weight="700">{component.locked ? '解锁' : '锁定'}</Text>
         </Pressable>
         <Pressable accessibilityRole="button" onPress={editor.duplicateSelected} style={styles.action}>
           <Text variant="caption" weight="700">复制</Text>

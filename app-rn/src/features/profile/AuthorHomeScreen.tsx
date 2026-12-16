@@ -7,7 +7,7 @@ import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
-import {Avatar} from '../../ui/Avatar';
+import {SpinningAvatar} from '../../ui/Avatar';
 import {Button} from '../../ui/Button';
 import {Skeleton} from '../../ui/Skeleton';
 import {EmptyState} from '../../ui/EmptyState';
@@ -114,7 +114,7 @@ export function AuthorHomeScreen() {
         <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
           <View style={styles.card}>
             <View style={styles.identity}>
-              <Avatar name={name} size={64} uri={avatarUri} />
+              <SpinningAvatar name={name} size={64} uri={avatarUri} />
               <View style={styles.identityMeta}>
                 <View style={styles.nameRow}>
                   <Text variant="headline" weight="700" numberOfLines={1} style={styles.name}>

@@ -289,7 +289,7 @@ export function WallpaperStep({
               {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
               res => {
                 void photoDataUrl(res.assets?.[0]).then(data => {
-                  if (data) onChange({backgroundImage: data});
+                  if (data) onChange({backgroundImage: data, backgroundOverscan: true});
                 });
               },
             );
@@ -313,8 +313,8 @@ export function WallpaperStep({
             <View style={styles.photoSlider}>
               <Slider
                 value={design.backgroundZoom ?? 1}
-                min={1}
-                max={2.25}
+                min={0.1}
+                max={10}
                 step={0.01}
                 onCommit={v => onChange({backgroundZoom: v})}
                 accessibilityLabel="壁纸缩放"

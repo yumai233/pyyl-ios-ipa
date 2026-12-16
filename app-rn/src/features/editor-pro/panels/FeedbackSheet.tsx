@@ -26,20 +26,40 @@ export function FeedbackSheet({visible, onClose}: {visible: boolean; onClose: ()
 
   const uploadOne = async (asset: {base64?: string; type?: string; uri?: string}) => {
     const base64 = String(asset.base64 || '');
-    if (!base64) return '';
+    if (!base64) throw new Error('这张图片读不到内容，请重选一张');
     const type = String(asset.type || 'image/png');
     const bytes = decodeBase64(base64);
-    const blob = new Blob([bytes as any], {type} as any);
-    const res = await fetch(`${API_BASE}/api/public/feedback/image`, {
-      method: 'POST',
-      headers: {'Content-Type': type, 'X-App-Client': 'pyyl-app'},
-      body: blob,
+    /* FX-2322：React Native 的 Blob 不支持 ArrayBuffer/Uint8Array（实测报
+       「Creating blobs from 'ArrayBuffer' and 'ArrayBufferView' are not supported」）。
+       改走 XMLHttpRequest.send(Uint8Array)：RN 原生网络层 convertRequestBody 会把它
+       转成 base64 真字节发给服务端，不经过 Blob。 */
+    return new Promise<string>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `${API_BASE}/api/public/feedback/image`);
+      xhr.timeout = 30000;
+      xhr.setRequestHeader('Content-Type', type);
+      xhr.setRequestHeader('X-App-Client', 'pyyl-app');
+      xhr.onload = () => {
+        let json: {url?: string; message?: string} = {};
+        try {
+          json = JSON.parse(xhr.responseText || '{}') as {url?: string; message?: string};
+        } catch {
+          json = {};
+        }
+        if (xhr.status === 201 && json.url) {
+          resolve(String(json.url));
+          return;
+        }
+        reject(new Error(String(json.message || `上传失败（${xhr.status}）`)));
+      };
+      xhr.onerror = () => reject(new Error('网络错误，图片没传上去，请检查网络后重试'));
+      xhr.ontimeout = () => reject(new Error('上传超时，请重试'));
+      try {
+        (xhr as unknown as {send: (body: Uint8Array) => void}).send(bytes);
+      } catch (e) {
+        reject(new Error(String((e as Error)?.message || e)));
+      }
     });
-    const json = (await res.json().catch(() => ({}))) as {url?: string; message?: string};
-    if (res.status !== 201 || !json.url) {
-      throw new Error(String(json.message || `上传失败（${res.status}）`));
-    }
-    return String(json.url);
   };
 
   const pick = () => {

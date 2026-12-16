@@ -20,6 +20,7 @@ import type {ScannedDevice} from './transport';
 import {hasBlePermissions, requestBlePermissions} from './permissions';
 import {listKnownDevices, rememberDevice, type KnownDevice} from './knownDevices';
 import {listBondedDevices, isCorosLike} from './bonded';
+import {decideIdentity, rotatedSerialMatches} from './watchIdentity';
 
 /**
  * 2026-12-15（站长：「只显示英文超时，不说发生了什么、该怎么做」）：
@@ -50,6 +51,14 @@ export function friendlyConnectError(error: unknown, deviceName = ''): string {
   return `没连上${label}：${raw || '蓝牙没有响应'}。请确认手表已开机、在手机旁边，并且没有被另一台手机/高驰 App 占用；再试一次或扫描附近手表。`;
 }
 
+/** 同名/换地址但身份对不上时，等用户点「仍然连接」的那只设备（对齐 Link refuseIdentity）。 */
+export type WatchIdentityMismatch = {
+  deviceId: string;
+  deviceName: string;
+  rememberedId: string;
+  rememberedName: string;
+};
+
 export type ConnectionSnapshot = {
   scanning: boolean;
   /** 12 秒扫描窗口是否已经结束（决定空列表提示用哪一句）。 */
@@ -62,6 +71,8 @@ export type ConnectionSnapshot = {
   /** 启动时正在自动连上次那只表。 */
   autoConnecting: boolean;
   connected: ConnectedWatch | null;
+  /** Link 同口径：刚发现一只身份对不上的表，未签名/未发数据，等用户确认「仍然连接」。 */
+  identityMismatch: WatchIdentityMismatch | null;
 };
 
 type Listener = () => void;
@@ -109,6 +120,7 @@ class WatchConnection {
     error: '',
     autoConnecting: false,
     connected: null,
+    identityMismatch: null,
   };
   private listeners = new Set<Listener>();
   private scanTimer: ReturnType<typeof setTimeout> | null = null;
@@ -138,7 +150,7 @@ class WatchConnection {
     });
   }
 
-  /** 启动时调用一次：不弹权限，安静地连回最近连过的那只表。 */
+  /** 启动时调用一次：不弹权限，安静地连回最近连过的那只表（只认记住的蓝牙身份）。 */
   async bootstrap(): Promise<void> {
     if (this.autoTried || this.snapshot.connected) return;
     this.autoTried = true;
@@ -150,10 +162,8 @@ class WatchConnection {
       last = this.snapshot.known[0];
       if (!last) return;
       this.patch({autoConnecting: true, error: ''});
-      const info = await timeout(bleSession.connect(last.id, last.name), AUTO_CONNECT_MS);
-      await rememberDevice(last.id, info.name || last.name);
-      await this.refreshKnown();
-      ok = true;
+      const info = await timeout(this.connect(last, {mode: 'background'}), AUTO_CONNECT_MS);
+      ok = Boolean(info);
     } catch (error) {
       /* 静默只是不弹 toast；错误要留给设备页，解释清楚发生了什么。 */
       this.patch({error: friendlyConnectError(error, last?.name || '')});
@@ -183,9 +193,7 @@ class WatchConnection {
     if (!last) return;
     this.patch({autoConnecting: true, error: ''});
     try {
-      const info = await timeout(bleSession.connect(last.id, last.name), AUTO_CONNECT_MS);
-      await rememberDevice(last.id, info.name || last.name);
-      await this.refreshKnown();
+      await timeout(this.connect(last, {mode: 'background'}), AUTO_CONNECT_MS);
     } catch (error) {
       /* 静默连接失败不弹窗，但设备页/装机页要能解释原因。 */
       this.patch({error: friendlyConnectError(error, last.name)});
@@ -219,7 +227,7 @@ class WatchConnection {
     try {
       bleSession.transport.stopScan();
     } catch {}
-    this.patch({scanning: true, scanElapsed: false, devices: [], error: ''});
+    this.patch({scanning: true, scanElapsed: false, devices: [], error: '', identityMismatch: null});
     try {
       bleSession.transport.scan(
         d => {
@@ -295,24 +303,107 @@ class WatchConnection {
     this.patch({scanning: false, scanElapsed: elapsed || this.snapshot.scanElapsed});
   }
 
-  /** 连接一只表。并发调用只会连一次（设备页 / 编辑器共用）。 */
-  async connect(device: ScannedDevice | {id: string; name: string}): Promise<ConnectedWatch | null> {
+  /**
+   * 连接一只表（对齐 CorosLink：先校验记住的蓝牙身份 + 序列号）。
+   *   · 用户主动连接（设备页/面板）：身份不符时**不签名、不发数据**，断开并置 identityMismatch，
+   *     由 UI 询问「仍然连接」；确认后 confirmIdentity=true 才放行并记住新身份；
+   *   · 后台自动连接（bootstrap / connectSilently）：身份不符直接失败，不弹窗、不改记住身份；
+   *   · 同名但 ID 变了（地址轮换）：连接后必须序列号一致才接受并把记住的 ID 更新成新的。
+   */
+  async connect(
+    device: ScannedDevice | {id: string; name: string},
+    options: {confirmIdentity?: boolean; mode?: 'user' | 'background'} = {},
+  ): Promise<ConnectedWatch | null> {
     if (this.snapshot.connectingId) return null;
+    const mode = options.mode ?? 'user';
+    const confirm = options.confirmIdentity === true;
     this.stopScan();
-    this.patch({connectingId: device.id, error: ''});
+    this.patch({
+      connectingId: device.id,
+      error: '',
+      ...(mode === 'user' ? {identityMismatch: null} : null),
+    });
     try {
+      const known = await this.refreshKnown();
+      const decision = decideIdentity(known, device, confirm);
+      if (decision.action === 'refuse') {
+        const remembered = known.find(k => k.id === decision.rememberedId) ?? known[0];
+        if (mode === 'background') {
+          this.patch({
+            connectingId: null,
+            identityMismatch: null,
+            error: '这只手表不像上次连接的手表（蓝牙身份不一致）；请到连接面板手动确认后再连。',
+          });
+        } else {
+          this.patch({
+            connectingId: null,
+            error: '',
+            identityMismatch: {
+              deviceId: device.id,
+              deviceName: device.name || '',
+              rememberedId: decision.rememberedId,
+              rememberedName: decision.rememberedName || remembered?.name || '',
+            },
+          });
+        }
+        return null;
+      }
+
       const info = await bleSession.connect(device.id, device.name);
-      await rememberDevice(device.id, info.name || device.name);
-      this.patch({connectingId: null, connected: info});
-      await this.refreshKnown();
+      /* 地址轮换候选：必须序列号一致才算上次那只（Link pinnedSerial 同口径）。 */
+      if (decision.action === 'connect-rotated' && !rotatedSerialMatches(decision.expectedSerial, info.info?.serialNumber)) {
+        await bleSession.disconnect().catch(() => {});
+        const remembered = known.find(k => k.id === decision.expectedId) ?? known[0];
+        if (mode === 'background') {
+          this.patch({
+            connectingId: null,
+            identityMismatch: null,
+            error: '这只手表不像上次连接的手表（序列号不一致）；请到连接面板手动确认后再连。',
+          });
+        } else {
+          this.patch({
+            connectingId: null,
+            error: '',
+            identityMismatch: {
+              deviceId: device.id,
+              deviceName: device.name || '',
+              rememberedId: decision.expectedId,
+              rememberedName: remembered?.name || '',
+            },
+          });
+        }
+        return null;
+      }
+
+      /* 只有用户主动连接，或地址轮换确认成功时才记住/更新身份（Link rememberIdentity 同口径）。 */
+      if (mode === 'user' || decision.action === 'connect-rotated') {
+        await rememberDevice(device.id, info.name || device.name, {
+          serialNumber: info.info?.serialNumber,
+          modelNumber: info.info?.modelNumber,
+        });
+        await this.refreshKnown();
+      }
+      this.patch({connectingId: null, connected: info, identityMismatch: null, error: ''});
       return info;
     } catch (e) {
       this.patch({
         connectingId: null,
+        ...(mode === 'user' ? {identityMismatch: null} : null),
         error: friendlyConnectError(e, 'name' in device ? device.name : ''),
       });
       return null;
     }
+  }
+
+  /** 用户确认「仍然连接这只」：信任刚被拒绝的同名/新身份设备，并把它记成新的记住手表。 */
+  async connectAnyway(): Promise<ConnectedWatch | null> {
+    const mismatch = this.snapshot.identityMismatch;
+    if (!mismatch) return null;
+    return this.connect({id: mismatch.deviceId, name: mismatch.deviceName}, {confirmIdentity: true});
+  }
+
+  cancelIdentityMismatch(): void {
+    this.patch({identityMismatch: null, error: ''});
   }
 
   async disconnect(): Promise<void> {

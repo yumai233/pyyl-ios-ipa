@@ -1,17 +1,25 @@
 /**
- * CorosLoginModal.tsx — 绑定「自己的高驰账号」（不是引力号）
+ * CorosLoginModal.tsx — 登录高驰账号（全 App 唯一入口，不是引力号）
  *
- * 密码只在本次请求里用一次，提交后立刻清空 state；App 不落盘。
- * 绑定成功后，官方模板/官方表盘会优先用这个用户自己的会话（服务端按用户隔离）。
+ * FX-2320（对齐 CorosLink 的连接/登录逻辑）：
+ *   Link 的做法是**先登录高驰账号**，把 COROS 返回的手表认证私钥（login key）加密存在软件里；
+ *   之后蓝牙连接时用这份密钥做 SystemBind（0xA5），所以读槽位/装表不需要每次再登。
+ *   我们这个弹窗以前只调服务器的 `/api/coros/user/login`（官方模板目录用），
+ *   **没有写本机 `auth.login` 的登录密钥** ⇒ 弹窗里登录完，BLE 仍认为没登录（读槽位报需要登录、
+ *   详情页一直显示「登录后要求登录」）。
+ *   现在统一为一次登录同时做两件事：
+ *     ① `auth.login()`：本机引擎拿手表 RSA 密钥并固化到 `coros:credential`（重启自动恢复）；
+ *     ② `auth.adoptBackend()`：把同一份 accessToken 交给服务器（官方模板/表盘目录同步用）。
+ *   密码只用一次，提交后立刻清空 state；App 不保存密码。
  */
 import React, {useState} from 'react';
 import {ActivityIndicator, Modal, StyleSheet, TextInput, View} from 'react-native';
 import {colors, radius, space} from '../../../design/tokens';
 import {Pressable} from '../../../ui/Pressable';
 import {Text} from '../../../ui/Text';
-import {corosUserLogin} from '../../../data/remote/corosAccount';
+import {auth, type CorosRegion} from '../../../ble/auth';
 
-const REGIONS: {id: string; label: string}[] = [
+const REGIONS: {id: CorosRegion; label: string}[] = [
   {id: 'cn', label: '中国'},
   {id: 'us', label: '国际'},
   {id: 'eu', label: '欧洲'},
@@ -28,7 +36,7 @@ export function CorosLoginModal({
 }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [region, setRegion] = useState('cn');
+  const [region, setRegion] = useState<CorosRegion>('cn');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -41,12 +49,11 @@ export function CorosLoginModal({
     setBusy(true);
     setError('');
     try {
-      const result = await corosUserLogin(email.trim(), password, region);
+      /* ① 本机 COROS 登录：拿到手表认证私钥（持久保存在本机，重启自动恢复）——BLE 读槽位/装表靠它。 */
+      await auth.login(email.trim(), password, region);
+      /* ② 同一份 accessToken 同步给服务器（官方模板/官方表盘目录用）；没有引力号/网络失败不否定本机登录。 */
+      await auth.adoptBackend().catch(() => false);
       setPassword('');
-      if (!result.ok) {
-        setError(result.message || '高驰登录失败');
-        return;
-      }
       setEmail('');
       onBound?.();
       onClose();
@@ -61,9 +68,9 @@ export function CorosLoginModal({
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={styles.mask}>
         <View style={styles.card}>
-          <Text variant="headline" weight="800">绑定我的高驰账号</Text>
+          <Text variant="headline" weight="800">登录高驰账号</Text>
           <Text variant="label" color="muted2" style={styles.hint}>
-            官方模板 / 官方表盘会用**你自己的高驰账号**查询；密码只用一次，不保存在 App 里。
+            用与手表配对的高驰账号登录：手表认证密钥会保存在本机（下次自动恢复，不用再登）；官方模板/官方表盘也用这个账号同步。密码只用一次，不保存在 App 里。切换账号会替换本机旧账号的密钥；退出只退云端会话，不删手表密钥。
           </Text>
           <TextInput
             style={styles.input}
@@ -103,7 +110,7 @@ export function CorosLoginModal({
               <Text variant="caption" weight="700">取消</Text>
             </Pressable>
             <Pressable onPress={() => void submit()} style={styles.submit} disabled={busy}>
-              {busy ? <ActivityIndicator color={colors.onAccent} /> : <Text variant="caption" weight="800" color="onAccent">登录并绑定</Text>}
+              {busy ? <ActivityIndicator color={colors.onAccent} /> : <Text variant="caption" weight="800" color="onAccent">登录高驰</Text>}
             </Pressable>
           </View>
         </View>

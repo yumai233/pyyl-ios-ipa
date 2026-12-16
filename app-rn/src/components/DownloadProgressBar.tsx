@@ -9,12 +9,13 @@ import React, {useEffect, useRef} from 'react';
 import {Animated, StyleSheet, View} from 'react-native';
 import {Text} from '../ui/Text';
 import {colors, radius, space} from '../design/tokens';
-import {dur} from '../design/motion';
+import {dur, easing} from '../design/motion';
 import {useDownloadProgress} from '../data/local/downloadProgress';
 
 export function DownloadProgressBar() {
   const {active, label, ratio} = useDownloadProgress();
   const pulse = useRef(new Animated.Value(0.45)).current;
+  const fill = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     if (!active || ratio != null) {
@@ -23,8 +24,8 @@ export function DownloadProgressBar() {
     }
     const loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(pulse, {toValue: 1, duration: dur.pulse, useNativeDriver: true}),
-        Animated.timing(pulse, {toValue: 0.35, duration: dur.pulse, useNativeDriver: true}),
+        Animated.timing(pulse, {toValue: 1, duration: dur.pulse, easing: easing.standard, useNativeDriver: true}),
+        Animated.timing(pulse, {toValue: 0.35, duration: dur.pulse, easing: easing.standard, useNativeDriver: true}),
       ]),
     );
     loop.start();
@@ -32,6 +33,16 @@ export function DownloadProgressBar() {
   }, [active, ratio, pulse]);
 
   const percent = ratio == null ? null : Math.round(ratio * 100);
+  useEffect(() => {
+    if (percent == null) return;
+    Animated.timing(fill, {
+      toValue: Math.max(0.03, percent / 100),
+      duration: dur.accent,
+      easing: easing.decel,
+      useNativeDriver: false,
+    }).start();
+  }, [percent, fill]);
+  const fillWidth = fill.interpolate({inputRange: [0, 1], outputRange: ['0%', '100%']});
 
   /* 2026-12-14（真机闪退）：
      `IllegalStateException: SafeAreaProvider contains null child at index 2 …` ——
@@ -54,8 +65,7 @@ export function DownloadProgressBar() {
             <Animated.View
               style={[
                 styles.fill,
-                {width: percent == null ? '36%' : `${Math.max(3, percent)}%`},
-                percent == null && {opacity: pulse},
+                percent == null ? {width: '36%', opacity: pulse} : {width: fillWidth},
               ]}
             />
           </View>

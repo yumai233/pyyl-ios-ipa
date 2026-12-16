@@ -5,7 +5,7 @@
  */
 import type {Design, DesignModel, WatchTarget} from '../domain/types';
 
-/** 唯一真源：src/watchfaces/bincompiler/watchfaceTargets.mjs（8 个目标，尺寸是 previewSize）。 */
+/** 唯一真源：src/watchfaces/watchfaceTargets.mjs（8 个目标，尺寸是 previewSize）。 */
 export const WATCH_TARGETS: WatchTarget[] = [
   {id: 'pace-pro', label: 'PACE Pro', width: 416, height: 416, mip: false, screen: 416, hardware: 'W332'},
   {id: 'pace-4-pro', label: 'PACE 4 Pro', width: 466, height: 466, mip: false, screen: 466, hardware: 'W337'},

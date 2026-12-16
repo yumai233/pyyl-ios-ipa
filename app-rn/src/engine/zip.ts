@@ -1,8 +1,10 @@
 /**
- * zip.ts —— 最小 ZIP 写入器（store，不压缩）。
- * 用途：把编辑器 design.json 打成一个真实可解压的 .zip 包（发布 / 导出）。
+ * zip.ts —— 最小 ZIP 写入/读取器（store，不压缩）。
+ * 用途：把编辑器 design.json 打成一个真实可解压的 .zip 包（发布 / 导出）；
+ * 读取公开作品的设计源包 ZIP（R01 design-package 全是 STORE，不压 deflate）。
  * 不依赖 zlib / node:zlib，因此能在 Hermes 上跑。
  */
+import {decodeUtf8} from '../editor-core/bytes.mjs';
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -108,5 +110,48 @@ export function buildZip(entries: ZipEntry[]): Uint8Array {
   out.set(centralBytes, p);
   p += centralBytes.length;
   out.set(end, p);
+  return out;
+}
+
+/**
+ * 读取 STORE-only ZIP（设计源包 / 自己写的导出包）。
+ * 从中央目录读条目，再用本地文件头定位数据；不支持的压缩方式如实拒绝。
+ */
+export function readZipStored(bytes: Uint8Array): ZipEntry[] {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (data.length < 22) throw new Error('不是有效的 ZIP 文件（太短）');
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let eocd = -1;
+  const min = Math.max(0, data.length - 0xffff - 22);
+  for (let i = data.length - 22; i >= min; i -= 1) {
+    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('不是有效的 ZIP 文件（找不到目录）');
+  const count = view.getUint16(eocd + 10, true);
+  let cd = view.getUint32(eocd + 16, true);
+  const out: ZipEntry[] = [];
+  for (let index = 0; index < count; index += 1) {
+    if (cd + 46 > data.length || view.getUint32(cd, true) !== 0x02014b50) {
+      throw new Error('ZIP 目录损坏');
+    }
+    const method = view.getUint16(cd + 10, true);
+    const compSize = view.getUint32(cd + 20, true);
+    const nameLen = view.getUint16(cd + 28, true);
+    const extraLen = view.getUint16(cd + 30, true);
+    const commentLen = view.getUint16(cd + 32, true);
+    const localOffset = view.getUint32(cd + 42, true);
+    const name = decodeUtf8(data.subarray(cd + 46, cd + 46 + nameLen));
+    if (localOffset + 30 > data.length || view.getUint32(localOffset, true) !== 0x04034b50) {
+      throw new Error(`ZIP 条目头损坏：${name}`);
+    }
+    const localNameLen = view.getUint16(localOffset + 26, true);
+    const localExtraLen = view.getUint16(localOffset + 28, true);
+    const start = localOffset + 30 + localNameLen + localExtraLen;
+    if (start + compSize > data.length) throw new Error(`ZIP 条目被截断：${name}`);
+    if (method !== 0) throw new Error(`设计包里的 ${name} 使用了压缩格式，暂不支持`);
+    out.push({name, data: new Uint8Array(data.subarray(start, start + compSize))});
+    cd += 46 + nameLen + extraLen + commentLen;
+  }
+  if (!out.length) throw new Error('ZIP 里没有文件');
   return out;
 }

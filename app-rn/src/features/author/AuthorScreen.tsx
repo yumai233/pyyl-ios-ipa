@@ -9,7 +9,7 @@
  *      最近作品（8 个）+ 查看全部 / 分享主页。访客可看（与列表同一份公开投影）。
  */
 import React, {useCallback, useEffect, useMemo, useState} from 'react';
-import {FlatList, Linking, Share, StyleSheet, useWindowDimensions, View} from 'react-native';
+import {FlatList, Linking, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -17,7 +17,7 @@ import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
-import {Avatar} from '../../ui/Avatar';
+import {SpinningAvatar} from '../../ui/Avatar';
 import {PageHeader} from '../../ui/PageHeader';
 import {IconButton} from '../../ui/IconButton';
 import {Button} from '../../ui/Button';
@@ -29,6 +29,7 @@ import {useToast} from '../../ui/Toast';
 import {DesignCard} from '../market/DesignCard';
 import {CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
 import {VerifiedBadge} from '../../ui/VerifiedBadge';
+import {ShareSheet} from '../../components/ShareSheet';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {fetchAuthorPage, authorPageUrl, type AuthorPageResult, type PublicAuthor, type AuthorStats} from '../../data/remote/authorPage';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -62,6 +63,7 @@ export function AuthorScreen() {
   const [designs, setDesigns] = useState<Design[]>([]);
   const [stats, setStats] = useState<AuthorStats | null>(null);
   const [all, setAll] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -96,18 +98,7 @@ export function AuthorScreen() {
       : `https://pyyl.club${author.avatarUrl.startsWith('/') ? '' : '/'}${author.avatarUrl}`
     : undefined;
 
-  const share = async () => {
-    if (!author) return;
-    try {
-      await Share.share({
-        title: `${author.name} 的作者主页`,
-        message: `${author.name} 的表盘主页\n${authorPageUrl(author.slug)}`,
-        url: authorPageUrl(author.slug),
-      });
-    } catch {
-      toast.show('分享失败，可以截图给对方', 'err');
-    }
-  };
+  const shareUrl = author ? authorPageUrl(author.slug) : '';
 
   const openDesign = (d: Design) => {
     /* 2026-12-14：从「作者页」再点一款表盘，必须和首页一样有「从卡片长到详情」的动画。
@@ -122,7 +113,7 @@ export function AuthorScreen() {
       <PageHeader
         title="作者主页"
         onBack={() => nav.goBack()}
-        right={<IconButton name="share" label="分享作者主页" onPress={() => void share()} />}
+        right={<IconButton name="share" label="分享作者主页" onPress={() => setShareOpen(true)} />}
       />
 
       {loading ? (
@@ -156,7 +147,7 @@ export function AuthorScreen() {
           ListHeaderComponent={
             <View>
               <View style={styles.heroCard}>
-                <Avatar name={author.name} uri={avatarUri} size={72} />
+                <SpinningAvatar name={author.name} uri={avatarUri} size={72} />
                 <View style={styles.heroMain}>
                   <View style={styles.nameRow}>
                     <Text variant="title" weight="800" numberOfLines={1} style={styles.name}>
@@ -235,6 +226,17 @@ export function AuthorScreen() {
           )}
         />
       )}
+
+      <ShareSheet
+        visible={shareOpen}
+        onClose={() => setShareOpen(false)}
+        title="分享作者主页"
+        subtitle={author?.name}
+        shareTitle={author ? `${author.name} 的作者主页` : '作者主页'}
+        shareText={author ? `${author.name} 的表盘主页\n${shareUrl}` : shareUrl}
+        url={shareUrl}
+        qrCaption="手机扫码查看作者主页与全部作品"
+      />
     </View>
   );
 }

@@ -566,6 +566,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       {/* FX-2171：扫描/连接只有这一张面板（与编辑器装机共用）。 */}
       <WatchConnectSheet
         visible={scanVisible}
+        scanOnOpen
         onClose={() => setScanVisible(false)}
         onConnected={() => {
           setConfetti(true);

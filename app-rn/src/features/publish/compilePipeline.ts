@@ -18,7 +18,7 @@ import RNFS from 'react-native-fs';
 import {decodeBase64, encodeBase64} from '../../data/local/base64';
 import {PUBLISH_MODELS} from '../../domain/publishModels';
 import {buildProjectPackage} from '../../editor-core/package.mjs';
-import {componentOfLayer, designJsonFromEditor} from '../../editor-core/designFromEditor.mjs';
+import {componentOfLayer, designJsonFromEditor, simpleBackgroundZoom, buildHybridDesignFromSource as buildHybridDesignFromSourceCore} from '../../editor-core/designFromEditor.mjs';
 import {normalizeDesignForPublish} from '../../../../src/watchfaces/editor/DesignRepair.mjs';
 import {buildZipStored} from '../../../../src/watchfaces/editor/DesignPackage.mjs';
 import {resolveImportSourceAssets} from '../../../../src/watchfaces/editor/ImportSourceAssets.mjs';
@@ -33,6 +33,7 @@ import {defaultControlIconGlyph} from '../../../../src/watchfaces/editor/DesignR
 import {DESIGN_CONTROL_METRICS, DESIGN_TYPE_DEFAULTS} from '../../../../src/watchfaces/editor/DesignComponentDefaults.mjs';
 import {configAssetPlan} from '../../../../src/watchfaces/editor/ConfigAssets.mjs';
 import {metricIconSlot} from '../../../../src/watchfaces/editor/IconSlot.mjs';
+import {planStateIconFrame, statusFrameHeight} from '../../../../src/watchfaces/editor/StatusFramePlan.mjs';
 import {toAuthoringCoords, toEditorCoords} from '../../../../src/watchfaces/editor/EditorMaster.mjs';
 import {fetchIconsByIds} from '../../data/remote/iconLibrary';
 import {compilePackage, normalizeOfficialFont, normalizeTargetId, renderDesignPreview, renderIconPng, renderScaledPngs} from '../../engine/bridge';
@@ -104,7 +105,8 @@ async function bytesOfUri(uri: string): Promise<Uint8Array | null> {
       if (comma < 0) return null;
       return decodeBase64(text.slice(comma + 1));
     }
-    const path = text.replace(/^file:\/\//, '');
+    const rawPath = text.replace(/^file:\/\//, '');
+    const path = rawPath.includes('%') ? decodeURIComponent(rawPath) : rawPath;
     if (!(await RNFS.exists(path))) return null;
     const b64 = await RNFS.readFile(path, 'base64');
     return decodeBase64(b64);
@@ -458,152 +460,9 @@ async function renderSimpleBake(
   return out;
 }
 
-/** 官方导入稿的简易编辑器：把简化图层改动叠加回源稿（未建模组件/多语言字模/槽位字模保留）。 */
+/** 官方导入稿的简易编辑器：把简化图层改动叠加回源稿（实现移到 editor-core，预览与编译共用同一份）。 */
 function buildHybridDesignFromSource(design: EditorDesignLike): Record<string, any> | null {
-  const src = (design as Record<string, any>).sourceDesign;
-  if (!src || typeof src !== 'object' || !Array.isArray(src.components)) return null;
-  const hybrid = JSON.parse(JSON.stringify(src)) as Record<string, any>;
-  const modeled = new Set(((design as any).sourceModeledIds || []).map(String));
-  const layers = Array.isArray(design.layers) ? design.layers : [];
-  const layerById = new Map<string, any>();
-  for (const layer of layers) if (layer && layer.id && layer.visible !== false) layerById.set(String(layer.id), layer);
-  const raw = Array.isArray((design as any).rawComponents) ? (design as any).rawComponents : [];
-  const rawIds = new Set(raw.map((c: any) => String(c?.id || '')));
-  const sourceIds = new Set((hybrid.components || []).map((c: any) => String(c?.id || '')));
-  const styleKeys = [
-    'color', 'fontSize', 'align', 'alignV', 'fontWeight', 'fontFamily', 'fontFile', 'letterSpacing',
-    'strokeWidth', 'strokeColor', 'shadowBlur', 'shadowAlpha', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY',
-    'glow', 'glowAlpha', 'glowColor', 'italicAngle', 'skewX', 'skewY', 'iconColor', 'iconScale',
-    'iconOffsetX', 'iconOffsetY', 'gradient', 'iconGradient', 'fontSource', 'fontId',
-  ];
-  const out: any[] = [];
-  for (const comp of hybrid.components as any[]) {
-    const id = String(comp?.id ?? '');
-    const layer = layerById.get(id);
-    if (layer) {
-      const simp: any = componentOfLayer(layer, out.length) || {};
-      const merged: any = {...comp};
-      if (simp.box) merged.box = {...(comp.box || {}), ...simp.box};
-      if (simp.style && typeof simp.style === 'object') {
-        merged.style = {...(comp.style || {})};
-        for (const key of styleKeys) if (key in simp.style) merged.style[key] = simp.style[key];
-        if (simp.style.officialFont) {
-          merged.style.officialFont = {...(comp.style?.officialFont || {}), ...simp.style.officialFont};
-          if (comp.style?.officialFont?.sourceDir && String(comp.style?.officialFont?.id || '') === String(simp.style.officialFont.id || '')) {
-            merged.style.officialFont.sourceDir = comp.style.officialFont.sourceDir;
-          }
-        }
-        /* 2026-12-15：简易编辑器换的控件槽图标（style.controlIcons）也要叠加回源稿；
-           否则导入稿的源包图标会继续盖住用户刚选的图标。 */
-        if (simp.style.controlIcons && typeof simp.style.controlIcons === 'object') {
-          merged.style.controlIcons = {
-            ...(comp.style?.controlIcons && typeof comp.style.controlIcons === 'object' ? comp.style.controlIcons : {}),
-            ...simp.style.controlIcons,
-          };
-        }
-      }
-      if (simp.binding && typeof simp.binding === 'object') {
-        merged.binding = {...(comp.binding || {})};
-        for (const key of ['showSeconds', 'timeFormat', 'dateFormat', 'showWeekday', 'showIcon', 'controlMetrics', 'controlPreview', 'controlIcons', 'part', 'monthFormat', 'language']) {
-          if (!(key in simp.binding)) continue;
-          if (key in simp.binding) merged.binding[key] = simp.binding[key];
-        }
-        /* 用户显式换过图标的指标：去掉源包 control_*_icon，改走我们生成的 ctl_<prefix> 帧。 */
-        if (Array.isArray(merged.binding?.controlSlots)) {
-          const chosenIcons = merged.style?.controlIcons && typeof merged.style.controlIcons === 'object'
-            ? merged.style.controlIcons : {};
-          for (const slot of merged.binding.controlSlots) {
-            const chosen = slot && chosenIcons[String(slot.id || '')];
-            if (chosen && (chosen.iconGlyph || chosen.iconAssetId)) delete slot.icon;
-          }
-        }
-      }
-      merged.visible = comp.visible !== false && layer.visible !== false;
-      if (layer.opacity !== undefined) merged.opacity = layer.opacity;
-      if (layer.rotation !== undefined) merged.rotation = layer.rotation;
-      out.push(merged);
-    } else if (!modeled.has(id) || rawIds.has(id)) {
-      out.push(comp);
-    }
-  }
-  for (const layer of layers) {
-    const id = String(layer?.id || '');
-    if (!id || sourceIds.has(id) || layer.visible === false) continue;
-    const built = componentOfLayer(layer, out.length);
-    if (built) out.push(built);
-  }
-  hybrid.components = out;
-  /* 息屏：保留源包 AOD 覆盖（官方 AOD 字模/字段），把简易编辑器对 AOD 层的改动叠回去。 */
-  const srcAodEarly = hybrid.modeOverrides?.aod || {};
-  if (design.aod && Array.isArray(design.aod.layers)
-    && (design.aod.layers.length > 0
-      || (Array.isArray(srcAodEarly.components) && srcAodEarly.components.length > 0)
-      || srcAodEarly.background)) {
-    const srcAod = srcAodEarly;
-    const srcAodComps: any[] = Array.isArray(srcAod.components) ? srcAod.components : [];
-    const aodById = new Map<string, any>(srcAodComps.map((c: any) => [String(c?.id || ''), c]));
-    const aodLayerById = new Map<string, any>();
-    for (const layer of design.aod.layers) {
-      if (layer && layer.id && layer.visible !== false) aodLayerById.set(String(layer.id), layer);
-    }
-    const initialAod = new Set(((design as any).sourceAodIds || []).map(String));
-    const nextAod: any[] = [];
-    for (const [id, ov] of aodById) {
-      const layer = aodLayerById.get(id);
-      if (layer) {
-        const simp: any = componentOfLayer(layer, nextAod.length) || {};
-        const merged: any = {...ov};
-        merged.box = {...(ov.box || {}), ...(simp.box || {})};
-        merged.style = {...(ov.style || {})};
-        for (const key of styleKeys) if (simp.style && key in simp.style) merged.style[key] = simp.style[key];
-        if (simp.style?.officialFont) {
-          merged.style.officialFont = {...(ov.style?.officialFont || {}), ...simp.style.officialFont};
-          if (ov.style?.aodFont) merged.style.aodFont = ov.style.aodFont;
-          if (ov.style?.aodFontId) merged.style.aodFontId = ov.style.aodFontId;
-          if (ov.style?.officialFont?.sourceDir) merged.style.officialFont.sourceDir = ov.style.officialFont.sourceDir;
-        }
-        merged.visible = layer.visible !== false;
-        if (layer.opacity !== undefined) merged.opacity = layer.opacity;
-        nextAod.push(merged);
-      } else if (initialAod.has(id)) {
-        nextAod.push({...ov, visible: false});
-      } else {
-        nextAod.push(ov);
-      }
-    }
-    for (const layer of design.aod.layers) {
-      const id = String(layer?.id || '');
-      if (!id || aodById.has(id) || layer.visible === false) continue;
-      const built = componentOfLayer(layer, nextAod.length);
-      if (built) nextAod.push(built);
-    }
-    hybrid.modeOverrides = {
-      ...(hybrid.modeOverrides || {}),
-      aod: {
-        ...srcAod,
-        /* 源稿本来没有 AOD 背景覆盖（没有 AODbg / background_icon）时不要凭空补一条
-           modeOverrides.aod.background —— 否则 App 会把息屏背景从「纯黑」改成圆裁黑图
-           （小样对账实测 web 1357B vs App 6734B）。 */
-        ...(srcAod.background
-          ? {background: {
-              ...srcAod.background,
-              color: String(design.aod.backgroundColor || srcAod.background?.color || '#000000'),
-            }}
-          : null),
-        components: nextAod,
-      },
-    };
-  }
-  if (design.backgroundImage) {
-    hybrid.background = {...(hybrid.background || {}), dataUri: String(design.backgroundImage)};
-  }
-  if (hybrid.importMeta && typeof hybrid.importMeta === 'object') {
-    hybrid.importMeta = {
-      ...hybrid.importMeta,
-      verbatimConfig: (design as any).importMeta?.verbatimConfig === true,
-    };
-  }
-  return hybrid;
+  return buildHybridDesignFromSourceCore(design as any) as Record<string, any> | null;
 }
 
 /** 从简易稿里保存的官方源文件清单重建原始底包（供原件直出/底稿素材/未建模键透传）。 */
@@ -673,6 +532,32 @@ export async function compileSimpleDesign(
   if (hybridDesign) {
     const sourceEntries = await simpleSourceEntries(design, screen);
     if (sourceEntries.length) {
+      /* 混合稿背景（官方源背景 / 用户新换的照片）转成 data URL：renderFullBake 会用
+         resolveImportSourceAssets 渲染背景，file:// 在这里读不到（会被判成缺素材→黑底）。 */
+      const hybridBgDataUrl = design.backgroundImage ? await uriToDataUrl(String(design.backgroundImage)) : '';
+      if (hybridBgDataUrl) hybridDesign.background = {...(hybridDesign.background || {}), dataUri: hybridBgDataUrl};
+      /* FX-2322：混合稿（官方模板/表盘上做的简易改动）以前只交源包底稿，没把用户在简易编辑器里
+         新选的壁纸（bgphoto）与新加的图片层（img-*）字节传给设计包 ⇒ 安装时报
+         IMAGE_ASSET_MISSING。这里和下面的非混合分支共用同一份「从图层里收集图片」逻辑。 */
+      const hybridAssets: {id: string; ext: string; bytes: Uint8Array}[] = [];
+      const addHybridAsset = async (id: string, uri: unknown) => {
+        const key = String(id || '').trim();
+        if (!key || hybridAssets.some(a => a.id === key)) return;
+        const bytes = await bytesOfUri(String(uri || ''));
+        if (bytes && bytes.length) hybridAssets.push({id: key, ext: extOfUri(String(uri || '')), bytes});
+      };
+      if (design.backgroundImage) await addHybridAsset('bgphoto', design.backgroundImage);
+      const scanHybridImages = async (layers: any[]) => {
+        for (let i = 0; i < layers.length; i += 1) {
+          const layer: any = layers[i];
+          if (!layer) continue;
+          if ((layer.kind === 'image' || layer.kind === 'bgImage') && layer.imageId && layer.imageData) {
+            await addHybridAsset(String(layer.imageId), layer.imageData);
+          }
+        }
+      };
+      await scanHybridImages(design.layers || []);
+      if (design.aod?.mode === 'custom' && Array.isArray(design.aod.layers)) await scanHybridImages(design.aod.layers);
       const hybridProject = {
         name: design.name || '我的表盘',
         entries: sourceEntries,
@@ -682,6 +567,7 @@ export async function compileSimpleDesign(
       return compileFullProject(hybridProject as any, normalizedTarget, onProgress, {
         publishMeta: (hybridDesign as any).publishMeta || null,
         slotIconImages: Object.fromEntries(slotImageByKey),
+        ...(hybridAssets.length ? {extraAssets: hybridAssets} : null),
       });
     }
   }
@@ -963,6 +849,10 @@ function needsIconBake(components: any[]): boolean {
     const defaults = (DESIGN_TYPE_DEFAULTS as Record<string, any>)[c.type] || {binding: {}};
     const binding = {...(defaults.binding || {}), ...(c.binding || {})};
     if (String(binding.metric || '') === 'complication') return false;
+    /* 2026-12-16：状态类（久坐 / HRV…）走 iconSet/固件目录，不烘进背景；否则官方表盘
+       （如 FOCUS）只因久坐层 showIcon=true 就被重烘背景，源背景里的图标/壁纸直接变黑底。 */
+    if (String(binding.metric || '').startsWith('status_')) return false;
+    if (c.style?.iconSet || c.binding?.iconSet) return false;
     return binding.showIcon === true;
   });
 }
@@ -1235,11 +1125,19 @@ async function collectFullCompileExtras(
     const metas = srcFrames.map(url => pngDimsFromDataUrl(url)).filter(d => d.width > 0 && d.height > 0);
     if (!metas.length) continue;
     let height = 0;
-    try {
-      const plan = batteryFrameSizingPlan(metas, style, screen) as {width: number; height: number}[];
-      height = Math.max(1, Math.round(Number(plan?.[0]?.height) || 0));
-    } catch {
-      height = Math.max(1, Math.round((Number(style.fontSize) || 40) * scaleUnit * (Number(style.iconScale) || 1)));
+    /* 2026-12-16：官方导入稿的电量图标原始帧高存在 style.iconAt.size（800 母版 px）。
+       源包电池帧可能是一整条 800×310 的电量弧（FOCUS）/476×185（FLOWING），必须按源尺寸缩放；
+       以前按数字字号 fontSize 算高度（41 → 20px），装到表上电量图标缩成小点、与 Link 不一致。 */
+    const iconAtSize = Number(style.iconAt?.size) || 0;
+    if (iconAtSize > 0) {
+      height = Math.max(1, Math.round(iconAtSize * (screen > 0 ? screen / 800 : 1)));
+    } else {
+      try {
+        const plan = batteryFrameSizingPlan(metas, style, screen) as {width: number; height: number}[];
+        height = Math.max(1, Math.round(Number(plan?.[0]?.height) || 0));
+      } catch {
+        height = Math.max(1, Math.round((Number(style.fontSize) || 40) * scaleUnit * (Number(style.iconScale) || 1)));
+      }
     }
     if (!height) continue;
     if (await addScaledFont(`${baseId}__battery`, srcFrames, height)) {
@@ -1260,9 +1158,17 @@ async function collectFullCompileExtras(
     if (!on) continue;
     const iconScale = Number(component.style?.iconScale) || 1;
     const box = component.box || {};
-    const masterH = Math.min((Number(box.h) || 0) * 0.72, (Number(box.w) || 0) * 0.28) * iconScale;
     const declaredH = Number(component.style?.iconAt?.size) || 0;
-    const height = Math.max(8, Math.round((declaredH > 0 ? declaredH : masterH) * scaleUnit));
+    /* FX-2626 / FX-2627：状态帧层（久坐/睡眠 HRV/风向等）的组件盒就是源帧的整框；
+       以前套用文字槽的 0.72/0.28 估算，久坐图标被缩到约 28%。算式抽到 StatusFramePlan.mjs，
+       Node 测试直接调用同一份实现（不再正则读源码）。 */
+    const height = statusFrameHeight({
+      statusKind,
+      box,
+      iconScale,
+      declaredH,
+      scaleUnit,
+    });
     const refs: any[] = [];
     if (set.kind === 'weather') {
       refs.push(set.day, set.night);
@@ -1303,17 +1209,29 @@ async function collectFullCompileExtras(
       }
       if (!dataUrl) continue;
       const dim = pngDimsFromDataUrl(dataUrl);
-      const native = Number(frame.screen) || 0;
-      const ratio = native > 0 && screen > 0 ? screen / native : 1;
-      const ih = Number(frame.height) || dim.height || 1;
-      const targetH = Math.max(1, Math.round(ih * ratio));
-      try {
-        const norm = await normalizeOfficialFont([dataUrl], targetH, {});
-        const scaled = norm.dataUrls?.[0];
-        if (scaled) out.extraFiles.push({name: String(frame.file), bytes: decodeBase64(dataUrlBase64(scaled))});
-      } catch {
-        /* 单张缩放失败不影响其它素材 */
-      }
+      /* FX-2626 / FX-2627：同分辨率时原样带源 PNG 字节（不再过 canvas 重采样/上色），
+         状态图标颜色/尺寸与源表一致；跨分辨率才归一化缩放。口径在 StatusFramePlan.mjs。 */
+      const planned = await planStateIconFrame({
+        frame,
+        dataUrl,
+        screen,
+        dataUrlHeight: dim.height,
+        dataUrlBase64: (url: string) => {
+          const comma = String(url || '').indexOf(',');
+          return comma >= 0 ? String(url).slice(comma + 1) : String(url || '');
+        },
+        decodeBase64,
+        normalize: async (frames: string[], targetH: number) => {
+          try {
+            const norm = await normalizeOfficialFont(frames, targetH, {});
+            return norm.dataUrls?.[0] || '';
+          } catch {
+            /* 单张缩放失败不影响其它素材 */
+            return '';
+          }
+        },
+      });
+      if (planned?.bytes?.length) out.extraFiles.push({name: planned.name, bytes: planned.bytes});
     }
   }
   return out;
@@ -1363,6 +1281,8 @@ export async function compileFullProject(
     /** 简易稿导入官方包时，用户自选控件槽图片的 dataURL（键同 iconAssetId）。 */
     slotIconImages?: Record<string, string>;
     author?: string;
+    /** FX-2322：简易稿在官方源稿上新加/换过的图片字节（壁纸 bgphoto、img-* 图层等）。 */
+    extraAssets?: {id: string; ext: string; bytes: Uint8Array}[];
   } = {},
 ): Promise<CompileOutcome> {
   const normalizedTarget = normalizeTargetId(targetId);
@@ -1434,11 +1354,16 @@ export async function compileFullProject(
   const isForegroundComponent = (component: any) => component && String(component.type) === 'image'
     && (String(component.binding?.layer || '') === 'foreground' || component.style?.foreground === true);
   const extraAssets: {id: string; ext: string; bytes: Uint8Array}[] = [];
+  for (const extra of options.extraAssets ?? []) {
+    const id = String(extra?.id || '').trim();
+    if (!id || !extra?.bytes?.length || extraAssets.some(a => a.id === id)) continue;
+    extraAssets.push({id, ext: String(extra.ext || 'png'), bytes: extra.bytes});
+  }
   let foregroundPngBase64 = bake.foregroundPngBase64 || '';
   if (foregroundPngBase64) {
     const fgBytes = decodeBase64(foregroundPngBase64);
-    if (fgBytes?.length) extraAssets.push({id: 'fgphoto', ext: 'png', bytes: fgBytes});
-    else foregroundPngBase64 = '';
+    if (fgBytes?.length && !extraAssets.some(a => a.id === 'fgphoto')) extraAssets.push({id: 'fgphoto', ext: 'png', bytes: fgBytes});
+    else if (!fgBytes?.length) foregroundPngBase64 = '';
   }
   const packagingDesign: Record<string, any> = {
     ...designWithFonts,

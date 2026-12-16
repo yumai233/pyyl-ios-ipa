@@ -199,6 +199,16 @@ export function normalizeDesign(raw: unknown): Design | null {
   const binTargets = Array.isArray(binTargetsRaw) ? binTargetsRaw.map(x => String(x)).filter(Boolean) : undefined;
   const rawMode = str(pick(raw, ['installMode', 'install_mode']));
   const installMode = rawMode === 'zip' || rawMode === 'legacy-bin' || rawMode === 'none' ? rawMode : undefined;
+  /* FX-2331：老架构标记以服务端 legacyArch 为准；老缓存没有该字段时按 source/madeVia 兜底。 */
+  const rawLegacyArch = bool(pick(raw, ['legacyArch', 'legacy_arch']));
+  const rawSource = str(pick(raw, ['source', 'sourceKind']));
+  const rawMadeVia = str(pick(raw, ['madeVia', 'made_via']));
+  const legacyArch =
+    rawLegacyArch !== undefined
+      ? rawLegacyArch
+      : rawSource || rawMadeVia
+        ? rawSource !== 'binwork' || rawMadeVia !== 'app'
+        : undefined;
   const rawNumId = pick(raw, ['numId', 'num_id', 'workId']);
   const numId = typeof rawNumId === 'number' && Number.isFinite(rawNumId)
     ? rawNumId
@@ -240,6 +250,7 @@ export function normalizeDesign(raw: unknown): Design | null {
     packageBytes,
     packageSha256: str(pick(raw, ['packageSha256', 'sha256'])),
     installMode,
+    legacyArch,
     packages,
     hasPackages: bool(pick(raw, ['hasPackages'])) ?? Boolean(packages?.length),
   };

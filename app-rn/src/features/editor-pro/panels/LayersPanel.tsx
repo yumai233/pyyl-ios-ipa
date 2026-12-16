@@ -11,6 +11,7 @@ import {colors, radius, space} from '../../../design/tokens';
 import {Pressable} from '../../../ui/Pressable';
 import {Text} from '../../../ui/Text';
 import {Icon} from '../../../ui/Icon';
+import {LockStatusButton} from '../../../ui/LockStatusButton';
 import type {ProEditor} from '../useProEditor';
 
 const TYPE_LABEL: Record<string, string> = {
@@ -80,7 +81,6 @@ export function ElementsPanel({editor, embedded = false}: {editor: ProEditor; em
               <Text variant="label" color="muted2" numberOfLines={1}>
                 {label} · {Math.round(layer.box.w)}×{Math.round(layer.box.h)}
                 {component.visible === false ? ' · 已隐藏' : ''}
-                {component.locked ? ' · 已锁定' : ''}
               </Text>
             </View>
             <Pressable
@@ -90,13 +90,11 @@ export function ElementsPanel({editor, embedded = false}: {editor: ProEditor; em
               style={styles.iconBtn}>
               <Icon name={component.visible === false ? 'eyeOff' : 'eye'} size={16} color={component.visible === false ? 'muted2' : 'text'} />
             </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={component.locked ? '解锁' : '锁定'}
+            <LockStatusButton
+              locked={Boolean(component.locked)}
               onPress={() => editor.toggleLock(layer.id)}
-              style={styles.iconBtn}>
-              <Icon name="lock" size={16} color={component.locked ? 'accent' : 'muted2'} />
-            </Pressable>
+              compact
+            />
           </Pressable>
         );
       })}

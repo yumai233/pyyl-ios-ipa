@@ -1,6 +1,9 @@
 import React, {useEffect, useState} from 'react';
 import {Image, StyleSheet, View} from 'react-native';
+import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {colors} from '../design/tokens';
+import {dur, easing, motionEnabled, motionMs} from '../design/motion';
+import {Pressable} from './Pressable';
 import {Text} from './Text';
 
 type Props = {
@@ -47,6 +50,46 @@ export function Avatar({name, size = 36, uri}: Props) {
         </Text>
       )}
     </View>
+  );
+}
+
+type SpinProps = Props & {
+  /** 无障碍标签（默认「点击头像转一圈」）。 */
+  label?: string;
+};
+
+/**
+ * 可点击转圈的头像（2026-12-16 站长：作者主页头像点一下转一圈）。
+ * 复用唯一 Avatar 形态，只在外面加一层旋转动画；点一次 +360°，
+ * 连点会在当前角度上继续转，不会跳回 0；关闭动效时不转。
+ */
+export function SpinningAvatar({name, size = 36, uri, label = '点击头像转一圈'}: SpinProps) {
+  const spin = useSharedValue(0);
+  const spinStyle = useAnimatedStyle(() => {
+    try {
+      return {transform: [{rotate: `${spin.value}deg`}]};
+    } catch {
+      return {};
+    }
+  });
+  const spinOnce = () => {
+    if (!motionEnabled()) return;
+    spin.value = withTiming(spin.value + 360, {
+      duration: motionMs(dur.sheet),
+      easing: easing.decel,
+    });
+  };
+  return (
+    <Animated.View style={[{width: size, height: size, borderRadius: size / 2}, spinStyle]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityHint="点一下头像转一圈"
+        onPress={spinOnce}
+        hitSlop={6}>
+        <Avatar name={name} size={size} uri={uri} />
+      </Pressable>
+    </Animated.View>
   );
 }
 

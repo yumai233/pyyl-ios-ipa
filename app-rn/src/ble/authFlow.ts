@@ -79,6 +79,14 @@ export async function authenticateWatch(
 
   /* CorosLink `watchReportsKeyId`：模型是 PACE 4 时手表必定报 key checksum，0000=无密钥。 */
   const keyIdReported = /\bPACE\s*4\b/i.test(`${deviceName} ${modelNumber}`);
+  const reportedKeyId = (challenge[7] & 0xff) | ((challenge[8] & 0xff) << 8);
+  const reportedHex = keyIdHex(reportedKeyId);
+  const ownHex = auth.keyIdHex();
+  let mismatchNoted = false;
+  if (reportedKeyId !== 0 && ownHex && reportedHex !== ownHex) {
+    mismatchNoted = true;
+    void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
+  }
   let signed: Uint8Array;
   try {
     signed = await auth.signBytes(first, challenge, {keyIdReported});
@@ -87,6 +95,9 @@ export async function authenticateWatch(
     if (/COROS_LOGIN_REQUIRED/.test(reason)) {
       throw new Error('装表盘需要先登录高驰账号（手表绑定认证）。');
     }
+    if (!mismatchNoted && /不一致/.test(reason) && ownHex) {
+      void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
+    }
     throw new Error(`手表认证失败：${reason}`);
   }
   log(`签名成功（challenge ${challenge.length} 字节）`);
@@ -94,7 +105,12 @@ export async function authenticateWatch(
   const resp = await transport.controlExchange(signed, OPCODE_AUTH, 240, 15000);
   if (!resp) throw new Error('手表没有回应认证结果（0xA5 超时）');
   if (resp.length !== 17 || (resp[0] & 7) !== BIND_STATUS.success) {
+    /* CorosLink：只有手表明确回 signatureRejected(4) 才记 rejected。 */
+    if (resp.length === 17 && (resp[0] & 7) === BIND_STATUS.authFailed && resp[10] === BIND_REASON.signatureRejected) {
+      void auth.recordWatchKeyCheck('rejected', deviceName).catch(() => {});
+    }
     throw new Error(`手表拒绝认证：${describeBindReply(resp)}。${bindRefusalMessage(resp)}`);
   }
+  void auth.recordWatchKeyCheck('ok', deviceName).catch(() => {});
   log('认证通过');
 }

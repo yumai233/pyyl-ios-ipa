@@ -8,7 +8,7 @@
  * 怎么读这张表：
  *   · `label` 是用户在发布面板里看到的名字；
  *   · `targetId` 是**编译目标**（引擎只认这 8 个分辨率组，见
- *     `src/watchfaces/bincompiler/watchfaceTargets.mjs`）；
+ *     `src/watchfaces/watchfaceTargets.mjs`）；
  *   · 同一分辨率的机型编译结果完全相同（例如 PACE 3 / PACE 2 / PACE M1 / KIPRUN 都是 240 MIP），
  *     所以它们共用 `pace-3` 这一组 —— 与网页端 linkGroup 同一个口径。
  *

@@ -1,7 +1,7 @@
 import React, {useEffect, useRef} from 'react';
 import {ActivityIndicator, Animated, StyleSheet, View, type TextStyle, type ViewStyle} from 'react-native';
 import {colors, radius, space} from '../design/tokens';
-import {dur} from '../design/motion';
+import {dur, easing} from '../design/motion';
 import {Pressable} from './Pressable';
 import {Text} from './Text';
 
@@ -40,22 +40,23 @@ export function Button({
   const palette = VARIANTS[isDisabled && variant === 'primary' ? 'disabled' : variant];
   const showProgress = progress !== undefined;
   const percent = progress == null ? null : Math.round(progress * 100);
-  const pulse = useRef(new Animated.Value(0.45)).current;
-
+  /* FX-2318：进度条只给「真正读取/发送到」的那一段上色，没到的地方保持透明不着色；
+     宽度用补间滑过去（不跳格），进度比例只来自真实回调，不拿假定时器补。 */
+  const fill = useRef(new Animated.Value(0)).current;
+  const ratio = progress == null ? 0 : Math.max(0, Math.min(1, progress));
   useEffect(() => {
-    if (!showProgress || progress != null) {
-      pulse.setValue(0.45);
+    if (!showProgress) {
+      fill.setValue(0);
       return;
     }
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulse, {toValue: 1, duration: dur.pulse, useNativeDriver: true}),
-        Animated.timing(pulse, {toValue: 0.35, duration: dur.pulse, useNativeDriver: true}),
-      ]),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [showProgress, progress, pulse]);
+    Animated.timing(fill, {
+      toValue: ratio,
+      duration: dur.accent,
+      easing: easing.decel,
+      useNativeDriver: false,
+    }).start();
+  }, [showProgress, ratio, fill]);
+  const fillWidth = fill.interpolate({inputRange: [0, 1], outputRange: ['0%', '100%']});
 
   return (
     <Pressable
@@ -68,7 +69,7 @@ export function Button({
       style={[
         styles.base,
         size === 'small' && styles.small,
-        palette.container,
+        showProgress ? styles.progressTrack : palette.container,
         full && styles.full,
         style,
       ]}>
@@ -76,17 +77,13 @@ export function Button({
         <>
           <Animated.View
             pointerEvents="none"
-            style={[
-              styles.progressFill,
-              {width: percent == null ? '36%' : `${Math.max(3, percent)}%`},
-              percent == null && {opacity: pulse},
-            ]}
+            style={[styles.progressFill, {width: fillWidth}]}
           />
           <View style={styles.content}>
             <Text
               variant={size === 'small' ? 'caption' : 'secondary'}
               weight="600"
-              style={[palette.text, size === 'small' && styles.smallText]}>
+              style={[palette.text, styles.progressText, size === 'small' && styles.smallText]}>
               {percent == null ? label : `${label} ${percent}%`}
             </Text>
           </View>
@@ -144,14 +141,22 @@ const styles = StyleSheet.create({
   smallText: {fontSize: 13},
   full: {alignSelf: 'stretch'},
   content: {flexDirection: 'row', alignItems: 'center'},
+  /* 未读取区域透明（不涂色），只有填充段用主色。 */
+  progressTrack: {
+    backgroundColor: 'transparent',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    overflow: 'hidden',
+  },
   progressFill: {
     position: 'absolute',
     left: 0,
     top: 0,
     bottom: 0,
-    backgroundColor: 'rgba(255,255,255,0.30)',
+    backgroundColor: colors.accent,
     borderRadius: radius.pill,
   },
+  progressText: {color: colors.text},
   icon: {marginRight: space.s},
 });
 

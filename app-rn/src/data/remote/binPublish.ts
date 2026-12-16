@@ -6,7 +6,7 @@
  * 走 `accountCall` 以带上引力号的 HttpOnly Cookie。
  */
 import {encodeBase64} from '../local/base64';
-import {accountCall} from '../../web/account/client';
+import {accountCall, APP_DEVICE_NAME} from '../../web/account/client';
 
 export type PublishBinInput = {
   name: string;
@@ -80,6 +80,10 @@ export async function publishPackage(input: PublishPackageInput): Promise<Publis
     tags: input.tags ?? [],
     coverBase64,
     packages,
+    /* 2026-12-16：App 发布显式打来源端/设备标识（后台作品管理可筛「来自 App」并按设备细分）。 */
+    sourcePlatform: 'app',
+    sourceDevice: APP_DEVICE_NAME,
+    targetId: input.targetId,
   };
   const res = await accountCall('POST', '/api/editor/publish-package', body, 180000);
   if (res.status !== 200 || res.body?.ok !== true) {
@@ -109,6 +113,8 @@ export async function publishBin(input: PublishBinInput): Promise<PublishBinResu
     coverBase64,
     binBase64: bins.length ? '' : encodeBase64(input.bytes as Uint8Array),
     bins: bins.map(b => ({targetId: b.targetId, label: b.label, binBase64: encodeBase64(b.bytes)})),
+    sourcePlatform: 'app',
+    sourceDevice: APP_DEVICE_NAME,
   };
   const res = await accountCall('POST', '/api/editor/publish-bin', body, 180000);
   if (res.status !== 200 || res.body?.ok !== true) {

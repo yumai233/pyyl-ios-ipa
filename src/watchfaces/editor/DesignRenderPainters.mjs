@@ -1261,12 +1261,30 @@ export const RENDER_PAINTERS = {
     const part = b.part === "hours" || b.part === "minutes" || b.part === "seconds" ? b.part : "hourMinute";
     const slots = part === "hourMinute" ? (b.showSeconds ? 6 : 4) : 2;
     const suffix = b.showAmPmIcon ? (/\b(AM|PM)\b/i.exec(raw)?.[1] || "") : "";
-    return paintFirmwareDigits(ctx, info, digits.slice(0, slots), {
+    const painted = paintFirmwareDigits(ctx, info, digits.slice(0, slots), {
       /* FX-1233：勾了「隐藏固件冒号」时预览也不画，避免和独立冒号层叠成两个。 */
       slots, colonAt: part === "hourMinute" && b.hideColon !== true ? 2 : -1, suffix, suffixAt: "block",
       /* FX-1191：时间字模扩边 + 槽位补偿，效果完整（别的数字只能裁切）。 */
       effectsExpand: true,
     });
+    /* 2026-12-16：源包自带 `colon_icon` 的冒号图标（Link 预览同款源图），由 ImportSourceAssets
+       算好中点位置挂到小时层；以前这里只画系统字体 ":" 或干脆没有冒号。 */
+    const sourceColon = info.style?.sourceColon;
+    if (part === "hours" && sourceColon && info.mode !== "aod" && info.assets instanceof Map) {
+      const asset = info.assets.get(String(sourceColon.assetId || ""));
+      const image = asset && (asset.image || asset);
+      const scale = Number(info.scale) > 0 ? Number(info.scale) : 1;
+      if (image && typeof ctx.drawImage === "function") {
+        ctx.drawImage(
+          image,
+          Number(sourceColon.x) * scale,
+          Number(sourceColon.y) * scale,
+          Math.max(1, Number(sourceColon.w)) * scale,
+          Math.max(1, Number(sourceColon.h)) * scale,
+        );
+      }
+    }
+    return painted;
   },
 
   number(ctx, info) {

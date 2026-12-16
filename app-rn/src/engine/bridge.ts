@@ -91,19 +91,13 @@ function validate(design: EditorDesign): string[] {
   const errors: string[] = [];
   const visible = design.layers.filter(l => l.visible);
   /**
-   * 2026-12-14（站长）：时间在简易编辑器里**永远是拆开的**（时 / 分 / 冒号，带秒再有一块秒）。
-   * 以前这里只认整段时间 `kind === 'time'` ⇒ 第 3 步放了「时 + 分」，第 8 步却报
-   * 「时间必须有一份」、也不允许编译。判据改成「有一份完整时间」：
-   *   · 整段时间 `time`；或
-   *   · 小时 + 分钟两块都在（秒可有可无）。
+   * 2026-12-16（站长）：「哪怕用户没有添加时间，它仍然可以安装表盘」——
+   * **不再要求必须有一份时间**（官方模板/表盘导入的元素形态各异，用户自己做的纯日期/数据表盘也应能装）。
+   * 只保留「重复/互相冲突的时间层」这类真正会让表盘出错的检查。
    */
   const wholeTime = visible.filter(l => l.kind === 'time');
   const hours = visible.filter(l => l.kind === 'hours');
   const minutes = visible.filter(l => l.kind === 'minutes');
-  const hasSplitTime = hours.length > 0 && minutes.length > 0;
-  if (!wholeTime.length && !hasSplitTime) {
-    errors.push('时间必须有一份：先放一份时间（时 / 分）再继续');
-  }
   if (wholeTime.length > 1) errors.push('时间只能有一份，删掉多余的那一个');
   if (wholeTime.length && (hours.length || minutes.length)) {
     errors.push('整段时间和「时 / 分」只能留一种：删掉其中一套');
@@ -388,6 +382,8 @@ export type RenderDesignPayload = {
   passthrough?: Array<{assetId: string; x: number; y: number; width: number; height: number; masterScale?: number; configKey?: string}>;
   values?: Record<string, number>;
   at?: string;
+  /** FX-2322：预览/烘焙一律按圆形 canvas arc 裁切（超出画布的部分裁掉）。 */
+  roundMode?: 'arc';
   /** 2026-12-15（对账）：发布烘焙模式（与网页 bakeStaticForPublish 同链：追加图标/单位 + 圆形路径裁切）。 */
   bakeMode?: boolean;
   bakeOverlay?: {
@@ -631,6 +627,27 @@ export function editorDesignFromPackage(
   const geomScale = 466 / master;
   const background = (design.background as Record<string, unknown>) ?? {};
   const bgColor = typeof background.color === 'string' ? background.color : '#FBF8F2';
+  /* 2026-12-16：公开设计源包把背景放在 `assets/images/<imageId>.png`，设计里只有
+     `background.imageId`（如 bg_import）没有 dataUri。以前简易编辑器只看 background.dataUri，
+     改编/导入后背景变空白；这里按源包条目把背景图补成 backgroundImage。 */
+  const backgroundEntry = (() => {
+    if (typeof background.dataUri === 'string' && background.dataUri) return null;
+    const rawId = String(background.imageId || '').trim();
+    if (!rawId) return null;
+    const candidates = /\.(png|jpe?g|webp)$/i.test(rawId)
+      ? [rawId]
+      : [`assets/images/${rawId}.png`, `${rawId}.png`, rawId];
+    for (const candidate of candidates) {
+      const hit = findAssetEntry(candidate);
+      if (hit) return hit;
+    }
+    return null;
+  })();
+  const backgroundDataUri = typeof background.dataUri === 'string' && background.dataUri
+    ? background.dataUri
+    : backgroundEntry
+      ? entryDataUrl(backgroundEntry)
+      : '';
   const layers: Layer[] = [];
   /* FX-2237bv（站长：「analog 指针在简易编辑器里没建模」）：
      指针这类我们还没建模的组件**原样带着走**（`rawComponents`），
@@ -1043,17 +1060,31 @@ export function editorDesignFromPackage(
     }
     return out.length ? out : null;
   })();
+  const explicitOrigin = String((design as Record<string, any>).origin || '');
+  const origin = explicitOrigin === 'made' || explicitOrigin === 'remix' || explicitOrigin === 'import' || explicitOrigin === 'gallery'
+    ? explicitOrigin
+    : (design.importMeta && typeof design.importMeta === 'object' ? 'import' : 'made');
   return {
     id: `draft-${Date.now()}`,
     name: String(manifest.name ?? design.name ?? '导入的表盘'),
     targetId,
+    origin,
     ...(design.importMeta && typeof design.importMeta === 'object'
-      ? {origin: 'import' as const, importMeta: JSON.parse(JSON.stringify(design.importMeta)) as Record<string, unknown>}
+      ? {importMeta: JSON.parse(JSON.stringify(design.importMeta)) as Record<string, unknown>}
+      : null),
+    ...((design as Record<string, any>).remixOf && typeof (design as Record<string, any>).remixOf === 'object'
+      ? {remixOf: JSON.parse(JSON.stringify((design as Record<string, any>).remixOf))}
+      : null),
+    ...(Array.isArray((design as Record<string, any>).replacedParts)
+      ? {replacedParts: JSON.parse(JSON.stringify((design as Record<string, any>).replacedParts))}
+      : null),
+    ...(typeof (design as Record<string, any>).sourceSha === 'string'
+      ? {sourceSha: String((design as Record<string, any>).sourceSha)}
       : null),
     palette: [bgColor, bgColor],
     layers: layers.length ? layers : [],
-    ...(typeof background.dataUri === 'string' && /^(data:|file:)/.test(background.dataUri)
-      ? {backgroundImage: background.dataUri}
+    ...(backgroundDataUri && /^(data:|file:)/.test(backgroundDataUri)
+      ? {backgroundImage: backgroundDataUri}
       : null),
     aod: {mode: 'custom', backgroundColor: aodColor, layers: aodLayers},
     ...(rawComponents.length ? {rawComponents} : null),

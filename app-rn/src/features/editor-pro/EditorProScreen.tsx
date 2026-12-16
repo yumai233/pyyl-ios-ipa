@@ -598,6 +598,34 @@ export function EditorProScreen() {
     ];
   }, [editor]);
 
+  if (editor.loading || editor.loadError) {
+    return (
+      <View style={[styles.root, {paddingTop: insets.top, paddingHorizontal: space.screenPadding}]}>
+        <View style={styles.header}>
+          <BackButton
+            onPress={() => {
+              leavingRef.current = true;
+              if (route.params?.fromCreate) navigation.navigate('Tabs', {screen: 'Create'});
+              else navigation.goBack();
+            }}
+          />
+          <View style={styles.titleBlock}>
+            <Text variant="label" weight="700" numberOfLines={1} style={styles.titleName}>
+              {editor.loadError ? '草稿没有打开' : '正在打开设计稿…'}
+            </Text>
+          </View>
+        </View>
+        {editor.loadError ? (
+          <View style={{paddingTop: space.xl}}>
+            <Text variant="caption" color="muted" style={{lineHeight: 20}}>
+              {editor.loadError}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       {/* 顶栏（网页 `.fe-top`）：返回 / 保存 / 发布；项目名与状态在画布下方那一行。 */}
@@ -652,10 +680,9 @@ export function EditorProScreen() {
         </Pressable>
       </View>
 
-      {/* 网页 FX-2026d：品牌水印两行，放在预览上方、不遮内容。 */}
+      {/* 2026-12-16：品牌水印浓缩成一句话，放在预览上方、不遮内容。 */}
       <View style={styles.brandRow}>
-        <Text variant="caption" weight="800" color="accent">高驰表盘 · 跑有引力</Text>
-        <Text variant="label" color="muted2">微信公众号 跑有引力</Text>
+        <Text variant="caption" weight="800" color="accent">高驰表盘就是跑有引力</Text>
       </View>
 
       {/* FX-2237ad / FX-2237at：预览永远钉在顶部（不参与滚动）；

@@ -13,6 +13,7 @@ import {Pressable} from '../ui/Pressable';
 import {Button} from '../ui/Button';
 import {colors, radius, space} from '../design/tokens';
 import {listOfficialFonts, type OfficialFontItem} from '../data/remote/officialFonts';
+import {WATCH_TARGETS} from '../domain/fixtures';
 import {kv} from '../data/local/kv';
 import {Icon} from '../ui/Icon';
 
@@ -23,6 +24,8 @@ type Props = {
   onClose: () => void;
   onPick: (item: OfficialFontItem) => void | Promise<void>;
   initialKind?: OfficialFontKind;
+  /** 当前设计的目标机型屏宽（390/416/466…）；官方字库按机型切换，缺省显示全部。 */
+  initialScreen?: number;
   /** 需要登录时的提示动作（跳「我的」/ 绑定高驰）。 */
   onLogin?: () => void;
   onBindCoros?: () => void;
@@ -36,15 +39,26 @@ const KINDS: {id: OfficialFontKind; label: string}[] = [
 
 const PAGE = 40;
 
+function screenLabelOf(screen: number): string {
+  const sc = Number(screen) || 0;
+  const hits = WATCH_TARGETS.filter(item => item.screen === sc || item.width === sc);
+  const names = [...new Set(hits.map(item => item.label))];
+  if (!names.length) return `${sc}px`;
+  return names.length > 1 ? `${names[0]} 等 · ${sc}` : `${names[0]} · ${sc}`;
+}
+
 export function OfficialFontPicker({
   visible,
   onClose,
   onPick,
   initialKind = 'digits',
+  initialScreen,
   onLogin,
   onBindCoros,
 }: Props) {
   const [kind, setKind] = useState<OfficialFontKind>(initialKind);
+  const [screen, setScreen] = useState<number>(Number(initialScreen) || 0);
+  const [screens, setScreens] = useState<{screen: number; count: number}[]>([]);
   const [query, setQuery] = useState('');
   const [role, setRole] = useState('');
   const [view, setView] = useState<'unique' | 'face'>('unique');
@@ -79,6 +93,7 @@ export function OfficialFontPicker({
       const result = await listOfficialFonts({
         kind,
         role,
+        screen,
         view,
         q: query.trim(),
         offset: nextOffset,
@@ -96,14 +111,21 @@ export function OfficialFontPicker({
         setLoading(false);
         return;
       }
+      setScreens(result.screens || []);
       setItems(prev => (reset ? result.items : [...prev, ...result.items]));
       setTotal(result.total);
       setHasMore(result.hasMore);
       setRoles(result.roles);
       setLoading(false);
     },
-    [favOnly, favs, kind, query, role, view],
+    [favOnly, favs, kind, query, role, screen, view],
   );
+
+  /* 打开 / 切机型：默认回到当前设计的机型桶（与网页一致）。 */
+  useEffect(() => {
+    if (!visible) return;
+    setScreen(Number(initialScreen) || 0);
+  }, [visible, initialScreen]);
 
   /* 条件变化 ⇒ 从第一页重新读。 */
   useEffect(() => {
@@ -111,7 +133,7 @@ export function OfficialFontPicker({
     setOffset(0);
     void load(0, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, kind, role, view, favOnly]);
+  }, [visible, kind, role, view, favOnly, screen]);
 
   /* 搜索防抖。 */
   useEffect(() => {
@@ -143,6 +165,30 @@ export function OfficialFontPicker({
     <Sheet visible={visible} onClose={onClose} heightRatio={0.88} expandable>
       <View style={styles.body}>
         <Text variant="headline" weight="800">官方字模</Text>
+
+        {/* FX-2622：与网页官方字库同口径——按目标机型（屏幕宽度）切换桶，不把 390/466 的字模混排。 */}
+        {screens.some(item => item.screen !== 800) ? (
+          <View style={styles.modelRow}>
+            <Text variant="label" weight="700" color="muted" style={styles.modelLabel}>机型</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.modelChips}>
+              {[{screen: 0, count: 0}, ...screens.filter(item => item.screen !== 800)].map(item => {
+                const on = item.screen === screen;
+                return (
+                  <Pressable
+                    key={`model-${item.screen}`}
+                    onPress={() => setScreen(item.screen)}
+                    style={[styles.chip, on && styles.chipOn]}
+                    accessibilityRole="button"
+                    accessibilityState={{selected: on}}>
+                    <Text variant="caption" weight={on ? '800' : '600'} color={on ? 'onAccent' : 'text'}>
+                      {item.screen ? screenLabelOf(item.screen) : '全部'}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        ) : null}
 
         <TextInput
           value={query}
@@ -224,7 +270,7 @@ export function OfficialFontPicker({
                   style={[styles.card, picking === font.id && styles.cardOn]}>
                   {font.previews && font.previews.length ? (
                     <View style={styles.previewRow}>
-                      {font.previews.slice(0, 2).map((src, index) => (
+                      {font.previews.slice(0, 4).map((src, index) => (
                         <Image key={`${font.id}-${index}`} source={{uri: src}} style={styles.previewGlyph} resizeMode="contain" />
                       ))}
                     </View>
@@ -294,6 +340,9 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   chips: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginBottom: space.s},
+  modelRow: {marginBottom: 6},
+  modelLabel: {marginBottom: 4},
+  modelChips: {flexDirection: 'row', gap: 6, paddingRight: 4},
   chipsWrap: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 6},
   viewRow: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 6},
   sum: {paddingBottom: 6},
@@ -330,9 +379,9 @@ const styles = StyleSheet.create({
   cardOn: {borderColor: colors.accent, backgroundColor: colors.accentPill},
   cardFoot: {flexDirection: 'row', alignItems: 'center', gap: 4},
   cardName: {flex: 1, minWidth: 0},
-  previewRow: {flexDirection: 'row', gap: 4, alignItems: 'center', justifyContent: 'center', paddingBottom: 2},
+  previewRow: {flexDirection: 'row', gap: 3, alignItems: 'center', justifyContent: 'center', paddingBottom: 2, width: '100%'},
   previewEmpty: {height: 34},
-  previewGlyph: {width: 30, height: 30, borderRadius: 6, backgroundColor: colors.sand},
+  previewGlyph: {flex: 1, height: 34, borderRadius: 6, backgroundColor: colors.sand},
   pickingBox: {gap: 4, paddingTop: 4},
   pickingTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, overflow: 'hidden'},
   pickingFill: {height: 4, width: '42%', borderRadius: 2, backgroundColor: colors.accent, opacity: 0.7},

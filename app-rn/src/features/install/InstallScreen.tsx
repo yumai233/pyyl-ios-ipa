@@ -13,7 +13,15 @@ import {ActivityIndicator, Alert, Image, ScrollView, StyleSheet, TextInput, View
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import Animated, {useAnimatedProps, useAnimatedStyle, useSharedValue, withTiming, ZoomIn} from 'react-native-reanimated';
+import Animated, {
+  useAnimatedProps,
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming,
+  ZoomIn,
+} from 'react-native-reanimated';
 import Svg, {Circle} from 'react-native-svg';
 import {colors, radius, space} from '../../design/tokens';
 import {easing, motionMs} from '../../design/motion';
@@ -31,7 +39,9 @@ import {listSlotFaces, rememberSlotFace, type SlotFace} from '../../data/local/s
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
 import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
 import {useWatchConnection} from '../../ble/useWatchConnection';
+import type {InstallPhase} from '../../ble/transport';
 import type {RootStackParamList} from '../../app/navigation/types';
+import {trackInstallStep} from '../../app/appStats';
 
 const EMPTY = 0xffffffff;
 const slotEmpty = (id: number | undefined) => id === undefined || (id >>> 0) === EMPTY;
@@ -46,13 +56,18 @@ export function InstallScreen() {
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const route = useRoute<RouteProp<RootStackParamList, 'Install'>>();
   const designId = route.params?.designId ?? '';
+  const watchKey = String(route.params?.key || designId || '').slice(0, 64);
   const insets = useSafeAreaInsets();
   const conn = useWatchConnection();
   const transport = bleSession.transport;
 
+  /* FX-2318（站长）：上架作品「上架是什么，安装在用户设备上就是什么样」——
+     市场/别人作品安装屏不能改名（只读展示上架名）；只有自己的作品/改编稿允许重命名。 */
+  const allowRename = route.params?.allowRename === true;
   const initialName = String(route.params?.name || '').trim();
-  const [name, setName] = useState(initialName === '未命名表盘' ? '' : initialName);
-  /* 2026-12-15（站长）：安装前必须让用户填写表盘名字，绝不允许「未命名表盘」装进去。 */
+  const [name, setName] = useState(
+    initialName === '未命名表盘' ? (allowRename ? '' : initialName) : initialName,
+  );
   const cleanName = name.trim();
   const nameReady = Boolean(cleanName) && cleanName !== '未命名表盘';
   const coverUrl = route.params?.coverUrl;
@@ -62,7 +77,9 @@ export function InstallScreen() {
   const [selected, setSelected] = useState(0);
   const [stage, setStage] = useState<Stage>('choose');
   const [pct, setPct] = useState(0);
-  const [phase, setPhase] = useState('');
+  /** Link 同款阶段：auth → slot → transfer → verify（安装屏只负责发送，安装包在进屏前已准备好）。 */
+  const [sendPhase, setSendPhase] = useState<InstallPhase>('auth');
+  const [autoPending, setAutoPending] = useState(route.params?.autoStart === true);
   const [error, setError] = useState('');
   const [scanVisible, setScanVisible] = useState(false);
   const [bindOpen, setBindOpen] = useState(false);
@@ -101,11 +118,27 @@ export function InstallScreen() {
       /* 2026-12-15（对齐 Link）：读槽位失败时绝不能造 10 个假空槽让用户乱装 ——
          用户会以为槽位 1 是空的，实际覆盖了别的表盘；现在保留错误原因并要求重试。 */
       setSlots(null);
-      setSlotsError(e instanceof Error ? e.message : '读不到手表上的槽位');
+      const msg = e instanceof Error ? e.message : '读不到手表上的槽位';
+      const code = (e as {code?: string})?.code || '';
+      trackInstallStep('slot_fail', {
+        ok: false,
+        mode: 'ble',
+        message: code ? `${code}: ${msg}` : msg,
+        watchfaceId: watchKey,
+        firmwareType: bleSession.connected?.target?.id || '',
+      });
+      const needCoros = code === 'BLE_AUTH_REQUIRED' || /COROS_LOGIN|高驰账号|还没有登录/.test(msg);
+      if (needCoros) {
+        /* 首次装表还没登录高驰：直接弹登录，不再让用户卡在「读不到槽位」重试。 */
+        setSlotsError('');
+        setBindOpen(true);
+      } else {
+        setSlotsError(msg);
+      }
     } finally {
       if (seq === loadSeq.current) setLoadingSlots(false);
     }
-  }, [transport]);
+  }, [transport, watchKey]);
 
   useFocusEffect(
     useCallback(() => {
@@ -122,25 +155,39 @@ export function InstallScreen() {
   const install = useCallback(
     async (slot: number) => {
       if (stage === 'sending') return;
+      const trackTarget = bleSession.connected?.target?.id || '';
+      const track = (st: string, opts: {ok?: boolean; ms?: number; message?: string} = {}) =>
+        trackInstallStep(st, {...opts, mode: 'ble', watchfaceId: watchKey, firmwareType: trackTarget});
       if (!nameReady) {
-        setError('请先在「表盘名称」里填一个名字，再安装到手表。');
+        track('blocked_name', {ok: false, message: allowRename ? 'missing_name' : 'missing_published_name'});
+        setError(
+          allowRename
+            ? '请先在「表盘名称」里填一个名字，再安装到手表。'
+            : '缺少表盘名称，无法安装到手表。',
+        );
         return;
       }
       /* 2026-12-15：会话可能还在从本机固化凭据恢复（冷启动/刚连上）——
          先等 restore 再判断，别明明登录过了还弹「登录高驰」。 */
       if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
       if (!auth.isLoggedIn()) {
+        track('blocked_login', {ok: false, message: 'coros_login_required'});
         setBindOpen(true);
         return;
       }
       setSelected(slot);
       setError('');
+      /* FX-2323（对齐 Link）：进入本屏前安装包已经下载/编译好；这里只有发送 + 核对一条进度。
+         进度弧 0..100 完全按 BLE 真实 sent/total（每发完一块推进），不再混入下载/编译阶段。 */
       setStage('sending');
       setPct(0);
-      setPhase('正在准备…');
+      setSendPhase('auth');
+      const sendStartedAt = Date.now();
+      let lastPhase = '';
+      track('send_start', {ok: true});
       try {
         const bin = await files.readPackage(designId);
-        if (!bin) throw new Error('安装包不在了，请回作品页重新下载');
+        if (!bin) throw new Error('安装包还没准备好，请返回作品页重新点「安装」');
         /* 2026-12-15（对齐 Link）：把加载槽位时的 faceId 作为预期值交给传输层，
            写入前再读一次槽位，若期间被手表/别的 App 改了就不覆盖；占用槽必须确认覆盖。 */
         const slotId = (slots?.[slot] ?? EMPTY) >>> 0;
@@ -148,11 +195,20 @@ export function InstallScreen() {
           replaceSlot: slot,
           expectedFaceId: slotId === EMPTY ? null : slotId,
           replaceExisting: slotId !== EMPTY,
-          onPhase: setPhase,
+          onStage: phase => {
+            setSendPhase(phase);
+            if (phase !== lastPhase) {
+              lastPhase = phase;
+              track(`phase_${phase}`, {ok: true});
+            }
+          },
           onProgress: (sent, total) => {
-            setPct(Math.min(100, Math.round((sent / total) * 100)));
+            const ratio = total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0;
+            setPct(Math.max(0, Math.min(100, Math.round(ratio * 100))));
           },
         });
+        track('send_ok', {ok: true, ms: Date.now() - sendStartedAt});
+        setPct(100);
         const deviceId = bleSession.connected?.id || '';
         /* 2026-12-15：安装页没带 coverUrl 时，从草稿里补封面（完整编辑器/旧入口都能记住槽位图）。 */
         let coverForSlot = String(coverUrl || '');
@@ -168,19 +224,42 @@ export function InstallScreen() {
         setStage('done');
         await loadSlots();
       } catch (e) {
+        track('send_fail', {ok: false, ms: Date.now() - sendStartedAt, message: e instanceof Error ? e.message : 'install_failed'});
         setError(e instanceof Error ? e.message : '安装失败');
         setStage('choose');
         /* 如果还没开始写块就失败（认证 / 槽位已变），链路还在：立即重读槽位让用户看到最新状态。 */
         if (bleSession.connected) void loadSlots();
       }
     },
-    [cleanName, designId, loadSlots, nameReady, slots, stage, transport],
+    [allowRename, cleanName, coverUrl, designId, loadSlots, nameReady, slots, stage, transport, watchKey],
   );
+
+
+  /* FX-2318：详情页点「安装」→ 安装屏直接开跑同一条进度弧。
+     只在连着手表、槽位已读到、且存在空槽位时自动开始；不自动覆盖已占用槽位
+     （10 个槽位全满仍由用户点选 + 覆盖确认，避免装错/误覆盖）。 */
+  useEffect(() => {
+    if (!autoPending) return;
+    if (stage !== 'choose' || !connected || !slots || loadingSlots || slotsError) return;
+    if (!nameReady) return;
+    const firstEmpty = slots.findIndex(slotEmpty);
+    if (firstEmpty < 0) {
+      setAutoPending(false);
+      return;
+    }
+    setAutoPending(false);
+    setSelected(firstEmpty);
+    void install(firstEmpty);
+  }, [autoPending, connected, install, loadingSlots, nameReady, slots, slotsError, stage]);
 
   /** FX-2203：覆盖确认交给系统对话框（Android Material / iOS 原生 Alert），不再自绘一层 Sheet。 */
   const confirmOverwrite = (index: number) => {
     if (!nameReady) {
-      setError('请先在「表盘名称」里填一个名字，再覆盖安装。');
+      setError(
+        allowRename
+          ? '请先在「表盘名称」里填一个名字，再覆盖安装。'
+          : '缺少表盘名称，无法覆盖安装。',
+      );
       return;
     }
     Alert.alert(
@@ -204,6 +283,20 @@ export function InstallScreen() {
   };
 
   const title = nameReady ? `安装 ${cleanName}` : '安装表盘';
+  const sendingTitle =
+    sendPhase === 'verify'
+      ? '正在验证安装结果…'
+      : sendPhase === 'transfer'
+        ? `正在发送到槽位 ${selected + 1}`
+        : sendPhase === 'slot'
+          ? '正在读取手表槽位…'
+          : sendPhase === 'auth'
+            ? '正在确认手表授权…'
+            : '正在准备发送…';
+  const sendingHint =
+    sendPhase === 'verify'
+      ? '正在确认手表里的表盘，请稍候。'
+      : '请保持应用打开，不要退出。';
 
   if (stage === 'sending' || stage === 'done') {
     return (
@@ -232,13 +325,10 @@ export function InstallScreen() {
           ) : (
             <>
               <Text variant="title" weight="700" align="center" style={styles.sendingTitle}>
-                正在发送到槽位 {selected + 1}
-              </Text>
-              <Text variant="caption" color="muted" align="center" style={styles.sendingMeta}>
-                {phase}
+                {sendingTitle}
               </Text>
               <Text variant="label" color="muted2" align="center" style={styles.sendingHint}>
-                请保持应用打开，不要退出。
+                {sendingHint}
               </Text>
             </>
           )}
@@ -262,36 +352,49 @@ export function InstallScreen() {
       <ScrollView
         contentContainerStyle={{paddingHorizontal: space.screenPadding, paddingBottom: insets.bottom + 120}}
         showsVerticalScrollIndicator={false}>
-        {/* 2026-12-15（站长）：安装前必须填写表盘名称；不允许「未命名表盘」直接装表。 */}
+        {/* FX-2318：市场/上架作品按上架名安装（只读，不能改名）；自己的作品/改编稿才给输入框改名。 */}
         <View style={styles.nameCard}>
           <View style={styles.nameHead}>
-            <Icon name="text" size={18} color={nameReady ? colors.accent : colors.err} />
+            <Icon name="text" size={18} color={allowRename && !nameReady ? colors.err : colors.accent} />
             <Text variant="secondary" weight="700">
               表盘名称
             </Text>
-            {!nameReady ? (
+            {allowRename && !nameReady ? (
               <Text variant="label" weight="700" color="err">
                 必填
               </Text>
             ) : null}
           </View>
-          <TextInput
-            value={name}
-            onChangeText={value => {
-              setName(value);
-              if (error) setError('');
-            }}
-            placeholder="安装前给这块表盘起个名字"
-            placeholderTextColor={colors.muted2}
-            maxLength={40}
-            style={[styles.nameInput, !nameReady && styles.nameInputMissing]}
-            accessibilityLabel="表盘名称，必填"
-          />
-          <Text variant="label" color={nameReady ? 'muted2' : 'err'} style={styles.nameHint}>
-            {nameReady
-              ? '安装后，手表槽位和「我的表盘」都会用这个名字。'
-              : '请填一个名字再安装；装完后这个名字会留在手表槽位记录里。'}
-          </Text>
+          {allowRename ? (
+            <>
+              <TextInput
+                value={name}
+                onChangeText={value => {
+                  setName(value);
+                  if (error) setError('');
+                }}
+                placeholder="安装前给这块表盘起个名字"
+                placeholderTextColor={colors.muted2}
+                maxLength={40}
+                style={[styles.nameInput, !nameReady && styles.nameInputMissing]}
+                accessibilityLabel="表盘名称，必填"
+              />
+              <Text variant="label" color={nameReady ? 'muted2' : 'err'} style={styles.nameHint}>
+                {nameReady
+                  ? '安装后，手表槽位和「我的表盘」都会用这个名字；自己的作品可以在这里改名。'
+                  : '请填一个名字再安装；装完后这个名字会留在手表槽位记录里。'}
+              </Text>
+            </>
+          ) : (
+            <>
+              <Text variant="secondary" weight="700" numberOfLines={2} style={styles.nameFixed}>
+                {cleanName || '未命名表盘'}
+              </Text>
+              <Text variant="label" color="muted2" style={styles.nameHint}>
+                按上架名称安装，安装后手表上显示的名字与这里一致，不能在这里改名。
+              </Text>
+            </>
+          )}
         </View>
 
         {conn.connected ? (
@@ -449,6 +552,12 @@ export function InstallScreen() {
         onClose={() => setBindOpen(false)}
         onBound={() => {
           setBindOpen(false);
+          /* 一键安装 / 还没读到槽位：登录后先重新读槽位（再按 autoPending 自动开跑或让用户选槽）；
+             槽位已读到、只是安装时发现没登录的情况，则直接继续装用户选中的槽位。 */
+          if (autoPending || !slots) {
+            void loadSlots();
+            return;
+          }
           void install(selected);
         }}
       />
@@ -461,14 +570,18 @@ export function InstallScreen() {
  * 装完换成弹出的勾。
  */
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+const AnimatedTextInput = Animated.createAnimatedComponent(TextInput);
 
 function InstallDial({stage, pct, coverUrl}: {stage: Stage; pct: number; coverUrl?: string}) {
   const progress = useSharedValue(0);
 
   useEffect(() => {
-    /* 进度按「当前值 → 新值」补间，每 1% 都滑过去，不再一跳一跳。 */
+    /* 进度按「当前值 → 新值」补间，连着上一段继续滑过去（不重置、不跳变），顺滑且显得更快。 */
     const target = stage === 'done' ? 1 : Math.max(0, Math.min(100, pct)) / 100;
-    progress.value = withTiming(target, {duration: motionMs(stage === 'done' ? 320 : 420), easing: easing.linear});
+    progress.value = withTiming(target, {
+      duration: motionMs(stage === 'done' ? 320 : 520),
+      easing: stage === 'done' ? easing.decel : easing.standard,
+    });
   }, [pct, progress, stage]);
 
   const ringProps = useAnimatedProps(() => ({strokeDashoffset: RING_C * (1 - progress.value)}));
@@ -476,7 +589,8 @@ function InstallDial({stage, pct, coverUrl}: {stage: Stage; pct: number; coverUr
   return (
     <View style={styles.dial}>
       <Svg width={RING} height={RING} style={StyleSheet.absoluteFill}>
-        <Circle cx={RING / 2} cy={RING / 2} r={RING_R} stroke={colors.panel2} strokeWidth={RING_STROKE} fill="none" />
+        {/* FX-2318：未读取/未发送到的地方保持没有颜色（透明轨道），只有已填充的弧才上色。 */}
+        <Circle cx={RING / 2} cy={RING / 2} r={RING_R} stroke="transparent" strokeWidth={RING_STROKE} fill="none" />
         <AnimatedCircle
           cx={RING / 2}
           cy={RING / 2}
@@ -522,37 +636,48 @@ function InstallDial({stage, pct, coverUrl}: {stage: Stage; pct: number; coverUr
   );
 }
 
-/** 滚轮数字：只渲染真实位数（1 位就 1 列、2 位就 2 列），整块由父级居中 ⇒ 位数变了自动重新居中。 */
+/**
+ * FX-2323：大号进度数字改成主流做法 —— UI 线程连续数字补间（逐个数滚动而不是整格跳）、
+ * 等宽数字（tabular-nums）不抖宽、每次推进带一点轻弹（spring）和柔和主色光晕；
+ * 显示的仍是真实进度 pct，只做视觉平滑。
+ */
 function Odometer({value}: {value: number}) {
-  const digits = String(Math.max(0, Math.min(100, Math.round(value)))).split('').map(Number);
-  return (
-    <View style={styles.odo}>
-      {digits.map((digit, index) => (
-        <Wheel key={`${index}-${digits.length}`} digit={digit} />
-      ))}
-    </View>
-  );
-}
-
-const WHEEL_H = 74;
-const WHEEL_W = 40;
-
-function Wheel({digit}: {digit: number}) {
-  const y = useSharedValue(digit);
+  const target = Math.max(0, Math.min(100, Math.round(value)));
+  const shown = useSharedValue(0);
+  const bump = useSharedValue(0);
+  const first = useRef(true);
   useEffect(() => {
-    y.value = withTiming(digit, {duration: motionMs(320), easing: easing.standard});
-  }, [digit, y]);
-  const style = useAnimatedStyle(() => ({transform: [{translateY: -y.value * WHEEL_H}]}));
+    shown.value = withTiming(target, {duration: motionMs(620), easing: easing.decel});
+    if (!first.current) {
+      bump.value = 0;
+      bump.value = withSequence(
+        withTiming(1, {duration: motionMs(110), easing: easing.standard}),
+        withSpring(0, {damping: 13, stiffness: 180, mass: 0.7}),
+      );
+    }
+    first.current = false;
+  }, [target, shown, bump]);
+  const numberProps = useAnimatedProps(() => ({text: String(Math.round(shown.value))} as any));
+  const numberStyle = useAnimatedStyle(() => ({
+    transform: [{translateY: -bump.value * 2}, {scale: 1 + bump.value * 0.045}],
+  }));
   return (
-    <View style={styles.wheel}>
-      <Animated.View style={style}>
-        {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => (
-          <Text key={n} variant="title" weight="800" style={styles.wheelDigit}>
-            {n}
-          </Text>
-        ))}
-      </Animated.View>
-    </View>
+    <Animated.View style={[styles.numberBox, numberStyle]}>
+      <AnimatedTextInput
+        editable={false}
+        focusable={false}
+        pointerEvents="none"
+        defaultValue={String(target)}
+        animatedProps={numberProps}
+        style={styles.numberInput}
+        underlineColorAndroid="transparent"
+        caretHidden
+        contextMenuHidden
+        maxLength={3}
+        accessibilityElementsHidden
+        importantForAccessibility="no"
+      />
+    </Animated.View>
   );
 }
 
@@ -586,6 +711,13 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   nameInputMissing: {borderWidth: 1, borderColor: colors.err},
+  nameFixed: {
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    paddingHorizontal: space.m,
+    paddingVertical: 12,
+    fontSize: 16,
+  },
   nameHint: {marginTop: space.s, lineHeight: 18},
   connectCard: {
     marginTop: space.l,
@@ -655,9 +787,24 @@ const styles = StyleSheet.create({
   dialScrim: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(251,248,242,0.55)'},
   dialNumber: {flexDirection: 'row', alignItems: 'center'},
   percentSign: {fontSize: 34, lineHeight: 74, marginLeft: 2},
-  odo: {flexDirection: 'row', height: WHEEL_H},
-  wheel: {width: WHEEL_W, height: WHEEL_H, overflow: 'hidden'},
-  wheelDigit: {height: WHEEL_H, lineHeight: WHEEL_H, fontSize: 56, textAlign: 'center', width: WHEEL_W},
+  numberBox: {width: 132, height: 74, alignItems: 'center', justifyContent: 'center'},
+  numberInput: {
+    width: 132,
+    height: 74,
+    padding: 0,
+    margin: 0,
+    fontSize: 56,
+    lineHeight: 74,
+    fontWeight: '800',
+    textAlign: 'center',
+    color: colors.text,
+    fontVariant: ['tabular-nums'],
+    includeFontPadding: false,
+    textShadowColor: 'rgba(255,90,31,0.32)',
+    textShadowRadius: 14,
+    textShadowOffset: {width: 0, height: 0},
+    backgroundColor: 'transparent',
+  },
   sendingTitle: {marginTop: space.xl},
   sendingMeta: {marginTop: space.s, lineHeight: 20},
   sendingHint: {marginTop: space.xl},

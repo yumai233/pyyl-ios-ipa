@@ -1,27 +1,17 @@
-import React, {useCallback} from 'react';
-import {StyleSheet} from 'react-native';
-import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
-import {useFocusEffect} from '@react-navigation/native';
+import React from 'react';
+import {StyleSheet, View} from 'react-native';
 import {colors} from '../design/tokens';
-import {dur, easing, motionMs} from '../design/motion';
 
 /**
- * 切 Tab 的「轻入」——只做 opacity，不触发布局（FX-2191 的教训）。
+ * Tab 场景壳（2026-12-16 · FX-2329，对齐 C-LINK iOS 原生 TabView）。
  *
- * 2026-12-14（站长：「tab 之间切换要卡一下才过去」）：旧值从 0.55 起淡入 ——
- * 每次切页都先明显变暗一下再亮，看起来像闪了一下/卡了一下。
- * 现在只做 0.94 → 1 的轻微收尾（120ms），接近主流 App 的「立即切换」。
+ * 原生 `UITabBarController` / SwiftUI `TabView` 切页是即时换页，不给整屏再做
+ * opacity 动画。以前这里每次 focus 都把整屏从 0.94 淡到 1（120ms）——大列表上
+ * 这会重新合成整屏图层，体感就是「点一下先卡一下才过去」。
+ * 现在保持同名壳（调用点不变），只提供不透明实底，切页完全即时。
  */
 export function TabFade({children}: {children: React.ReactNode}) {
-  const opacity = useSharedValue(0.94);
-  useFocusEffect(
-    useCallback(() => {
-      opacity.value = 0.94;
-      opacity.value = withTiming(1, {duration: motionMs(dur.fast), easing: easing.decel});
-    }, [opacity]),
-  );
-  const style = useAnimatedStyle(() => ({opacity: opacity.value}));
-  return <Animated.View style={[styles.root, style]}>{children}</Animated.View>;
+  return <View style={styles.root}>{children}</View>;
 }
 
 const styles = StyleSheet.create({

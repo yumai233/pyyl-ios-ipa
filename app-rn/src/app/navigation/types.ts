@@ -17,7 +17,17 @@ export type RootStackParamList = {
   Wizard: {designId?: string; startStep?: string; fromCreate?: boolean} | undefined;
   EditorPro: {designId?: string; targetId?: string; fromCreate?: boolean} | undefined;
   Device: {designId?: string; useSavedBin?: boolean} | undefined;
-  Install: {designId: string; name?: string; coverUrl?: string};
+  Install: {
+    designId: string;
+    name?: string;
+    coverUrl?: string;
+    /** 公开作品标识（详情页一键安装时安装屏按它下载设计源包）。 */
+    key?: string;
+    /** 只有自己的作品/改编稿允许在安装屏改名；市场/上架作品按上架名安装（默认 false）。 */
+    allowRename?: boolean;
+    /** 详情页一键安装：进安装屏直接开始跑进度条（自动选第一个空槽位；满槽仍需自选确认）。 */
+    autoStart?: boolean;
+  };
   Drafts: undefined;
   Favorites: undefined;
   OfflineCenter: undefined;

@@ -13,9 +13,9 @@
  *
  * ## 复用而不是重写（本项目已有轮子，一个都没另起）
  *
- *   · 解码 —— `./bincompiler/png.mjs` 的 `decodePng`（材料包编译器自带，
+ *   · 解码 —— `./PngCodec.mjs` 的 `decodePng`（材料包编译器自带，
  *     支持调色板 / 隔行 / 16bit / tRNS，比 `ThumbnailPng.decodePng` 覆盖更全）
- *   · 缩放 —— `./bincompiler/scale.mjs` 的 `scaleImage`（alpha 加权的
+ *   · 缩放 —— `./clink/scale.mjs` 的 `scaleImage`（alpha 加权的
  *     面积平均 / 双线性，COROS 自己编译 BIN 用的就是它 ⇒ 缩放口径与 BIN 一致）
  *   · 编码 —— `./ThumbnailPng.mjs` 的 `encodePngRgba`（项目既有 PNG 编码器）
  *
@@ -30,8 +30,8 @@
  *   ③ JPEG 显式不支持：项目归档实测全是 PNG（602 份 archives 抽样 14031 个 .png、
  *      0 个 .jpg）。与其塞一个没验证过的 JPEG 解码器，不如如实报错让人知道。
  */
-import { decodePng } from "./bincompiler/png.mjs";
-import { scaleImage } from "./bincompiler/scale.mjs";
+import { decodePng } from "./PngCodec.mjs";
+import { scaleImage } from "./clink/scale.mjs";
 import { encodePngRgba } from "./ThumbnailPng.mjs";
 
 /** 缩放相关的错误码（调用方按码分支，不解析文案）。 */

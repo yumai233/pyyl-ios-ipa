@@ -58,6 +58,11 @@ function pickPreview(entries, masterDir) {
     /^watchface_[0-9]+x[0-9]+\/watchface_customize\.png$/i,
     new RegExp(`^${masterDir}/thmb\\.png$`, "i"),
     /^watchface_[0-9]+x[0-9]+\/thmb\.png$/i,
+    /* 2026-12-16（FX-2627）：恢复包（coros-bin-recover / CorosLink 同构）只在根目录放
+       watchface_customize.png，没有 target layout 内的缩略图；以前这里漏了根目录 ⇒
+       真实成品 BIN 恢复后 buildDesignPackageFromArchive 直接 PREVIEW_MISSING。 */
+    /^watchface_customize\.png$/i,
+    /^thmb\.png$/i,
   ];
   for (const re of patterns) {
     const hit = entries.find((e) => re.test(String(e.name || "")));
@@ -73,10 +78,12 @@ function pickPreview(entries, masterDir) {
  * @param {string} [input.firmwareType] COROS 机型代号（只用于解析口径）
  * @param {string} [input.targetModel] manifest.model（App 的设备表字面值，如 pace-4）
  * @param {string} [input.templateId] 模板号（写进 manifest.srcTemplateId）
+ * @param {number} [input.preferSourceScreen] FX-2325：本地版迁移批次强制按该分辨率设备目录打包
+ *   （如 466 = PACE 4 Pro），不使用 800 预览目录；不传保持既有逻辑。
  * @returns {{ok:true, zip:Uint8Array, entries:string[], warnings:string[], sourceScreen:number, fontCount:number, frameCount:number}
  *          | {ok:false, code:string, message:string}}
  */
-export function buildDesignPackageFromArchive({ archiveBytes, name = "", firmwareType = "", targetModel = "pace-4", templateId = "" } = {}) {
+export function buildDesignPackageFromArchive({ archiveBytes, name = "", firmwareType = "", targetModel = "pace-4", templateId = "", preferSourceScreen = 0 } = {}) {
   const bytes = Buffer.from(archiveBytes || []);
   if (!bytes.length) return { ok: false, code: "ARCHIVE_EMPTY", message: "源归档是空的。" };
   let rawEntries;
@@ -90,8 +97,8 @@ export function buildDesignPackageFromArchive({ archiveBytes, name = "", firmwar
   });
 
   let parsed;
-  try { parsed = importCorosPackage({ entries, watchfaceName: String(name || ""), firmwareType: String(firmwareType || "") }); }
-  catch (e) { return { ok: false, code: "IMPORT_FAILED", message: `归档解析失败：${e?.message || e}` }; }
+  try { parsed = importCorosPackage({ entries, watchfaceName: String(name || ""), firmwareType: String(firmwareType || ""), forceSourceScreen: Number(preferSourceScreen) > 0 ? Number(preferSourceScreen) : 0 }); }
+  catch (e) { return { ok: false, code: e?.code === "PACKAGE_FORCED_RESOLUTION_MISSING" ? "FORCED_RESOLUTION_MISSING" : "IMPORT_FAILED", message: `归档解析失败：${e?.message || e}` }; }
   const design = parsed?.design;
   if (!design || !Array.isArray(design.components)) {
     return { ok: false, code: "IMPORT_EMPTY", message: "归档里没有可识别的设计主体（可能是成品包 / 恢复包）。" };

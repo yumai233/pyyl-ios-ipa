@@ -23,6 +23,7 @@ import {Sheet} from '../ui/Sheet';
 import {useToast} from '../ui/Toast';
 import {watchConnection} from '../ble/connection';
 import {useWatchConnection} from '../ble/useWatchConnection';
+import {normalizeIdentity} from '../ble/watchIdentity';
 import {scannedLabelOf} from '../ble/scanMatch';
 import type {ScannedDevice} from '../ble/transport';
 import type {ConnectedWatch} from '../ble/session';
@@ -33,9 +34,11 @@ type Props = {
   onConnected?: (watch: ConnectedWatch) => void;
   /** 面板标题（默认「连接手表」）。 */
   title?: string;
+  /** 明确的「扫描附近手表」入口：打开就直接扫描（Link 的「Choose a watch」）；默认先看记住的手表，没记住才扫。 */
+  scanOnOpen?: boolean;
 };
 
-export function WatchConnectSheet({visible, onClose, onConnected, title = '连接手表'}: Props) {
+export function WatchConnectSheet({visible, onClose, onConnected, title = '连接手表', scanOnOpen = false}: Props) {
   const insets = useSafeAreaInsets();
   const toast = useToast();
   const conn = useWatchConnection();
@@ -49,32 +52,56 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
     }
     if (started.current) return;
     started.current = true;
-    /* 无论当前是否连着都重新扫：站长点「扫描附近设备」就是要换一只表；
-       旧实现先 await 断连再扫，断连一慢就卡住。 */
-    void watchConnection.startScan();
-  }, [visible]);
+    /* FX-2321（对齐 Link）：记住过手表 → 直接显示「上次连过 · 直接连接」，不自动扫描；
+       没有任何记住设备（首次使用）才自动扫描。想换一只表时点「扫描附近手表」。 */
+    void watchConnection.refreshKnown().then(known => {
+      if (scanOnOpen || !known.length) void watchConnection.startScan();
+    });
+  }, [visible, scanOnOpen]);
 
   const close = () => {
     watchConnection.stopScan();
     onClose();
   };
 
-  const connect = async (device: ScannedDevice | {id: string; name: string}) => {
-    const info = await watchConnection.connect(device);
-    if (!info) {
-      const error = watchConnection.getSnapshot().error;
-      if (error) toast.show(`连接失败：${error}`, 'err');
-      return;
-    }
+  const finishConnect = (info: ConnectedWatch) => {
     toast.show(`已连接 ${info.name}`, 'ok');
     onConnected?.(info);
     onClose();
   };
 
+  const connect = async (device: ScannedDevice | {id: string; name: string}) => {
+    const info = await watchConnection.connect(device);
+    if (!info) {
+      const snap = watchConnection.getSnapshot();
+      /* 身份不符：面板内显示「仍然连接 / 取消」确认条，不弹 toast（对齐 Link refuseIdentity）。 */
+      if (!snap.identityMismatch && snap.error) toast.show(`连接失败：${snap.error}`, 'err');
+      return;
+    }
+    finishConnect(info);
+  };
+
+  const connectAnyway = async () => {
+    const info = await watchConnection.connectAnyway();
+    if (!info) {
+      const error = watchConnection.getSnapshot().error;
+      if (error) toast.show(`连接失败：${error}`, 'err');
+      return;
+    }
+    finishConnect(info);
+  };
+
   const corosCount = conn.devices.filter(d => d.coros).length;
-  const listed = conn.devices.filter(d => d.coros)
+  const pinnedKnown = conn.known[0] ?? null;
+  const pinnedId = pinnedKnown ? normalizeIdentity(pinnedKnown.id) : '';
+  /* FX-2321（对齐 Link：只记住一只「上次连接的手表」= known[0]）：
+     扫描结果里已经记住的那只不再重复列一次（它就在上面「连接过的手表」里）；同名不同 ID 的
+     可疑设备仍会列出来，点击后走序列号身份校验 / 「仍然连接」确认。 */
+  const listed = conn.devices
+    .filter(d => d.coros && (!pinnedId || normalizeIdentity(d.id) !== pinnedId))
     .slice()
     .sort((a, b) => Number(Boolean(b.coros)) - Number(Boolean(a.coros)) || (b.rssi ?? -999) - (a.rssi ?? -999));
+  const mismatch = conn.identityMismatch;
 
   return (
     <Sheet visible={visible} onClose={close} heightRatio={0.78}>
@@ -105,7 +132,11 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                 </View>
               </View>
               <Text variant="caption" color="muted" align="center" style={styles.hint}>
-                {conn.scanning ? `正在扫描…（${corosCount} 台高驰）` : '把手表放在手机旁边即可'}
+                {conn.scanning
+                  ? `正在扫描…（${corosCount} 台高驰）`
+                  : conn.known.length
+                    ? '点「连接过的手表」直接连；要换表再扫描附近手表'
+                    : '把手表放在手机旁边即可'}
               </Text>
             </>
           )}
@@ -132,12 +163,29 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
             </View>
           ) : null}
 
-          {conn.known.length ? (
+          {!conn.connected && mismatch ? (
+            <View style={styles.identityBox} accessibilityRole="alert">
+              <Text variant="caption" weight="700" color="err">
+                这只表不像你上次连接的那只
+              </Text>
+              <Text variant="label" color="muted" style={styles.identityText}>
+                {mismatch.deviceName || '这只手表'} 的蓝牙身份与上次记住的
+                {mismatch.rememberedName ? `「${mismatch.rememberedName}」` : '手表'}不一致；
+                还没有签名或发送任何数据。
+              </Text>
+              <View style={styles.identityActions}>
+                <Button label="仍然连接" variant="secondary" size="small" onPress={() => void connectAnyway()} />
+                <Button label="取消" variant="ghost" size="small" onPress={() => watchConnection.cancelIdentityMismatch()} />
+              </View>
+            </View>
+          ) : null}
+
+          {!mismatch && conn.known.length ? (
             <View style={styles.knownBox}>
               <Text variant="label" color="muted2">
                 连接过的手表（不用扫描，直接连）
               </Text>
-              {conn.known.slice(0, 3).map(k => {
+              {conn.known.slice(0, 1).map(k => {
                 const busy = conn.connectingId === k.id;
                 return (
                   <Pressable
@@ -164,7 +212,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
             </View>
           ) : null}
 
-          {!conn.connected ? (
+          {!conn.connected && !mismatch ? (
             <View style={styles.list}>
               {listed.map(d => (
                 <Pressable
@@ -199,12 +247,14 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                     ? '正在扫描…'
                     : conn.scanElapsed
                       ? '没有扫到手表：确认手表已开机、放在手机旁边，然后再试一次。'
-                      : '正在扫描…'}
+                      : conn.known.length
+                        ? '点「扫描附近手表」查找其他手表'
+                        : '正在扫描…'}
                 </Text>
               ) : null}
               {!conn.scanning ? (
                 <Button
-                  label="重新扫描"
+                  label={conn.known.length ? '扫描附近手表' : '重新扫描'}
                   variant="secondary"
                   full
                   onPress={() => void watchConnection.startScan()}
@@ -212,9 +262,9 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                 />
               ) : null}
             </View>
-          ) : (
+          ) : conn.connected ? (
             <Button label="完成" full onPress={close} style={styles.doneBtn} />
-          )}
+          ) : null}
           </ScrollView>
       </View>
     </Sheet>
@@ -270,6 +320,17 @@ const styles = StyleSheet.create({
   connError: {marginTop: space.s, padding: space.m, borderRadius: radius.md, backgroundColor: colors.panel2, borderWidth: 1, borderColor: colors.err},
   connErrorText: {lineHeight: 19},
   connErrorActions: {flexDirection: 'row', gap: space.s, marginTop: space.s},
+  identityBox: {
+    marginTop: space.s,
+    padding: space.m,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    borderWidth: 1,
+    borderColor: colors.err,
+    gap: space.xs,
+  },
+  identityText: {lineHeight: 18},
+  identityActions: {flexDirection: 'row', gap: space.s, marginTop: space.s},
   permActions: {flexDirection: 'row', gap: space.s, marginTop: space.s},
   knownBox: {marginTop: space.s, gap: 2},
   row: {

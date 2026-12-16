@@ -15,7 +15,6 @@ import {Sheet} from '../../ui/Sheet';
 import {DynamicBrand} from '../../ui/DynamicBrand';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {usePopOnChange} from '../../ui/Motion';
-import {hapticTap} from '../../design/platform';
 import {useToast} from '../../ui/Toast';
 import {openLoginPrompt} from '../../app/loginPrompt';
 import {accountCall} from '../../web/account/client';
@@ -167,7 +166,6 @@ export function EngageScreen() {
     if (kind === 'wish') setWishes(prevList => adjust(prevList) as typeof prevList);
     else setBugs(prevList => adjust(prevList) as typeof prevList);
     setMyVotes(map => ({...map, [id]: next === 'cancel' ? '' : next}));
-    hapticTap();
     try {
       const path =
         kind === 'wish'
@@ -257,7 +255,6 @@ export function EngageScreen() {
             <Pressable
               key={t.id}
               onPress={() => {
-                hapticTap();
                 setTab(t.id);
               }}
               containerStyle={styles.tab}
@@ -457,7 +454,6 @@ export function EngageScreen() {
 
       <Pressable
         onPress={() => {
-          hapticTap();
           setWriteVisible(true);
         }}
         scaleTo={0.95}

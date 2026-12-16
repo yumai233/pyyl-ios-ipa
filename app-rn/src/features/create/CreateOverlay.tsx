@@ -71,7 +71,10 @@ export function CreateOverlay({visible, onClose}: {visible: boolean; onClose: ()
 
   return (
     <Animated.View
-      style={[styles.root, {opacity: visible ? 1 : 0}]}
+      /* 隐藏时不参与合成（以前 opacity:0 仍把 TopBarBackdrop 的模糊层挂在
+         所有 tab 上面，切页会多一层合成开销；display:none 保留常驻挂载，
+         再次打开仍不需要重建草稿列表）。 */
+      style={[styles.root, {display: visible ? 'flex' : 'none'}]}
       pointerEvents={visible ? 'auto' : 'none'}
       accessibilityElementsHidden={!visible}
       importantForAccessibility={visible ? 'auto' : 'no-hide-descendants'}>

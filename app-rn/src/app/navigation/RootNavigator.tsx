@@ -1,5 +1,5 @@
 import React from 'react';
-import {Platform, StyleSheet, useWindowDimensions, View} from 'react-native';
+import {Platform, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
 import {useNavigation, useNavigationState} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -9,6 +9,7 @@ import {colors} from '../../design/tokens';
 import {nav} from '../../design/platform';
 import {ErrorBoundary} from '../../ui/ErrorBoundary';
 import {setAppVersion} from '../appVersion';
+import {setStatsAppVersion} from '../appStats';
 import {Icon, type IconName} from '../../ui/Icon';
 import {BlurView} from '@react-native-community/blur';
 import {Pressable} from '../../ui/Pressable';
@@ -128,34 +129,36 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
     const meta = TAB_META[route.name as keyof TabParamList];
     const focused = currentKey === route.key;
     return (
-      <Pressable
+      /* 2026-12-16（FX-2329）：原生 iOS TabBar 的按钮不整体缩放 ——
+         改用 RNPressable（无 Reanimated 节点、无按压缩放），点下去立即选中；
+         iOS 给一个系统 selection 触感，行为对齐 C-LINK 的 SwiftUI TabView。 */
+      <RNPressable
         key={route.key}
         accessibilityRole="button"
         accessibilityLabel={meta.label}
         accessibilityState={{selected: focused}}
         onPress={() => {
           const event = navigation.emit({type: 'tabPress', target: route.key, canPreventDefault: true});
-          if (!focused && !event.defaultPrevented) navigation.navigate(route.name as never);
+          if (!focused && !event.defaultPrevented) {
+            navigation.navigate(route.name as never);
+          }
         }}
-        containerStyle={styles.barItem}
-        style={styles.barItemInner}>
-        {textChildren(
-          <>
-            <View style={[styles.barIconRing, focused && styles.barIconRingOn, focused && glow && styles.barIconRingGlow]}>
-              {focused && glow ? <View pointerEvents="none" style={styles.barGlowIos} /> : null}
-              <Icon name={meta.icon} size={21} color={focused ? 'accent' : 'muted'} filled={focused} />
-            </View>
-            <Text
-              variant="label"
-              weight={focused ? '800' : '600'}
-              color={focused ? 'accent' : 'muted2'}
-              numberOfLines={1}
-              style={styles.barLabel}>
-              {meta.label}
-            </Text>
-          </>,
-        )}
-      </Pressable>
+        style={({pressed}) => [styles.barItem, pressed && styles.barItemPressed]}>
+        <View style={styles.barItemInner}>
+          <View style={[styles.barIconRing, focused && styles.barIconRingOn, focused && glow && styles.barIconRingGlow]}>
+            {focused && glow ? <View pointerEvents="none" style={styles.barGlowIos} /> : null}
+            <Icon name={meta.icon} size={21} color={focused ? 'accent' : 'muted'} filled={focused} />
+          </View>
+          <Text
+            variant="label"
+            weight={focused ? '800' : '600'}
+            color={focused ? 'accent' : 'muted2'}
+            numberOfLines={1}
+            style={styles.barLabel}>
+            {meta.label}
+          </Text>
+        </View>
+      </RNPressable>
     );
   };
 
@@ -241,10 +244,13 @@ function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {  const [launch,
         initialRouteName={initialTab}
         screenOptions={{
           headerShown: false,
-          /* FX-2191：以前 lazy 让每个 tab 第一次点开才挂载，那一帧就是主要的卡顿来源；
-             现在启动时一次性挂好（freezeOnBlur 保证后台不重渲），切页只做轻量淡入。 */
+          /* FX-2191：启动时一次性挂好，第一次点开不再现挂重页面。
+             2026-12-16（FX-2329，对齐 C-LINK 原生 TabView）：
+               · 不再 freezeOnBlur —— react-freeze 会在失焦时把子树挂起、再聚焦时重新恢复，
+                 重列表第一次恢复就会掉一帧；原生 App 的 tab 视图一直活着，切页只是显示切换；
+               · 后台页的生命周期动画（如 DynamicBrand/useIsFocused）本来就会停，不需要靠冻结省 CPU。 */
           lazy: false,
-          freezeOnBlur: true,
+          freezeOnBlur: false,
         }}
         tabBar={props => <AppTabBar {...props} onOpenCreate={() => setLaunch(true)} />}>
         <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
@@ -261,6 +267,7 @@ function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {  const [launch,
 export function RootNavigator({appVersion, initialTab}: {appVersion: string; initialTab?: keyof TabParamList}) {
   currentAppVersion = appVersion;
   setAppVersion(appVersion);
+  setStatsAppVersion(appVersion);
   return (
     <ErrorBoundary>
       <View style={styles.root}>
@@ -303,7 +310,13 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       <Stack.Screen
         name="Market"
         component={MarketScreen}
-        options={{animation: 'fade', animationDuration: 240, gestureEnabled: true, contentStyle: {backgroundColor: colors.bg}}}
+        options={{
+          /* iOS 用系统原生 push；Android 保留淡入。 */
+          animation: Platform.OS === 'ios' ? 'default' : 'fade',
+          animationDuration: Platform.OS === 'ios' ? 220 : 240,
+          gestureEnabled: true,
+          contentStyle: {backgroundColor: colors.bg},
+        }}
       />
       <Stack.Screen
         name="Wizard"
@@ -371,6 +384,7 @@ const styles = StyleSheet.create({
      让「原生的那种模糊」真正露出来（以前 thinMaterial + 0.42 白底，看起来像一块灰玻璃）。 */
   barPillIos: {backgroundColor: 'rgba(255,255,255,0.16)'},
   barItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
+  barItemPressed: {opacity: 0.72},
   /* 2026-12-14：图标与文字整体上移 3px（以前 paddingTop 4 把它们压得偏低，加号看着更歪）。 */
   barItemInner: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 0, paddingBottom: 6},
   barIconRing: {

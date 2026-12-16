@@ -8,7 +8,7 @@ import {
   useWindowDimensions,
   type ListRenderItem,
 } from 'react-native';
-import Animated, {FadeIn, FadeOut, ZoomIn} from 'react-native-reanimated';
+import Animated, {FadeIn, FadeOut} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -92,9 +92,7 @@ export function MarketScreen() {
     !(list.error && !items.length) &&
     items.length > 0;
   return (
-    <Animated.View
-      entering={ZoomIn.duration(motionMs(dur.accent)).easing(easing.standard)}
-      style={styles.root}>
+    <View style={styles.root}>
       <View style={[styles.body, showingList ? null : {paddingTop: insets.top + headerH}]}>
       {emptyMode !== 'off' ? (
         <Animated.View
@@ -245,7 +243,7 @@ export function MarketScreen() {
       <View style={[styles.offlineFloat, {top: insets.top + headerH}]}>
         <OfflineBanner visible={offline} />
       </View>
-    </Animated.View>
+    </View>
   );
 }
 

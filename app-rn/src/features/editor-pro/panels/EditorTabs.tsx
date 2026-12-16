@@ -13,6 +13,7 @@ import {colors, radius, space} from '../../../design/tokens';
 import {useNavigation} from '@react-navigation/native';
 import {Pressable} from '../../../ui/Pressable';
 import {Text} from '../../../ui/Text';
+import {LockStatusButton} from '../../../ui/LockStatusButton';
 import {CLOCK_STYLES} from '../../../../../src/watchfaces/editor/EditorClock.mjs';
 import {THEME_ROLES} from '../../../../../src/watchfaces/editor/DesignTheme.mjs';
 import {DESIGN_CHART_PAGES, DESIGN_CHART_SOURCES} from '../../../../../src/watchfaces/editor/DesignComponentDefaults.mjs';
@@ -618,6 +619,7 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
             visible={fontPickerOpen}
             onClose={() => setFontPickerOpen(false)}
             initialKind={fontKind}
+            initialScreen={Number(editor.target) || undefined}
             onPick={async item => {
               await editor.applyOfficialFont(item, editor.selectedLayer?.id ?? null);
             }}
@@ -1248,6 +1250,11 @@ export function EditorAddBar({
               当前对象 · {name}
             </Text>
           </Pressable>
+          <LockStatusButton
+            locked={Boolean((component as any)?.locked)}
+            onPress={() => editor.toggleLock(selected.id)}
+            compact
+          />
           <Pressable accessibilityRole="button" accessibilityLabel="取消选中" onPress={onClear} hitSlop={8} style={styles.curClear}>
             <Icon name="close" size={14} color="accent" />
           </Pressable>

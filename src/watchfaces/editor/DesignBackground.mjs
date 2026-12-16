@@ -231,7 +231,8 @@ export function backgroundCoverRect({ iw, ih, frame, zoom = 1, offsetX = 0, offs
   };
 }
 
-/** 发布侧：目标屏 `size×size` 的裁切原点（整数像素，夹在"图仍铺满"范围内）。
+/** 发布侧：目标屏 `size×size` 的裁切原点（整数像素；只用于 zoom ≥ 1 的铺满裁切，
+ *  FX-2628 起 zoom < 1 由 `DesignCorosCompile.compositeZoomedOutPng` 按 `backgroundCoverRect` 合成）。
  *  ⚠ 与 `backgroundCoverRect` 必须描述同一件事：
  *    `ox ≈ -rect.x`、`oy ≈ -rect.y`（差 ≤1px，来自 `Math.round` 的取整）。
  *  ⚠ FX-1824（实测）：这里以前是 `+ offset`，而预览是"照片跟着手指走"（正 offset ⇒ 照片右移）

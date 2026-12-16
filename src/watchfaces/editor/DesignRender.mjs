@@ -49,7 +49,6 @@ export const RENDER_WARNING_CODES = [
   "BAKED_ABOVE_FIRMWARE",
   "BG_COLOR_INVALID",
   "BG_GRADIENT_FAILED",
-  "BG_ZOOM_BELOW_DOC_RANGE",
   "BG_ASSET_UNAVAILABLE",
   "STATE_ICON_FRAME_MISSING",
   "FONT_UNAVAILABLE",
@@ -212,6 +211,11 @@ export async function renderDesignToCanvas(ctx, design, options = {}) {
       const pctId = String(c?.style?.percentIconAssetId || "").trim();
       if (pctId) wantedIds.add(pctId);
     }
+    /* 2026-12-16：源包时间冒号图标（ImportSourceAssets 注入到小时层 style.sourceColon）。 */
+    {
+      const colonId = String(c?.style?.sourceColon?.assetId || "").trim();
+      if (colonId) wantedIds.add(colonId);
+    }
     /* FX-1983：控件槽的自定义图片（任意尺寸，按图标格 cover）。 */
     {
       const slotImageId = String(c?.style?.slotImage?.imageId || "").trim();
@@ -277,9 +281,6 @@ export async function renderDesignToCanvas(ctx, design, options = {}) {
       warnings.push(`BG_ASSET_UNAVAILABLE: background.imageId="${background.imageId}" 取不到素材 ⇒ 只画背景色`);
     } else {
       const zoom = finiteNumber(background.zoom) && background.zoom > 0 ? background.zoom : 1;
-      if (zoom < 1) {
-        warnings.push(`BG_ZOOM_BELOW_DOC_RANGE: background.zoom=${zoom} 小于 1 —— 上游的照片缩放区间是 1×–2.25×（doc :549），小于 1 会露出背景色底`);
-      }
       const rect = coverRect(asset.width, asset.height, paintFrame, zoom,
         (finiteNumber(background.offsetX) ? background.offsetX : 0) * scale,
         (finiteNumber(background.offsetY) ? background.offsetY : 0) * scale);

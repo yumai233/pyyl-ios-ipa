@@ -14,12 +14,17 @@ import {encodeBase64} from '../../data/local/base64';
 export const ACCOUNT_TOKEN_KEY = 'account:token';
 const API_BASE = 'https://pyyl.club';
 
-/** FX-2177：给每个会话一个能认出来的设备名（以前全是 okhttp，根本分不清手机）。 */
-function appUserAgent(): string {
+/** FX-2177：给每个会话一个能认出来的设备名（以前全是 okhttp，根本分不清手机）。
+ *  2026-12-16：同一份设备名也作为发布来源标识（sourceDevice）上报，供后台「来自 App」按设备细分。 */
+function appDeviceName(): string {
   const c = (Platform.constants ?? {}) as unknown as Record<string, unknown>;
   const brand = String(c.Manufacturer || c.Brand || '').trim();
   const model = String(c.Model || '').trim();
-  const device = [brand, model].filter(Boolean).join(' ').trim() || (Platform.OS === 'ios' ? 'iPhone' : 'Android 手机');
+  return [brand, model].filter(Boolean).join(' ').trim() || (Platform.OS === 'ios' ? 'iPhone' : 'Android 手机');
+}
+export const APP_DEVICE_NAME = appDeviceName();
+function appUserAgent(): string {
+  const device = APP_DEVICE_NAME;
   const os = Platform.OS === 'ios' ? 'iOS' : 'Android';
   return `PyylApp (${os} ${String(Platform.Version)}; ${device})`;
 }

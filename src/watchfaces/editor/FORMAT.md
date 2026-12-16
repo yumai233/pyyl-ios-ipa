@@ -152,12 +152,11 @@
 `cropShape` 是 FX-1680 短暂出现的旧键，现在**忽略它的值**（避免把已存草稿判成未知键）。
 纯色 / 渐变背景不裁（没有照片可裁，行为与以前一个字节不变）。
 
-**`zoom` 的绘制语义（R03 定，之前只校验了"是正数"没说它是什么意思）**：
-`1` = 照片**铺满**母版（cover：短边对齐、长边溢出被画布裁掉），中心对中心；`>1` 就是在这之上再放大。
-依据：`CorosLink-0.1.68/docs/watch-face-studio.md:549` 的 **Photo zoom（1×–2.25×）**——下限是 1，
-所以上游没有"照片小于画布"这种形态。`zoom < 1` 不报错（我们允许 `> 0`），但渲染器会报
-警告 `BG_ZOOM_BELOW_DOC_RANGE`：那是设计包能写、上游 UI 里做不出来的取值，R12 遇到时按 1× 处理。
-R08 检查器的滑杆刻度请用 **1–2.25**（与上游一致），别给到 0.6 那种档。
+**`zoom` 的绘制语义（R03 定；FX-2628 起无上下限）**：
+`1` = 照片**铺满**母版（cover：短边对齐、长边溢出被画布裁掉），中心对中心；`>1` 在上再放大，
+`0 < zoom < 1` 缩小（照片小于画布时露出背景色 / 渐变底）。预览、发布 `background.png` 与
+应用端 `simpleBackgroundZoom` 使用同一份 `backgroundCoverRect` / `backgroundCropOrigin` 几何，
+不再有「1×–2.25×」限制，也不再报 `BG_ZOOM_BELOW_DOC_RANGE`。
 
 **`gradient`（FX-1209/1210）**：`{ enabled, type:"linear"|"radial", from, to, angle, glow }`。
 `enabled:true` 时 `from`/`to` 必须是 `#RRGGBB`；`angle` 0–360（仅线性）；

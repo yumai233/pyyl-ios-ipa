@@ -396,7 +396,10 @@ export function CreateTabScreen({
         return;
       }
       setPendingSimpleDesign(choice.id, simple);
-      void saveDraft({
+      /* FX-2319（站长）：导入官方模板/官方表盘后草稿必须**当场落盘**（无论随后装不装、装没装成功）。
+         以前这里 void saveDraft 不等写完就跳走，切屏/失败时容易只留下内存工程或来不及写入；
+         现在先 await 落盘 + 刷新草稿索引再进编辑器，取消/安装/返回都还能在创作中心看到这份草稿。 */
+      await saveDraft({
         id: choice.id,
         name: choice.name,
         targetId: choice.targetId,
@@ -404,7 +407,11 @@ export function CreateTabScreen({
         design: simple,
         editorMode: 'wizard',
         wizardStep: 'model',
-      }).catch(() => {});
+      }).then(async () => {
+        setDrafts(await listDrafts().catch(() => []));
+      }).catch(e => {
+        toast.show(e instanceof Error ? `草稿保存失败：${e.message}` : '草稿保存失败', 'err');
+      });
       afterClose(() => {
         leaveOverlay();
         nav.navigate('Wizard', {designId: choice.id, fromCreate: true, startStep: 'model'});

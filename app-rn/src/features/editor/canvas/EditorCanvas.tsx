@@ -67,7 +67,9 @@ export function EditorCanvas({design, size, selectedId, scope = 'light', handles
         })
         .map(layer => (
         <MemoLayer
-          key={layer.id}
+          /* FX-2319：亮屏层和息屏层常共用组件 id（官方稿同 id 覆盖）；key 带 scope，
+             亮屏→息屏切换时按新实例挂载，绝不把亮屏的 hook/状态串到息屏隐藏层上。 */
+          key={`${scope}:${layer.id}`}
           layer={layer}
           size={size}
           selected={selectedId === layer.id}
@@ -237,7 +239,7 @@ function DraggableLayer({
     left: x.value - boxW.value / 2,
     top: y.value - boxH.value / 2,
     transform: [
-      {scale: scale.value * (dragging.value ? 1.02 : 1)},
+      {scale: scale.value},
       {rotate: `${rotation.value}deg`},
       {scaleX: boxLayer ? liveW.value : liveFont.value},
       {scaleY: boxLayer ? liveH.value : liveFont.value},
@@ -249,8 +251,10 @@ function DraggableLayer({
   const gBL = resize(-1, 1);
   const gBR = resize(1, 1);
 
-  if (!layer.visible) return null;
-
+  /* FX-2319：所有 hooks 必须在 `if (!layer.visible) return null` 之前调用。
+     亮屏层与息屏层共用同一 id 时 React 会复用同一个 DraggableLayer 实例；息屏里同一 id
+     可能是 visible:false（官方稿的 AOD 覆盖层），以前可见→隐藏会少调 2 个 useMemo，
+     直接抛 hooks 数量不一致并被 CanvasStage 兜成「预览画布出了点问题」；切回亮屏也修不好。 */
   /* FX-2237bj：只重画「这一层」—— 以前改一个元素的字号，整块画布上每一层都要重新构建 SVG。
      层的对象身份在 patch 里只有被改的那一层会变（其余保持引用），所以这里记忆化能真正生效。 */
   const visual = useMemo(() => <LayerVisual layer={layer} size={size} scale={size / 466} />, [layer, size]);
@@ -275,6 +279,8 @@ function DraggableLayer({
     [layer, size, inlineSlotIcon],
   );
 
+  if (!layer.visible) return null;
+
   return (
     <GestureDetector gesture={gesture}>
       <Animated.View
@@ -282,7 +288,6 @@ function DraggableLayer({
           styles.layer,
           inlineSlotIcon && styles.slotRow,
           anim,
-          dragging.value && styles.dragging,
           selected && styles.selected,
         ]}
         onLayout={e => {
@@ -328,13 +333,6 @@ const styles = StyleSheet.create({
   baseTransparent: {backgroundColor: 'transparent'},
   layer: {alignItems: 'center', justifyContent: 'center', padding: 2},
   slotRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
-  dragging: {
-    shadowColor: '#000000',
-    shadowOpacity: 0.12,
-    shadowRadius: 12,
-    shadowOffset: {width: 0, height: 6},
-    elevation: 4,
-  },
   selected: {
     borderWidth: 1.5,
     borderColor: colors.accent,

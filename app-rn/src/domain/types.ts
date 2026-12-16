@@ -63,6 +63,8 @@ export type Design = {
   packageSha256?: string;
   /** 服务端安装口径：zip / legacy-bin / none。none ⇒ App 显示「等待适配」。 */
   installMode?: 'zip' | 'legacy-bin' | 'none';
+  /** FX-2331：来自网页编辑器的老架构表盘 ⇒ 详情页显示老架构提示（联络站长抖音）。 */
+  legacyArch?: boolean;
   /** 新后台的 BIN 表盘：按机型提供成品 BIN，不走设计包。 */
   binTargets?: string[];
   /** FX-2303：公开目录返回的设计包列表（按机型映射；App 下载时带 model 选包）。 */
@@ -239,6 +241,12 @@ export type EditorDesign = {
   origin?: 'made' | 'import' | 'remix' | 'gallery';
   /** 从别人表盘导入时留下的来源（用于展示与审计；发布权属只看 origin/importMeta）。 */
   importMeta?: Record<string, unknown>;
+  /** CLINK-G15：改编血缘（改编自哪款、源 sha、原表盘名）。 */
+  remixOf?: {faceKey: string; sourceSha?: string; name?: string} | null;
+  /** CLINK-G15：改编时被替换的原部件（{originalId,newId}）。 */
+  replacedParts?: {originalId: string; newId: string}[];
+  /** CLINK-G15：源包内容 sha（可选）。 */
+  sourceSha?: string;
   palette: [string, string];
   layers: Layer[];
   /** 固件 14 行主题色（仅 MIP；`watchface_default_theme_color`）。 */
@@ -253,7 +261,9 @@ export type EditorDesign = {
   coverUri?: string;
   /** 壁纸照片（data URL）。没有就用 palette 渐变。 */
   backgroundImage?: string;
-  /** 照片缩放 1–2.25 与归一化偏移（-0.3..0.3），与网页背景调整同一套。 */
+  /** FX-2322：用户新选的照片带 15% 拖动余量（与第 3 步/打包同一倍率）。 */
+  backgroundOverscan?: boolean;
+  /** 照片缩放（FX-2628 起无上下限，仅要求 > 0）与归一化偏移（-0.3..0.3），与网页背景调整同一套。 */
   backgroundZoom?: number;
   backgroundX?: number;
   backgroundY?: number;

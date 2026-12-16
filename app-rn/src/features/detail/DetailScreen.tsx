@@ -2,18 +2,16 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   BackHandler,
-  Clipboard,
   Image,
   Linking,
   Platform,
   ScrollView,
-  Share,
   StyleSheet,
   View,
   useWindowDimensions,
 } from 'react-native';
-import {SvgXml} from 'react-native-svg';
 import Animated, {useAnimatedStyle, useSharedValue, withTiming, FadeIn, runOnJS} from 'react-native-reanimated';
+import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {easing, motionMs} from '../../design/motion';
 import {clearDetailOrigin, getDetailOrigin} from '../../ui/detailOrigin';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -36,8 +34,15 @@ import {Sheet} from '../../ui/Sheet';
 import {ErrorState} from '../../ui/ErrorState';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
-import {hapticLight, hapticSuccess} from '../../ui/haptics';
-import {openMarketDesignAsDraft} from '../editor/openAsEditor';
+import {ShareSheet} from '../../components/ShareSheet';
+import {LegacyArchNotice} from '../../components/LegacyArchNotice';
+import {DEFAULT_FOLLOW_CONFIG, openFollowTarget} from '../../app/follow-links';
+import {
+  openMarketRemixInEditor,
+  prepareMarketDesignRemix,
+  type MarketRemixPrepared,
+  type RemixEditorMode,
+} from '../editor/openAsEditor';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
@@ -45,43 +50,18 @@ import {accountCall} from '../../web/account/client';
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {mark} from '../../app/breadcrumb';
 import {files} from '../../data/local/files';
-import {kv} from '../../data/local/kv';
-import {rememberPackage} from '../../data/local/library';
-import {enforceCacheLimit} from '../../data/local/cachePolicy';
-import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
+import {readLibrary, realPackageName} from '../../data/local/library';
+import {getDraft} from '../../data/local/drafts';
+import {ensureInstallPackage} from '../install/installPackage';
+import {createProgressEmitter} from '../install/progress';
 import {bleSession} from '../../ble/session';
 import {watchConnection} from '../../ble/connection';
-import {assertWatchfaceBin, compilePackage, parseDesignPackage} from '../../engine/bridge';
-import {saveDraft} from '../../data/local/drafts';
-import {createProject} from '../../editor-core';
-import {saveProProject} from '../../data/local/proProject';
 import {auth} from '../../ble/auth';
+import {useCorosLoggedIn} from '../../ble/useCorosAuth';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 type InstallState = 'no-package' | 'not-downloaded' | 'downloaded' | 'offline';
-
-/** 服务端 `/api/public/qr` 返回 `data:image/svg+xml;charset=utf-8,<encoded svg>`（与网页同一张码面）。 */
-function svgFromDataUri(uri: string): string {
-  const text = String(uri || '');
-  const comma = text.indexOf(',');
-  if (comma < 0) return '';
-  const head = text.slice(0, comma);
-  const body = text.slice(comma + 1);
-  if (/;base64/i.test(head)) {
-    try {
-      const bin = globalThis.atob ? globalThis.atob(body) : '';
-      return bin ? decodeURIComponent(escape(bin)) : '';
-    } catch {
-      return '';
-    }
-  }
-  try {
-    return decodeURIComponent(body);
-  } catch {
-    return body;
-  }
-}
 
 /** 与网页用户端 `fmtDate` 同口径：YYYY-MM-DD；空/非法返回 —。 */
 function fmtDay(value?: string): string {
@@ -108,6 +88,8 @@ export function DetailScreen() {
   const heroVisible = useSharedValue(heroFlight ? 1 : 0);
   const heroP = useSharedValue(0);
   const pageP = useSharedValue(0);
+  /* 2026-12-16（FX-2330）：iOS 原生式边缘右滑返回（跟手位移，松手过阈值就关闭）。 */
+  const swipeX = useSharedValue(0);
   const coverRef = useRef<View | null>(null);
   /* FX-2237cn：measureInWindow 的回调可能晚于卸载，回调里统一看这个开关。 */
   const mountedRef = useRef(true);
@@ -126,12 +108,19 @@ export function DetailScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [heroRect, heroFlight]);
 
+  const remixEmitterRef = useRef<ReturnType<typeof createProgressEmitter> | null>(null);
+  const installEmitterRef = useRef<ReturnType<typeof createProgressEmitter> | null>(null);
   useEffect(() => () => {
     mountedRef.current = false;
+    remixEmitterRef.current?.cancel();
+    installEmitterRef.current?.cancel();
     clearDetailOrigin();
   }, []);
 
-  const pageStyle = useAnimatedStyle(() => ({opacity: pageP.value}));
+  const pageStyle = useAnimatedStyle(() => ({
+    opacity: pageP.value,
+    transform: [{translateX: swipeX.value}],
+  }));
   /* FX-2237cn：动画完成回调只能 `runOnJS(真正的 JS 函数)`；
      以前在 worklet 里内联 `runOnJS(() => {...})()`，iOS 上会直接 abort。 */
   const hideHero = useCallback(() => {
@@ -163,6 +152,8 @@ export function DetailScreen() {
   const {isFavorite, toggle} = useFavorites();
   const account = useAccount();
   const toast = useToast();
+  /* FX-2320：高驰登录态订阅唯一真源（冷启动 restore / 弹窗登录后立刻刷新按钮与提示）。 */
+  const loggedIn = useCorosLoggedIn();
 
   const [design, setDesign] = useState<Design | null>(null);
 
@@ -171,15 +162,19 @@ export function DetailScreen() {
   const [error, setError] = useState<string | null>(null);
   const [downloaded, setDownloaded] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [busy, setBusy] = useState(false);
-  /* FX-2237i：表盘下载/打包的进度直接画在底部主按钮里（不再弹全局浮层）。 */
-  const [downloadProgress, setDownloadProgress] = useState<number | null | undefined>(undefined);
-  const [downloadStage, setDownloadStage] = useState('');
   // 四态验收开关：长按标题在水印之间循环（正常 → 未下载 → 已下载 → 离线 → 无设计包）
   const [forcedState, setForcedState] = useState<'auto' | InstallState>('auto');
-  const [loggedIn, setLoggedIn] = useState(auth.isLoggedIn());
   const [liked, setLiked] = useState(false);
   const [likes, setLikes] = useState(0);
+  /* 2026-12-16（站长：改编 = 下载这款表盘，再问简易/完整编辑器；逻辑同 Link） */
+  const [remixBusy, setRemixBusy] = useState(false);
+  const [remixProgress, setRemixProgress] = useState<number | null | undefined>(undefined);
+  const [remixStage, setRemixStage] = useState('');
+  const [remixPrepared, setRemixPrepared] = useState<MarketRemixPrepared | null>(null);
+  /* FX-2323：详情页点安装先在按钮里跑完「下载 → 编译 → 保存」读条，再进入安装屏发送到手表。 */
+  const [installBusy, setInstallBusy] = useState(false);
+  const [installProgress, setInstallProgress] = useState<number | undefined>(undefined);
+  const [installStage, setInstallStage] = useState('');
 
   useEffect(() => {
     setLikes(design?.stats?.likes ?? 0);
@@ -189,12 +184,6 @@ export function DetailScreen() {
   const toggleLike = useCallback(async () => {
     if (!design) return;
     const next = !liked;
-    /* FX-2237ai：点赞 = 成功触感 + 礼花；取消只轻震。 */
-    if (next) {
-      hapticSuccess();
-    } else {
-      hapticLight();
-    }
     setLiked(next);
     setLikes(v => Math.max(0, v + (next ? 1 : -1)));
     try {
@@ -218,14 +207,134 @@ export function DetailScreen() {
     }
   }, [design, liked, account.user, toast]);
 
+  /* 2026-12-16：改编第一步 —— 下载这款表盘的设计源包（按 Link cloneAsRemix 生成改编稿并先入创作中心），
+     完成后弹出「用哪个编辑器改编？」让用户选简易或完整。 */
+  const startRemix = useCallback(async () => {
+    if (!design || remixBusy) return;
+    setRemixBusy(true);
+    setRemixProgress(0);
+    setRemixStage('正在下载表盘…');
+    const emitter = createProgressEmitter(ratio => {
+      if (mountedRef.current) setRemixProgress(ratio);
+    }, 64);
+    remixEmitterRef.current = emitter;
+    try {
+      const targetId = bleSession.connected?.target?.id || 'pace-4';
+      const prepared = await prepareMarketDesignRemix(design, targetId, (ratio, stage) => {
+        if (!mountedRef.current) return;
+        /* 未知总大小时保持已涂到的真实比例，不切成假的不确定态；比例更新节流后给按钮做平滑补间。 */
+        if (typeof ratio === 'number') emitter.push(ratio);
+        if (stage) setRemixStage(stage);
+      });
+      emitter.push(1);
+      emitter.flush();
+      if (!mountedRef.current) return;
+      await new Promise<void>(resolve => setTimeout(resolve, 140));
+      if (!mountedRef.current) return;
+      setRemixPrepared(prepared);
+      setRemixStage('');
+      toast.show(`已下载「${prepared.name}」并放进创作中心，请选择改编方式`, 'ok');
+    } catch (e) {
+      if (mountedRef.current) {
+        toast.show(e instanceof Error ? `改编失败：${e.message}` : '改编失败', 'err');
+      }
+    } finally {
+      emitter.cancel();
+      remixEmitterRef.current = null;
+      if (mountedRef.current) {
+        setRemixBusy(false);
+        setRemixProgress(undefined);
+        setRemixStage('');
+      }
+    }
+  }, [design, remixBusy, toast]);
+
+  const prepareAndOpenInstall = useCallback(async () => {
+    if (!design || installBusy) return;
+    const targetId = bleSession.connected?.target?.id || 'pace-4';
+    const openInstall = () => {
+      nav.navigate('Install', {
+        designId: design.id,
+        name: design.name,
+        coverUrl: design.coverUrl,
+        key: design.key || design.id,
+        allowRename: false,
+        autoStart: true,
+      });
+    };
+    /* 已下载过安装包：直接进安装屏发送；没下载过：先在详情页按钮里把读条跑完再进去。 */
+    let has = downloaded;
+    if (!has) has = await files.hasPackage(design.id).catch(() => false);
+    if (has) {
+      if (mountedRef.current) setDownloaded(true);
+      openInstall();
+      return;
+    }
+    setInstallBusy(true);
+    setInstallProgress(0);
+    setInstallStage('正在下载表盘…');
+    const emitter = createProgressEmitter(ratio => {
+      if (mountedRef.current) setInstallProgress(ratio);
+    }, 64);
+    installEmitterRef.current = emitter;
+    try {
+      await ensureInstallPackage({
+        designId: design.id,
+        key: design.key || design.id,
+        name: design.name,
+        coverUrl: design.coverUrl,
+        targetId,
+        onProgress: (ratio, label) => {
+          if (!mountedRef.current) return;
+          emitter.push(ratio);
+          if (label) setInstallStage(label);
+        },
+      });
+      emitter.push(1);
+      emitter.flush();
+      if (!mountedRef.current) return;
+      setDownloaded(true);
+      setInstallStage('安装包已准备好');
+      await new Promise<void>(resolve => setTimeout(resolve, 140));
+      if (!mountedRef.current) return;
+      openInstall();
+    } catch (e) {
+      if (mountedRef.current) {
+        toast.show(e instanceof Error ? `准备安装包失败：${e.message}` : '准备安装包失败', 'err');
+      }
+    } finally {
+      emitter.cancel();
+      installEmitterRef.current = null;
+      if (mountedRef.current) {
+        setInstallBusy(false);
+        setInstallProgress(undefined);
+        setInstallStage('');
+      }
+    }
+  }, [design, downloaded, installBusy, nav, toast]);
+
+  const chooseRemixEditor = useCallback(async (mode: RemixEditorMode) => {
+    const prepared = remixPrepared;
+    if (!prepared || remixBusy) return;
+    setRemixPrepared(null);
+    setRemixBusy(true);
+    setRemixProgress(undefined);
+    setRemixStage(mode === 'full' ? '正在打开完整编辑器…' : '正在打开简易编辑器…');
+    try {
+      await openMarketRemixInEditor(nav, prepared, mode);
+    } catch (e) {
+      toast.show(e instanceof Error ? `改编失败：${e.message}` : '改编失败', 'err');
+    } finally {
+      if (mountedRef.current) {
+        setRemixBusy(false);
+        setRemixStage('');
+      }
+    }
+  }, [nav, remixBusy, remixPrepared, toast]);
+
   const toggleFavorite = useCallback(async () => {
     if (!design) return;
     const adding = !isFavorite(design.id);
-    if (adding) {
-      hapticSuccess();
-    } else {
-      hapticLight();
-    }
     await toggle(design.id);
     if (account.user) {
       const key = encodeURIComponent(design.key || design.id);
@@ -235,20 +344,6 @@ export function DetailScreen() {
     }
   }, [design, isFavorite, toggle, account.user]);
 
-  const shareFace = useCallback(async () => {
-    if (!design) return;
-    const url = `${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`;
-    try {
-      await Share.share({
-        message: `${design.name}${design.author ? ` · ${design.author}` : ''}\n${url}`,
-        url,
-        title: design.name,
-      });
-    } catch {
-      /* 用户取消分享 */
-    }
-  }, [design]);
-
   /* FX-2237cm：更多改成自己的面板（不再用系统 Alert 菜单）。 */
   const [moreOpen, setMoreOpen] = useState(false);
   const openMore = useCallback(() => setMoreOpen(true), []);
@@ -257,57 +352,35 @@ export function DetailScreen() {
     setMoreOpen(false);
     void Linking.openURL(`${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`);
   }, [design]);
+  /* FX-2331：老架构提示里的「请联系我」→ 站长抖音主页（沿用关注跳转的 scheme/网页兜底）。 */
+  const openLegacyContact = useCallback(() => {
+    void openFollowTarget('douyin', DEFAULT_FOLLOW_CONFIG).then(result => {
+      if (!result.ok) toast.show(result.hint || '未能打开抖音', 'normal');
+    });
+  }, [toast]);
 
-  /* FX-2290（站长）：分享面板与网页端同一套 —— 专门一张分享二维码（同一 `/api/public/qr` 码面），
-     扫码去表盘详情页；另有「一键分享 / 复制链接 / 在浏览器打开」。 */
+  /* 2026-12-16：全 App 分享统一走同一个 ShareSheet（二维码 + 下方 App 按钮）。 */
   const [shareOpen, setShareOpen] = useState(false);
-  const [qrXml, setQrXml] = useState('');
-  const [qrUri, setQrUri] = useState('');
-  const [qrLoading, setQrLoading] = useState(false);
-  const [qrError, setQrError] = useState('');
   const openShare = useCallback(() => {
     setMoreOpen(false);
     setShareOpen(true);
   }, []);
   const shareKey = String(design?.key || design?.id || '');
-  const qrSize = Math.min(220, Math.max(160, Math.round(width * 0.52)));
-  useEffect(() => {
-    if (!shareOpen || !design) return;
-    let alive = true;
-    setQrLoading(true);
-    setQrError('');
-    setQrXml('');
-    setQrUri('');
-    const url = `${API_BASE}/user#d=${encodeURIComponent(design.key || design.id)}`;
-    fetch(`${API_BASE}/api/public/qr?text=${encodeURIComponent(url)}`, {headers: {Accept: 'application/json'}})
-      .then(r => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
-      .then((j: {qrCode?: string}) => {
-        if (!alive) return;
-        const code = String(j?.qrCode || '');
-        if (!code) throw new Error('二维码为空');
-        if (code.startsWith('data:image/svg+xml')) {
-          const xml = svgFromDataUri(code);
-          if (xml) setQrXml(xml);
-          else setQrUri(code);
-        } else {
-          setQrUri(code);
-        }
-      })
-      .catch(() => {
-        if (alive) setQrError('二维码生成失败，请稍后再试');
-      })
-      .finally(() => {
-        if (alive) setQrLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [shareOpen, design]);
+  const shareUrl = `${API_BASE}/user#d=${encodeURIComponent(shareKey)}`;
 
   useFocusEffect(
     useCallback(() => {
-      setLoggedIn(auth.isLoggedIn());
-    }, []),
+      /* FX-2320：如果冷启动恢复还没完成/上次失败，这里用本机已存密钥再恢复一次（会按需挂引擎）。 */
+      if (!auth.isLoggedIn()) void auth.restore().catch(() => false);
+      if (design?.id) {
+        void files
+          .hasPackage(design.id)
+          .then(has => {
+            if (mountedRef.current) setDownloaded(has);
+          })
+          .catch(() => {});
+      }
+    }, [design?.id]),
   );
 
   const backTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -355,25 +428,79 @@ export function DetailScreen() {
       return () => sub.remove();
     }, [closeDetail]),
   );
+  /* iOS 边缘右滑返回：从屏幕左/右横向拖动，跟手移动；松手超过 96px 或速度 >700 就关闭。
+     Android 继续走系统返回键/手势，不叠加自定义手势。 */
+  const edgeSwipe = Gesture.Pan()
+    .enabled(Platform.OS === 'ios')
+    .activeOffsetX([-14, 14])
+    .failOffsetY([-18, 18])
+    .onUpdate(e => {
+      if (e.translationX > 0) swipeX.value = Math.min(width, e.translationX);
+    })
+    .onEnd(e => {
+      if (e.translationX > 96 || e.velocityX > 700) {
+        swipeX.value = withTiming(width, {duration: motionMs(140), easing: easing.standard});
+        runOnJS(closeDetail)();
+        return;
+      }
+      swipeX.value = withTiming(0, {duration: motionMs(180), easing: easing.decel});
+    });
+
+  /* 2026-12-16（站长：离线内容点已缓存表盘点进去「没有找到这款表盘」）：
+     本机缓存包 / 自己做的草稿包 id 不一定在云端公开目录里（或已下架/离线目录读不到）。
+     只要本机真有这份包/草稿，就用本机元数据合成一份可展示的详情，不再把本机内容判成「没找到」。 */
+  const loadLocalDesign = useCallback(async (id: string): Promise<Design | null> => {
+    const hasPkg = await files.hasPackage(id).catch(() => false);
+    const lib = (await readLibrary().catch(() => [])).find(item => item.id === id) || null;
+    const draft = await getDraft(id).catch(() => null);
+    if (!hasPkg && !lib && !draft) return null;
+    const draftName = String((draft as {name?: string} | null)?.name || '');
+    const name = realPackageName(lib?.name) || realPackageName(draftName);
+    const coverUrl = String(lib?.coverUrl || (draft as {design?: {coverUri?: string}} | null)?.design?.coverUri || '').trim();
+    const palette = (draft as {design?: {palette?: [string, string]}} | null)?.design?.palette;
+    return {
+      id,
+      key: id,
+      name: name || `表盘 ${id.slice(-6).toUpperCase()}`,
+      author: '',
+      summary: hasPkg ? '已缓存到本机的离线表盘。' : '本机草稿表盘。',
+      ...(coverUrl ? {coverUrl} : null),
+      ...(Array.isArray(palette) && palette.length >= 2 ? {palette: [palette[0], palette[1]] as [string, string]} : null),
+      stats: {likes: 0, installs: 0, downloads: 0},
+    };
+  }, []);
 
   const load = useCallback(async () => {
+    const id = String(route.params.designId || '');
     setLoading(true);
     setError(null);
     try {
       /* FX-2288：详情打开时向服务端同一份公开目录核一次（已下架/改时间/改 ID 与网页同步）。 */
       const found = await repo.getDesign(route.params.designId, {fresh: true});
       if (!found) {
-        setError('没有找到这款表盘');
+        const local = await loadLocalDesign(id);
+        if (local) {
+          setDesign(local);
+          setDownloaded(await files.hasPackage(id).catch(() => true));
+        } else {
+          setError('没有找到这款表盘');
+        }
       } else {
         setDesign(found);
         setDownloaded(await files.hasPackage(found.id));
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : '请求失败');
+      const local = await loadLocalDesign(id);
+      if (local) {
+        setDesign(local);
+        setDownloaded(await files.hasPackage(id).catch(() => true));
+      } else {
+        setError(e instanceof Error ? e.message : '请求失败');
+      }
     } finally {
       setLoading(false);
     }
-  }, [repo, route.params.designId]);
+  }, [loadLocalDesign, repo, route.params.designId]);
 
   useEffect(() => {
     void load();
@@ -396,116 +523,6 @@ export function DetailScreen() {
     return 'not-downloaded';
   }, [downloaded, offline, forcedState]);
 
-  const doDownload = async (): Promise<boolean> => {
-    if (!design) return false;
-    setBusy(true);
-    try {
-      const key = design.key || design.id;
-      /* FX-2304：网页/目录不再要求用户选机型；App 只按当前连接手表的目标分辨率编译。
-         未连接时沿用默认目标（安装向导里连接后仍会按实际手表校验）。 */
-      const targetId = bleSession.connected?.target?.id ?? 'pace-4';
-
-      /* FX-2218（站长 2026-12-12 再定口径）：
-         「浏览的和网页一模一样；要装就直接拉 ZIP，拉下来自己编译成 BIN 再装。
-           服务器不再默认帮用户存 BIN。」
-         ⇒ 有 ZIP：下载 ZIP → 本机编译；**编译失败就如实报错，不再偷偷换成服务器 BIN**。
-         ⇒ 没 ZIP（老作品）：才走服务器按机型现渲染的过渡路径。
-         FX-2304：新作品只有一份 ZIP，下载不再带机型参数。 */
-      let bin: Uint8Array | null = null;
-      setDownloadProgress(0);
-      setDownloadStage('正在下载表盘…');
-      const pkg = await downloadBytesWithProgress(
-        `${API_BASE}/api/public/design-package?key=${encodeURIComponent(key)}`,
-        {label: '正在下载表盘…', silent: true, onProgress: ratio => setDownloadProgress(ratio)},
-      );
-      if (pkg.ok && pkg.bytes) {
-        const zip = pkg.bytes;
-        setDownloadProgress(null);
-        setDownloadStage('正在打包表盘…');
-        try {
-          const out = await compilePackage(zip, targetId, (ratio, stage) => {
-            setDownloadProgress(ratio);
-            if (stage) setDownloadStage(stage);
-          });
-          bin = out.bytes;
-        } catch (e) {
-          const why = e instanceof Error ? e.message : String(e);
-          throw new Error(`服务器有 ZIP，但在这台手机上没编译成功（${why}）；请重试，持续失败请反馈`);
-        }
-      } else if (pkg.status !== 404) {
-        throw new Error(`取 ZIP 失败（${pkg.status || pkg.error || '网络错误'}）`);
-      }
-      if (!bin) {
-        /* 老作品没有 ZIP 才走这条：服务器按机型现渲染成品（过渡口径，不是默认）。 */
-        setDownloadProgress(0);
-        setDownloadStage('正在下载表盘…');
-        const art = await downloadBytesWithProgress(
-          `${API_BASE}/api/public/catalog/artifact?key=${encodeURIComponent(key)}&target=${encodeURIComponent(targetId)}`,
-          {label: '正在下载表盘…', silent: true, onProgress: ratio => setDownloadProgress(ratio)},
-        );
-        if (!art.ok || !art.bytes) {
-          throw new Error(
-            art.status === 404 || pkg.status === 404
-              ? '这款表盘在服务器上还没有生成可安装包（不是你的网络或账号问题），请稍后重试或联系站长'
-              : art.error
-                ? `这款表盘没有下载成功：${art.error}`
-                : '这款表盘还没有可安装的 ZIP',
-          );
-        }
-        bin = art.bytes;
-      }
-      assertWatchfaceBin(bin);
-      await files.savePackage(design.id, bin);
-      await kv.set(`package:target:${design.id}`, targetId);
-      /* 2026-12-14：记下名字与封面（离线中心不再只显示一串作品 id）。 */
-      await rememberPackage({id: design.id, name: design.name, coverUrl: design.coverUrl, targetId}).catch(() => {});
-      void enforceCacheLimit(undefined, {keepId: design.id}).catch(() => {});
-      /* 2026-12-15（站长）：下载后也要进创作中心草稿（官方/社区作品都落一份可再编辑的稿）。
-         同一个作品重复下载只更新同一份草稿（id 稳定），不产生重复卡。 */
-      if (pkg.ok && pkg.bytes) {
-        try {
-          const parsed = await parseDesignPackage(pkg.bytes);
-          const rawDesign = parsed?.design && typeof parsed.design === 'object' ? parsed.design as Record<string, any> : null;
-          if (rawDesign && (Array.isArray(rawDesign.components) || Array.isArray(rawDesign.layers))) {
-            const draftId = `dl-${String(key).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80)}`;
-            const coverUrl = String(design.coverUrl || '');
-            const coverUri = /^(https?:|data:|file:)/i.test(coverUrl)
-              ? coverUrl
-              : coverUrl
-                ? `${API_BASE}${coverUrl.startsWith('/') ? '' : '/'}${coverUrl}`
-                : undefined;
-            const savedDesign: Record<string, any> = {...(rawDesign as Record<string, any>), ...(coverUri ? {coverUri} : null), name: design.name};
-            const simple = Array.isArray(savedDesign.layers) && !Array.isArray(savedDesign.components);
-            await saveDraft({
-              id: draftId,
-              name: design.name,
-              targetId,
-              updatedAt: new Date().toISOString(),
-              design: savedDesign as any,
-              editorMode: simple ? 'wizard' : 'advanced',
-              ...(simple ? {wizardStep: 'model'} : null),
-            }).catch(() => {});
-            if (!simple) {
-              await saveProProject(draftId, createProject({design: savedDesign as any, manifest: parsed.manifest as any, name: design.name})).catch(() => {});
-            }
-          }
-        } catch {
-          /* 解析失败不影响下载/安装；草稿只是附带保存。 */
-        }
-      }
-      setDownloaded(true);
-      toast.show('已准备好，可以装到手表了', 'ok');
-      return true;
-    } catch (e) {
-      toast.show(e instanceof Error ? `下载失败：${e.message}` : '下载失败', 'err');
-      return false;
-    } finally {
-      setDownloadProgress(undefined);
-      setDownloadStage('');
-      setBusy(false);
-    }
-  };
-
   /* 服务端安装口径：none = 后台既没有 ZIP 也没有可渲染 BIN/工程源 ⇒ App 显示「等待适配」。
      zip / legacy-bin 都算已适配（ZIP 本机编译，legacy-bin 服务器按机型出 BIN）。 */
   const waitingForAdapter = design?.installMode === 'none';
@@ -521,8 +538,6 @@ export function DetailScreen() {
       ? loggedIn
         ? '安装到手表'
         : '登录后安装'
-      : busy
-      ? downloadStage || '正在下载…'
       : '下载并安装';
 
   const primaryDisabled =
@@ -564,8 +579,9 @@ export function DetailScreen() {
   const favorited = isFavorite(design.id);
 
   return (
-    <View style={styles.overlay}>
-      <Animated.View style={[styles.root, pageStyle]}>
+    <GestureDetector gesture={edgeSwipe}>
+      <View style={styles.overlay}>
+        <Animated.View style={[styles.root, pageStyle]}>
                 <OfflineBanner visible={offline} />
         <ScrollView
           contentContainerStyle={{paddingBottom: 132 + insets.bottom}}
@@ -652,6 +668,8 @@ export function DetailScreen() {
             );
           })()}
 
+          {design.legacyArch ? <LegacyArchNotice onPressContact={openLegacyContact} /> : null}
+
           {/* 点赞 / 收藏 / 分享 / 更多：网页有的能力在 App 里补齐，不再只留一个心。 */}
           <View style={styles.actions}>
             <Pressable onPress={() => void toggleLike()} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="点赞">
@@ -716,20 +734,17 @@ export function DetailScreen() {
       </View>
       <View style={[styles.bottomBar, {paddingBottom: insets.bottom + space.m}]}>
         <Button
-          label={primaryLabel}
+          label={installBusy ? (installStage || '正在准备安装包…') : primaryLabel}
           onPress={() => {
-            if (busy || waitingForAdapter) return;
-            if (installState === 'not-downloaded') {
-              void doDownload().then(ok => {
-                if (ok) nav.navigate('Install', {designId: design.id, name: design.name, coverUrl: design.coverUrl});
-              });
-            } else if (installState === 'downloaded') {
-              nav.navigate('Install', {designId: design.id, name: design.name, coverUrl: design.coverUrl});
-            }
+            if (waitingForAdapter || installBusy) return;
+            /* FX-2323（对齐 Link：先把安装包准备好，再发送到手表）：
+               没下载过安装包时先在按钮里连续跑「下载 → 编译 → 保存」读条，准备好后才进入安装屏；
+               已下载过则直接进入安装屏发送。市场/上架作品不能改名字。 */
+            void prepareAndOpenInstall();
           }}
-          disabled={primaryDisabled}
-          loading={busy}
-          progress={busy ? (downloadProgress ?? null) : undefined}
+          loading={installBusy && installProgress === undefined}
+          progress={installBusy && installProgress !== undefined ? installProgress : undefined}
+          disabled={primaryDisabled || installBusy}
           full
         />
         {waitingForAdapter ? (
@@ -746,63 +761,81 @@ export function DetailScreen() {
           </Text>
         ) : installState === 'downloaded' && !loggedIn ? (
           <Text variant="label" color="muted2" align="center" style={styles.hint}>
-            首次装表需要登录一次 COROS 账号（只保存在内存）
+            装表需要登录一次高驰账号（登录密钥保存在本机，之后会自动恢复，不用重复登录）
           </Text>
         ) : null}
         <Button
           label="改编"
           variant="secondary"
           size="small"
-          onPress={() => void openMarketDesignAsDraft(nav, design)}
+          loading={remixBusy}
+          progress={remixBusy && remixProgress !== undefined ? remixProgress : undefined}
+          disabled={remixBusy}
+          accessibilityHint={remixBusy ? remixStage : undefined}
+          onPress={() => void startRemix()}
           style={styles.secondary}
         />
       </View>
 
-        <Sheet visible={shareOpen} onClose={() => setShareOpen(false)} heightRatio={0.62}>
-          <View style={styles.shareSheet}>
-            <Text variant="headline" weight="700" align="center">分享这款表盘</Text>
-            <Text variant="caption" color="muted2" align="center" numberOfLines={1}>
-              {design.name}
-            </Text>
-            <View style={[styles.qrBox, {width: qrSize + 24, height: qrSize + 24}]}>
-              {qrLoading ? (
-                <Skeleton width={qrSize} height={qrSize} borderRadius={radius.md} />
-              ) : qrError ? (
-                <Text variant="label" color="muted2" align="center">{qrError}</Text>
-              ) : qrXml ? (
-                <SvgXml xml={qrXml} width={qrSize} height={qrSize} />
-              ) : qrUri ? (
-                <Image source={{uri: qrUri}} style={{width: qrSize, height: qrSize}} resizeMode="contain" />
-              ) : null}
+      {/* 2026-12-16（Link 逻辑）：下载完表盘后问用户用简易还是完整编辑器改编。 */}
+      <Sheet visible={Boolean(remixPrepared)} onClose={() => setRemixPrepared(null)} heightRatio={0.46}>
+        <View style={styles.remixSheet}>
+          <Text variant="headline" weight="700">用哪个编辑器改编？</Text>
+          <Text variant="caption" color="muted" style={styles.remixLead}>
+            {remixPrepared ? `已下载「${remixPrepared.name}」并放进创作中心；改编稿从原表盘原样开始。` : ''}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="用完整编辑器改编"
+            onPress={() => void chooseRemixEditor('full')}
+            scaleTo={0.98}
+            style={styles.remixRow}>
+            <View style={styles.remixIcon}>
+              <Icon name="sliders" size={22} color="accent" />
             </View>
-            <Text variant="label" color="muted2" align="center">
-              手机扫码查看表盘详情并选择机型安装
-            </Text>
-            <Button label="一键分享" full onPress={() => void shareFace()} />
-            <View style={styles.shareBtns}>
-              <Button
-                label="复制链接"
-                variant="secondary"
-                onPress={() => {
-                  if (!shareKey) return;
-                  Clipboard.setString(`${API_BASE}/user#d=${encodeURIComponent(shareKey)}`);
-                  toast.show('链接已复制', 'ok');
-                }}
-                style={styles.shareBtn}
-              />
-              <Button
-                label="在浏览器打开"
-                variant="secondary"
-                onPress={() => {
-                  setShareOpen(false);
-                  openInBrowser();
-                }}
-                style={styles.shareBtn}
-              />
+            <View style={styles.remixMeta}>
+              <View style={styles.remixTitleRow}>
+                <Text variant="secondary" weight="700">完整编辑器</Text>
+                <Text variant="label" weight="700" color="muted2" style={styles.remixBeta}>beta 版</Text>
+              </View>
+              <Text variant="label" color="muted2" style={styles.remixDesc}>
+                全部页签 + 原始键，适合深度调整。
+              </Text>
             </View>
-            <Button label="取消" variant="ghost" full onPress={() => setShareOpen(false)} />
-          </View>
-        </Sheet>
+            <Icon name="chevronRight" size={16} color="muted2" />
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="用简易编辑器改编"
+            onPress={() => void chooseRemixEditor('simple')}
+            scaleTo={0.98}
+            style={styles.remixRow}>
+            <View style={styles.remixIcon}>
+              <Icon name="dial" size={22} color="accent" />
+            </View>
+            <View style={styles.remixMeta}>
+              <Text variant="secondary" weight="700">简易编辑器</Text>
+              <Text variant="label" color="muted2" style={styles.remixDesc}>
+                步骤式修改这块表盘；官方字体和背景会一起带过去。
+              </Text>
+            </View>
+            <Icon name="chevronRight" size={16} color="muted2" />
+          </Pressable>
+          <Button label="取消" variant="ghost" full onPress={() => setRemixPrepared(null)} />
+        </View>
+      </Sheet>
+
+        <ShareSheet
+          visible={shareOpen}
+          onClose={() => setShareOpen(false)}
+          title="分享这款表盘"
+          subtitle={design.name}
+          shareTitle={design.name}
+          shareText={`${design.name}${design.author ? ` · ${design.author}` : ''}\n${shareUrl}`}
+          url={shareUrl}
+          qrCaption="手机扫码查看表盘详情并选择机型安装"
+          onOpenBrowser={openInBrowser}
+        />
 
         <Sheet visible={moreOpen} onClose={() => setMoreOpen(false)} heightRatio={0.46}>
           <View style={styles.moreSheet}>
@@ -853,7 +886,8 @@ export function DetailScreen() {
           )}
         </Animated.View>
       ) : null}
-    </View>
+      </View>
+    </GestureDetector>
   );
 }
 
@@ -885,18 +919,29 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  /* FX-2290：专用分享面板（与网页同一张二维码码面）。 */
-  shareSheet: {paddingHorizontal: space.l, paddingBottom: space.l, gap: space.s},
-  qrBox: {
-    alignSelf: 'center',
+  /* 2026-12-16：改编编辑器选择（与创作中心同一套文案/样式）。 */
+  remixSheet: {paddingHorizontal: space.l, paddingBottom: space.l, gap: space.s},
+  remixLead: {lineHeight: 20},
+  remixRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.m,
+    padding: space.m,
+    borderRadius: radius.lg,
+    backgroundColor: colors.panel2,
+  },
+  remixIcon: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: radius.lg,
-    backgroundColor: '#ffffff',
-    marginVertical: space.s,
+    backgroundColor: colors.accentSoft,
   },
-  shareBtns: {flexDirection: 'row', gap: space.s},
-  shareBtn: {flex: 1},
+  remixMeta: {flex: 1, minWidth: 0},
+  remixTitleRow: {flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap'},
+  remixBeta: {fontSize: 11},
+  remixDesc: {marginTop: 2, lineHeight: 16},
   /* FX-2237cm：自定义「更多」抽屉。 */
   moreSheet: {paddingHorizontal: space.l, paddingBottom: space.l, gap: space.s},
   moreInfo: {

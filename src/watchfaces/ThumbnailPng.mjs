@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 import { parseConfigLines, normalizePath } from "./FaceScene.mjs";
 /* FX-2016：官方包会用 1/2/4-bit 调色板 PNG（PACE Pro 416 背景实测 1-bit palette）。
    本文件原来的快速解码只吃 8bit；不支持时交给 bincompiler 的完整解码器（支持 1/2/4/8/16bit + Adam7）。 */
-import { decodePng as decodePngAny } from "./bincompiler/png.mjs";
+import { decodePng as decodePngAny } from "./PngCodec.mjs";
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 

@@ -30,6 +30,37 @@ const V2_KEY = 'editor-pro:p2:';
 const LEGACY_KEY = 'editor-pro:project:';
 
 const dirFor = (id: string) => `${RNFS.DocumentDirectoryPath}/pyyl-projects/${encodeURIComponent(id)}`;
+const metaFileFor = (id: string) => `${dirFor(id)}/meta.json`;
+const META_FILE_MAX_CHARS = 16_000_000;
+
+/** 2026-12-16：meta.json 是工程真源；KV 只做兼容/快速回退。 */
+async function writeMetaFile(id: string, meta: StoredProjectMeta): Promise<boolean> {
+  try {
+    if (!RNFS || typeof RNFS.exists !== 'function' || typeof RNFS.mkdir !== 'function' || typeof RNFS.writeFile !== 'function') return false;
+    const dir = dirFor(id);
+    if (!(await RNFS.exists(dir))) await RNFS.mkdir(dir);
+    const raw = JSON.stringify(meta);
+    if (!raw || raw.length > META_FILE_MAX_CHARS) return false;
+    await RNFS.writeFile(metaFileFor(id), raw, 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readMetaFile(id: string): Promise<StoredProjectMeta | null> {
+  try {
+    if (!RNFS || typeof RNFS.exists !== 'function' || typeof RNFS.readFile !== 'function') return null;
+    const path = metaFileFor(id);
+    if (!(await RNFS.exists(path))) return null;
+    const raw = await RNFS.readFile(path, 'utf8');
+    if (!raw || raw.length > META_FILE_MAX_CHARS) return null;
+    const meta = JSON.parse(raw) as StoredProjectMeta;
+    return meta && meta.version === 2 && meta.design && typeof meta.design === 'object' ? meta : null;
+  } catch {
+    return null;
+  }
+}
 
 export type StoredProjectMeta = {
   version: 2;
@@ -87,11 +118,14 @@ export async function saveProProject(id: string, project: EditorProject): Promis
     design,
     entries: files,
   };
+  /* 先落本机 meta.json（不受 AsyncStorage 单条大小限制）；KV 再写一份兼容老版本。 */
+  const fileOk = await writeMetaFile(id, meta);
   const ok = await kv.setBounded(V2_KEY + id, meta, META_MAX_CHARS);
   if (!ok) {
     /* 元数据都超了：说明设计里还扛着巨图 —— 只留设计本身，条目放弃。 */
     await kv.setBounded(V2_KEY + id, {...meta, entries: []}, META_MAX_CHARS);
   }
+  if (!fileOk && !ok) mark('pro:save:failed');
   /* 老的巨行：不解析，直接删（一直留着只会在别的版本里再害一次）。 */
   await kv.remove(LEGACY_KEY + id);
 }
@@ -106,7 +140,9 @@ export async function loadStoredProject(id: string): Promise<{
   configDirty: boolean;
   designDirty: boolean;
 } | null> {
-  const meta = (await kv.getBounded<StoredProjectMeta>(V2_KEY + id, META_MAX_CHARS)).value;
+  let meta = await readMetaFile(id);
+  if (meta) mark('pro:read:file');
+  if (!meta) meta = (await kv.getBounded<StoredProjectMeta>(V2_KEY + id, META_MAX_CHARS)).value;
   if (!meta) {
     /* 没有 v2：可能就是老格式的巨行。不读、删掉，让上层退回「只有设计」的草稿。 */
     await kv.remove(LEGACY_KEY + id);

@@ -5,7 +5,6 @@ import {colors, radius, shadow} from '../../design/tokens';
 import {likePop} from '../../design/motion';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
-import {hapticLight, hapticSuccess} from '../../ui/haptics';
 
 type Props = {
   active: boolean;
@@ -20,11 +19,9 @@ export function FavoriteButton({active, onPress, size = 32, tone = 'card'}: Prop
   const scale = useSharedValue(1);
   const anim = useAnimatedStyle(() => ({transform: [{scale: scale.value}]}));
   const press = React.useCallback(() => {
-    if (active) hapticLight();
-    else hapticSuccess();
     scale.value = likePop();
     onPress();
-  }, [active, onPress, scale]);
+  }, [onPress, scale]);
 
   return (
     <Pressable

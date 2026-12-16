@@ -10,7 +10,6 @@ import {useRef} from 'react';
 import {Text} from '../../ui/Text';
 import {Icon} from '../../ui/Icon';
 import {CARD_CHROME, CARD_GEOMETRY, cardBoxHeight, coverSize} from '../../ui/cardGeometry';
-import {hapticLight, hapticSuccess} from '../../ui/haptics';
 
 type Props = {
   design: Design;
@@ -44,13 +43,8 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
   /* 2026-12-15（站长：快速滑动卡顿/白屏）：卡片不再为收藏态挂 Reanimated 节点与形变动画，
      直接用普通 Icon —— 列表里几十张卡同屏时每张省掉一套 sharedValue/Animated.View。 */
   const pressFavorite = React.useCallback(() => {
-    if (favorite) {
-      hapticLight();
-    } else {
-      hapticSuccess();
-    }
     onToggleFavorite();
-  }, [favorite, onToggleFavorite]);
+  }, [onToggleFavorite]);
 
   /* FX-2237cm：点卡片时量一次封面在窗口里的矩形，交给详情页做「从卡片长到详情」的连续动画。 */
   const thumbRef = useRef<View | null>(null);

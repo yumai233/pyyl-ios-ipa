@@ -30,18 +30,20 @@ export type OfficialFontsResult =
       hasMore: boolean;
       kinds: {id: string; label: string; count: number}[];
       roles: {id: string; label: string; count: number}[];
+      screens: {screen: number; count: number}[];
       view: 'unique' | 'face';
     }
   | {ok: false; code: string; message: string; needLogin: boolean};
 
 export async function listOfficialFonts(
-  params: {kind?: string; role?: string; limit?: number; q?: string; view?: 'unique' | 'face'; offset?: number; ids?: string[]} = {},
+  params: {kind?: string; role?: string; screen?: number; limit?: number; q?: string; view?: 'unique' | 'face'; offset?: number; ids?: string[]} = {},
 ): Promise<OfficialFontsResult> {
   /* FX-2209：React Native 的 URLSearchParams 没实现 set()，一调就报
      「URLSearchParams.set is not implemented」⇒ 官方字库整页打不开。这里手拼查询串。 */
   const query = [
     params.kind ? `kind=${encodeURIComponent(params.kind)}` : '',
     params.role ? `role=${encodeURIComponent(params.role)}` : '',
+    params.screen && Number(params.screen) > 0 ? `screen=${encodeURIComponent(String(Math.floor(Number(params.screen))))}` : '',
     `view=${params.view === 'face' ? 'face' : 'unique'}`,
     `offset=${encodeURIComponent(String(params.offset ?? 0))}`,
     `limit=${encodeURIComponent(String(params.limit ?? 24))}`,
@@ -76,6 +78,11 @@ export async function listOfficialFonts(
     hasMore: res.body.hasMore === true,
     kinds: listOf(res.body.kinds),
     roles: listOf(res.body.roles),
+    screens: Array.isArray(res.body.screens)
+      ? (res.body.screens as Record<string, unknown>[])
+          .map(item => ({screen: Number(item.screen) || 0, count: Number(item.count) || 0}))
+          .filter(item => item.screen > 0)
+      : [],
     view: res.body.view === 'face' ? 'face' : 'unique',
     items: fonts.map(font => ({
       id: String(font.id ?? ''),

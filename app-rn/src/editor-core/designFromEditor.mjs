@@ -14,6 +14,24 @@
 const MASTER = 800;
 const EDITOR_CANVAS = 466;
 const K = MASTER / EDITOR_CANVAS; // 1.716
+/* FX-2322：简易编辑器照片在 100% 时也保留 15% 余量用于拖动（WizardScreen.PHOTO_OVERSCAN）。
+   以前只有第 2 步预览按 1.15 倍画，引擎/表盘/打包仍按 1.0 ⇒ 选完壁纸到第 3 步位置与大小突然变，
+   看起来像壁纸错位。现在预览、表盘、打包共用同一个倍率。 */
+export const SIMPLE_BACKGROUND_OVERSCAN = 1.15;
+export function simpleBackgroundOverscan(design) {
+  /* 只有用户在相册重新选的照片（backgroundOverscan=true）或旧的自建草稿（无 importMeta）吃
+     15% 拖动余量；导入的官方模板/表盘壁纸保持源包倍率，不被偷偷放大 15%。 */
+  const userPicked = design?.backgroundOverscan === true
+    || (!design?.importMeta && Boolean(design?.backgroundImage));
+  return userPicked ? SIMPLE_BACKGROUND_OVERSCAN : 1;
+}
+export function simpleBackgroundZoom(design) {
+  const n = Number(design?.backgroundZoom);
+  // FX-2628：简易编辑器壁纸缩放不再夹在 1–2.25（站长：要能无界放大缩小）；
+  // 只拒绝非正/非有限值，其他原样参与预览、发布与打包。
+  const base = Number.isFinite(n) && n > 0 ? n : 1;
+  return Math.round(base * simpleBackgroundOverscan(design) * 1000) / 1000;
+}
 
 const clamp01 = (v, fallback = 0.5) => {
   const n = Number(v);
@@ -234,8 +252,8 @@ export function designJsonFromEditor(design, options = {}) {
   if (design.backgroundImage) {
     background.imageId = 'bgphoto';
     backgroundAsset = true;
+    background.zoom = simpleBackgroundZoom(design);
   }
-  if (Number(design.backgroundZoom) && Number(design.backgroundZoom) !== 1) background.zoom = Number(design.backgroundZoom);
   if (Number(design.backgroundX)) background.offsetX = Math.round(Number(design.backgroundX) * MASTER);
   if (Number(design.backgroundY)) background.offsetY = Math.round(Number(design.backgroundY) * MASTER);
 
@@ -280,11 +298,181 @@ export function designJsonFromEditor(design, options = {}) {
     });
     out.modeOverrides = {
       aod: {
-        background: {color: String(design.aod.backgroundColor || '#000000'), opacity: 1},
+        /* FX-2322：简易编辑器的息屏只有纯色底 —— 必须显式 imageId:null，否则
+           applyModeOverrides 会把亮屏壁纸照片合并进息屏，看起来像壁纸位置/内容全乱了。 */
+        background: {color: String(design.aod.backgroundColor || '#000000'), opacity: 1, imageId: null},
         components: aodComponents,
       },
     };
   }
 
   return {ok: true, design: out, backgroundAsset, imageIds};
+}
+
+/**
+ * 官方导入稿的简易编辑器：把简化图层改动叠加回源稿（未建模组件/多语言字模/槽位字模保留）。
+ * 2026-12-16：预览与编译共用这一份混合稿 —— 以前只有编译叠回源稿，预览仍用简化图层，
+ * 导致背景里烧好的图标被引擎再画一套、天气/电量/槽位图标错位或消失（Link 不会出现）。
+ */
+export function buildHybridDesignFromSource(design) {
+  const src = design && typeof design === 'object' ? design.sourceDesign : null;
+  if (!src || typeof src !== 'object' || !Array.isArray(src.components)) return null;
+  const hybrid = JSON.parse(JSON.stringify(src));
+  const modeled = new Set((Array.isArray(design.sourceModeledIds) ? design.sourceModeledIds : []).map(String));
+  const layers = Array.isArray(design.layers) ? design.layers : [];
+  const layerById = new Map();
+  for (const layer of layers) if (layer && layer.id && layer.visible !== false) layerById.set(String(layer.id), layer);
+  const raw = Array.isArray(design.rawComponents) ? design.rawComponents : [];
+  const rawIds = new Set(raw.map((c) => String(c?.id || '')));
+  const sourceIds = new Set((hybrid.components || []).map((c) => String(c?.id || '')));
+  const styleKeys = [
+    'color', 'fontSize', 'align', 'alignV', 'fontWeight', 'fontFamily', 'fontFile', 'letterSpacing',
+    'strokeWidth', 'strokeColor', 'shadowBlur', 'shadowAlpha', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY',
+    'glow', 'glowAlpha', 'glowColor', 'italicAngle', 'skewX', 'skewY', 'iconColor', 'iconScale',
+    'iconOffsetX', 'iconOffsetY', 'gradient', 'iconGradient', 'fontSource', 'fontId',
+  ];
+  const out = [];
+  for (const comp of hybrid.components) {
+    const id = String(comp?.id ?? '');
+    const layer = layerById.get(id);
+    if (layer) {
+      const simp = componentOfLayer(layer, out.length) || {};
+      const merged = {...comp};
+      if (simp.box) merged.box = {...(comp.box || {}), ...simp.box};
+      if (simp.style && typeof simp.style === 'object') {
+        merged.style = {...(comp.style || {})};
+        for (const key of styleKeys) if (key in simp.style) merged.style[key] = simp.style[key];
+        if (simp.style.officialFont) {
+          merged.style.officialFont = {...(comp.style?.officialFont || {}), ...simp.style.officialFont};
+          if (comp.style?.officialFont?.sourceDir && String(comp.style?.officialFont?.id || '') === String(simp.style.officialFont.id || '')) {
+            merged.style.officialFont.sourceDir = comp.style.officialFont.sourceDir;
+          }
+        }
+        /* 简易编辑器换的控件槽图标（style.controlIcons）也要叠加回源稿；
+           否则导入稿的源包图标会继续盖住用户刚选的图标。 */
+        if (simp.style.controlIcons && typeof simp.style.controlIcons === 'object') {
+          merged.style.controlIcons = {
+            ...(comp.style?.controlIcons && typeof comp.style.controlIcons === 'object' ? comp.style.controlIcons : {}),
+            ...simp.style.controlIcons,
+          };
+        }
+      }
+      if (simp.binding && typeof simp.binding === 'object') {
+        merged.binding = {...(comp.binding || {})};
+        for (const key of ['showSeconds', 'timeFormat', 'dateFormat', 'showWeekday', 'showIcon', 'controlMetrics', 'controlPreview', 'controlIcons', 'part', 'monthFormat', 'language']) {
+          if (!(key in simp.binding)) continue;
+          merged.binding[key] = simp.binding[key];
+        }
+        /* 用户显式换过图标的指标：去掉源包 control_*_icon，改走我们生成的 ctl_<prefix> 帧。 */
+        if (Array.isArray(merged.binding?.controlSlots)) {
+          const chosenIcons = merged.style?.controlIcons && typeof merged.style.controlIcons === 'object'
+            ? merged.style.controlIcons : {};
+          for (const slot of merged.binding.controlSlots) {
+            const chosen = slot && chosenIcons[String(slot.id || '')];
+            if (chosen && (chosen.iconGlyph || chosen.iconAssetId)) delete slot.icon;
+          }
+        }
+      }
+      merged.visible = comp.visible !== false && layer.visible !== false;
+      if (layer.opacity !== undefined) merged.opacity = layer.opacity;
+      if (layer.rotation !== undefined) merged.rotation = layer.rotation;
+      out.push(merged);
+    } else if (!modeled.has(id) || rawIds.has(id)) {
+      out.push(comp);
+    }
+  }
+  for (const layer of layers) {
+    const id = String(layer?.id || '');
+    if (!id || sourceIds.has(id) || layer.visible === false) continue;
+    const built = componentOfLayer(layer, out.length);
+    if (built) out.push(built);
+  }
+  hybrid.components = out;
+  /* 息屏：保留源包 AOD 覆盖（官方 AOD 字模/字段），把简易编辑器对 AOD 层的改动叠回去。 */
+  const srcAodEarly = hybrid.modeOverrides?.aod || {};
+  if (design.aod && Array.isArray(design.aod.layers)
+    && (design.aod.layers.length > 0
+      || (Array.isArray(srcAodEarly.components) && srcAodEarly.components.length > 0)
+      || srcAodEarly.background)) {
+    const srcAod = srcAodEarly;
+    const srcAodComps = Array.isArray(srcAod.components) ? srcAod.components : [];
+    const aodById = new Map(srcAodComps.map((c) => [String(c?.id || ''), c]));
+    const aodLayerById = new Map();
+    for (const layer of design.aod.layers) {
+      if (layer && layer.id && layer.visible !== false) aodLayerById.set(String(layer.id), layer);
+    }
+    const initialAod = new Set((Array.isArray(design.sourceAodIds) ? design.sourceAodIds : []).map(String));
+    const nextAod = [];
+    for (const [id, ov] of aodById) {
+      const layer = aodLayerById.get(id);
+      if (layer) {
+        const simp = componentOfLayer(layer, nextAod.length) || {};
+        const merged = {...ov};
+        merged.box = {...(ov.box || {}), ...(simp.box || {})};
+        merged.style = {...(ov.style || {})};
+        for (const key of styleKeys) if (simp.style && key in simp.style) merged.style[key] = simp.style[key];
+        if (simp.style?.officialFont) {
+          merged.style.officialFont = {...(ov.style?.officialFont || {}), ...simp.style.officialFont};
+          if (ov.style?.aodFont) merged.style.aodFont = ov.style.aodFont;
+          if (ov.style?.aodFontId) merged.style.aodFontId = ov.style.aodFontId;
+          if (ov.style?.officialFont?.sourceDir) merged.style.officialFont.sourceDir = ov.style.officialFont.sourceDir;
+        }
+        merged.visible = layer.visible !== false;
+        if (layer.opacity !== undefined) merged.opacity = layer.opacity;
+        nextAod.push(merged);
+      } else if (initialAod.has(id)) {
+        nextAod.push({...ov, visible: false});
+      } else {
+        nextAod.push(ov);
+      }
+    }
+    for (const layer of design.aod.layers) {
+      const id = String(layer?.id || '');
+      if (!id || aodById.has(id) || layer.visible === false) continue;
+      const built = componentOfLayer(layer, nextAod.length);
+      if (built) nextAod.push(built);
+    }
+    hybrid.modeOverrides = {
+      ...(hybrid.modeOverrides || {}),
+      aod: {
+        ...srcAod,
+        ...(srcAod.background
+          ? {background: {
+              ...srcAod.background,
+              color: String(design.aod.backgroundColor || srcAod.background?.color || '#000000'),
+              ...(srcAod.background?.imageId ? null : {imageId: null}),
+            }}
+          : (design.aod?.layers?.length
+              ? {background: {color: String(design.aod.backgroundColor || '#000000'), opacity: 1, imageId: null}}
+              : null)),
+        components: nextAod,
+      },
+    };
+  }
+  if (design.backgroundImage) {
+    hybrid.background = {
+      ...(hybrid.background || {}),
+      dataUri: String(design.backgroundImage),
+      imageId: 'bgphoto',
+      zoom: simpleBackgroundZoom(design),
+      offsetX: Math.round((Number(design.backgroundX) || 0) * 800),
+      offsetY: Math.round((Number(design.backgroundY) || 0) * 800),
+    };
+  } else if (design.backgroundOverscan === false) {
+    hybrid.background = {
+      ...(hybrid.background || {}),
+      imageId: null,
+      dataUri: undefined,
+      zoom: 1,
+      offsetX: 0,
+      offsetY: 0,
+    };
+  }
+  if (hybrid.importMeta && typeof hybrid.importMeta === 'object') {
+    hybrid.importMeta = {
+      ...hybrid.importMeta,
+      verbatimConfig: design.importMeta?.verbatimConfig === true,
+    };
+  }
+  return hybrid;
 }

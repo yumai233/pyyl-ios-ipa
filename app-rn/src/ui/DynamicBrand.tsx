@@ -158,8 +158,6 @@ export function DynamicBrand({brand, height, align = 'left', style}: Props) {
     return <View style={style}>{fallbackText}</View>;
   }
 
-  const sliceWidth = width / FLOW_SLICES.length;
-
   return (
     <View
       style={[
@@ -173,28 +171,10 @@ export function DynamicBrand({brand, height, align = 'left', style}: Props) {
         {sweeps ? (
           <>
             {/* 底：流光用品牌渐变（分段 tint 拼出来，不依赖第三方渐变库）；
-                扫光用灰色，扫到哪里才恢复品牌色。 */}
-            {effect === 'sweep' ? (
-              <Image
-                source={{uri: image}}
-                tintColor="#d7d5d0"
-                style={[styles.image, styles.fill]}
-                resizeMode="contain"
-              />
-            ) : (
-              FLOW_SLICES.map((color, i) => (
-                <View
-                  key={`${color}-${i}`}
-                  style={[styles.slice, {left: i * sliceWidth, width: sliceWidth + 0.6, height: h}]}>
-                  <Image
-                    source={{uri: image}}
-                    tintColor={color}
-                    style={[styles.image, {position: 'absolute', left: -i * sliceWidth, top: 0, width, height: h}]}
-                    resizeMode="contain"
-                  />
-                </View>
-              ))
-            )}
+                扫光用灰色，扫到哪里才恢复品牌色。
+                2026-12-16（FX-2329）：底图是静态的，拆成 React.memo 的 FlowBase——
+                切 Tab 时 useIsFocused 变化只重启扫光，不再把 20 层 tint Image 重新协调一遍。 */}
+            <FlowBase effect={effect} image={image} width={width} height={h} />
 
             {/* 扫光：宽的一层做柔边，窄的一层做核心亮带；两层同一个相位。 */}
             <SweepSlice
@@ -240,6 +220,47 @@ export function DynamicBrand({brand, height, align = 'left', style}: Props) {
     </View>
   );
 }
+
+/** 静态品牌底图（不随 focus / 扫光进度重渲）。 */
+const FlowBase = React.memo(function FlowBase({
+  effect,
+  image,
+  width,
+  height,
+}: {
+  effect: string;
+  image: string;
+  width: number;
+  height: number;
+}) {
+  if (effect === 'sweep') {
+    return (
+      <Image
+        source={{uri: image}}
+        tintColor="#d7d5d0"
+        style={[styles.image, styles.fill]}
+        resizeMode="contain"
+      />
+    );
+  }
+  const sliceWidth = width / FLOW_SLICES.length;
+  return (
+    <>
+      {FLOW_SLICES.map((color, i) => (
+        <View
+          key={`${color}-${i}`}
+          style={[styles.slice, {left: i * sliceWidth, width: sliceWidth + 0.6, height}]}>
+          <Image
+            source={{uri: image}}
+            tintColor={color}
+            style={[styles.image, {position: 'absolute', left: -i * sliceWidth, top: 0, width, height}]}
+            resizeMode="contain"
+          />
+        </View>
+      ))}
+    </>
+  );
+});
 
 /** 一条裁在字形内部的扫光带：窗口向右走，图反向走，字形不动。 */
 function SweepSlice({

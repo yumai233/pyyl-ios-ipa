@@ -12,6 +12,8 @@ export type EngineKind =
   | 'exportCredential'
   | 'restoreCredential'
   | 'forgetCredential'
+  | 'clearSession'
+  | 'forgetWatchKey'
   | 'sign'
   | 'bindProfile'
   | 'normalizeFont'
@@ -97,6 +99,8 @@ const FN: Record<EngineKind, string> = {
   exportCredential: '__pyylExportCredential',
   restoreCredential: '__pyylRestoreCredential',
   forgetCredential: '__pyylForgetCredential',
+  clearSession: '__pyylClearSession',
+  forgetWatchKey: '__pyylForgetWatchKey',
   sign: '__pyylSign',
   bindProfile: '__pyylBindProfile',
   normalizeFont: '__pyylNormalizeFont',

@@ -1,4 +1,4 @@
-import {Platform, Vibration} from 'react-native';
+import {Platform} from 'react-native';
 import {radius} from './tokens';
 
 /**
@@ -8,7 +8,6 @@ import {radius} from './tokens';
  * 只保留「系统确有必要」的差异，并把它们集中说明在这里：
  *   · 安全区 / 状态栏 / 刘海 / 底部手势区；
  *   · 系统键盘、系统权限弹窗、系统选择器、原生返回手势；
- *   · Android 触摸波纹 vs iOS 触觉反馈；
  *   · RN 阴影的底层实现（iOS shadow* / Android elevation）；
  *   · 系统最低触控尺寸（M3 48dp / HIG 44pt，肉眼不可见）。
  *
@@ -44,20 +43,3 @@ export const nav = {
 
 /** 触控最小面积：M3 48dp，HIG 44pt（不可见，仅决定 hitSlop/最小盒）。 */
 export const minTouch = isAndroid ? 48 : 44;
-
-/**
- * 轻触反馈。
- * Android：12ms 短振（需要清单里的 VIBRATE 权限）；
- * iOS：公开 API 没有「轻触」档（Vibration 是 ~400ms 整段，太重），这里不震，
- *      由共享 Pressable 的按压缩放反馈承担。
- * FX-2173：必须 try/catch —— 没有 VIBRATE 权限时原生层抛 SecurityException，
- * ErrorBoundary 接不住，表现就是点一下 tab 整个 App 闪退。
- */
-export function hapticTap() {
-  if (!isAndroid) return;
-  try {
-    Vibration.vibrate(12);
-  } catch {
-    /* 没权限 / 机型不支持：静默跳过，绝不能因为一次震动把 App 带崩 */
-  }
-}

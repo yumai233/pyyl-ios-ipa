@@ -1,6 +1,6 @@
 /**
  * models.ts —— 从手表读到的设备名 / 型号串认出机型（唯一判据，不许猜）。
- * 与 src/watchfaces/bincompiler/watchfaceTargets.mjs 的 8 个目标逐字对齐。
+ * 与 src/watchfaces/watchfaceTargets.mjs 的 8 个目标逐字对齐。
  */
 import {WATCH_TARGETS} from '../domain/fixtures';
 import type {WatchTarget} from '../domain/types';

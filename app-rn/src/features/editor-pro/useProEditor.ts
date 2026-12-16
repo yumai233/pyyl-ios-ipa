@@ -150,6 +150,7 @@ type Options = {designId?: string; targetId?: string; initialPanel?: ProPanelId 
 export const EDITOR_CANVAS_SIZE = 466;
 
 export function useProEditor(options: Options = {}) {
+  const routeDesignId = String(options.designId || '');
   const [draftId, setDraftId] = useState(options.designId ?? newDraftId());
   /* FX-2237v：编辑阶段不再选机型。草稿里只记一个「画布组」用于回读，不参与编译。 */
   const [targetId] = useState('pace-4-pro');
@@ -176,6 +177,9 @@ export function useProEditor(options: Options = {}) {
   /* 2026-12-15（站长）：顶栏第二行显示保存时间（绿点 = 存储状态）。 */
   const [savedAt, setSavedAt] = useState<Date>(() => new Date());
   const [loading, setLoading] = useState(Boolean(options.designId));
+  const [loadError, setLoadError] = useState('');
+  /* 2026-12-16：有 designId 时，读到真实工程之前绝不允许保存——否则 starter 会覆盖原草稿。 */
+  const loadedRef = useRef(!options.designId);
   const [bin, setBin] = useState<{bytes: Uint8Array; sha256: string; magic: string; model: string} | null>(null);
   /* FX-2237：已经注册进引擎舱的字体家族（避免每次选字体都重下字节）。 */
   const engineFonts = useRef(new Set<string>()).current;
@@ -209,6 +213,8 @@ export function useProEditor(options: Options = {}) {
           if (!alive) return;
           mark('editorpro:load:pending');
           replaceProject(pendingProject);
+          loadedRef.current = true;
+          setLoadError('');
           mark('editorpro:project-set');
           return;
         }
@@ -229,12 +235,20 @@ export function useProEditor(options: Options = {}) {
           next.configDirty = stored.configDirty;
           next.designDirty = stored.designDirty;
           replaceProject(next);
+          loadedRef.current = true;
+          setLoadError('');
         } else if (draft && Array.isArray((draft.design as any)?.components)) {
           replaceProject(createProject({design: draft.design as any, name: draft.name, entries: []}));
-        } else if (tooBig) {
-          /* FX-2237bc：旧版把整份设计塞成一条几十 MB 的记录，读它就是让进程崩。
-             这里退成空白稿并说明原因（不再闪退）。 */
-          say('这份草稿是旧版存法、太大读不出来，请重新导入一次');
+          loadedRef.current = true;
+          setLoadError('');
+        } else {
+          /* 读不到原稿时绝不能把 starter 当草稿展示/保存（以前退出时会把默认稿写回，原稿就没了）。 */
+          const message = tooBig
+            ? '这份草稿是旧版存法、太大读不出来，请重新导入一次'
+            : '这份草稿没有读到（可能还在写入或本机存储暂时不可用），请返回创作中心重试。';
+          loadedRef.current = false;
+          setLoadError(message);
+          say(message);
         }
       } finally {
         if (alive) setLoading(false);
@@ -1129,6 +1143,10 @@ export function useProEditor(options: Options = {}) {
   }, [project, sample]);
 
   const save = useCallback(async (silent = false, options?: {withCover?: boolean; coverUri?: string}) => {
+    if (Boolean(routeDesignId) && !loadedRef.current) {
+      if (!silent) say('草稿还没加载好，先不覆盖');
+      return false;
+    }
     setSaving(true);
     try {
       const coverUri = String(options?.coverUri || '').trim()
@@ -1157,7 +1175,7 @@ export function useProEditor(options: Options = {}) {
     } finally {
       setSaving(false);
     }
-  }, [draftId, project, targetId, host, say, renderCover]);
+  }, [draftId, project, targetId, host, say, renderCover, routeDesignId]);
 
   /* 2026-12-15（FX-2285 推荐未做项）：完整编辑器自动保存。
      以前顶栏的「已保存 10:23」只在手动保存/打开时更新，用户画了半天还是旧时间。
@@ -1226,6 +1244,7 @@ export function useProEditor(options: Options = {}) {
     toast,
     say,
     loading,
+    loadError,
     saving,
     savedAt,
     validation,

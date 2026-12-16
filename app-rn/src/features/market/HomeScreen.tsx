@@ -1,6 +1,5 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {
-  Alert,
   FlatList,
   RefreshControl,
   ScrollView,
@@ -46,8 +45,18 @@ import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {DesignCard} from './DesignCard';
+import {bannerLoopList, nextBannerSlot, resolveBannerSlot, bannerSlotOf} from './bannerLoop';
+import {AnnouncementDialog} from '../../components/AnnouncementDialog';
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import type {RootStackParamList} from '../../app/navigation/types';
+
+type BannerDialogModel = {
+  kind: 'notice' | 'confirm';
+  title: string;
+  body: string;
+  imageUrl?: string;
+  linkUrl?: string;
+};
 
 const GROUPS = [
   {id: undefined, label: '全部'},
@@ -179,6 +188,7 @@ export function HomeScreen() {
   const [rankBy, setRankBy] = useState<RankBy>('likes');
   const [favMap, setFavMap] = useState<Record<string, number>>({});
   const [installMap, setInstallMap] = useState<Record<string, number>>({});
+  const [bannerDialog, setBannerDialog] = useState<BannerDialogModel | null>(null);
 
   const firstPageRef = useRef(firstPage);
   const itemsRef = useRef<Design[]>([]);
@@ -384,7 +394,7 @@ export function HomeScreen() {
           ListHeaderComponent={
             <>
         {/* Banner 与网页一致：首页浏览区顶部的普通内容，跟着页面一起滚走（不是固定挂件）。 */}
-        <BannerCarousel banners={site.banners} width={width} onOpenWork={openDetail} />
+        <BannerCarousel banners={site.banners} width={width} onOpenWork={openDetail} onOpenDialog={setBannerDialog} />
 
         <ScrollView
           horizontal
@@ -612,6 +622,37 @@ export function HomeScreen() {
       <View style={[styles.offlineFloat, {top: insets.top + 52}]}>
         <OfflineBanner visible={offline} />
       </View>
+      <AnnouncementDialog
+        visible={Boolean(bannerDialog)}
+        title={bannerDialog?.title || ''}
+        body={bannerDialog?.body || ''}
+        imageUrl={bannerDialog?.kind === 'notice' ? bannerDialog.imageUrl : undefined}
+        secondaryLabel={
+          bannerDialog?.kind === 'confirm' ? '取消' : bannerDialog?.linkUrl ? '去看看' : undefined
+        }
+        onSecondary={() => {
+          if (!bannerDialog) return;
+          if (bannerDialog.kind === 'confirm') {
+            setBannerDialog(null);
+            return;
+          }
+          const url = bannerDialog.linkUrl;
+          setBannerDialog(null);
+          if (url) void Linking.openURL(url).catch(() => toast.show('打不开这个链接', 'err'));
+        }}
+        primaryLabel={bannerDialog?.kind === 'confirm' ? '打开' : '知道了'}
+        onPrimary={() => {
+          if (!bannerDialog) return;
+          if (bannerDialog.kind === 'confirm' && bannerDialog.linkUrl) {
+            const url = bannerDialog.linkUrl;
+            setBannerDialog(null);
+            void Linking.openURL(url).catch(() => toast.show('打不开这个链接', 'err'));
+            return;
+          }
+          setBannerDialog(null);
+        }}
+        onClose={() => setBannerDialog(null)}
+      />
     </Animated.View>
   );
 }
@@ -677,28 +718,39 @@ function BannerCarousel({
   banners,
   width,
   onOpenWork,
+  onOpenDialog,
 }: {
   banners: ReturnType<typeof useSiteConfig>['banners'];
   width: number;
   onOpenWork: (designKey: string) => void;
+  onOpenDialog: (dialog: BannerDialogModel) => void;
 }) {
   const scRef = useRef<ScrollView | null>(null);
   const [index, setIndex] = useState(0);
   const [waiting, setWaiting] = useState(true);
   useEffect(() => { const t = setTimeout(() => setWaiting(false), 1200); return () => clearTimeout(t); }, []);
   const list = banners.slice(0, 8);
+  /* 2026-12-16（站长）：最后一页继续滑要能自然滑到第一页，不许倒拖回第一页。
+     做法 = 首尾各复制一页夹住真实列表；滑到首尾副本后静默跳回真身。 */
+  const loop = bannerLoopList(list);
   const pageWidth = width;
   const cardWidth = width - space.screenPadding * 2;
   /* 网页 Banner 比例全站唯一：23.5 : 10（2.35）。 */
   const cardHeight = Math.round((cardWidth * 10) / 23.5);
 
+  useLayoutEffect(() => {
+    setIndex(0);
+    const slot = bannerSlotOf(0, list.length);
+    scRef.current?.scrollTo({x: slot * pageWidth, animated: false});
+  }, [list.length, pageWidth]);
+
   useEffect(() => {
     if (list.length < 2) return;
     const timer = setInterval(() => {
       setIndex(prev => {
-        const next = (prev + 1) % list.length;
-        scRef.current?.scrollTo({x: next * pageWidth, animated: true});
-        return next;
+        const step = nextBannerSlot(prev, list.length);
+        scRef.current?.scrollTo({x: step.slot * pageWidth, animated: true});
+        return step.index;
       });
     }, 5000);
     return () => clearInterval(timer);
@@ -726,33 +778,47 @@ function BannerCarousel({
         pagingEnabled
         showsHorizontalScrollIndicator={false}
         decelerationRate="fast"
+        contentOffset={{x: bannerSlotOf(0, list.length) * pageWidth, y: 0}}
         onMomentumScrollEnd={e => {
-          const x = e.nativeEvent.contentOffset.x;
-          setIndex(Math.max(0, Math.min(list.length - 1, Math.round(x / pageWidth))));
+          const raw = pageWidth > 0 ? e.nativeEvent.contentOffset.x / pageWidth : 0;
+          const resolved = resolveBannerSlot(raw, list.length);
+          setIndex(resolved.index);
+          const target = resolved.slot * pageWidth;
+          if (Math.abs(e.nativeEvent.contentOffset.x - target) > 0.5) {
+            scRef.current?.scrollTo({x: target, animated: false});
+          }
         }}>
-        {list.map(banner => {
+        {loop.map((banner, slot) => {
           const caption = banner.title || banner.text || banner.notice;
           const open = () => {
             /* 点击行为只看 App 后台配的 action：
-               work=打开作品、notice=弹窗、link=外链（先确认）、none=不跳转。
+               work=打开作品、notice=站内公告弹窗、link=站内确认后外开、none=不跳转。
                旧数据里那些 "#pick" / 相对路径不会再被当成网页打开。 */
             if (banner.action === 'work' && banner.workKey) {
               onOpenWork(banner.workKey);
               return;
             }
             if (banner.action === 'notice') {
-              Alert.alert(banner.title || '公告', banner.noticeText || banner.text || '');
+              onOpenDialog({
+                kind: 'notice',
+                title: banner.title || '公告',
+                body: banner.noticeText || banner.text || banner.notice || '',
+                imageUrl: banner.imageUrl || undefined,
+                linkUrl: /^https?:\/\//i.test(banner.linkUrl || '') ? banner.linkUrl : undefined,
+              });
               return;
             }
             if (banner.action === 'link' && /^https?:\/\//i.test(banner.linkUrl)) {
-              Alert.alert(banner.title || '打开外部链接', banner.linkUrl, [
-                {text: '取消', style: 'cancel'},
-                {text: '打开', onPress: () => void Linking.openURL(banner.linkUrl)},
-              ]);
+              onOpenDialog({
+                kind: 'confirm',
+                title: banner.title || '打开外部链接',
+                body: banner.linkUrl,
+                linkUrl: banner.linkUrl,
+              });
             }
           };
           return (
-            <View key={banner.id} style={{width: pageWidth}}>
+            <View key={`${banner.id}-${slot}`} style={{width: pageWidth}}>
               <Pressable
                 onPress={open}
                 scaleTo={0.995}

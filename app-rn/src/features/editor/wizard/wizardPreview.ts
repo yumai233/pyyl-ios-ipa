@@ -10,8 +10,10 @@
  * 失败一律返回 null（调用方回退到现在的自绘画布），绝不让画布变空。
  */
 import RNFS from 'react-native-fs';
-import {designJsonFromEditor} from '../../../editor-core/designFromEditor.mjs';
+import {designJsonFromEditor, buildHybridDesignFromSource} from '../../../editor-core/designFromEditor.mjs';
 import {previewValues} from '../../../../../src/watchfaces/editor/PreviewSamples.mjs';
+import {resolveImportSourceAssets} from '../../../../../src/watchfaces/editor/ImportSourceAssets.mjs';
+import {aodPreviewDesign} from '../../../../../src/watchfaces/editor/AodPreview.mjs';
 import type {EditorDesign} from '../../../domain/types';
 import type {RenderDesignPayload} from '../../../engine/bridge';
 
@@ -54,6 +56,146 @@ export type WizardPreviewPayload = {
   warnings: string[];
 };
 
+type SourceWizardOptions = {
+  excludeLayerId?: string | null;
+  dropBackground?: boolean;
+  aod?: boolean;
+  at?: string;
+  values?: Record<string, number>;
+  aodWallpaperOnly?: boolean;
+  backgroundOnly?: boolean;
+  transparentBackground?: boolean;
+};
+
+/** 官方导入稿（带 sourceDesign/sourceEntries）：预览必须走与编译同一份混合稿 + 源素材，
+ *  否则简化图层会把背景里已有的图标再画一套、电量/天气/槽位图标错位（Link 不会）。 */
+function isSourceBackedDesign(design: EditorDesign): boolean {
+  const d = design as Record<string, any>;
+  return Boolean(d && d.sourceDesign && Array.isArray(d.sourceEntries) && d.sourceEntries.length);
+}
+
+async function buildSourceBackedWizardPayload(
+  design: EditorDesign,
+  screen: number,
+  options: SourceWizardOptions,
+): Promise<WizardPreviewPayload | null> {
+  const warnings: string[] = [];
+  const d = design as Record<string, any>;
+  const bgDataUrl = d.backgroundImage ? await toDataUrl(String(d.backgroundImage)) : '';
+  const aodBgDataUrl = d.sourceAodBackgroundDataUrl ? await toDataUrl(String(d.sourceAodBackgroundDataUrl)) : '';
+  const hybrid = buildHybridDesignFromSource({
+    ...d,
+    ...(bgDataUrl ? {backgroundImage: bgDataUrl} : null),
+    ...(aodBgDataUrl ? {sourceAodBackgroundDataUrl: aodBgDataUrl} : null),
+  } as any) as Record<string, any> | null;
+  if (!hybrid) {
+    warnings.push('HYBRID_SOURCE_MISSING');
+    return null;
+  }
+  /* 背景步骤：引擎只出底（不含照片），照片由 RN 层单独拖动显示（与简化稿同一交互）。 */
+  if (options.dropBackground) {
+    hybrid.background = {...(hybrid.background || {}), color: '#000000', opacity: 1, imageId: null, dataUri: undefined, zoom: 1, offsetX: 0, offsetY: 0};
+  }
+  if (options.transparentBackground) {
+    hybrid.background = {color: '#00000000', opacity: 0, imageId: null, gradient: null};
+    hybrid.modeOverrides = undefined;
+  }
+  if (options.backgroundOnly) {
+    hybrid.components = [];
+    if (hybrid.modeOverrides?.aod) hybrid.modeOverrides = {...hybrid.modeOverrides, aod: {...hybrid.modeOverrides.aod, components: []}};
+  }
+  if (options.aodWallpaperOnly) {
+    hybrid.components = [];
+    if (hybrid.modeOverrides?.aod) hybrid.modeOverrides = {...hybrid.modeOverrides, aod: {...hybrid.modeOverrides.aod, components: []}};
+  }
+  const excludeId = options.excludeLayerId ? String(options.excludeLayerId) : '';
+  if (excludeId) {
+    const hide = (list: any[]) => (Array.isArray(list) ? list.map((c) => String(c?.id || '') === excludeId ? {...c, visible: false} : c) : list);
+    hybrid.components = hide(hybrid.components || []);
+    if (hybrid.modeOverrides?.aod) {
+      hybrid.modeOverrides = {...hybrid.modeOverrides, aod: {...hybrid.modeOverrides.aod, components: hide(hybrid.modeOverrides.aod.components || [])}};
+    }
+  }
+  const dir = String(d.importMeta?.sourceDir || d.importMeta?.sourceConfig?.dir || 'watchface_800x800').replace(/\/+$/, '');
+  const entries: {path: string; dataUrl: string; width: number; height: number}[] = [];
+  for (const file of Array.isArray(d.sourceEntries) ? d.sourceEntries : []) {
+    const name = String(file?.name || '').replace(/^\/+/, '');
+    const dataUrl = await toDataUrl(String(file?.dataUrl || ''));
+    if (!name || !dataUrl) continue;
+    entries.push({path: `${dir}/${name}`, dataUrl, width: Number(file?.width) || 0, height: Number(file?.height) || 0});
+  }
+  if (bgDataUrl && !entries.some((e) => e.path === `${dir}/background.png`)) {
+    entries.push({path: `${dir}/background.png`, dataUrl: bgDataUrl, width: 0, height: 0});
+  }
+  if (aodBgDataUrl) {
+    if (!entries.some((e) => e.path === 'assets/images/aod_bg_import.png')) {
+      entries.push({path: 'assets/images/aod_bg_import.png', dataUrl: aodBgDataUrl, width: 0, height: 0});
+    }
+    if (!entries.some((e) => e.path === `${dir}/AODbg.png`)) {
+      entries.push({path: `${dir}/AODbg.png`, dataUrl: aodBgDataUrl, width: 0, height: 0});
+    }
+  }
+  const resolved = resolveImportSourceAssets({design: hybrid, entries}) as Record<string, any>;
+  const resolvedDesign = resolved.design || hybrid;
+  const view = options.transparentBackground
+    ? resolvedDesign
+    : (options.aod ? aodPreviewDesign(resolvedDesign) : resolvedDesign);
+  const designObj = view as Record<string, any>;
+  const designText = JSON.stringify(designObj);
+  const allAssets: Record<string, string[]> = {};
+  for (const [key, value] of resolved.assets || []) allAssets[String(key)] = value.frames;
+  const assets: Record<string, string[]> = {};
+  const referenced = (key: string) => designText.includes(`"${key}"`) || designText.includes(`/${key}"`) || designText.includes(key);
+  for (const [key, frames] of Object.entries(allAssets)) if (referenced(key)) assets[key] = frames;
+  for (const plan of Array.isArray(resolved.passthrough) ? resolved.passthrough : []) {
+    const id = String((plan as {assetId?: string})?.assetId || '');
+    if (id && allAssets[id]) assets[id] = allAssets[id];
+  }
+  const batteryFrames: Record<string, string[]> = {};
+  for (const [key, value] of resolved.batteryFrames || []) batteryFrames[String(key)] = value;
+  /* 开源 / 上传字体：与简化稿同一条读取规则（官方稿换了字体时也生效）。 */
+  const fonts: Record<string, {dataUrl: string}> = {};
+  if (!options.backgroundOnly) {
+    for (const layer of Array.isArray(d.layers) ? d.layers : []) {
+      const family = String(layer?.fontFamily || '').trim();
+      const file = String(layer?.fontFile || '').trim();
+      if (!family || !file || fonts[family] || layer?.officialFont) continue;
+      const candidates: string[] = [];
+      if (/^(file:|\/|[A-Za-z]:[\\/])/.test(file)) candidates.push(file.replace(/^file:\/\//, ''));
+      else candidates.push(`${RNFS.DocumentDirectoryPath}/fonts/${file.replace(/[^a-zA-Z0-9._-]/g, '__')}`);
+      for (const path of candidates) {
+        try {
+          if (!(await RNFS.exists(path))) continue;
+          const b64 = await RNFS.readFile(path, 'base64');
+          if (!b64) continue;
+          const ext = ((path.split('.').pop() || file.split('.').pop()) || 'ttf').toLowerCase();
+          const mime = ext === 'woff2' ? 'font/woff2' : ext === 'woff' ? 'font/woff' : ext === 'otf' ? 'font/otf' : 'font/ttf';
+          fonts[family] = {dataUrl: `data:${mime};base64,${b64}`};
+          break;
+        } catch { /* 尝试下一个候选路径 */ }
+      }
+      if (!fonts[family]) warnings.push(`FONT_FILE_MISSING:${family}`);
+    }
+  }
+  const payload: RenderDesignPayload = {
+    design: designObj,
+    screen,
+    mode: options.transparentBackground ? 'bright' : (options.aod ? 'aod' : 'bright'),
+    roundMode: 'arc',
+    sourceScreen: Number(d.importMeta?.sourceConfig?.screen) || Number(d.importMeta?.sourceScreen) || 466,
+    master: {width: 800, height: 800},
+    ...(Object.keys(assets).length ? {assets} : null),
+    ...(Object.keys(resolved.officialFonts || {}).length ? {officialFonts: resolved.officialFonts} : null),
+    ...(Object.keys(batteryFrames).length ? {batteryFrames} : null),
+    ...(Object.keys(resolved.iconFrames || {}).length ? {iconFrames: resolved.iconFrames} : null),
+    ...(Array.isArray(resolved.passthrough) && resolved.passthrough.length ? {passthrough: resolved.passthrough} : null),
+    ...(Object.keys(fonts).length ? {fonts} : null),
+    ...(options.at ? {at: options.at} : null),
+    values: options.values ? {...previewValues(), ...options.values} : previewValues(),
+  };
+  return {payload, warnings};
+}
+
 /**
  * @param excludeLayerId 出一张「不含这一层」的底图（拖动时用，避免重影）
  * @param dropBackground 背景步骤拖动照片时，底图不要带照片
@@ -80,6 +222,7 @@ export async function buildWizardPayload(
     transparentBackground?: boolean;
   } = {},
 ): Promise<WizardPreviewPayload | null> {
+  if (isSourceBackedDesign(design)) return buildSourceBackedWizardPayload(design, screen, options);
   const warnings: string[] = [];
   const backgroundOnly = options.backgroundOnly === true;
   const layers = backgroundOnly
@@ -169,20 +312,30 @@ export async function buildWizardPayload(
       const family = String((layer as {fontFamily?: string}).fontFamily || '').trim();
       const file = String((layer as {fontFile?: string}).fontFile || '').trim();
       if (!family || !file || fonts[family] || (layer as {officialFont?: unknown}).officialFont) continue;
-      const path = file.replace(/^file:\/\//, '');
-      if (!path.startsWith('/')) continue;
-      try {
-        if (!(await RNFS.exists(path))) {
-          warnings.push(`FONT_FILE_MISSING:${family}`);
-          continue;
-        }
-        const b64 = await RNFS.readFile(path, 'base64');
-        const ext = (path.split('.').pop() || 'ttf').toLowerCase();
-        const mime = ext === 'woff2' ? 'font/woff2' : ext === 'woff' ? 'font/woff' : ext === 'otf' ? 'font/otf' : 'font/ttf';
-        fonts[family] = {dataUrl: `data:${mime};base64,${b64}`};
-      } catch {
-        warnings.push(`FONT_FILE_MISSING:${family}`);
+      /* 2026-12-16（站长：第 8 步换成另一套字体）：开源字体选中的 layer.fontFile 是
+         `open/xxx.woff2` 这类字体库相对路径（真实字节缓存在 App 的 fonts 目录，和
+         data/local/fonts.ts 的 cachePath 同一命名）；以前只认绝对 file:// 路径，第 8 步
+         WebView 引擎拿不到字体，只能退回系统字体。上传字体仍是绝对路径，照旧读本地文件。 */
+      const candidates: string[] = [];
+      if (/^(file:|\/|[A-Za-z]:[\\/])/.test(file)) {
+        candidates.push(file.replace(/^file:\/\//, ''));
+      } else {
+        candidates.push(`${RNFS.DocumentDirectoryPath}/fonts/${file.replace(/[^a-zA-Z0-9._-]/g, '__')}`);
       }
+      for (const path of candidates) {
+        try {
+          if (!(await RNFS.exists(path))) continue;
+          const b64 = await RNFS.readFile(path, 'base64');
+          if (!b64) continue;
+          const ext = ((path.split('.').pop() || file.split('.').pop()) || 'ttf').toLowerCase();
+          const mime = ext === 'woff2' ? 'font/woff2' : ext === 'woff' ? 'font/woff' : ext === 'otf' ? 'font/otf' : 'font/ttf';
+          fonts[family] = {dataUrl: `data:${mime};base64,${b64}`};
+          break;
+        } catch {
+          /* 尝试下一个候选路径；都读不到时下面统一记 warning */
+        }
+      }
+      if (!fonts[family]) warnings.push(`FONT_FILE_MISSING:${family}`);
     }
   }
 
@@ -230,6 +383,9 @@ export async function buildWizardPayload(
     design: renderDesign,
     screen,
     mode: options.transparentBackground ? 'bright' : (options.aod ? 'aod' : 'bright'),
+    /* FX-2322：所有预览/烘焙都按圆形画布裁切（超出圆的部分透明），
+       不再依赖外层 View 的 borderRadius 去遮（安卓某些机型上会露方角）。 */
+    roundMode: 'arc',
     /* FX-2237bw：引擎图按 2× 出（调用方把 screen 放大），显示时缩小 ⇒ 不再模糊。 */
     sourceScreen,
     master: {width: 800, height: 800},

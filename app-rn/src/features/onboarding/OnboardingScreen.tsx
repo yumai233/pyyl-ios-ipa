@@ -90,7 +90,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         <Text variant="caption" color="muted" align="center" style={styles.subtitle}>
           {ready
             ? '现在把手表连上：之后装表盘都走蓝牙，打开 App 会自动连回这只表。'
-            : '用与手表配对的高驰账号登录；密钥只留在本机内存里。'}
+            : '用与手表配对的高驰账号登录；手表认证密钥只保存在本机，下次打开自动恢复，密码不保存。'}
         </Text>
 
         {ready ? (
@@ -227,6 +227,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
 
       <WatchConnectSheet
         visible={scanVisible}
+        scanOnOpen
         onClose={() => setScanVisible(false)}
         onConnected={() => setScanVisible(false)}
       />

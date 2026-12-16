@@ -11,7 +11,7 @@
  */
 import React, {useMemo, useState} from 'react';
 import {useNavigation} from '@react-navigation/native';
-import {ScrollView, Share, StyleSheet, View} from 'react-native';
+import {ScrollView, StyleSheet, View} from 'react-native';
 import {colors, radius, space} from '../../../design/tokens';
 import {Pressable} from '../../../ui/Pressable';
 import {Text} from '../../../ui/Text';
@@ -40,6 +40,7 @@ import type {ProEditor} from '../useProEditor';
 import {ConfigPanel} from './ConfigPanel';
 import {PUBLISH_MODELS, DEFAULT_PUBLISH_MODEL, type PublishModel} from '../../../domain/publishModels';
 import {PublishActions} from '../../publish/PublishActions';
+import {ShareSheet} from '../../../components/ShareSheet';
 import {compileFullProject} from '../../publish/compilePipeline';
 import {renderDesignPreview} from '../../../engine/bridge';
 import {buildRenderPayload} from '../renderPayload';
@@ -142,6 +143,7 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
   /* FX-2303：发布的是设计源包 ZIP（本轮编译同一次生成）；BIN 只用于安装。 */
   const [packageZip, setPackageZip] = useState<Uint8Array | null>(null);
   const [shareUrl, setShareUrl] = useState('');
+  const [shareOpen, setShareOpen] = useState(false);
   const [capturedCover, setCapturedCover] = useState('');
   /* 封面永远取当前画布亮屏最新一帧；旧 coverUri 只作渲染失败时的兜底。 */
   const projectCover = String(capturedCover || (editor.project.design as Record<string, any> | undefined)?.coverUri || '');
@@ -280,7 +282,7 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
       void enforceCacheLimit(undefined, {keepId: designId}).catch(() => {});
       /* FX-2237ck：先关掉整屏发布页，再去装机页（否则 Modal 会盖在装机页上面）。 */
       onClose?.();
-      nav.navigate('Install', {designId, name: editor.project.name, coverUrl});
+      nav.navigate('Install', {designId, name: editor.project.name, coverUrl, allowRename: true});
     } catch (error) {
       setMessage(`准备安装包失败：${String((error as Error).message ?? error)}`);
     } finally {
@@ -320,12 +322,17 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
           : null}
         busy={busy}
         message={message}
+        errorMessage={/失败|错误|先编译/.test(message) ? message : ''}
         canPublish={rights.ok !== false}
         onLogin={() => openLoginPrompt('上传到社区需要登录引力号')}
         onCompile={model => void compile(model)}
         onInstall={model => void compileAndInstall(model)}
         onPublish={(model, meta) => void publish(model, meta)}
-        onShare={url => void Share.share({message: url, url})}
+        publishedUrl={shareUrl}
+        onShare={url => {
+          if (url) setShareUrl(url);
+          setShareOpen(true);
+        }}
         onOpenMyFaces={() => {
           onClose?.();
           setTimeout(() => nav.navigate('Drafts'), 260);
@@ -334,6 +341,16 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
         coverUri={projectCover || undefined}
         publishMeta={(editor.project.design as Record<string, any>).publishMeta ?? {}}
         onPublishMetaChange={patch => editor.setPublishMeta(patch)}
+      />
+      <ShareSheet
+        visible={shareOpen}
+        onClose={() => setShareOpen(false)}
+        title="分享表盘"
+        subtitle={editor.project.name}
+        shareTitle={editor.project.name}
+        shareText={`${editor.project.name}\n${shareUrl}`}
+        url={shareUrl}
+        qrCaption="手机扫码查看表盘详情并选择机型安装"
       />
     </View>
   );

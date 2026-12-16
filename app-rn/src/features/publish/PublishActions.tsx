@@ -8,9 +8,10 @@
  * 这里只负责「长什么样」：选机型 → 填名字/简介 → 编译 → 自己用 / 发布 / 分享。
  * 具体怎么编译、怎么装机、怎么上架由调用方通过回调注入（两个编辑器的链路不同）。
  */
-import React, {useEffect, useMemo, useState} from 'react';
-import {ActivityIndicator, Image, ScrollView, StyleSheet, Switch, TextInput, View} from 'react-native';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {ActivityIndicator, Animated, Image, ScrollView, StyleSheet, Switch, TextInput, View} from 'react-native';
 import {colors, radius, space} from '../../design/tokens';
+import {dur, easing} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
@@ -62,6 +63,8 @@ export type PublishActionsProps = {
   compileProgress?: number | null;
   /** 0–1：当前安装（传输）进度。 */
   installProgress?: number | null;
+  /** FX-2319：编译/安装失败的运行时错误 —— 必须画在发布页自己里面（根级 Toast 会被整屏 Modal 盖住）。 */
+  errorMessage?: string;
 };
 
 export function PublishActions({
@@ -92,6 +95,7 @@ export function PublishActions({
   onOpenMyFaces,
   compileProgress = null,
   installProgress = null,
+  errorMessage = '',
 }: PublishActionsProps) {
   /* 2026-12-15（站长）：机型彻底去除 —— 不再让用户选机型；静默沿用已连接手表/初始/默认目标。 */
   /* 2026-12-15（站长）：恢复机型切换 —— 默认已连接手表/默认机型，可手动切到任意机型（按所选分辨率编译）。 */
@@ -111,11 +115,54 @@ export function PublishActions({
   const installing = busy === 'install';
   const publishing = busy === 'publish';
   const activeProgress = installing ? installProgress : compiling ? compileProgress : null;
-  const activePercent = activeProgress == null ? null : Math.round(Math.max(0, Math.min(1, activeProgress)) * 100);
+  const activeRatio = activeProgress == null ? null : Math.max(0, Math.min(1, activeProgress));
+  const progressFill = useRef(new Animated.Value(0)).current;
+  const slide = useRef(new Animated.Value(0)).current;
+  const [trackW, setTrackW] = useState(0);
+  useEffect(() => {
+    if (activeRatio == null) return;
+    /* FX-2323：编译/安装按钮里的读条改为补间宽度（不再静态 width 跳格）。 */
+    Animated.timing(progressFill, {
+      toValue: Math.max(0.02, activeRatio),
+      duration: dur.accent,
+      easing: easing.decel,
+      useNativeDriver: false,
+    }).start();
+  }, [activeRatio, progressFill]);
+  useEffect(() => {
+    if (!(compiling || installing) || activeRatio != null) {
+      slide.stopAnimation?.();
+      slide.setValue(0);
+      return;
+    }
+    /* 引擎编译没有逐帧真实进度：不伪造百分比，透明轨道里一条平滑来回的光带表示「正在处理」。 */
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(slide, {toValue: 1, duration: dur.shimmer, easing: easing.linear, useNativeDriver: true}),
+        Animated.timing(slide, {toValue: 0, duration: dur.shimmer, easing: easing.linear, useNativeDriver: true}),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [compiling, installing, activeRatio, slide]);
+  const fillWidth = progressFill.interpolate({inputRange: [0, 1], outputRange: ['0%', '100%']});
+  const slideX = slide.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, Math.max(0, trackW * 0.58)],
+  });
 
 
   return (
     <View style={[styles.root, fill && styles.rootFill]}>
+      {/* FX-2319：运行时错误固定在滚动区之外，滚到哪都看得见（不再被整屏 Modal 盖住）。 */}
+      {errorMessage ? (
+        <View style={styles.errorBox} accessibilityRole="alert">
+          <Icon name="info" size={15} color="err" />
+          <Text variant="caption" color="err" style={styles.errorText}>
+            {errorMessage}
+          </Text>
+        </View>
+      ) : null}
       <ScrollView
         style={fill ? styles.fillScroll : undefined}
         contentContainerStyle={fill ? styles.fillContent : undefined}
@@ -259,11 +306,29 @@ export function PublishActions({
           </Pressable>
           {compiling || installing ? (
             <View style={styles.progressBox}>
-              <View style={styles.progressTrack}>
-                <View style={[styles.progressFill, {width: `${activePercent ?? 0}%`}]} />
+              <View
+                style={styles.progressTrack}
+                onLayout={event => {
+                  const next = Math.round(event.nativeEvent.layout.width);
+                  if (next > 0 && next !== trackW) setTrackW(next);
+                }}>
+                {activeRatio == null ? (
+                  <Animated.View
+                    style={[
+                      styles.progressIndeterminate,
+                      {transform: [{translateX: slideX}]},
+                    ]}
+                  />
+                ) : (
+                  <Animated.View style={[styles.progressFill, {width: fillWidth}]} />
+                )}
               </View>
               <Text variant="label" color="accent" align="center">
-                {installing ? `正在安装 ${activePercent ?? 0}%` : `正在编译 ${activePercent ?? 0}%`}
+                {activeRatio == null
+                  ? installing ? '正在准备安装包…' : '正在编译安装包…'
+                  : installing
+                    ? `正在安装 ${Math.round(activeRatio * 100)}%`
+                    : `正在编译 ${Math.round(activeRatio * 100)}%`}
               </Text>
             </View>
           ) : null}
@@ -309,6 +374,14 @@ export function PublishActions({
               安装完成后自动保存到「我的表盘」，不会自动公开。
             </Text>
           )}
+          {publishedUrl ? (
+            <Button
+              label="分享表盘"
+              variant="secondary"
+              full
+              onPress={() => onShare?.(publishedUrl)}
+            />
+          ) : null}
         </View>
       ) : null}
 
@@ -358,6 +431,19 @@ const styles = StyleSheet.create({
     backgroundColor: colors.panel,
   },
   cardTitle: {marginBottom: 2},
+  errorBox: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: space.s,
+    marginTop: space.m,
+    paddingHorizontal: space.m,
+    paddingVertical: space.s,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.err,
+  },
+  errorText: {flex: 1, minWidth: 0, lineHeight: 18},
   navSticky: {
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: colors.line,
@@ -418,8 +504,9 @@ const styles = StyleSheet.create({
   linkBtn: {paddingVertical: 4},
   installHint: {lineHeight: 20, maxWidth: 320},
   progressBox: {width: '100%', gap: 4, paddingTop: 2},
-  progressTrack: {height: 6, borderRadius: 3, backgroundColor: colors.panel2, overflow: 'hidden'},
+  progressTrack: {height: 6, borderRadius: 3, backgroundColor: 'transparent', overflow: 'hidden'},
   progressFill: {height: 6, borderRadius: 3, backgroundColor: colors.accent},
+  progressIndeterminate: {height: 6, borderRadius: 3, width: '42%', backgroundColor: colors.accent},
   /* 确认页：机型必须显眼（网页 FX-1992）。 */
   moreToggle: {paddingVertical: 10},
   advanced: {gap: 6, paddingVertical: 6},

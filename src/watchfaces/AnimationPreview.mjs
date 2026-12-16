@@ -17,8 +17,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { decodePng } from "./bincompiler/png.mjs";
-import { scaleImage } from "./bincompiler/scale.mjs";
+import { decodePng } from "./PngCodec.mjs";
+import { scaleImage } from "./clink/scale.mjs";
 import { encodePngRgba } from "./ThumbnailPng.mjs";
 import { animationApngBytes } from "./AnimationPng.mjs";
 import { animationProblem, normalizeAnimationDelays } from "./editor/AnimationModel.mjs";

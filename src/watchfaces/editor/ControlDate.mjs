@@ -6,7 +6,7 @@
    fields.mjs 的 COLORS 里存在，但 19 份真包里一个都没写；本单按 6 键发）。
 
    证据（2026-11-26 只读扫描）：
-     · `src/watchfaces/bincompiler/fields.mjs`：13 种语言都有这 6 个键
+     · `src/watchfaces/clink/fields.mjs`：13 种语言都有这 6 个键
        （offsets 1230–2116；english/chinese/germany/spanish/french/chinese_tw/
        polish/thai/japanese/portugal/italian/korean/russian）。
      · `D:\WF\表盘备份\已备份` 19 份真实上传包：只有 2 份带控件槽日期

@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {trackAppError} from './appStats';
 
 /**
  * 崩溃 / 未处理异常留痕（只写本机，不联网）。
@@ -55,6 +56,12 @@ export function recordCrash(kind: CrashEntry['kind'], error: unknown): void {
   buffer.unshift(entry);
   if (buffer.length > MAX) buffer.length = MAX;
   void append(entry);
+  /* 2026-12-16: also send a bounded summary (max 10 per process) so the admin stats page can see App errors. */
+  try {
+    trackAppError(entry.kind, entry.message, entry.route || 'app');
+  } catch {
+    /* ignore */
+  }
 }
 
 /** 当前页面（breadcrumb）：由导航容器在每次切页时写一次。 */

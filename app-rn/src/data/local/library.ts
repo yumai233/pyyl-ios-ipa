@@ -1,14 +1,12 @@
-import {kv} from './kv';
+﻿import {kv} from './kv';
 
 /**
- * 本机「已缓存表盘」的元数据（2026-12-14）。
+ * 本机「已缓存表盘」的元数据（2026-12-14 / 2026-12-16 收口）。
  *
- * 为什么需要：缓存文件只按作品 id 落在 `files.ts` 的私有目录里（`<id>.bin`），
- * 离线中心以前只能把 id 当标题显示 —— 站长看到的「已缓存表盘不显示名字、不显示封面」就是这么来的。
- *
- * 现在安装/下载落盘时顺手记一条（id → 名字 / 封面 / 机型），离线中心直接读这份索引：
- *   · 老用户以前缓存的包没有这条记录 ⇒ 离线中心用目录接口补一次，补不到就标「本地表盘」；
- *   · 只追加/覆盖同一条，永不整表膨胀（上限 200 条，超出丢最旧）。
+ * 缓存文件只按作品 id 落在 `files.ts` 的私有目录里（`<id>.bin`）；这里记：
+ *   id → 名字 / 封面 / 机型 / 时间。离线中心只读这份索引，并会从草稿索引补名。
+ * 注意：`未命名表盘` / `本地表盘` 这类占位名绝不写成正式名字——宁可留空让上层补，
+ * 也不能把占位名固化下来（站长反馈离线内容全是「未命名表盘/本地表盘」就是这么来的）。
  */
 export type LibraryEntry = {
   id: string;
@@ -21,6 +19,16 @@ export type LibraryEntry = {
 
 const KEY = 'library:installed';
 const MAX = 200;
+
+const PLACEHOLDER_NAMES = new Set(['', '未命名', '未命名表盘', '本地表盘', '表盘', '我的表盘']);
+
+/** 返回可展示的真实名字；占位名 / 空串一律返回空串。 */
+export function realPackageName(value: unknown): string {
+  const name = String(value ?? '').trim();
+  if (!name) return '';
+  if (PLACEHOLDER_NAMES.has(name)) return '';
+  return name;
+}
 
 export async function readLibrary(): Promise<LibraryEntry[]> {
   const list = await kv.get<LibraryEntry[]>(KEY);
@@ -37,11 +45,12 @@ export async function rememberPackage(entry: {
   if (!entry.id) return;
   const list = await readLibrary();
   const prev = list.find(x => x.id === entry.id);
-  const name = String(entry.name || '').trim() || prev?.name || '';
+  const name = realPackageName(entry.name) || realPackageName(prev?.name);
+  const coverUrl = String(entry.coverUrl || '').trim() || prev?.coverUrl;
   const next: LibraryEntry = {
     id: entry.id,
     name,
-    coverUrl: entry.coverUrl || prev?.coverUrl,
+    ...(coverUrl ? {coverUrl} : null),
     targetId: entry.targetId || prev?.targetId,
     at: Date.now(),
   };
@@ -54,4 +63,9 @@ export async function forgetPackage(id: string): Promise<void> {
   const list = await readLibrary();
   if (!list.some(x => x.id === id)) return;
   await kv.set(KEY, list.filter(x => x.id !== id));
+}
+
+/** 清空全部离线包索引（离线中心「清空离线内容」/ 设置页清缓存共用）。 */
+export async function clearLibrary(): Promise<void> {
+  await kv.remove(KEY);
 }

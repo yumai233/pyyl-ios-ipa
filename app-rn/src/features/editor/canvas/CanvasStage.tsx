@@ -20,12 +20,32 @@ type Props = {
   /** 圆角：默认按 size/2（圆形表盘）。 */
   round?: boolean;
   style?: StyleProp<ViewStyle>;
+  /** 换步骤/换稿时重置错误兜底（FX-2319：不能让一次异常把后面所有步骤的画布永久判死）。 */
+  resetKey?: string | number;
 };
 
-class CanvasBoundary extends React.Component<{children: React.ReactNode}, {failed: boolean}> {
+class CanvasBoundary extends React.Component<
+  {children: React.ReactNode; resetKey?: string | number},
+  {failed: boolean}
+> {
   state = {failed: false};
   static getDerivedStateFromError() {
     return {failed: true};
+  }
+  componentDidUpdate(prevProps: {resetKey?: string | number}) {
+    /* 只换步骤/换稿时清掉 failed；同一屏持续出错不会死循环重试。 */
+    if (this.state.failed && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({failed: false});
+    }
+  }
+  componentDidCatch(error: unknown) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const {mark} = require('../../../app/breadcrumb');
+      mark(`canvas:error:${String((error as Error)?.message ?? error).slice(0, 80)}`);
+    } catch {
+      /* 面包屑失败不影响兜底 UI */
+    }
   }
   render() {
     if (this.state.failed) {
@@ -42,14 +62,14 @@ class CanvasBoundary extends React.Component<{children: React.ReactNode}, {faile
   }
 }
 
-export function CanvasStage({size, children, round = true, style}: Props) {
+export function CanvasStage({size, children, round = true, style, resetKey}: Props) {
   return (
     <View
       style={[
         {width: size, height: size, borderRadius: round ? size / 2 : radius.lg, overflow: 'hidden'},
         style,
       ]}>
-      <CanvasBoundary>{children}</CanvasBoundary>
+      <CanvasBoundary resetKey={resetKey}>{children}</CanvasBoundary>
     </View>
   );
 }
