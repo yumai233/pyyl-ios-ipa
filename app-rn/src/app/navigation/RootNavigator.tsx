@@ -255,7 +255,13 @@ function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {  const [launch,
         tabBar={props => <AppTabBar {...props} onOpenCreate={() => setLaunch(true)} />}>
         <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
         <Tab.Screen name="Engage" component={EngageTab} options={{title: '社区'}} />
-        <Tab.Screen name="Create" component={CreateTab} options={{title: '创作', lazy: true}} />
+        <Tab.Screen
+          name="Create"
+          component={CreateTab}
+          /* 2026-12-18（卡顿清理）：这是底栏不显示的隐藏 tab，只在编辑器返回时短暂落到它上面。
+             离开就卸载（不再常驻第二份创作中心），回到首页时不会多挂一整套草稿列表/预览图。 */
+          options={{title: '创作', lazy: true, unmountOnBlur: true}}
+        />
         <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
         <Tab.Screen name="Profile" component={ProfileTab} options={{title: '我的'}} />
       </Tab.Navigator>

@@ -2,7 +2,9 @@ import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {
+  ActivityIndicator,
   Alert,
+  AppState,
   BackHandler,
   Image,
   Modal,
@@ -28,11 +30,16 @@ import {Icon} from '../../ui/Icon';
 import {Chip} from '../../ui/Chip';
 import {Sheet} from '../../ui/Sheet';
 import {SIMULATION_SCENES} from '../../../../src/watchfaces/editor/EditorSimulation.mjs';
+import {
+  controlSlotPagesForEditor,
+  nextControlPageId,
+} from '../../../../src/watchfaces/editor/ControlSlotPages.mjs';
 import {useToast} from '../../ui/Toast';
 import {Slider} from '../../ui/Slider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {openLoginPrompt} from '../../app/loginPrompt';
 import {mark} from '../../app/breadcrumb';
+import {trackInstallStep} from '../../app/appStats';
 import {getDraft, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
 import {takePendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {files} from '../../data/local/files';
@@ -51,8 +58,9 @@ import {buildWizardPayload} from './wizard/wizardPreview';
 import {publishPackage} from '../../data/remote/binPublish';
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {ShareSheet} from '../../components/ShareSheet';
+import {WatchConnectSheet} from '../../components/WatchConnectSheet';
+import {useWatchConnection} from '../../ble/useWatchConnection';
 import {publishRightsOf} from '../../../../src/watchfaces/editor/PublishRights.mjs';
-import {useStaticArtwork} from '../../components/StaticArtworkCapture';
 import {bleSession} from '../../ble/session';
 import {PublishActions} from '../publish/PublishActions';
 import {DEFAULT_PUBLISH_MODEL, PUBLISH_MODELS, type PublishModel} from '../../domain/publishModels';
@@ -66,7 +74,7 @@ import {AodStep} from './panels/AodStep';
 import {AodBackgroundStep} from './panels/AodBackgroundStep';
 import {EditorCanvas} from './canvas/EditorCanvas';
 import {CanvasStage} from './canvas/CanvasStage';
-import {WatchCanvas} from './canvas/WatchCanvas';
+import {DecodedImage, StableImage} from './canvas/StableImage';
 import {
   createBlankDesign,
   layoutSplitTimeRow,
@@ -91,12 +99,22 @@ import {
   withAutoContrast,
   type WallpaperTone,
 } from './wizard/wallpaperTone';
-import {simpleBackgroundOverscan} from '../../editor-core/designFromEditor.mjs';
+import {aodFollowLightLayers, simpleAodBackgroundOverscan, simpleBackgroundOverscan, sourceDateAddConflict} from '../../editor-core/designFromEditor.mjs';
+import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
+import {
+  createGenerationGate,
+  resourceDigestOf,
+  resolveDrawPlan,
+  resolveDragPlan,
+  wizardScopeKeyOf,
+} from '../../editor-core/CanvasFramePlan.mjs';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 const HISTORY = 30;
+/* 2026-12-18：连续 2 次改动就立刻落盘（站长：做两步操作就该存一下）。 */
+const AUTOSAVE_EDITS = 2;
 
 function draftOf(design: EditorDesign, step: string): Draft {
   return {
@@ -121,8 +139,9 @@ const fmtTime = (minutes: number) =>
 /** 照片默认多留 15% 余量：1 倍时也能在表盘上直接拖动（不再靠自动放大到 1.2）。 */
 const PHOTO_OVERSCAN = 1.15;
 
-const isoAtLocalMinutes = (minutes: number): string => {
+const isoAtLocalMinutes = (minutes: number, dayOffset = 0): string => {
   const d = new Date();
+  if (dayOffset) d.setDate(d.getDate() + dayOffset);
   d.setHours(Math.floor(minutes / 60), minutes % 60, 0, 0);
   return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString();
 };
@@ -162,8 +181,17 @@ function isPublishStep(stepId: StepId): boolean {
 function canvasSizeOfStep(stepId: StepId, width: number): number {
   return Math.min(
     width - space.screenPadding * 2 - space.m,
-    ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle'].includes(stepId) ? 236 : 280,
+    /* 2026-12-19：元素/样式/息屏/第 8 步统一同一画布尺寸 —— 第 8 步与第 3/6 步同输入同尺寸，
+       渲染出来的字模/布局才是同一张图。 */
+    ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle', 'publish'].includes(stepId) ? 236 : 280,
   );
+}
+
+/** 元素/样式与息屏元素/样式是同一张编辑画布：两两共用 frame key，上一步下一步不重烘不闪。 */
+function previewFramePageOf(stepId: StepId): string {
+  return stepId === 'elements' || stepId === 'style' || stepId === 'aodElements' || stepId === 'aodStyle'
+    ? 'edit'
+    : stepId;
 }
 
 function engineValuesOf(sceneValues: Record<string, number> | undefined): Record<string, number> | undefined {
@@ -172,51 +200,95 @@ function engineValuesOf(sceneValues: Record<string, number> | undefined): Record
     : undefined;
 }
 
-function previewKeyOf({
-  design,
-  stepId: step,
-  bgKey,
-  bgOnlyPreview,
+/** 拖动底图/切片缓存键：必须带被拖的那一层 id（底图排除了它），但带 3↔4 / 6↔7 共用。 */
+function dragFrameKeyOf({
+  updatedAt,
   stageAod,
-  previewOverride,
-  editingLayer,
   canvasSize,
-  previewMinutes,
-  sceneValues,
+  layerId,
+  resourceDigest,
+  controlPage = '',
+  previewMinutes = 0,
+  dayOffset = 0,
+  sceneKey = '',
 }: {
-  design: EditorDesign | null;
-  stepId: StepId;
-  bgKey: string;
-  bgOnlyPreview: boolean;
+  updatedAt: string;
   stageAod: boolean;
-  previewOverride: boolean;
-  editingLayer: string | null;
   canvasSize: number;
-  previewMinutes: number;
-  sceneValues: Record<string, number> | undefined;
+  layerId: string;
+  resourceDigest: string;
+  controlPage?: string;
+  /** FX-2657：时间/读数也进键 —— 跨分钟只换了读数却没换切片，拖动时数字会跳回旧值。 */
+  previewMinutes?: number;
+  dayOffset?: number;
+  sceneKey?: string;
 }): string {
   return [
-    design ? 'd' : 'null',
-    design?.id ?? '',
-    /* FX-2322：元素/样式步骤的引擎图只有背景：只跟背景本身变化（bgKey）重出，
-       选中哪层、改样式、拖元素都不会让背景图失效/闪一下；其它步骤仍跟整稿 updatedAt。 */
-    bgOnlyPreview ? bgKey : (design?.updatedAt ?? ''),
-    bgOnlyPreview ? '' : (design?.layers?.length ?? 0),
-    bgOnlyPreview ? '' : (design?.aod?.layers?.length ?? 0),
-    /* 元素/样式两步共用同一张纯背景预览（只有背景没元素），切换 3↔4 不必重出/闪一下。 */
-    bgOnlyPreview ? 'bgEdit' : step,
+    updatedAt,
     stageAod ? 'aod' : 'bright',
-    previewOverride ? 'override' : '',
-    bgOnlyPreview ? '' : (editingLayer ?? ''),
     canvasSize,
-    /* 时间 / 模拟读数变了，引擎图也要重出（否则第 8 步的滑杆与随机填充没有效果）。 */
-    bgOnlyPreview ? '' : previewMinutes,
-    step === 'publish' ? JSON.stringify(sceneValues ?? null) : '',
+    layerId,
+    resourceDigest,
+    `cp=${controlPage || ''}`,
+    `scene=${previewMinutes}:${dayOffset}:${sceneKey}`,
   ].join('|');
 }
 
-/* 第 8 步初次进入的默认模拟值（daily / 不随机）——预渲染与进入时同一份，防字体/布局闪一下。 */
-const PUBLISH_DEFAULT_SCENE_VALUES = simulationValuesOf('daily', null);
+function previewKeyOf({
+  design,
+  stepId: step,
+  stageAod,
+  previewOverride,
+  canvasSize,
+  previewMinutes,
+  sceneValues,
+  revision,
+  resourceDigest,
+  dayOffset = 0,
+  controlPage = '',
+}: {
+  design: EditorDesign | null;
+  stepId: StepId;
+  bgKey?: string;
+  bgOnlyPreview?: boolean;
+  stageAod: boolean;
+  previewOverride: boolean;
+  editingLayer?: string | null;
+  canvasSize: number;
+  previewMinutes: number;
+  sceneValues: Record<string, number> | undefined;
+  revision?: string;
+  resourceDigest?: string;
+  dayOffset?: number;
+  controlPage?: string;
+}): string {
+  const rev = revision != null ? revision : (design?.updatedAt ?? '');
+  const res = resourceDigest || resourceDigestOf(design);
+  const page = previewFramePageOf(step);
+  const mode = stageAod ? 'aod' : 'bright';
+  return [
+    'wiz-v3',
+    design ? 'd' : 'null',
+    design?.id ?? '',
+    /* 2026-12-19（站长）：统一真实引擎画面后，每一步都必须吃最新设计稿（rev=updatedAt），
+       不能再用 bgKey 冒充修订号 —— 否则加元素/改样式预览不动，拖动时框和元素分家。 */
+    `rev=${rev}`,
+    String(design?.layers?.length ?? 0),
+    String(design?.aod?.layers?.length ?? 0),
+    /* 元素/样式共用同一张 frame key（3↔4、6↔7 切换不重烘）；亮/息屏由 mode 区分。 */
+    `page=${page}`,
+    `pages=${page}/${mode}`,
+    `mode=${mode}`,
+    previewOverride ? 'override' : '',
+    `size=${canvasSize}`,
+    /* 同一份时间/读数：第 8 步默认场景与第 3/6 步用同一套预览样例；选场景/滑杆才改这里。 */
+    `scene=${previewMinutes}:${dayOffset}:${JSON.stringify(sceneValues ?? null)}`,
+    /* 第 13 轮：资源摘要（背景/图层图/图标 paint/字体帧）进键，同长度不同内容不再撞缓存。 */
+    `res=${res}`,
+    /* FX-2656：控件槽当前页也进键 —— 换页必须重渲染。 */
+    `cp=${controlPage || ''}`,
+  ].join('|');
+}
 
 export function WizardScreen() {
   const nav = useNavigation<Nav>();
@@ -224,7 +296,12 @@ export function WizardScreen() {
   const insets = useSafeAreaInsets();
   const toast = useToast();
   const account = useAccount();
+  const watchConn = useWatchConnection();
   const {width} = useWindowDimensions();
+  /* FX-2658：安装前必须先连蓝牙（复用全局 WatchConnectSheet）；未连接不允许编译/发送，避免空连接直装闪退。 */
+  const [connectOpen, setConnectOpen] = useState(false);
+  const pendingInstallRef = useRef<PublishModel | null>(null);
+  const installBusyRef = useRef(false);
 
   const [design, setDesign] = useState<EditorDesign | null>(null);
   const [, setIconPaintTick] = useState(0);
@@ -246,6 +323,96 @@ export function WizardScreen() {
   const [reached, setReached] = useState<Set<StepId>>(() => new Set<StepId>(['model']));
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [loadError, setLoadError] = useState('');
+  /* FX-2657：拖动/改尺寸/松手等新整帧期间冻结自动换分钟，避免拖到一半整帧时间跳变。 */
+  const interactingRef = useRef(false);
+
+  /* FX-2656：控件槽分页（一次只画一页）。当前页 = 当前指标页（slot:<metric>）或同族组页
+     （group:battery / group:date:…）；点预览右下角「下一页」循环切换，和 Link / 完整编辑器一致。 */
+  const [controlPage, setControlPage] = useState<string | null>(null);
+  const designIdForControl = String(design?.id || '');
+  const designLayersForControl = design?.layers;
+  const designSourceForControl = (design as any)?.sourceDesign;
+  const controlPagesInfo = useMemo(() => {
+    const srcComponents = Array.isArray(designSourceForControl?.components) ? designSourceForControl.components : [];
+    return controlSlotPagesForEditor({layers: designLayersForControl || [], components: srcComponents});
+  }, [designLayersForControl, designSourceForControl, designIdForControl]);
+  const currentControlPage = useMemo(() => {
+    const pages = controlPagesInfo.pages;
+    if (!pages.length) return '';
+    if (controlPage && pages.some(page => page.id === controlPage)) return controlPage;
+    const preferred = controlPagesInfo.slotLayer?.slotPreview ? `slot:${controlPagesInfo.slotLayer.slotPreview}` : '';
+    if (preferred && pages.some(page => page.id === preferred)) return preferred;
+    return pages[0]?.id || '';
+  }, [controlPagesInfo, controlPage]);
+  const slotPreviewForControl = String(controlPagesInfo.slotLayer?.slotPreview || '');
+  const slotControlPageId = slotPreviewForControl ? `slot:${slotPreviewForControl}` : '';
+  const slotControlPageExists = Boolean(slotControlPageId) && controlPagesInfo.pages.some(page => page.id === slotControlPageId);
+  useEffect(() => {
+    if (slotControlPageExists) setControlPage(slotControlPageId);
+  }, [slotControlPageId, slotControlPageExists]);
+  useEffect(() => {
+    setControlPage(null);
+  }, [designIdForControl]);
+  const hiddenControlLayerIds = useMemo(() => {
+    const pages = controlPagesInfo.pages;
+    if (!pages.length) return new Set<string>();
+    const page = pages.find(item => item.id === currentControlPage) || pages[0];
+    const keep = new Set(page.layerIds || []);
+    return new Set(controlPagesInfo.allLayerIds.filter(id => !keep.has(id)));
+  }, [controlPagesInfo, currentControlPage]);
+  /* 传给 EditorCanvas 的预览设计（只改视图，不回写设计稿）：
+     ① 非当前页的同族层隐藏（不画选框、不响应点选拖拽）；
+     ② 槽指标页：若槽层还停在源包原位，选框/热区跟着该指标自己的 rect 走（与引擎按 slot.rect
+        画出来的像素同一位置，不会选框留在首指标、画面跑到宽盒里）。挪过槽层就按新盒，不再用旧 rect。 */
+  const canvasDesign = useMemo(() => {
+    if (!design) return design;
+    const page = controlPagesInfo.pages.find(item => item.id === currentControlPage);
+    const metric = page?.kind === 'slot' ? String(page.metric || '') : '';
+    const slotLayerId = controlPagesInfo.slotLayerId;
+    const viewLayer = (layer: Layer): Layer => {
+      let next: Layer = layer;
+      if (hiddenControlLayerIds.has(String(layer.id || ''))) next = {...next, visible: false};
+      if (metric && slotLayerId && String(layer.id || '') === slotLayerId) {
+        const src = (layer as any).slotSource;
+        const srcBox = src?.box;
+        const sameBox = srcBox
+          && Math.abs((Number(layer.w) || 0) * 800 - Number(srcBox.w || 0)) <= 1.2
+          && Math.abs((Number(layer.h) || 0) * 800 - Number(srcBox.h || 0)) <= 1.2
+          && Math.abs((Number(layer.x) || 0) * 800 - (Number(srcBox.x || 0) + Number(srcBox.w || 0) / 2)) <= 1.2
+          && Math.abs((Number(layer.y) || 0) * 800 - (Number(srcBox.y || 0) + Number(srcBox.h || 0) / 2)) <= 1.2;
+        const slot = sameBox && Array.isArray(src?.slots)
+          ? (src.slots as any[]).find(item => String(item?.id || '') === metric)
+          : null;
+        const rect = slot?.rect;
+        if (rect && [rect.x, rect.y, rect.w, rect.h].every((v: unknown) => Number.isFinite(Number(v))) && Number(rect.w) > 0 && Number(rect.h) > 0) {
+          next = {
+            ...next,
+            x: Math.min(1, Math.max(0, (Number(rect.x) + Number(rect.w) / 2) / 800)),
+            y: Math.min(1, Math.max(0, (Number(rect.y) + Number(rect.h) / 2) / 800)),
+            w: Math.max(0.01, Math.min(1, Number(rect.w) / 800)),
+            h: Math.max(0.01, Math.min(1, Number(rect.h) / 800)),
+          };
+        }
+      }
+      return next;
+    };
+    if (!hiddenControlLayerIds.size && !metric) return design;
+    return {
+      ...design,
+      layers: (design.layers || []).map(viewLayer),
+      ...(design.aod
+        ? {aod: {...design.aod, layers: (design.aod.layers || []).map(viewLayer)}}
+        : null),
+    };
+  }, [design, hiddenControlLayerIds, controlPagesInfo, currentControlPage]);
+  /* 换页后若当前选中层正好被隐藏（例如从槽指标页切到电量/日期页），把选中挪到当前页那一层。 */
+  useEffect(() => {
+    if (!hiddenControlLayerIds.size) return;
+    if (!selectedLight || !hiddenControlLayerIds.has(selectedLight)) return;
+    const page = controlPagesInfo.pages.find(item => item.id === currentControlPage);
+    const nextSel = ((page?.layerIds || []) as string[]).find(id => !hiddenControlLayerIds.has(id)) || controlPagesInfo.slotLayerId || null;
+    if (nextSel && nextSel !== selectedLight) setSelectedLight(nextSel);
+  }, [hiddenControlLayerIds, currentControlPage, selectedLight, controlPagesInfo]);
 
   const [busy, setBusy] = useState(false);
   const [compilePercent, setCompilePercent] = useState<number | null>(null);
@@ -273,9 +440,15 @@ export function WizardScreen() {
     const d = new Date();
     return d.getHours() * 60 + d.getMinutes();
   });
-  const [simSceneId, setSimSceneId] = useState('daily');
+  const [simSceneId, setSimSceneId] = useState('');
+  /* 2026-12-18（站长：日期目前还没法调）：第 8 步除了时间，还要能挑「哪一天」——
+     日期层/星期层/月相这类组件只有换一天才看得出对不对。0 = 今天。 */
+  const [simDayOffset, setSimDayOffset] = useState(0);
   const [simRandomValues, setSimRandomValues] = useState<Record<string, number> | null>(null);
   const [handles, setHandles] = useState(true);
+  /* FX-2658：画布左上角「网格」、右上角「对齐」（吸附：边缘/中心/同尺寸）。 */
+  const [gridOn, setGridOn] = useState(false);
+  const [snapOn, setSnapOn] = useState(true);
   /* FX-2309：底栏按网页简易编辑器同一节奏自动收起/出现（下滑收起、上滑或停下 240ms 出现）。 */
   const [footerHidden, setFooterHidden] = useState(false);
   const footerHiddenRef = useRef(false);
@@ -331,16 +504,18 @@ export function WizardScreen() {
   const [wallpaperTone, setWallpaperTone] = useState<WallpaperTone>('dark');
   /* FX-2628：壁纸长宽比（让 zoom<1 缩放预览与引擎/发布同一张几何，不把非方图裁成小方块）。 */
   const [photoAspect, setPhotoAspect] = useState<number | null>(null);
+  /* FX-2658：亮屏壁纸（backgroundImage）与息屏壁纸（aod.backgroundImage）共用同一套拖动/双指缩放。 */
+  const photoIsAod = step === 'aodBackground';
+  const activePhotoUri = String((photoIsAod ? design?.aod?.backgroundImage : design?.backgroundImage) || '');
   useEffect(() => {
-    const uri = design?.backgroundImage;
-    if (!uri) {
+    if (!activePhotoUri) {
       setPhotoAspect(null);
       return;
     }
     let alive = true;
     try {
       Image.getSize(
-        uri,
+        activePhotoUri,
         (w, h) => {
           if (alive && w > 0 && h > 0) setPhotoAspect(w / h);
         },
@@ -352,14 +527,15 @@ export function WizardScreen() {
     return () => {
       alive = false;
     };
-  }, [design?.backgroundImage]);
+  }, [activePhotoUri]);
 
   const latest = useRef<{design: EditorDesign | null; step: StepId}>({design: null, step: 'model'});
+  /* 自动保存计数的基准：距上次落盘累计了几次改动（≥2 次立刻存，见下面的自动保存 effect）。 */
+  const editsSinceSave = useRef(0);
   /* renderCoverB64 定义在 previewUri state 之前，用 ref 取当前引擎预览图（避免 TDZ）。 */
   const previewUriRef = useRef<string | null>(null);
   const leavingRef = useRef(false);
-  /* 静态层烘焙：只有引擎预览图拿不到时才兜底截图（正常路径不再走原生截图）。 */
-  const staticArt = useStaticArtwork(design);
+  /* 封面与画布使用同一引擎输出；失败时只保留上一张真实帧，不再用自绘假内容兜底。 */
 
   /* FX-2237bd：第一帧真正上屏之后再记一步 ——
      有这条却崩 = 「挂上去了、之后才崩」；没有这条 = 「渲染/挂载时就崩」。 */
@@ -407,7 +583,8 @@ export function WizardScreen() {
               layers: [],
             },
       };
-      setDesign(base);
+      const migratedDesign = migrateSourceEditModel(base as any).design as EditorDesign;
+      setDesign(migratedDesign);
       mark('wizard:load:ok');
       const wantedRaw = (route.params?.startStep || (pending ? 'style' : draft?.wizardStep) || 'model') as StepId;
       const wanted = WIZARD_STEPS.some(s => s.id === wantedRaw) ? wantedRaw : 'model';
@@ -417,6 +594,12 @@ export function WizardScreen() {
       setReached(new Set(visibleIds.slice(0, wantedAt + 1)));
       const draftTime = draft?.updatedAt ? new Date(draft.updatedAt) : null;
       setSavedAt(draftTime && !Number.isNaN(draftTime.getTime()) ? draftTime : new Date());
+      /* 2026-12-18（站长：装完表盘回创作中心找不到这款）：新建（无 designId）时立刻落一份草稿，
+         不再等 900ms 防抖或用户第二次操作 —— 从点「新建」这一秒起它就属于创作中心。
+         有 designId 的既有草稿不在这里写（避免读到旧稿前先覆盖，见上面的读不到就报错分支）。 */
+      if (!id) {
+        void saveDraft(draftOf(migratedDesign, wanted)).then(() => setSavedAt(new Date())).catch(() => {});
+      }
       /* 首帧之后 800ms 还在，说明画布真的挂住了。 */
       setTimeout(() => mark('wizard:render-ok'), 800);
     })();
@@ -433,13 +616,23 @@ export function WizardScreen() {
     const timer = setInterval(() => setClockTick(Date.now()), 30000);
     return () => clearInterval(timer);
   }, []);
+  /* 2026-12-19：所有步骤共用同一份预览时间（第 8 步可手动滑；其余步骤跟手机当前分钟走），
+     避免第 3/4/6/7 步与第 8 步各拿一套时间/读数导致画面像换了字体或布局。 */
+  useEffect(() => {
+    if (step === 'publish') return;
+    if (interactingRef.current) return;
+    const d = new Date();
+    setSimMinutes(d.getHours() * 60 + d.getMinutes());
+  }, [clockTick, step]);
   /* 2026-12-15（站长：一进第 8 步时间/样式就错）：进入「测试」时把模拟时间对齐手机当前时间，
      清掉上一次停留留下的随机读数/场景；之后在这一步里拖滑杆、点随机填充才由用户控制。 */
   useEffect(() => {
     if (step !== 'publish') return;
     const d = new Date();
     setSimMinutes(d.getHours() * 60 + d.getMinutes());
-    setSimSceneId('daily');
+    /* 2026-12-19：第 8 步默认沿用第 3/6 步的 Link 固定预览样例（previewValues），
+       不再切到 daily 场景导致读数/字形看起来换了一套；用户点「日常/运动/低电量」才切换。 */
+    setSimSceneId('');
     setSimRandomValues(null);
   }, [step]);
 
@@ -525,11 +718,21 @@ export function WizardScreen() {
   }, [design?.id, design?.layers, design?.aod?.layers]);
 
 
-  /* ---------------- 自动存草稿（含离开页面时补存） ---------------- */
+  /* ---------------- 自动存草稿（含离开页面时补存） ----------------
+     2026-12-18（站长：做两步操作就该存一下）：只靠 900ms 防抖，连点两下后立刻跳走/被杀进程就会丢。
+     现在改成「操作计数 + 防抖」双保险：
+       · 距上次保存累计到 2 次改动（AUTOSAVE_EDITS）就立刻落盘；
+       · 否则仍然 900ms 空转后落盘（拖动滑块这种连续改动不会每帧写盘）。 */
   useEffect(() => {
     if (!design) return;
-    /* FX-2237bh：拖滑块/打字时不要每 450ms 就整份序列化一次，900ms 足够「几乎不丢」。 */
+    editsSinceSave.current += 1;
+    if (editsSinceSave.current >= AUTOSAVE_EDITS) {
+      editsSinceSave.current = 0;
+      void saveDraft(draftOf(design, step)).then(() => setSavedAt(new Date())).catch(() => {});
+      return;
+    }
     const timer = setTimeout(() => {
+      editsSinceSave.current = 0;
       void saveDraft(draftOf(design, step)).then(() => setSavedAt(new Date())).catch(() => {});
     }, 900);
     return () => clearTimeout(timer);
@@ -543,7 +746,19 @@ export function WizardScreen() {
     [],
   );
 
-  /** 亮屏最新画布 → 封面。不可用时退回当前引擎预览 / 原生截图（仍不拿息屏或选中层的图）。 */
+  /* 退到后台（切走 App / 锁屏）也补存一次：安卓在后台被杀时 unmount 不保证执行。 */
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', state => {
+      if (state !== 'background' && state !== 'inactive') return;
+      const {design: d, step: s} = latest.current;
+      if (!d) return;
+      editsSinceSave.current = 0;
+      void saveDraft(draftOf(d, s)).catch(() => {});
+    });
+    return () => sub.remove();
+  }, []);
+
+  /** 亮屏最新引擎整帧 → 封面；不可用时仅沿用当前真实引擎帧。 */
   const renderCoverB64 = async (): Promise<string | undefined> => {
     const cur = latest.current.design ?? design;
     try {
@@ -556,14 +771,14 @@ export function WizardScreen() {
         }
       }
     } catch {
-      /* 引擎不可用 ⇒ 退回当前预览 / 原生截图。 */
+      /* 引擎不可用 ⇒ 只沿用已经生成的真实帧。 */
     }
     const fallbackPreview = previewUriRef.current;
     if (fallbackPreview) {
       const comma = fallbackPreview.indexOf(',');
       return comma >= 0 ? fallbackPreview.slice(comma + 1) : fallbackPreview;
     }
-    return staticArt.capture();
+    return undefined;
   };
 
   const persistDraft = useCallback(
@@ -583,7 +798,7 @@ export function WizardScreen() {
       setSavedAt(new Date());
       if (notify) toast.show('已保存到草稿', 'ok');
     },
-    [design, staticArt, toast],
+    [design, toast],
   );
 
   /** 关闭/返回工程前：先把**当前亮屏画布**写成封面并落盘，再离开。 */
@@ -620,7 +835,7 @@ export function WizardScreen() {
         setHistory(h => [...h, design].slice(-HISTORY));
         setFuture([]);
       }
-      setDesign({...markEdited(next), updatedAt: new Date().toISOString()});
+      setDesign({...markEdited(withExplicitSourceDeletions(design, next)), updatedAt: new Date().toISOString()});
     },
     [design],
   );
@@ -636,10 +851,19 @@ export function WizardScreen() {
       toast.show('亮屏还没有元素，先在第 3 步放上内容', 'normal');
       return;
     }
-    const layers = design.layers.map(layer => ({...layer}));
+    /* FX-2634（拍案 4-A）：亮屏前景图组件（image + imageLayer=foreground）不属于 AOD，
+       复制进来只会变成预览/编译都排除的隐形层，跟随亮屏时直接跳过。 */
+    const sourceLayers = aodFollowLightLayers(design.layers);
+    if (!sourceLayers.length) {
+      toast.show('亮屏只有前景图，息屏不复制前景图', 'normal');
+      return;
+    }
+    const layers = sourceLayers.map(layer => ({...layer}));
     commit({...design, aod: {...design.aod, mode: 'custom', layers}});
     setSelectedAod(layers[0]?.id ?? null);
-    toast.show('已把亮屏元素铺到息屏，之后可以单独调', 'ok');
+    toast.show(sourceLayers.length < design.layers.length
+      ? '已把亮屏元素铺到息屏（前景图不进息屏）'
+      : '已把亮屏元素铺到息屏，之后可以单独调', 'ok');
   }, [design, commit, toast]);
 
 
@@ -655,7 +879,8 @@ export function WizardScreen() {
       if (!design) return;
       setHistory(h => [...h, design].slice(-HISTORY));
       setFuture([]);
-      setDesign({...markEdited({...design, ...patch} as EditorDesign), updatedAt: new Date().toISOString()});
+      const patched = withExplicitSourceDeletions(design, {...design, ...patch} as EditorDesign);
+      setDesign({...markEdited(patched), updatedAt: new Date().toISOString()});
     },
     [design],
   );
@@ -678,7 +903,8 @@ export function WizardScreen() {
       const apply = (layers: Layer[]) => layers.map(l => (l.id === id ? {...l, ...nextPatch} : l));
       const nextDesign = markEdited(
         scope === 'aod'
-          ? {...cur, aod: {...cur.aod, layers: apply(cur.aod.layers)}}
+          /* V2-14：对息屏层做任何编辑（含拖动/改样式）都切到 custom —— follow 态下改层不能没生效。 */
+          ? {...cur, aod: {...cur.aod, mode: 'custom', layers: apply(cur.aod.layers)}}
           : {...cur, layers: apply(cur.layers)},
       );
       const stamped = {...nextDesign, updatedAt: new Date().toISOString()};
@@ -687,6 +913,15 @@ export function WizardScreen() {
     },
     [design],
   );
+
+  /* FX-2656/2658：右下角「下一页」——和 Link / 完整编辑器一致，点一下切到控件槽下一个数据页
+     （槽指标 → 同族电量/日期组，循环）。只切预览状态、不写设计稿（以前写 slotPreview 会改
+     updatedAt，触发整帧/切片重烘并闪加载）；属性面板的当前指标用 slotPreviewOverride 同步。 */
+  const stepControlPage = useCallback(() => {
+    const pages = controlPagesInfo.pages;
+    if (pages.length < 2) return;
+    setControlPage(nextControlPageId(pages, currentControlPage));
+  }, [controlPagesInfo, currentControlPage]);
 
   const undo = () => {
     const prev = history[history.length - 1];
@@ -716,6 +951,12 @@ export function WizardScreen() {
       toast.show('这个元素只能有一个', 'normal');
       return design.layers.find(l => l.kind === kind) as Layer;
     }
+    /* FX-2634（拍案 8-A）：官方源模板已有全局日期键时，不再叠同组日期层（源稿配置优先会盖掉新层）。 */
+    const dateConflict = sourceDateAddConflict(design, kind, extra);
+    if (dateConflict) {
+      toast.show(`源模板已带${dateConflict}的全局日期键，再添加会被源稿配置覆盖；请直接编辑原有日期元素`, 'err');
+      return (design.layers.find(l => l.kind === kind) || design.layers[0] || base) as Layer;
+    }
     commit({...design, layers: [...design.layers, layer]});
     setSelectedLight(layer.id);
     if (kind === 'time') {
@@ -743,6 +984,11 @@ export function WizardScreen() {
       const kind = entry.kind;
       if (kind !== 'text' && layers.some(l => l.kind === kind)) continue;
       if (kind === 'text' && entry.extra?.textLocked && layers.some(l => l.textLocked && l.text === entry.extra?.text)) continue;
+      const dateConflict = sourceDateAddConflict(design, kind, entry.extra);
+      if (dateConflict) {
+        toast.show(`源模板已带${dateConflict}的全局日期键，再添加会被源稿配置覆盖；请直接编辑原有日期元素`, 'err');
+        continue;
+      }
       const base: Layer = {...makeLayer(kind, layers.length + 1), ...entry.extra};
       const toned = !entry.extra?.color && !entry.extra?.textGradient?.enabled ? withAutoContrast(base, wallpaperTone) : base;
       /* 拆分时间不用「找空位」算法（它会把时/分/冒号挤成一坨），而是同一行按字形宽度排。 */
@@ -769,7 +1015,7 @@ export function WizardScreen() {
     }
     if (scope === 'aod') {
       if (selectedAod === id) setSelectedAod(null);
-      commit({...design, aod: {...design.aod, layers: design.aod.layers.filter(l => l.id !== id)}});
+      commit({...design, aod: {...design.aod, mode: 'custom', layers: design.aod.layers.filter(l => l.id !== id)}});
     } else {
       if (selectedLight === id) setSelectedLight(null);
       /* 删亮屏元素时把同 id 的息屏覆盖一起删 —— 否则它会以「息屏专属组件」的身份复活。 */
@@ -788,7 +1034,7 @@ export function WizardScreen() {
     if (i < 0 || j < 0 || j >= source.length) return;
     const list = source.slice();
     [list[i], list[j]] = [list[j], list[i]];
-    if (scope === 'aod') commit({...design, aod: {...design.aod, layers: list}});
+    if (scope === 'aod') commit({...design, aod: {...design.aod, mode: 'custom', layers: list}});
     else commit({...design, layers: list});
   };
 
@@ -802,17 +1048,21 @@ export function WizardScreen() {
 
   const addAodLayer = (kind: LayerKind) => {
     if (!design) return;
-    if (design.aod.layers.some(l => l.kind === kind)) {
-      toast.show('这个元素只能有一个', 'normal');
+    /* 2026-12-18（站长：息屏能加的东西太少）：以前同一种元素只准有一个（点第二下只弹 toast），
+       现在跟亮屏一样可以加多个 —— 但**绝不让两层撞 id**：从亮屏复制时，若这个 id 已经在息屏里用过，
+       就换一个息屏专属 id（同 id 在引擎里是「覆盖」，撞了会变成只有一层）。 */
+    const dateConflict = sourceDateAddConflict(design, kind, {});
+    if (dateConflict) {
+      toast.show(`源模板已带${dateConflict}的全局日期键，再添加会被源稿配置覆盖；请直接编辑原有日期元素`, 'err');
       return;
     }
-    /* 息屏从亮屏同款开始（同一个字体/字号/颜色/id）—— 同 id 是「覆盖」，不会多出一层。 */
-    const fromLight = design.layers.find(l => l.kind === kind);
+    const taken = new Set(design.aod.layers.map(l => String(l.id)));
+    const fromLight = design.layers.find(l => l.kind === kind && !taken.has(String(l.id)));
     const layer: Layer = fromLight
       ? {...fromLight}
       : {
           ...makeLayer(kind, design.aod.layers.length + 1),
-          id: `aod-${kind}-${Date.now()}`,
+          id: `aod-${kind}-${Date.now().toString(36)}-${design.aod.layers.length}`,
           ...contrastDefaults('dark'),
           autoContrast: false,
         };
@@ -872,8 +1122,8 @@ export function WizardScreen() {
       /* FX-2322：进入测试页的第一步就用手机当前时间/默认场景，不再先用上一页留下的旧模拟值渲染一帧。 */
       const d = new Date();
       const mins = d.getHours() * 60 + d.getMinutes();
-      setSimMinutes(d.getHours() * 60 + d.getMinutes());
-      setSimSceneId('daily');
+      setSimMinutes(mins);
+      setSimSceneId('');
       setSimRandomValues(null);
       /* FX-2622：第 7 步停留时已按同一份默认值预渲染第 8 步；命中就直接带上，避免先用矢量兜底画一帧再换引擎图。 */
       const pf = publishPrefetchRef.current;
@@ -881,16 +1131,26 @@ export function WizardScreen() {
         const expected = previewKeyOf({
           design,
           stepId: 'publish',
-          bgKey: '',
-          bgOnlyPreview: false,
           stageAod: simAod,
           previewOverride: false,
-          editingLayer: null,
           canvasSize: canvasSizeOfStep('publish', width),
           previewMinutes: mins,
-          sceneValues: simulationValuesOf('daily', null),
+          sceneValues: undefined,
+          dayOffset: simDayOffset,
         });
         if (pf.key === expected) setPreviewResult({key: pf.key, uri: pf.uri});
+        if (pf.key === expected) {
+          const pfScope = wizardScopeKeyOf({
+            designId: design.id,
+            mode: simAod ? 'aod' : 'bright',
+            size: canvasSizeOfStep('publish', width),
+            page: 'publish',
+            controlPage: currentControlPage,
+            resourceDigest: resourceDigestOf(design),
+          });
+          lastPublishKeyRef.current = pf.key;
+          setLastSamePageFrame({key: pf.key, scopeKey: pfScope, uri: pf.uri});
+        }
       }
     }
     setStep(id);
@@ -913,7 +1173,7 @@ export function WizardScreen() {
      现在息屏壁纸与样式步骤同一档。 */
   const canvasSize = Math.min(
     width - space.screenPadding * 2 - space.m,
-    ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle'].includes(step) ? 236 : 280,
+    ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle', 'publish'].includes(step) ? 236 : 280,
   );
 
   /**
@@ -934,28 +1194,41 @@ export function WizardScreen() {
      ref 被 worklet 捕获后又在渲染里改 `.current`，在 iOS 上是会跨 JSI 抛错的那类写法。
      改成共享值（在 effect 里同步），worklet 只读共享值。 */
   const canvasSizeSV = useSharedValue(236);
-  const photoEnabled = step === 'background' && Boolean(design?.backgroundImage);
-  /* FX-2322：与第 3 步矢量画布、引擎预览、打包同一倍率（用户新选照片 1.15，导入官方壁纸保持源倍率）。 */
-  const photoOverscanFactor = design && simpleBackgroundOverscan(design) > 1 ? PHOTO_OVERSCAN : 1;
+  const photoEnabled = (step === 'background' && Boolean(design?.backgroundImage))
+    || (step === 'aodBackground' && Boolean(design?.aod?.backgroundImage));
+  /* FX-2322/2658：与第 3 步矢量画布、引擎预览、打包同一倍率（用户新选照片 1.15，导入官方壁纸保持源倍率）。 */
+  const photoOverscan = photoIsAod
+    ? (design ? simpleAodBackgroundOverscan(design) : 1)
+    : (design ? simpleBackgroundOverscan(design) : 1);
+  const photoOverscanFactor = photoOverscan > 1 ? PHOTO_OVERSCAN : 1;
 
   useEffect(() => {
     canvasSizeSV.value = canvasSize;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canvasSize, canvasSizeSV]);
 
-  /* 面板上的滑杆改了缩放/位置 ⇒ 同步给 UI 线程的共享值（拖动中不打断） */
+  const designBgX = photoIsAod ? (design?.aod?.backgroundX ?? 0) : (design?.backgroundX ?? 0);
+  const designBgY = photoIsAod ? (design?.aod?.backgroundY ?? 0) : (design?.backgroundY ?? 0);
+  const designBgZoom = photoIsAod ? Number(design?.aod?.backgroundZoom ?? 1) || 1 : (design?.backgroundZoom ?? 1);
+
+  /* 外部改了缩放/位置或切换亮/息屏壁纸步骤 ⇒ 同步给 UI 线程的共享值（拖动中不打断） */
   useEffect(() => {
     if (photoDragging.value) return;
-    photoX.value = design?.backgroundX ?? 0;
-    photoY.value = design?.backgroundY ?? 0;
-    photoZoom.value = design?.backgroundZoom ?? 1;
-  }, [design?.backgroundX, design?.backgroundY, design?.backgroundZoom, photoDragging, photoX, photoY, photoZoom]);
+    photoX.value = designBgX;
+    photoY.value = designBgY;
+    photoZoom.value = designBgZoom;
+  }, [designBgX, designBgY, designBgZoom, photoDragging, photoX, photoY, photoZoom]);
 
   const commitPhoto = useCallback(
     (x: number, y: number, z: number) => {
-      patchDesign({backgroundX: x, backgroundY: y, backgroundZoom: z});
+      if (photoIsAod) {
+        const cur = latest.current.design ?? design;
+        patchDesign({aod: {...(cur?.aod || {mode: 'custom', backgroundColor: '#000000', layers: []}), backgroundX: x, backgroundY: y, backgroundZoom: z}});
+      } else {
+        patchDesign({backgroundX: x, backgroundY: y, backgroundZoom: z});
+      }
     },
-    [patchDesign],
+    [patchDesign, photoIsAod, design],
   );
 
   const photoGesture = useMemo(
@@ -1042,6 +1315,16 @@ export function WizardScreen() {
         updateDownloadProgress(ratio, stage || '正在打包表盘…');
       });
       await files.savePackage(design.id, result.bytes);
+      await kv.set(`package:meta:${design.id}`, {
+        version: 'r16-v1',
+        id: design.id,
+        key: design.id,
+        targetId,
+        sha256: result.sha256 || '',
+        byteLength: result.bytes.length,
+        sourceSha256: '',
+        savedAt: new Date().toISOString(),
+      });
       await kv.set(`package:target:${design.id}`, targetId);
       /* 2026-12-14：记下名字（离线中心会显示，而不是一串 id）。 */
       await rememberPackage({id: design.id, name: String((design as any).name || ''), coverUrl: design.coverUri, targetId}).catch(() => {});
@@ -1137,10 +1420,13 @@ export function WizardScreen() {
     }
     const first = frames.frames[0];
     const kind = String(item.kind || frames.kind || 'digits');
-    /* FX-2237bk：字形不全时（一套字模只有 N 帧）说清楚 —— 以前只看到「有的数字变了有的没变」。 */
+    /* 2026-12-18：字库帧数不足时不能应用 —— 编译端对数字/星期/月份硬要求
+       10 / 7 / 12 帧（少一帧报 FONT_ASSETS_INCOMPLETE 直接爆红），以前只提示一句仍放行。 */
     const coverage = frames.frames.length;
-    if (/digit/i.test(kind) && coverage > 0 && coverage < 10) {
-      toast.show(`这套字模只有 ${coverage} 个字形，其余数字会退回系统字体`, 'normal');
+    const needFrames = /week/i.test(kind) ? 7 : /month/i.test(kind) ? 12 : /digit/i.test(kind) ? 10 : 0;
+    if (needFrames && coverage > 0 && coverage < needFrames) {
+      toast.show(`这套字模只有 ${coverage} 个字形，表盘至少需要 ${needFrames} 个，换一套完整的字模`, 'err');
+      return;
     }
     patchLayer(
       target,
@@ -1242,34 +1528,87 @@ export function WizardScreen() {
 
   const install = async (modelOverride?: PublishModel | null) => {
     if (!design) return;
+    /* FX-2658：没有连接蓝牙绝不编译/跳安装页/发送 —— 先弹统一的连接面板。 */
+    if (!watchConn.connected && !bleSession.connected) {
+      pendingInstallRef.current = modelOverride ?? compiledModel ?? null;
+      setConnectOpen(true);
+      setBusy(false);
+      setBusyStage('');
+      return;
+    }
+    if (installBusyRef.current) return;
+    installBusyRef.current = true;
+    const track = (st: string, ok = true, message = '') =>
+      trackInstallStep(st, {ok, mode: 'wizard', watchfaceId: design.id, firmwareType: modelOverride?.targetId || design.targetId, ...(message ? {message} : null)});
     setBusy(true);
     setBusyStage('正在编译…');
+    const startedAt = Date.now();
+    track('wizard_install_start');
     try {
       await compileCurrent(modelOverride ?? compiledModel);
+      track('wizard_compile_ok', true, `ms=${Date.now() - startedAt}`);
       setBusyStage('正在准备发送…');
       await persistDraft(false);
-      /* FX-2197：安装屏要拿这张封面当「表盘背景」；画布还在，顺手截一张。 */
+      /* FX-2197：安装屏要拿这张封面当「表盘背景」；优先复用当前已上屏的真实整帧，
+         不再在编译后再起一次大 WebView 渲染（减少安装点击时的内存峰值）。 */
       const cover = await captureCover();
+      track('wizard_cover_ok', true, `ms=${Date.now() - startedAt}`);
       setPublishOpen(false);
       nav.navigate('Install', {
         designId: design.id,
         name: design.name,
         coverUrl: cover ? `data:image/png;base64,${cover}` : undefined,
-        allowRename: true,
+        /* 2026-12-18（站长）：安装别人的表盘（导入/官方模板/改编）不显示改名框，直接用原名；
+           只有自己做的原创稿才允许在安装页改名。 */
+        allowRename: rights.ok !== false,
       });
+      track('wizard_nav_install', true, `ms=${Date.now() - startedAt}`);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e ?? '安装失败');
       setPublishError(`没有准备成功：${message}`);
+      track('wizard_install_fail', false, `${Date.now() - startedAt}ms:${message}`);
       toast.show(e instanceof Error ? `没有准备成功：${e.message}` : '没有准备成功', 'err');
     } finally {
+      installBusyRef.current = false;
       setBusy(false);
       setBusyStage('');
     }
   };
 
+  /* FX-2658：统一入口 —— 未连接蓝牙先弹连接面板并记住这次安装请求，连上后自动继续。 */
+  const beginInstall = (model: PublishModel) => {
+    if (!watchConn.connected && !bleSession.connected) {
+      pendingInstallRef.current = model;
+      setConnectOpen(true);
+      return;
+    }
+    if (errors.length) {
+      setPublishError(errors[0]);
+      toast.show(errors[0], 'err');
+      return;
+    }
+    setPublishError('');
+    changeModel({targetId: model.targetId});
+    setBusy(true);
+    setBusyStage('正在编译…');
+    void install(model).catch(e => {
+      const message = e instanceof Error ? `安装失败：${e.message}` : '安装失败';
+      setPublishError(message);
+      setBusy(false);
+      setBusyStage('');
+      toast.show(message, 'err');
+    });
+  };
+
   const captureCover = async (): Promise<string | undefined> => {
-    /* 封面唯一来源：当前亮屏画布的最新一帧。抓到后写回 design.coverUri 并立刻存草稿。 */
-    const b64 = await renderCoverB64();
+    /* 封面唯一来源：当前亮屏画布的最新一帧。优先用已经上屏的真实帧（零重烘），没有才现烘。 */
+    const shown = previewUriRef.current;
+    let b64 = '';
+    if (shown && shown.startsWith('data:image/png;base64,')) {
+      b64 = shown.slice('data:image/png;base64,'.length);
+    } else {
+      b64 = (await renderCoverB64()) || '';
+    }
     if (!b64) return undefined;
     const cur = latest.current.design || design;
     if (cur) {
@@ -1355,23 +1694,35 @@ export function WizardScreen() {
     design?.backgroundY ?? 0,
     design?.backgroundGradient?.enabled ? `${design.backgroundGradient.from}/${design.backgroundGradient.to}` : '',
   ].join('|');
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const backdropDesign = useMemo(() => (design ? {...design, layers: []} : null), [bgKey]);
 
   /* FX-2237bu（站长：「简易编辑器的底图也要和网页 / 完整编辑器同一套像素」）：
      底图改为**引擎渲染的一张 PNG**；出图失败就继续用自绘（下面渲染分支会自动判断）。 */
   /* FX-2322：预览图必须带「它是哪一份预览」的 key —— 换步骤/换亮息屏/换尺寸的第一帧
      不能再拿上一张旧 PNG 顶上去（第 8 步先闪错误布局再跳到正确布局的根因）。 */
   const [previewResult, setPreviewResult] = useState<{key: string; uri: string} | null>(null);
+  /* FX-2658：整帧缓存（按 previewKey）。控件槽多页时后台预取其它页，点「下一页」直接命中缓存，
+     不再先清空画面转圈/闪现加载态。 */
+  const previewFrameCache = useRef<Map<string, {uri: string; scopeKey: string}>>(new Map());
+  /* 当前完整整帧真正 onLoad 上屏的 URI（不是 JS 刚拿到 dataUrl 的时刻）：
+     松手后的底图+切片必须等新整帧解码完成才撤，否则会闪一帧空白。 */
+  const [paintedPreviewUri, setPaintedPreviewUri] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState('');
+  const [previewAttempt, setPreviewAttempt] = useState(0);
   /* FX-2622：第 8 步上一张成功预览（改滑杆/切换模拟时新图没回来前继续显示它，不闪回矢量画布）。 */
   const [lastPublishPreview, setLastPublishPreview] = useState<{designId: string; uri: string} | null>(null);
+  /* 第 13 轮：只允许同页/同模式/同尺寸/同资源的上一帧兜底；切页/切模式时明确等待，绝不回旧页。 */
+  const [lastSamePageFrame, setLastSamePageFrame] = useState<{key: string; scopeKey: string; uri: string; holeFor?: string} | null>(null);
+  const lastPublishKeyRef = useRef('');
   const publishPrefetchRef = useRef<{designId: string; key: string; uri: string} | null>(null);
-  const previewSeq = useRef(0);
+  const previewGate = useRef(createGenerationGate()).current;
   const previewRetry = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aodEditing = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle';
+  const isEditingStep = ['elements', 'style', 'aodElements', 'aodStyle'].includes(step);
+  /* FX-2633：第 8 步的亮/息屏只有一个状态源 simAod；以前同时让 previewAod 覆盖它，
+     底部开关点过以后 PublishBody 的「亮屏/息屏预览」按钮就再也切不动（被 override 锁死）。 */
   const aodStep = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle' || (step === 'publish' && simAod);
-  const stageAod = previewAod ?? aodStep;
-  const previewOverride = previewAod != null && previewAod !== aodStep;
+  const stageAod = step === 'publish' ? simAod : (previewAod ?? aodStep);
+  const previewOverride = step !== 'publish' && previewAod != null && previewAod !== aodStep;
   const componentEditing = ['elements', 'style', 'aodElements', 'aodStyle'].includes(step);
   const editingLayer = previewOverride
     ? null
@@ -1381,79 +1732,140 @@ export function WizardScreen() {
         ? selectedAod
         : null;
   /* 手机当前时间（每 30 秒对齐一次；秒不实时）。 */
-  const nowDate = new Date(clockTick);
-  const nowMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
-  const previewMinutes = step === 'publish' ? simMinutes : nowMinutes;
+  const previewMinutes = simMinutes;
   const sceneValues = simulationValuesOf(simSceneId, simRandomValues);
   const engineValues = engineValuesOf(sceneValues);
   const bgOnlyPreview = step === 'elements' || step === 'style';
-  /* 2026-12-16：官方导入稿（带 sourceDesign）编辑元素/样式时，引擎出「除选中层以外的完整源稿」，
-     未选中元素用源稿真实像素（不叠简化图层）；选中层仍由矢量层即时编辑。
-     旧行为（引擎只出背景 + 所有层矢量）会把背景里烧好的图标再画一套、电量/天气图标错位。 */
+  /* 统一真实绘制：编辑元素/样式时引擎出完整设计稿（含当前选中层）。
+     FX-2632：预览层永远不许自己绘制元素（自绘电量 SVG/英文星期/冒号都会与
+     Link/手表不一致）。选中层的实像素来自引擎，叠加层只保留点选热区 + 选框/把手。 */
   const sourceBacked = Boolean((design as any)?.sourceDesign && Array.isArray((design as any)?.sourceEntries) && (design as any).sourceEntries.length);
   const sourceEditPreview = Boolean(sourceBacked && bgOnlyPreview);
+  /* FX-2634（拍案 6-A）：官方导入稿的 AOD 编辑步骤也走引擎完整 AOD 渲染，
+     叠加层只留选框/把手/热区。 */
+  const sourceAodEditPreview = Boolean(sourceBacked && aodEditing);
+  const resourceDigest = useMemo(() => resourceDigestOf(design), [design]);
+  /* 2026-12-19：预览键只认设计稿（updatedAt）/资源/时间读数/尺寸/模式；
+     选中层与步骤不再进键。3↔4、6↔7 复用同一编辑帧，改样式即刷新整张真实画面。 */
+  const previewRevision = design?.updatedAt ?? '';
   const previewKey = previewKeyOf({
     design,
     stepId: step,
-    bgKey,
-    bgOnlyPreview,
     stageAod,
     previewOverride,
-    editingLayer,
     canvasSize,
     previewMinutes,
     sceneValues,
-  }) + (sourceEditPreview ? `|src|${design?.updatedAt ?? ''}|${editingLayer ?? ''}|${design?.layers?.length ?? 0}` : '');
-  const previewUri = previewResult && previewResult.key === previewKey ? previewResult.uri : null;
-  previewUriRef.current = previewUri;
+    revision: previewRevision,
+    resourceDigest,
+    dayOffset: simDayOffset,
+    controlPage: currentControlPage,
+  });
+  const previewScopeKey = wizardScopeKeyOf({
+    designId: design?.id,
+    mode: stageAod ? 'aod' : 'bright',
+    size: canvasSize,
+    page: previewFramePageOf(step),
+    controlPage: currentControlPage,
+    resourceDigest,
+  });
+  const cachedPreviewFrame = previewFrameCache.current.get(previewKey);
+  const previewUri = previewResult && previewResult.key === previewKey
+    ? previewResult.uri
+    : (cachedPreviewFrame?.uri ?? null);
+  /* 统一真实绘制：表盘内容只认引擎帧（exact 当前帧 > 同页上一帧 > 明确等待）。
+     不再按「官方源稿 / 纯自建」分叉出 RN 矢量自绘；缺帧就保留上一张真实帧或进等待态。 */
+  const previewDrawPlan = resolveDrawPlan({
+    key: previewKey,
+    scopeKey: previewScopeKey,
+    exactUri: previewUri,
+    lastFrame: lastSamePageFrame,
+    engineRequired: true,
+    allowVector: false,
+  });
+  const fallbackPreviewUri = previewUri ? null : previewDrawPlan.uri;
+  const engineFrameShown = Boolean(previewUri || fallbackPreviewUri);
+  previewUriRef.current = previewDrawPlan.uri;
   useEffect(() => {
     if (!design) return;
-    if (aodEditing) {
-      /* 第 5/6/7 步（息屏）是**可编辑的矢量画布**（纯黑底 + AOD 图层，见下面 WatchCanvas / EditorCanvas）。
-         以前这里还去引擎出一张「息屏壁纸」PNG 叠在画布上：出图慢、看起来像被烘焙死，而且会盖住编辑层。 */
-      setPreviewResult(null);
-      return;
-    }
     const key = previewKey;
     let alive = true;
-    const seq = ++previewSeq.current;
+    const seq = previewGate.begin(previewKey);
+    setPreviewError('');
+    /* FX-2658：命中缓存（含后台预取的控件槽其它页）立即上屏，不重烘、不进加载态。 */
+    const cached = previewFrameCache.current.get(key);
+    if (cached) {
+      if (!previewResult || previewResult.key !== key || previewResult.uri !== cached.uri) {
+        setPreviewResult({key, uri: cached.uri});
+      }
+      if (!lastSamePageFrame || lastSamePageFrame.uri !== cached.uri || lastSamePageFrame.scopeKey !== cached.scopeKey) {
+        setLastSamePageFrame({key, scopeKey: cached.scopeKey, uri: cached.uri});
+      }
+      return () => { alive = false; };
+    }
+    /* FX-2657：第 8 步（随机填充/时间滑杆）尽量跟手，等待窗口缩到 24ms；其它步骤 80ms 合并连续改动。 */
     const timer = setTimeout(() => {
       const attempt = (n: number) => {
         void buildWizardPayload(design, canvasSize * 2, {
-          excludeLayerId: sourceEditPreview ? editingLayer : (step === 'elements' || step === 'style' ? null : editingLayer),
+          /* 静态整帧包含全部图层（含选中层）；选中层的跟手贴图由拖动管线单独出真实切片。 */
+          excludeLayerId: undefined,
+          /* 只「亮屏壁纸」这一步把照片从引擎里摘掉（照片由 RN 单独拖）；
+             息屏壁纸不能摘 —— 息屏底色/照片就存在同一份背景里，摘了就成黑屏。 */
           dropBackground: step === 'background',
           aod: stageAod,
-          /* FX-2322：自建稿的元素/样式步骤引擎只画背景，所有元素都由 EditorCanvas 独立矢量层绘制。
-             官方导入稿例外：引擎出完整源稿并隐藏选中层（sourceEditPreview），选中层由矢量叠加层画。 */
-          backgroundOnly: !sourceEditPreview && (step === 'elements' || step === 'style'),
-          at: isoAtLocalMinutes(previewMinutes),
-          /* 2026-12-15（站长：第 8 步样式错位、时间不对）：测试步骤也必须走引擎渲染 ——
-             与前面几步/网页/编译同一条渲染链，不再回退到自绘矢量画布（字号/字距/位置全不一样）。
-             随机填充和场景读数从 values 传入，时间和预设从 at 传入。 */
-          values: step === 'publish' ? engineValues : undefined,
+          /* 只有壁纸步骤只出纯壁纸；元素/样式步骤引擎出完整设计稿（元素像素由引擎给，叠加层不重画）。 */
+          backgroundOnly: step === 'background' || step === 'aodBackground',
+          /* 息屏壁纸步骤同理：只出息屏底，不出息屏元素；照片由 RN 叠加层拖动，引擎底不再画第二张。 */
+          aodWallpaperOnly: step === 'aodBackground',
+          dropAodBackground: step === 'aodBackground',
+          at: isoAtLocalMinutes(previewMinutes, simDayOffset),
+          /* 测试步骤也走引擎渲染 —— 与前面几步/网页/编译同一条渲染链。 */
+          values: engineValues,
+          controlPage: currentControlPage,
         })
           .then(async built => {
-            if (!built || !alive || seq !== previewSeq.current) return;
+            if (!alive || !previewGate.isCurrent(seq, key)) return;
+            /* 生成失败/null 不能静默 return（以前会一直停在加载转圈）；交给 catch 重试 + 显式报错。 */
+            if (!built) throw new Error('预览生成失败');
             /* FX-2237cb：把「素材缺什么 / 渲染成没成」记进面包屑（诊断页可查）。 */
             if (built.warnings.length) mark(`wiz:warn:${built.warnings.slice(0, 3).join('|').slice(0, 120)}`);
             const out = await renderDesignPreview(built.payload);
-            if (!alive || seq !== previewSeq.current) return;
+            if (!alive || !previewGate.isCurrent(seq, key)) return;
+            previewFrameCache.current.set(key, {uri: out.dataUrl, scopeKey: previewScopeKey});
+            while (previewFrameCache.current.size > 32) {
+              const oldest = previewFrameCache.current.keys().next().value;
+              if (oldest == null) break;
+              previewFrameCache.current.delete(oldest);
+            }
             setPreviewResult({key, uri: out.dataUrl});
+            setPreviewError('');
+            setLastSamePageFrame({key, scopeKey: previewScopeKey, uri: out.dataUrl});
             if (step === 'publish') setLastPublishPreview({designId: design.id, uri: out.dataUrl});
+            if (step === 'publish') lastPublishKeyRef.current = key;
             mark('wiz:preview:ok');
           })
           .catch(error => {
-            if (!alive || seq !== previewSeq.current) return;
+            if (!alive || !previewGate.isCurrent(seq, key)) return;
             mark(`wiz:preview:fail:${String((error as Error)?.message ?? error).slice(0, 80)}`);
             if (n < 3) {
               previewRetry.current = setTimeout(() => attempt(n + 1), 600 * (n + 1));
               return;
             }
             setPreviewResult(null);
+            setPreviewError('表盘画面生成失败，请重试');
+            if (settleRef.current) {
+              settleRef.current = false;
+              settleFromKeyRef.current = '';
+              dragIdRef.current = '';
+              dragUriKeys.current = {base: '', sprite: ''};
+              setSettleDrag(null);
+              setDragBaseUri(null);
+              setDragSpriteUri(null);
+            }
           });
       };
       attempt(0);
-    }, 80);
+    }, step === 'publish' ? 24 : 80);
     return () => {
       alive = false;
       clearTimeout(timer);
@@ -1463,7 +1875,334 @@ export function WizardScreen() {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewKey]);
+  }, [previewKey, previewAttempt]);
+
+  /* ---------------- 拖动管线：真实切片贴图（不矢量重画选中层） ----------------
+     选中后静置先备两张引擎图：①排除选中层的底图；②只有选中层、透明底的贴图。
+     拖起来只移动真实纹理；松手模型改位置，底图/贴图留到新整帧回来再撤。 */
+  const dragGate = useRef(createGenerationGate()).current;
+  const settleRef = useRef(false);
+  const settleFromKeyRef = useRef('');
+  const [dragging, setDragging] = useState(false);
+  const [settleDrag, setSettleDrag] = useState<{dx: number; dy: number} | null>(null);
+  const [dragBaseUri, setDragBaseUri] = useState<string | null>(null);
+  const [dragSpriteUri, setDragSpriteUri] = useState<string | null>(null);
+  const dragIdRef = useRef('');
+  const dragUriKeys = useRef<{base: string; sprite: string}>({base: '', sprite: ''});
+  const dragCache = useRef<{id: string; key: string; uri: string} | null>(null);
+  const dragLayerCache = useRef<{id: string; key: string; uri: string} | null>(null);
+  const dragScope: 'light' | 'aod' = step === 'aodElements' || step === 'aodStyle' ? 'aod' : 'light';
+  const dragKeyFor = useCallback((id: string) => dragFrameKeyOf({
+    updatedAt: design?.updatedAt ?? '',
+    stageAod,
+    canvasSize,
+    layerId: id,
+    resourceDigest,
+    controlPage: currentControlPage,
+    previewMinutes,
+    dayOffset: simDayOffset,
+    sceneKey: JSON.stringify(engineValues ?? null),
+  }), [design?.updatedAt, stageAod, canvasSize, resourceDigest, currentControlPage, previewMinutes, simDayOffset, engineValues]);
+  const dragBaseKey = useMemo(() => dragKeyFor(editingLayer ?? ''), [dragKeyFor, editingLayer]);
+  useEffect(() => {
+    interactingRef.current = Boolean(dragging || settleDrag);
+  }, [dragging, settleDrag]);
+  const dragBaseKeyRef = useRef(dragBaseKey);
+  dragBaseKeyRef.current = dragBaseKey;
+  const editingLayerRef = useRef<string | null>(editingLayer);
+  editingLayerRef.current = editingLayer;
+  const [dragBaseDecodedUri, setDragBaseDecodedUri] = useState<string | null>(null);
+  const [spriteDecodedUri, setSpriteDecodedUri] = useState<string | null>(null);
+
+  const renderDragBase = useCallback(async (id: string, generation?: number, keyOverride?: string) => {
+    if (!design) return null;
+    const keyAtStart = keyOverride ?? dragKeyFor(id);
+    const gen = generation ?? dragGate.begin(keyAtStart);
+    const result = await buildWizardPayload(design, canvasSize * 2, {
+      excludeLayerId: id,
+      backgroundOnly: false,
+      dropBackground: false,
+      aod: stageAod,
+      at: isoAtLocalMinutes(previewMinutes, simDayOffset),
+      values: engineValues,
+      controlPage: currentControlPage,
+    });
+    if (!result || !dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKeyRef.current) return null;
+    const out = await renderDesignPreview(result.payload);
+    if (!dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKeyRef.current) return null;
+    dragCache.current = {id, key: keyAtStart, uri: out.dataUrl};
+    return out.dataUrl;
+  }, [design, canvasSize, dragGate, stageAod, previewMinutes, simDayOffset, engineValues, dragKeyFor, currentControlPage]);
+
+  const renderDragLayer = useCallback(async (id: string, generation?: number, keyOverride?: string) => {
+    if (!design) return null;
+    const keyAtStart = keyOverride ?? dragKeyFor(id);
+    const gen = generation ?? dragGate.begin(keyAtStart);
+    /* 2026-12-19：透明切片与整帧同一份设计/时间/读数/分辨率；只保留选中层（AOD 也先投影再筛），
+       不再用 filtered 简化数据重造另一套画面。 */
+    const result = await buildWizardPayload(design, canvasSize * 2, {
+      transparentBackground: true,
+      aod: stageAod,
+      onlyLayerId: id,
+      at: isoAtLocalMinutes(previewMinutes, simDayOffset),
+      values: engineValues,
+      controlPage: currentControlPage,
+    });
+    if (!result || !dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKeyRef.current) return null;
+    const out = await renderDesignPreview(result.payload);
+    if (!dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKeyRef.current) return null;
+    dragLayerCache.current = {id, key: keyAtStart, uri: out.dataUrl};
+    return out.dataUrl;
+  }, [design, canvasSize, dragGate, stageAod, previewMinutes, simDayOffset, engineValues, dragKeyFor, currentControlPage]);
+
+  /* 选中后 60ms 备底图 + 贴图；同一元素缓存复用，键不匹配后台刷新一版。 */
+  useEffect(() => {
+    if (!editingLayer || dragging || settleDrag) return;
+    const id = editingLayer;
+    const baseReady = dragCache.current?.id === id && dragCache.current.key === dragBaseKey;
+    const layerReady = dragLayerCache.current?.id === id && dragLayerCache.current.key === dragBaseKey;
+    if (baseReady && layerReady) return;
+    /* FX-2657：选中后立刻预热切片（以前还要等 20ms），并把底图+切片在静止选中时就铺上：
+       起手拖动不再发生「整帧 → 底图+切片」的切换，元素从第一帧就跟着手走。 */
+    const timer = setTimeout(() => {
+      const gen = dragGate.begin(dragBaseKey);
+      /* 预渲染完成也写进 state：画布上隐藏挂载的 Image 立刻开始解码，
+         真正起手拖动时底图/切片已经解码完成，不会换 URI 才去加载而闪一下。 */
+      if (!baseReady) {
+        void renderDragBase(id, gen)
+          .then(uri => {
+            if (uri && !settleRef.current && editingLayerRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+              setDragBaseUri(uri);
+            }
+          })
+          .catch(() => {});
+      }
+      if (!layerReady) {
+        void renderDragLayer(id, gen)
+          .then(uri => {
+            if (uri && !settleRef.current && editingLayerRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+              setDragSpriteUri(uri);
+            }
+          })
+          .catch(() => {});
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [editingLayer, dragging, settleDrag, dragBaseKey, renderDragBase, renderDragLayer, dragGate]);
+
+  const startDrag = useCallback((id: string) => {
+    setDragging(true);
+    settleRef.current = false;
+    setSettleDrag(null);
+    dragIdRef.current = id;
+    /* 2026-12-19：拖动起点可能是一个刚按下的未选中元素（onSelect 和 onDragStart 同帧），
+       此时编辑层 state / dragBaseKey 还是旧值。键必须按「正在拖的这一层 id」算，
+       否则底图/切片缓存按旧键写入、新一帧按新键读取永远对不上，拖动时只剩选框在走。 */
+    const keyAtStart = dragKeyFor(id);
+    const base = dragCache.current;
+    const sprite = dragLayerCache.current;
+    /* 底图和透明切片必须同属当前设计键；旧帧只能在等待新图时整帧保留，
+       绝不能把旧资源当成当前切片叠到新底图上。 */
+    const baseUsable = Boolean(base && base.id === id && base.key === keyAtStart);
+    const spriteUsable = Boolean(sprite && sprite.id === id && sprite.key === keyAtStart);
+    setDragBaseUri(baseUsable ? (base as {uri: string}).uri : null);
+    setDragSpriteUri(spriteUsable ? (sprite as {uri: string}).uri : null);
+    dragUriKeys.current = {
+      base: baseUsable ? keyAtStart : '',
+      sprite: spriteUsable ? keyAtStart : '',
+    };
+    /* 同一拖动代次共享给底图与切片。分别 begin 会让后一个请求作废前一个。 */
+    const gen = (!baseUsable || !spriteUsable) ? dragGate.begin(keyAtStart) : null;
+    if (!baseUsable && gen !== null) {
+      void renderDragBase(id, gen, keyAtStart)
+        .then(uri => {
+          if (uri && dragGate.isCurrent(gen, keyAtStart) && dragIdRef.current === id && dragBaseKeyRef.current === keyAtStart) {
+            dragUriKeys.current.base = keyAtStart;
+            setDragBaseUri(uri);
+          }
+        })
+        .catch(() => {});
+    }
+    if (!spriteUsable && gen !== null) {
+      void renderDragLayer(id, gen, keyAtStart)
+        .then(uri => {
+          if (uri && dragGate.isCurrent(gen, keyAtStart) && dragIdRef.current === id && dragBaseKeyRef.current === keyAtStart) {
+            dragUriKeys.current.sprite = keyAtStart;
+            setDragSpriteUri(uri);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [dragKeyFor, dragGate, renderDragBase, renderDragLayer]);
+
+  const cancelDrag = useCallback(() => {
+    dragGate.invalidate();
+    dragIdRef.current = '';
+    settleRef.current = false;
+    dragUriKeys.current = {base: '', sprite: ''};
+    setDragging(false);
+    setSettleDrag(null);
+    /* FX-2657：点一下没拖动也会走 cancel（以前会把已预热好的底图/切片清空，
+       下一次拖动又退回「框先跑、元素后到」）；当前层缓存仍匹配就直接恢复。 */
+    const id = editingLayerRef.current;
+    const key = id ? dragKeyFor(id) : '';
+    const base = dragCache.current;
+    const sprite = dragLayerCache.current;
+    const baseOk = Boolean(id && key && base && base.id === id && base.key === key);
+    const spriteOk = Boolean(id && key && sprite && sprite.id === id && sprite.key === key);
+    if (baseOk && spriteOk) {
+      dragUriKeys.current = {base: key, sprite: key};
+      setDragBaseUri((base as {uri: string}).uri);
+      setDragSpriteUri((sprite as {uri: string}).uri);
+    } else {
+      setDragBaseUri(null);
+      setDragSpriteUri(null);
+    }
+  }, [dragGate, dragKeyFor]);
+
+  const endDrag = useCallback((dx: number, dy: number) => {
+    settleFromKeyRef.current = dragBaseKeyRef.current;
+    settleRef.current = true;
+    setSettleDrag({dx, dy});
+    setDragging(false);
+    /* 底图先留着：等整张新图回来再撤，避免松手瞬间跳回旧位置。 */
+  }, []);
+
+  /* 拖动期画面服务 = 底图 + 真实切片；缺切片保留完整上一帧并明确等待，绝不矢量重画。
+     真正切换必须等「底图已解码 + 切片已解码」同时成立：之前整帧继续显示，不换未解码的 URI。 */
+  const dragActive = Boolean((dragging || settleDrag) && editingLayer);
+  /* FX-2657：静止选中且底图+切片都已解码时，就直接用「底图(不含选中层) + 选中层真实切片」显示。
+     它与引擎整帧逐像素一致，却让拖动/改尺寸起手时零切换、零闪烁；切片没准备好时仍显示整帧。 */
+  const idleSliceReady = Boolean(
+    !dragActive && editingLayer && !previewOverride &&
+    dragBaseUri && dragSpriteUri &&
+    dragUriKeys.current.base === dragBaseKey &&
+    dragUriKeys.current.sprite === dragBaseKey &&
+    dragBaseDecodedUri === dragBaseUri &&
+    spriteDecodedUri === dragSpriteUri,
+  );
+  const slicePlanActive = Boolean(editingLayer && (dragging || settleDrag || idleSliceReady));
+  const dragPlan = resolveDragPlan({
+    active: slicePlanActive,
+    currentFrameUri: previewUri ?? fallbackPreviewUri,
+    currentKey: dragging || !settleDrag ? dragBaseKey : (dragUriKeys.current.base || dragBaseKey),
+    baseKey: dragUriKeys.current.base,
+    baseUri: dragBaseUri,
+    spriteKey: dragUriKeys.current.sprite,
+    spriteUri: dragSpriteUri,
+  });
+  const dragVisualReady = Boolean(
+    slicePlanActive &&
+    dragPlan.surface === 'engine-drag-base' &&
+    dragPlan.uri &&
+    dragPlan.sprite &&
+    dragBaseDecodedUri === dragPlan.uri &&
+    spriteDecodedUri === dragPlan.sprite,
+  );
+  const canvasRenderUri = dragActive ? dragPlan.uri : (previewUri ?? fallbackPreviewUri);
+  const canvasFrameWaiting = dragActive ? dragPlan.waiting : previewDrawPlan.waiting;
+  /* 静止时也把预渲染的切片传给 EditorCanvas 隐藏挂载解码；拖动期优先用本帧合法的切片。 */
+  const canvasSpriteUri = dragActive ? (dragPlan.sprite ?? dragSpriteUri) : dragSpriteUri;
+
+  /* 只有「修改后设计键」的真实整帧解码上屏（paintedPreviewUri）之后，才撤掉松手后的底图+切片。
+     只认 JS 收到 dataUrl 的话，安卓 Image 换 URI 时会先空一帧 → 松手闪一下。 */
+  useEffect(() => {
+    if (dragging || !settleDrag || !previewUri) return;
+    if (paintedPreviewUri !== previewUri) return;
+    if (!settleFromKeyRef.current || dragBaseKey === settleFromKeyRef.current) return;
+    settleRef.current = false;
+    settleFromKeyRef.current = '';
+    dragIdRef.current = '';
+    dragUriKeys.current = {base: '', sprite: ''};
+    setSettleDrag(null);
+    setDragBaseUri(null);
+    setDragSpriteUri(null);
+  }, [dragging, settleDrag, previewUri, previewKey, dragBaseKey, paintedPreviewUri]);
+
+  /* FX-2658：控件槽多页时后台顺序预取其它页整帧（只入缓存，不切当前画面），
+     点右下角「下一页」直接命中缓存，不再出现加载转圈。 */
+  useEffect(() => {
+    if (!design) return;
+    if (previewOverride) return;
+    if (!['elements', 'style', 'aodElements', 'aodStyle', 'publish'].includes(step)) return;
+    const pages = controlPagesInfo.pages;
+    if (pages.length < 2) return;
+    const pageIds = pages.map(page => page.id).filter(id => id !== currentControlPage);
+    if (!pageIds.length) return;
+    let alive = true;
+    const timer = setTimeout(() => {
+      void (async () => {
+        for (const pageId of pageIds) {
+          if (!alive) return;
+          const key = previewKeyOf({
+            design,
+            stepId: step,
+            stageAod,
+            previewOverride,
+            canvasSize,
+            previewMinutes,
+            sceneValues,
+            revision: previewRevision,
+            resourceDigest,
+            dayOffset: simDayOffset,
+            controlPage: pageId,
+          });
+          if (previewFrameCache.current.has(key)) continue;
+          const scopeKey = wizardScopeKeyOf({
+            designId: design.id,
+            mode: stageAod ? 'aod' : 'bright',
+            size: canvasSize,
+            page: previewFramePageOf(step),
+            controlPage: pageId,
+            resourceDigest,
+          });
+          try {
+            const built = await buildWizardPayload(design, canvasSize * 2, {
+              excludeLayerId: undefined,
+              dropBackground: step === 'background',
+              aod: stageAod,
+              backgroundOnly: step === 'background' || step === 'aodBackground',
+              aodWallpaperOnly: step === 'aodBackground',
+              dropAodBackground: step === 'aodBackground',
+              at: isoAtLocalMinutes(previewMinutes, simDayOffset),
+              values: engineValues,
+              controlPage: pageId,
+            });
+            if (!alive || !built) continue;
+            const out = await renderDesignPreview(built.payload);
+            if (!alive || !out?.dataUrl) continue;
+            previewFrameCache.current.set(key, {uri: out.dataUrl, scopeKey});
+            while (previewFrameCache.current.size > 32) {
+              const oldest = previewFrameCache.current.keys().next().value;
+              if (oldest == null) break;
+              previewFrameCache.current.delete(oldest);
+            }
+          } catch {
+            /* 单页预取失败不打断编辑，点下一页时主链路仍会正常渲染。 */
+          }
+        }
+      })();
+    }, 160);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [design, step, stageAod, previewOverride, canvasSize, previewMinutes, simDayOffset, engineValues, resourceDigest, controlPagesInfo, currentControlPage]);
+
+  /* 切页 / 切模式 / 换资源立即作废进行中的拖动代次与旧切片。 */
+  useEffect(() => {
+    dragGate.invalidate();
+    dragCache.current = null;
+    dragLayerCache.current = null;
+    dragIdRef.current = '';
+    dragUriKeys.current = {base: '', sprite: ''};
+    settleRef.current = false;
+    setDragging(false);
+    setSettleDrag(null);
+    setDragBaseUri(null);
+    setDragSpriteUri(null);
+  }, [previewScopeKey, dragGate]);
 
   /* FX-2622：停在第 7 步（息屏样式）时按第 8 步同一份默认时间/场景/画布预渲染；
      同时跨分钟自动刷新一次，避免进第 8 步时先显示旧的矢量兜底帧（闪一下 + 另一套字体）。 */
@@ -1477,26 +2216,26 @@ export function WizardScreen() {
       const pubCanvas = canvasSizeOfStep('publish', width);
       const d = new Date();
       const mins = d.getHours() * 60 + d.getMinutes();
-      const scene = simulationValuesOf('daily', null);
+      const scene = simulationValuesOf('', null);
       const key = previewKeyOf({
         design,
         stepId: 'publish',
-        bgKey: '',
-        bgOnlyPreview: false,
         stageAod: simAod,
         previewOverride: false,
-        editingLayer: null,
         canvasSize: pubCanvas,
         previewMinutes: mins,
         sceneValues: scene,
+        dayOffset: simDayOffset,
+        controlPage: currentControlPage,
       });
       void buildWizardPayload(design, pubCanvas * 2, {
         excludeLayerId: null,
         dropBackground: false,
         aod: simAod,
         backgroundOnly: false,
-        at: isoAtLocalMinutes(mins),
+        at: isoAtLocalMinutes(mins, simDayOffset),
         values: engineValuesOf(scene),
+        controlPage: currentControlPage,
       })
         .then(async built => {
           if (!built || !alive) return;
@@ -1559,7 +2298,6 @@ export function WizardScreen() {
 
   return (
     <View style={styles.root}>
-      {staticArt.node}
       <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
         <BackButton onPress={() => void leaveEditor()} />
         <View style={styles.headTitle}>
@@ -1626,123 +2364,152 @@ export function WizardScreen() {
                   style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
               {/* FX-2237bb：画布改成「分步挂载」——上次挂画布崩过就默认不自动挂（见 canvasStage.ts）。 */}
               <CanvasStage size={canvasSize} resetKey={`${design.id}:${step}:${stageAod ? 'aod' : 'bright'}`}>
-              {previewUri && !aodEditing ? (
-                <Image
-                  source={{uri: previewUri}}
-                  style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2}]}
+              {/* 整帧：旧帧留到新帧解码完成才切换（StableImage），切步骤/改样式/松手都不闪空白。 */}
+              {previewDrawPlan.uri ? (
+                <StableImage
+                  uri={previewDrawPlan.uri}
+                  style={{borderRadius: canvasSize / 2}}
                   resizeMode="contain"
-                  fadeDuration={0}
+                  accessibilityLabel={`canvas-content:${dragActive ? (dragVisualReady ? dragPlan.provider : 'waiting-drag-slice') : previewDrawPlan.frameProvider}`}
+                  onShownUri={setPaintedPreviewUri}
                 />
               ) : null}
-              {!previewOverride && (step === 'style' || step === 'elements') ? (
-                <>
-                  {/* 壁纸由 WatchCanvas 画在最底层（没有引擎图时）；有引擎图就直接用那张 PNG。 */}
-                  {previewUri ? null : (
-                    <View style={StyleSheet.absoluteFillObject}>
-                      <WatchCanvas design={backdropDesign ?? design} size={canvasSize} flat />
-                    </View>
-                  )}
-                  <EditorCanvas
-                    design={design}
-                    size={canvasSize}
-                    transparentBase
-                    /* 2026-12-15（站长：导入 SLENDER 进简易编辑器文字全错位）：引擎图就是完整设计稿；
-                       叠加层保留所有层的点击热区，但未选中的层透明（ghost）—— 不再把矢量层叠在引擎图上，
-                       选中哪一层引擎图排除它，叠加层才真正画出被选中的那一层并带把手。 */
-                    onlyLayerId={null}
-                    ghostWhenUnselected={sourceEditPreview}
-                    selectedId={selectedLight}
-                    handles={handles}
-                    onSelect={id => {
-                      setSelectedLight(id);
-                      /* FX-2237ae：点画布上的元素 → 直接进“调样式”，改的就是刚点的这个。 */
-                      if (id && step === 'elements') setStep('style');
-                    }}
-                    onChange={(id, patch) => patchLayer(id, patch, 'light', true)}
-                  />
-                </>
-              ) : !previewOverride && aodEditing ? (
-                <>
-                  {/* 2026-12-15（站长）：第 5 步息屏就是一份**全新的可编辑图层**（纯黑底、默认空白）；
-                      不再显示引擎烘焙死的壁纸图。第 6 步加/跟随亮屏元素，第 7 步调样式 —— 都在这块画布上直接点、拖。 */}
-                  <View style={StyleSheet.absoluteFillObject}>
-                    <WatchCanvas design={{...design, layers: [], aod: {...design.aod, layers: []}}} size={canvasSize} aod flat />
-                  </View>
-                  <EditorCanvas
-                    design={design}
-                    scope="aod"
-                    size={canvasSize}
-                    transparentBase
-                    onlyLayerId={null}
-                    ghostWhenUnselected={false}
-                    selectedId={selectedAod}
-                    handles={handles}
-                    onSelect={id => {
-                      setSelectedAod(id);
-                    }}
-                    onChange={(id, patch) => patchLayer(id, patch, 'aod', true)}
-                  />
-                </>
-              ) : step === 'background' && design.backgroundImage ? (
-                <>
-                  {/* FX-2206：底图交给 UI 线程的 Animated.Image，拖的时候整张跟着手指走。
-                      FX-2237bu：有引擎底图时，那张图本身已去掉照片（dropBackground），这里仍叠照片。 */}
-                  {previewUri ? null : (
-                    <WatchCanvas design={{...design, backgroundImage: undefined}} size={canvasSize} flat />
-                  )}
-                  <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
-                    {(() => {
-                      const aspect = photoAspect && photoAspect > 0 ? photoAspect : 1;
-                      const baseW = canvasSize * Math.max(1, aspect);
-                      const baseH = canvasSize * Math.max(1, 1 / aspect);
-                      return (
-                        <Animated.Image
-                          source={{uri: design.backgroundImage}}
-                          resizeMode="cover"
-                          onLoad={(e: {nativeEvent?: {source?: {width?: number; height?: number}}}) => {
-                            const src = e?.nativeEvent?.source;
-                            if (src?.width && src?.height && src.width > 0 && src.height > 0) {
-                              setPhotoAspect(src.width / src.height);
-                            }
-                          }}
-                          style={[
-                            {position: 'absolute', left: (canvasSize - baseW) / 2, top: (canvasSize - baseH) / 2, width: baseW, height: baseH},
-                            photoStyle,
-                          ]}
-                        />
-                      );
-                    })()}
-                  </View>
-                </>
-              ) : !previewUri && isPublishStep(step) && lastPublishPreview && lastPublishPreview.designId === design.id ? (
-                <Image
-                  source={{uri: lastPublishPreview.uri}}
-                  style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2}]}
-                  resizeMode="contain"
-                  fadeDuration={0}
-                />
-              ) : isPublishStep(step) ? (
-                /* FX-2622：第 8 步的预览只认引擎图（预渲染/上一张真图）；就绪前不退回矢量画布，避免字体/布局闪一下。 */
-                <View style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, backgroundColor: '#000000'}]} />
-              ) : !previewUri ? (
-                /* 仅当引擎图还没出/失败时兜底；正常情况下第 8 步也用引擎渲染图，
-                   与前面几步、网页预览和编译结果保持同一套像素。 */
-                <WatchCanvas
-                  design={
-                    step === 'aodBackground'
-                      ? {...design, layers: [], aod: {...design.aod, mode: 'custom', layers: []}}
-                      : design
-                  }
+              {/* 拖动底图：选中层静置时就隐藏挂载解码；只有底图+切片都解码完成才同帧显示（盖住整帧）。 */}
+              <DecodedImage
+                uri={dragBaseUri}
+                active={dragVisualReady}
+                style={{borderRadius: canvasSize / 2}}
+                resizeMode="contain"
+                accessibilityLabel={dragVisualReady ? `canvas-drag-base:${dragPlan.provider}` : undefined}
+                onDecoded={setDragBaseDecodedUri}
+              />
+              {!previewOverride && isEditingStep ? (
+                <EditorCanvas
+                  design={canvasDesign ?? design}
+                  scope={dragScope}
                   size={canvasSize}
-                  aod={step === 'publish' ? stageAod : step === 'aodBackground'}
-                  time={step === 'publish' ? fmtTime(simMinutes) : undefined}
-                  values={step === 'publish' ? simValues : undefined}
-                  flat
+                  transparentBase
+                  selectedId={editingLayer}
+                  handles={handles}
+                  contentProvider={previewDrawPlan.contentProvider}
+                  dragSpriteUri={canvasSpriteUri}
+                  dragSpriteActive={dragVisualReady}
+                  settleActive={Boolean(settleDrag)}
+                  snap={snapOn}
+                  onSpriteDecoded={setSpriteDecodedUri}
+                  onDragStart={startDrag}
+                  onDragEnd={endDrag}
+                  onDragCancel={cancelDrag}
+                  onSelect={id => {
+                    if (dragScope === 'aod') setSelectedAod(id);
+                    else setSelectedLight(id);
+                    /* 2026-12-19：第 3 步点/拖元素只选中，不再自动跳去第 4 步（拖动中途换步会让框和元素脱节）。 */
+                  }}
+                  onChange={(id, patch) => patchLayer(id, patch, dragScope, true)}
                 />
+              ) : null}
+              {photoEnabled && activePhotoUri ? (
+                <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
+                  {(() => {
+                    const aspect = photoAspect && photoAspect > 0 ? photoAspect : 1;
+                    const baseW = canvasSize * Math.max(1, aspect);
+                    const baseH = canvasSize * Math.max(1, 1 / aspect);
+                    return (
+                      <Animated.Image
+                        source={{uri: activePhotoUri}}
+                        resizeMode="cover"
+                        onLoad={(e: {nativeEvent?: {source?: {width?: number; height?: number}}}) => {
+                          const src = e?.nativeEvent?.source;
+                          if (src?.width && src?.height && src.width > 0 && src.height > 0) {
+                            setPhotoAspect(src.width / src.height);
+                          }
+                        }}
+                        style={[
+                          {position: 'absolute', left: (canvasSize - baseW) / 2, top: (canvasSize - baseH) / 2, width: baseW, height: baseH},
+                          photoStyle,
+                        ]}
+                      />
+                    );
+                  })()}
+                </View>
+              ) : null}
+              {!canvasRenderUri && canvasFrameWaiting ? (
+                /* 缺帧统一进等待态：保留上一张真实帧由上层兜底，这里只放加载动画。 */
+                <View
+                  pointerEvents="none"
+                  accessibilityLabel="canvas-content:waiting"
+                  style={[StyleSheet.absoluteFillObject, styles.previewWaiting]}>
+                  <ActivityIndicator color={colors.accent} />
+                </View>
+              ) : null}
+              {previewError ? (
+                <View style={{position: 'absolute', left: 12, right: 12, bottom: 12, borderRadius: 12, padding: 10, backgroundColor: colors.panel2, alignItems: 'center'}}>
+                  <Text variant="caption" color="err">{previewError}</Text>
+                  <Pressable
+                    accessibilityLabel="重试生成表盘画面"
+                    onPress={() => setPreviewAttempt(value => value + 1)}
+                    style={{marginTop: 6, paddingHorizontal: 16, paddingVertical: 6}}>
+                    <Text variant="label" weight="700" color="accent">重试</Text>
+                  </Pressable>
+                </View>
               ) : null}
               </CanvasStage>
+              {/* FX-2658：网格（只画在叠加层，不写设计稿；12 等分 + 中心线）。 */}
+              {gridOn && isEditingStep && !previewOverride ? (
+                <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
+                  {Array.from({length: 11}, (_, i) => {
+                    const at = `${Math.round(((i + 1) * 100) / 12)}%` as const;
+                    return (
+                      <React.Fragment key={`g-${i}`}>
+                        <View style={[styles.gridLineV, {left: at}]} />
+                        <View style={[styles.gridLineH, {top: at}]} />
+                      </React.Fragment>
+                    );
+                  })}
+                </View>
+              ) : null}
                 </View>
               </GestureDetector>
+              {/* FX-2658：工具左上角网格 / 右上角对齐（对齐开启后拖动与改尺寸都吸附边缘/中心/同尺寸）。 */}
+              {isEditingStep && !previewOverride ? (
+                <>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="网格"
+                    accessibilityState={{selected: gridOn}}
+                    onPress={() => setGridOn(v => !v)}
+                    containerStyle={styles.stageToolTL}
+                    style={[styles.stageToolPill, gridOn && styles.stageToolPillOn]}>
+                    <Icon name="shape" size={12} color={gridOn ? 'onAccent' : 'muted'} />
+                    <Text variant="label" weight="700" color={gridOn ? 'onAccent' : 'muted'}>网格</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="对齐"
+                    accessibilityState={{selected: snapOn}}
+                    onPress={() => setSnapOn(v => !v)}
+                    containerStyle={styles.stageToolTR}
+                    style={[styles.stageToolPill, snapOn && styles.stageToolPillOn]}>
+                    <Icon name="sliders" size={12} color={snapOn ? 'onAccent' : 'muted'} />
+                    <Text variant="label" weight="700" color={snapOn ? 'onAccent' : 'muted'}>对齐</Text>
+                  </Pressable>
+                </>
+              ) : null}
+              {/* FX-2656：控件槽多页时右下角显示「下一页」（与完整编辑器 / Link 同一个外观与位置）；
+                  点一下切下一页，一次只画当前那一页。 */}
+              {controlPagesInfo.pages.length > 1 && !stageAod && !previewOverride ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="下一页"
+                  onPress={stepControlPage}
+                  scaleTo={0.94}
+                  containerStyle={styles.watchKey}
+                  style={styles.watchKeyInner}>
+                  <View style={styles.watchKeyCap}>
+                    <Icon name="chevronRight" size={13} color="muted2" />
+                  </View>
+                </Pressable>
+              ) : null}
             </View>
           </View>
           </View>
@@ -1750,7 +2517,14 @@ export function WizardScreen() {
               始终占同样的高度，切换模式时表盘不会上下跳。 */}
           <View style={styles.stageBottomRow}>
             <Pressable
-              onPress={() => setPreviewAod(stageAod ? false : true)}
+              onPress={() => {
+                if (step === 'publish') {
+                  setSimAod(!stageAod);
+                  setPreviewAod(null);
+                } else {
+                  setPreviewAod(stageAod ? false : true);
+                }
+              }}
               accessibilityLabel={stageAod ? '切换到亮屏预览' : '切换到息屏预览'}
               scaleTo={0.94}
               style={styles.stageActionBtn}>
@@ -1878,6 +2652,7 @@ export function WizardScreen() {
             onToggleVisible={id => toggleVisible('light', id)}
             onMove={(id, dir) => moveLayer('light', id, dir)}
             onFixLayout={() => fixLayoutNow('light')}
+            slotPreviewOverride={currentControlPage.startsWith('slot:') ? currentControlPage.slice(5) : ''}
           />
         ) : null}
         {step === 'aodBackground' ? (
@@ -1911,6 +2686,7 @@ export function WizardScreen() {
               onToggleVisible={id => toggleVisible('aod', id)}
               onMove={(id, dir) => moveLayer('aod', id, dir)}
               onFixLayout={() => fixLayoutNow('aod')}
+              slotPreviewOverride={currentControlPage.startsWith('slot:') ? currentControlPage.slice(5) : ''}
             />
           ) : (
             <View style={styles.aodEmpty}>
@@ -1924,9 +2700,14 @@ export function WizardScreen() {
           <PublishBody
             errors={errors}
             aod={simAod}
-            setAod={setSimAod}
+            setAod={(value: boolean) => {
+              setSimAod(value);
+              setPreviewAod(null);
+            }}
             minutes={simMinutes}
             setMinutes={setSimMinutes}
+            dayOffset={simDayOffset}
+            setDayOffset={setSimDayOffset}
             sceneId={simSceneId}
             setSceneId={setSimSceneId}
             setRandomValues={setSimRandomValues}
@@ -2004,8 +2785,9 @@ export function WizardScreen() {
             contentContainerStyle={{paddingBottom: insets.bottom + 28}}
             showsVerticalScrollIndicator={false}>
             <PublishActions
-              initialModel={PUBLISH_MODELS.find(item => item.targetId === bleSession.connected?.target?.id) ?? DEFAULT_PUBLISH_MODEL}
-              connectedModel={PUBLISH_MODELS.find(item => item.targetId === bleSession.connected?.target?.id) ?? null}
+              initialModel={PUBLISH_MODELS.find(item => item.targetId === watchConn.connected?.target?.id) ?? DEFAULT_PUBLISH_MODEL}
+              connectedModel={PUBLISH_MODELS.find(item => item.targetId === watchConn.connected?.target?.id) ?? null}
+              onConnect={() => setConnectOpen(true)}
               compiled={compiledModel ? {label: '已编译'} : null}
               installed={installed}
               busy={busy ? 'compile' : publishing ? 'publish' : ''}
@@ -2043,25 +2825,7 @@ export function WizardScreen() {
                     setBusyStage('');
                   });
               }}
-              onInstall={model => {
-                if (errors.length) {
-                  setPublishError(errors[0]);
-                  toast.show(errors[0], 'err');
-                  return;
-                }
-                /* 2026-12-15：恢复所选机型 —— 切换机型后按该目标编译再安装（不能再用旧 design.targetId）。 */
-                setPublishError('');
-                changeModel({targetId: model.targetId});
-                setBusy(true);
-                setBusyStage('正在编译…');
-                void install(model).catch(e => {
-                  const message = e instanceof Error ? `安装失败：${e.message}` : '安装失败';
-                  setPublishError(message);
-                  setBusy(false);
-                  setBusyStage('');
-                  toast.show(message, 'err');
-                });
-              }}
+              onInstall={model => beginInstall(model)}
               onPublish={(model, meta) => {
                 changeModel({targetId: model.targetId});
                 void publishAll(meta);
@@ -2079,6 +2843,23 @@ export function WizardScreen() {
           </ScrollView>
         </View>
       </Modal>
+
+      <WatchConnectSheet
+        visible={connectOpen}
+        onClose={() => {
+          setConnectOpen(false);
+          pendingInstallRef.current = null;
+        }}
+        onConnected={() => {
+          setConnectOpen(false);
+          const pending = pendingInstallRef.current;
+          pendingInstallRef.current = null;
+          if (pending) {
+            /* 连接成功之后继续刚才被拦下的安装（先等连接态落到 store）。 */
+            setTimeout(() => beginInstall(pending), 60);
+          }
+        }}
+      />
 
       <ShareSheet
         visible={shareOpen}
@@ -2119,6 +2900,8 @@ function PublishBody({
   setAod,
   minutes,
   setMinutes,
+  dayOffset,
+  setDayOffset,
   sceneId,
   setSceneId,
   setRandomValues,
@@ -2128,23 +2911,27 @@ function PublishBody({
   setAod: (value: boolean) => void;
   minutes: number;
   setMinutes: (value: number) => void;
+  /** 0 = 今天；-1/+1… 换一天看日期/星期元素对不对。 */
+  dayOffset: number;
+  setDayOffset: (value: number) => void;
   sceneId: string;
   setSceneId: (value: string) => void;
   setRandomValues: (value: Record<string, number> | null) => void;
 }) {
+  /* 2026-12-18（站长）：第 8 步从上到下 = ①亮屏/息屏预览（左右边距一致）②随机填充
+     ③快速调节（模式 / 时间 / 日期）。以前场景 chips 在最上面、日期根本没法调。 */
+  const dayLabel = (() => {
+    const d = new Date();
+    d.setDate(d.getDate() + dayOffset);
+    const week = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()];
+    return dayOffset === 0
+      ? `今天 ${d.getMonth() + 1}/${d.getDate()} ${week}`
+      : `${d.getMonth() + 1}/${d.getDate()} ${week}`;
+  })();
   return (
     <View style={styles.publish}>
-      <View style={styles.simToggle}>
-        {SIMULATION_SCENES.map((s: {id: string; label: string}) => (
-          <Chip
-            key={s.id}
-            label={s.label}
-            selected={sceneId === s.id}
-            onPress={() => { setSceneId(s.id); setRandomValues(null); }}
-            style={styles.simChip}
-          />
-        ))}
-      </View>
+      {/* FX-2657：第 8 步预览模式改成一条等宽分段开关（同一形态/同一高度/同一对齐基线），
+          以前两张 84px 大卡一个橙一个黑、文字三行堆叠，左右看齐都不齐。 */}
       <View style={styles.previewModeRow}>
         {(['light', 'aod'] as const).map(k => {
           const on = aod === (k === 'aod');
@@ -2152,18 +2939,15 @@ function PublishBody({
             <Pressable
               key={k}
               onPress={() => setAod(k === 'aod')}
-              scaleTo={0.97}
+              scaleTo={0.98}
+              accessibilityRole="button"
               accessibilityState={{selected: on}}
-              style={[
-                styles.previewModeBtn,
-                on && (k === 'aod' ? styles.previewModeBtnAodOn : styles.previewModeBtnOn),
-              ]}>
-              <Icon name={k === 'aod' ? 'eyeOff' : 'eye'} size={20} color={on ? 'onAccent' : 'text'} />
+              /* FX-2658：flex:1 必须放 containerStyle（Pressable 内部 style 在里层，放里层拉不开 → 两颗贴在左边）。 */
+              containerStyle={styles.previewModeBtnOuter}
+              style={[styles.previewModeBtn, on && styles.previewModeBtnOn]}>
+              <Icon name={k === 'aod' ? 'eyeOff' : 'eye'} size={18} color={on ? 'onAccent' : 'muted'} />
               <Text variant="secondary" weight="800" color={on ? 'onAccent' : 'text'}>
                 {k === 'light' ? '亮屏预览' : '息屏预览'}
-              </Text>
-              <Text variant="label" color={on ? 'onAccent' : 'muted2'}>
-                {k === 'light' ? '当前样式' : '黑底息屏'}
               </Text>
             </Pressable>
           );
@@ -2184,7 +2968,7 @@ function PublishBody({
             progress: Math.floor(Math.random() * 101),
           });
         }}
-        scaleTo={0.97}
+        scaleTo={0.98}
         accessibilityLabel="随机填充时间与状态"
         style={styles.randomFillBtn}>
         <Icon name="refresh" size={18} color="onAccent" />
@@ -2192,42 +2976,82 @@ function PublishBody({
           随机填充（时间 + 电量 / 步数 / 心率…）
         </Text>
       </Pressable>
-      <View style={styles.timeRow}>
-        <Text variant="caption" color="muted" style={styles.timeLabel}>
-          {fmtTime(minutes)}
+
+      <View style={styles.quickCard}>
+        <Text variant="caption" weight="800" color="muted2" style={styles.quickTitle}>
+          快速调节
         </Text>
-        <View style={styles.timeSlider}>
-          <Slider
-            value={minutes}
-            min={0}
-            max={1439}
-            step={1}
-            onLive={v => {
-              setMinutes(v);
-            }}
-            onCommit={v => {
-              setMinutes(v);
-            }}
-            accessibilityLabel="模拟时间"
-          />
+        <View style={styles.simToggle}>
+          {SIMULATION_SCENES.map((s: {id: string; label: string}) => (
+            <Chip
+              key={s.id}
+              label={s.label}
+              selected={sceneId === s.id}
+              onPress={() => { setSceneId(s.id); setRandomValues(null); }}
+              style={styles.simChip}
+            />
+          ))}
         </View>
-      </View>
-      <View style={styles.timePresets}>
-        {[
-          {label: '现在', value: new Date().getHours() * 60 + new Date().getMinutes()},
-          {label: '06:30', value: 6 * 60 + 30},
-          {label: '12:00', value: 12 * 60},
-          {label: '18:45', value: 18 * 60 + 45},
-          {label: '23:59', value: 23 * 60 + 59},
-        ].map(p => (
-          <Chip
-            key={p.label}
-            label={p.label}
-            selected={minutes === p.value}
-            onPress={() => setMinutes(p.value)}
-            style={styles.simChip}
-          />
-        ))}
+        <View style={styles.timeRow}>
+          <Text variant="caption" weight="700" color="muted" style={styles.timeLabel}>
+            {fmtTime(minutes)}
+          </Text>
+          <View style={styles.timeSlider}>
+            <Slider
+              value={minutes}
+              min={0}
+              max={1439}
+              step={1}
+              onLive={v => {
+                setMinutes(v);
+              }}
+              onCommit={v => {
+                setMinutes(v);
+              }}
+              accessibilityLabel="模拟时间"
+            />
+          </View>
+        </View>
+        <View style={styles.timePresets}>
+          {[
+            {label: '现在', value: new Date().getHours() * 60 + new Date().getMinutes()},
+            {label: '06:30', value: 6 * 60 + 30},
+            {label: '12:00', value: 12 * 60},
+            {label: '18:45', value: 18 * 60 + 45},
+            {label: '23:59', value: 23 * 60 + 59},
+          ].map(p => (
+            <Chip
+              key={p.label}
+              label={p.label}
+              selected={minutes === p.value}
+              onPress={() => setMinutes(p.value)}
+              style={styles.simChip}
+            />
+          ))}
+        </View>
+
+        {/* 日期：日期层 / 星期层只有换一天才看得出对不对（以前根本没得调）。
+            FX-2658：日期标签独占一行，昨天/今天/明天/下月四等分一行，窄屏也不会把「下月」挤到第二行。 */}
+        <Text variant="label" color="muted2" style={styles.dateLabel}>
+          {dayLabel}
+        </Text>
+        <View style={styles.dateRow}>
+          {([
+            {label: '昨天', value: -1},
+            {label: '今天', value: 0},
+            {label: '明天', value: 1},
+            {label: '下月', value: 31},
+          ] as const).map(item => (
+            <View key={item.label} style={styles.dateChipCell}>
+              <Chip
+                label={item.label}
+                selected={dayOffset === item.value}
+                onPress={() => setDayOffset(item.value)}
+                style={styles.dateChip}
+              />
+            </View>
+          ))}
+        </View>
       </View>
 
       <View style={styles.checklist}>
@@ -2409,46 +3233,116 @@ const styles = StyleSheet.create({
   stageBottomHandle: {width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center'},
   aodSlot: {height: 30, justifyContent: 'center', marginTop: 2, marginBottom: 2},
   canvasSlot: {alignItems: 'center', justifyContent: 'center'},
+  previewWaiting: {alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.28)'},
   brandRow: {flexDirection: 'row', alignItems: 'baseline', gap: space.s, marginBottom: space.s, flexWrap: 'wrap', justifyContent: 'center'},
   captionRow: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.s, marginBottom: space.m},
   captionDot: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.ok},
   canvasWrap: {alignItems: 'center', marginTop: 0},
+  /* FX-2658：画布角落的网格 / 对齐按钮。 */
+  stageToolTL: {position: 'absolute', left: 6, top: 6, zIndex: 6},
+  stageToolTR: {position: 'absolute', right: 6, top: 6, zIndex: 6},
+  stageToolPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    height: 26,
+    paddingHorizontal: 8,
+    borderRadius: 13,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line2,
+  },
+  stageToolPillOn: {backgroundColor: colors.accent, borderColor: colors.accent},
+  gridLineV: {position: 'absolute', top: 0, bottom: 0, width: 1, backgroundColor: 'rgba(255,90,31,0.24)'},
+  gridLineH: {position: 'absolute', left: 0, right: 0, height: 1, backgroundColor: 'rgba(255,90,31,0.24)'},
+  /* FX-2656：控件槽「下一页」按键（与 EditorProScreen.watchKey 同一形态、贴在预览方块右下角）。 */
+  watchKey: {
+    position: 'absolute',
+    right: 0,
+    bottom: 0,
+    width: 58,
+    height: 28,
+    borderRadius: 6,
+    backgroundColor: '#23262B',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.22)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000000',
+    shadowOpacity: 0.45,
+    shadowRadius: 6,
+    shadowOffset: {width: 0, height: 3},
+    elevation: 8,
+  },
+  watchKeyInner: {
+    flex: 1,
+    alignSelf: 'stretch',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  watchKeyCap: {
+    width: 44,
+    height: 16,
+    borderRadius: 4,
+    backgroundColor: '#3A3F46',
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   aodEmpty: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
-  publish: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
+  publish: {paddingHorizontal: space.screenPadding, paddingTop: space.l, gap: space.s},
   summary: {marginBottom: space.s, lineHeight: 18},
   simHint: {marginTop: space.s},
   sim: {alignItems: 'center'},
-  simToggle: {flexDirection: 'row', justifyContent: 'center', marginTop: space.m, flexWrap: 'wrap'},
+  simToggle: {flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap'},
   simChip: {marginHorizontal: space.xs, marginBottom: space.xs},
-  /* 2026-12-15（站长）：「这个界面要能快速区分亮屏 / 息屏，着重显示。」 */
-  previewModeRow: {flexDirection: 'row', gap: space.s, marginTop: space.m, paddingHorizontal: space.screenPadding},
+  /* FX-2657：第 8 步预览模式 = 一条等宽分段开关（两个按钮同形同高、同一基线）。 */
+  previewModeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    padding: 4,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line2,
+  },
+  previewModeBtnOuter: {flex: 1, minWidth: 0},
   previewModeBtn: {
-    flex: 1,
-    minHeight: 84,
-    flexDirection: 'column',
+    minHeight: 46,
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 3,
-    borderRadius: radius.lg,
-    borderWidth: 1.5,
-    borderColor: colors.line2,
-    backgroundColor: colors.panel,
+    gap: 6,
+    borderRadius: radius.pill,
+    backgroundColor: 'transparent',
   },
-  previewModeBtnOn: {backgroundColor: colors.accent, borderColor: colors.accent},
-  previewModeBtnAodOn: {backgroundColor: colors.text, borderColor: colors.text},
+  previewModeBtnOn: {backgroundColor: colors.accent},
   randomFillBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: space.s,
-    marginTop: space.s,
-    marginHorizontal: space.screenPadding,
     minHeight: 48,
-    borderRadius: radius.lg,
+    borderRadius: radius.pill,
     backgroundColor: colors.accent,
     paddingHorizontal: space.m,
   },
-  timePresets: {flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap', marginTop: space.s, paddingHorizontal: space.screenPadding},
+  quickCard: {
+    gap: space.s,
+    padding: space.m,
+    borderRadius: radius.lg,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line2,
+  },
+  quickTitle: {marginLeft: 2},
+  timePresets: {flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap'},
+  dateRow: {flexDirection: 'row', alignItems: 'center', flexWrap: 'nowrap', gap: 6, marginTop: space.xs},
+  dateChipCell: {flex: 1, minWidth: 0},
+  dateChip: {marginHorizontal: 0, paddingHorizontal: 4},
+  dateLabel: {marginTop: space.xs},
   aodBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2461,8 +3355,7 @@ const styles = StyleSheet.create({
   timeRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginTop: space.s,
-    paddingHorizontal: space.screenPadding,
+    marginTop: space.xs,
   },
   timeLabel: {width: 52},
   timeSlider: {flex: 1},

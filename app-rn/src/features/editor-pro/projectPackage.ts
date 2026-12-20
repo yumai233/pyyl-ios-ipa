@@ -9,9 +9,10 @@
 import RNFS from 'react-native-fs';
 import {buildProjectPackage} from '../../editor-core/package.mjs';
 import {decodeBase64} from '../../data/local/base64';
+import {filePathOfUri, extOfUri, stableHash} from '../../../../src/watchfaces/editor/ResourceResolver.mjs';
 
 function filePathOf(uri: string): string {
-  return decodeURI(String(uri || '').replace(/^file:\/\//, ''));
+  return filePathOfUri(uri);
 }
 
 async function bytesOf(uri: string): Promise<Uint8Array | null> {
@@ -23,7 +24,7 @@ async function bytesOf(uri: string): Promise<Uint8Array | null> {
       if (comma < 0) return null;
       return decodeBase64(text.slice(comma + 1));
     }
-    if (text.startsWith('file://') || text.startsWith('/')) {
+    if (text.startsWith('file://') || text.startsWith('/') || /^[A-Za-z]:[\\/]/.test(text)) {
       const base64 = await RNFS.readFile(filePathOf(text), 'base64');
       return decodeBase64(base64);
     }
@@ -54,12 +55,26 @@ export async function buildPublishZip(
   },
 ): Promise<PackageResult> {
   const extras: {id: string; ext: string; bytes: Uint8Array}[] = [];
+  /* 同键同字节共享；同键异图用内容指纹稳定消歧，不再先写胜/静默丢图。 */
+  const pushExtra = (id: string, uri: string, bytes: Uint8Array, extHint?: string) => {
+    const key = String(id || '').trim();
+    if (!key || !bytes.length) return;
+    const ext = extHint || extOfUri(uri, 'png');
+    const hash = stableHash(bytes);
+    const same = extras.find(item => item.id === key);
+    if (same) {
+      if (same.bytes && stableHash(same.bytes) === hash) return;
+      extras.push({id: `${key}__${hash.slice(0, 8)}`, ext, bytes});
+      return;
+    }
+    extras.push({id: key, ext, bytes});
+  };
 
   /* 背景照片：scene 用 background.dataUri，打包要变成 imageId + 图片条目。 */
   const background = project.design?.background;
   if (background && typeof background.dataUri === 'string') {
     const bytes = await bytesOf(background.dataUri);
-    if (bytes && bytes.length) extras.push({id: 'bgphoto', ext: 'png', bytes});
+    if (bytes && bytes.length) pushExtra('bgphoto', background.dataUri, bytes);
   }
 
   /* 本机图片层：binding.imageId 对应的 file:// 存在 style.localUri（App 侧扩展键）。 */
@@ -69,13 +84,12 @@ export async function buildPublishZip(
     if (!localUri || !imageId) continue;
     if (String(imageId) === 'bgphoto') continue;
     const bytes = await bytesOf(String(localUri));
-    if (bytes && bytes.length) extras.push({id: String(imageId), ext: 'png', bytes});
+    if (bytes && bytes.length) pushExtra(String(imageId), String(localUri), bytes);
   }
 
   for (const extra of options.extraAssets ?? []) {
     if (!extra || !extra.id || !extra.bytes || !extra.bytes.length) continue;
-    if (extras.some(item => item.id === extra.id)) continue;
-    extras.push({id: String(extra.id), ext: String(extra.ext || 'png'), bytes: extra.bytes});
+    pushExtra(String(extra.id), '', extra.bytes, String(extra.ext || 'png'));
   }
   return buildProjectPackage(project, {
     targetId: options.targetId,

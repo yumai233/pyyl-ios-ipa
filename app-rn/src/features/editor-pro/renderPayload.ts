@@ -8,18 +8,89 @@
  * `tools/engine-render-parity.mjs` 同一份实现），App 这边只负责把
  * `project.entries` 交给它 —— 不再另写一套 id/路径规则。
  */
+import RNFS from 'react-native-fs';
 import {encodeBase64} from '../../data/local/base64';
 import {
   resolveImportSourceAssets,
   dataUrlOfEntry,
 } from '../../../../src/watchfaces/editor/ImportSourceAssets.mjs';
+import {filePathOfUri, mimeOfPath, stableHash} from '../../../../src/watchfaces/editor/ResourceResolver.mjs';
 import {describeLinkTemplate} from '../../../../src/watchfaces/editor/LinkStudioDetails.mjs';
 import {aodPreviewDesign} from '../../../../src/watchfaces/editor/AodPreview.mjs';
+import {currentPreviewLanguage, localizePreviewDateDesign} from '../../../../src/watchfaces/editor/PreviewDateLanguage.mjs';
 import {previewValues} from '../../../../src/watchfaces/editor/PreviewSamples.mjs';
 import type {EditorProject} from '../../editor-core';
 import type {LinkRenderPayload, RenderDesignPayload} from '../../engine/bridge';
 
-const IMAGE_RE = /\.(png|jpe?g|webp)$/i;
+const IMAGE_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
+const FILE_DATA_CACHE = new Map<string, string>();
+
+/**
+ * FX-2630：完整编辑器预览的黑图根因之一 —— 导入素材被 `materializeDesignAssets` 落成 `file://` 后，
+ * 引擎页（WebView）读不到本地文件，`background.dataUri` / `aod background.dataUri` 之类被当成缺素材，
+ * 亮屏与息屏预览都只剩纯黑。渲染前把设计里的 `file://` 图片路径读回 data URL（按路径缓存），
+ * 不改工程本身；极小概率读不到时保持原值、仍走原有兜底。
+ */
+export async function hydrateProjectFileUris(project: EditorProject): Promise<EditorProject> {
+  const design = project?.design as unknown;
+  if (!design || typeof design !== 'object') return project;
+  const cache = FILE_DATA_CACHE;
+  const toData = async (uri: string): Promise<string> => {
+    /* mtime/size 参与缓存键：替换槽图后不返回旧 data URL；冷启动模块缓存也重新校验。 */
+    const path = filePathOfUri(uri);
+    const mime = mimeOfPath(path);
+    let key = `${uri}|${mime}`;
+    try {
+      const stat = await RNFS.stat(path);
+      key = `${key}|${Number(stat?.mtime) || 0}|${Number(stat?.size) || 0}`;
+    } catch {
+      key = `${key}|nostat`;
+    }
+    const hit = cache.get(key);
+    if (hit) return hit;
+    try {
+      const b64 = await RNFS.readFile(path, 'base64');
+      if (!b64) return uri;
+      const url = `data:${mime && mime !== 'application/octet-stream' ? mime : 'image/png'};base64,${b64}`;
+      if (cache.size > 80) cache.clear();
+      cache.set(key, url);
+      return url;
+    } catch {
+      return uri;
+    }
+  };
+  let changed = false;
+  const walk = async (value: unknown, depth = 0): Promise<unknown> => {
+    if (depth > 12 || value == null) return value;
+    if (typeof value === 'string') {
+      if (!value.startsWith('file://') || !IMAGE_RE.test(value)) return value;
+      const next = await toData(value);
+      if (next !== value) changed = true;
+      return next;
+    }
+    if (Array.isArray(value)) {
+      const out: unknown[] = [];
+      for (const item of value) out.push(await walk(item, depth + 1));
+      return out;
+    }
+    if (typeof value === 'object') {
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) return value;
+      const out: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        out[key] = await walk(item, depth + 1);
+      }
+      return out;
+    }
+    return value;
+  };
+  try {
+    const nextDesign = await walk(design) as Record<string, unknown>;
+    return changed ? ({...project, design: nextDesign} as EditorProject) : project;
+  } catch {
+    return project;
+  }
+}
 
 /** FX-2187：`entries` → dataURL 的缓存（WeakMap 跟数组身份走，工程换包才失效）。 */
 const dataUrlCache = new WeakMap<object, Array<{path: string; data: Uint8Array; dataUrl?: string}>>();
@@ -99,9 +170,16 @@ export function buildRenderPayload(
     design: project.design as Record<string, any>,
     entries: withDataUrls(project),
   });
+  /* FX-2632：预览日期语言跟系统语言（中文表看中文星期字模），只动预览副本；编译仍写全部语言。 */
+  const localizedResolved = localizePreviewDateDesign(resolved.design, resolved.officialFonts, currentPreviewLanguage()) as {
+    design: Record<string, any>;
+    officialFonts: typeof resolved.officialFonts;
+  };
+  const resolvedDesign = localizedResolved.design;
+  const resolvedOfficialFonts = localizedResolved.officialFonts || resolved.officialFonts;
   /* FX-2237l：息屏走编译链同一份 AOD 视图（专属背景 / 丢烘焙层），
      不再让「亮屏渲染图 + 自绘压暗」装成息屏。 */
-  const design = (mode === 'aod' ? aodPreviewDesign(resolved.design) : resolved.design) as Record<string, any>;
+  const design = (mode === 'aod' ? aodPreviewDesign(resolvedDesign) : resolvedDesign) as Record<string, any>;
 
   const assets: Record<string, string[]> = {};
   for (const [key, value] of resolved.assets) assets[key] = value.frames;
@@ -137,7 +215,7 @@ export function buildRenderPayload(
     assets: assetsOut,
     fonts: collectFonts(project, design),
     batteryFrames: Object.keys(batteryFrames).length ? batteryFrames : undefined,
-    officialFonts: Object.keys(resolved.officialFonts).length ? resolved.officialFonts : undefined,
+    officialFonts: Object.keys(resolvedOfficialFonts).length ? resolvedOfficialFonts : undefined,
     iconFrames: Object.keys(resolved.iconFrames).length ? resolved.iconFrames : undefined,
     passthrough: resolved.passthrough.length ? resolved.passthrough : undefined,
     values: sample?.values ?? previewValues(),
@@ -169,12 +247,17 @@ let cachedAssets: Record<string, string> | null = null;
 function cacheKeyOf(project: EditorProject): string {
   const design = project.design as Record<string, any>;
   const meta = design?.importMeta?.sourceConfig || {};
+  /* 条目内容指纹纳入缓存键：同数组身份里替换某张图后不命中旧缓存，冷启动重新计算。 */
+  const entriesFingerprint = project.entries
+    .map(entry => `${entry.path}:${String(entry.data?.length || 0)}:${stableHash(entry.data || new Uint8Array())}`)
+    .join(';');
   return [
     project.entries.length,
     project.entries[0]?.path || '',
     String(meta.text || '').length,
     String(meta.screen || ''),
     String(design?.importMeta?.firmwareType || ''),
+    entriesFingerprint,
   ].join('|');
 }
 
@@ -188,7 +271,7 @@ export function buildLinkRenderPayload(
   if (!sourceConfig || !sourceConfig.text) return null;
 
   const key = cacheKeyOf(project);
-  if (cachedDetails && cachedAssets && cachedSourceId === key && cachedEntries === project.entries) {
+  if (cachedDetails && cachedAssets && cachedSourceId === key) {
     return {
       details: cachedDetails,
       assets: cachedAssets,

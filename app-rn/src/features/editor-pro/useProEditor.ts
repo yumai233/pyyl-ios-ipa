@@ -35,6 +35,7 @@ import {loadFontBytesWithProgress, loadNativeFont} from '../../data/local/fonts'
 import {hasIconPaint, registerIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {fetchOfficialIconBytes} from '../../data/remote/iconLibrary';
 import {loadStoredProject, saveProProject} from '../../data/local/proProject';
+import {loadSourceSnapshot} from '../../data/local/sourceSnapshot';
 import {takePendingProProject} from '../../data/local/pendingProProject';
 import {buildClockStyleCommands, buildSplitTimeCommands} from '../../../../src/watchfaces/editor/EditorClock.mjs';
 import {TEMPLATE_CHOICES, buildTemplate} from '../../../../src/watchfaces/editor/EditorTemplates.mjs';
@@ -223,10 +224,17 @@ export function useProEditor(options: Options = {}) {
         mark(`editorpro:load:stored:${stored ? 'yes' : 'no'}`);
         const draft = await getDraft(options.designId as string);
         const tooBig = takeDraftTooBig();
+        const snapshot = stored && stored.entries.length
+          ? null
+          : await loadSourceSnapshot(String(options.designId || '')).catch(() => null);
         mark('editorpro:load:draft');
         if (!alive) return;
         if (stored) {
-          const next = createProject({entries: stored.entries, design: stored.design, manifest: stored.manifest, name: stored.name});
+          const entries = stored.entries.length ? stored.entries : (snapshot?.entries || []).map((entry) => ({
+            path: entry.path || entry.name,
+            data: entry.data,
+          }));
+          const next = createProject({entries, design: stored.design, manifest: stored.manifest, name: stored.name});
           for (const saved of stored.configs) {
             const doc = next.configs.get(saved.path);
             if (!doc) continue;
@@ -238,7 +246,11 @@ export function useProEditor(options: Options = {}) {
           loadedRef.current = true;
           setLoadError('');
         } else if (draft && Array.isArray((draft.design as any)?.components)) {
-          replaceProject(createProject({design: draft.design as any, name: draft.name, entries: []}));
+          const entries = (snapshot?.entries || []).map((entry) => ({
+            path: entry.path || entry.name,
+            data: entry.data,
+          }));
+          replaceProject(createProject({design: draft.design as any, name: draft.name, entries}));
           loadedRef.current = true;
           setLoadError('');
         } else {
@@ -1179,15 +1191,24 @@ export function useProEditor(options: Options = {}) {
 
   /* 2026-12-15（FX-2285 推荐未做项）：完整编辑器自动保存。
      以前顶栏的「已保存 10:23」只在手动保存/打开时更新，用户画了半天还是旧时间。
-     现在每次真正改动（host.isDirty）后 1.5s 静默落盘并刷新 savedAt；手动保存仍会提示。 */
+     2026-12-18（站长：做两步操作就该存一下）：改成「操作计数 + 防抖」双保险 ——
+     距上次保存累计 2 次改动立刻落盘，否则 1.2s 空转后落盘（拖拽/连续改参数不会每帧写盘）。 */
   const saveRef = useRef(save);
   saveRef.current = save;
+  const proEditsSinceSave = useRef(0);
   useEffect(() => {
     if (loading || saving) return;
     if (!host.isDirty?.()) return;
-    const timer = setTimeout(() => {
+    proEditsSinceSave.current += 1;
+    if (proEditsSinceSave.current >= 2) {
+      proEditsSinceSave.current = 0;
       void saveRef.current(true);
-    }, 1500);
+      return;
+    }
+    const timer = setTimeout(() => {
+      proEditsSinceSave.current = 0;
+      void saveRef.current(true);
+    }, 1200);
     return () => clearTimeout(timer);
   }, [project, version, loading, saving, host]);
 

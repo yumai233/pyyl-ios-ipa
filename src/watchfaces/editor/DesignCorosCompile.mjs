@@ -21,6 +21,7 @@
 import crypto from "node:crypto";
 import { readZipEntries, writeZipDeflate, crc32of } from "../../backup/ZipReader.mjs";
 import { validateDesignPackage } from "./DesignValidate.mjs";
+import { diffProjection, findMissingExternalFont, isBuiltinFontRef } from "./SourceResourceState.mjs";
 /* FX-1496：原生精灵动画（0.1.79）—— 键名/帧目录/时长归一与编译器共用同一份纯模型。 */
 import { animationConfigValues, animationFolder, animationFramePath, animationProblem } from "./AnimationModel.mjs";
 import { themeIndex } from "./WatchTheme.mjs";
@@ -54,7 +55,10 @@ import { statusSpotExportPlan } from "./StatusSpots.mjs";
 import { getWatchfaceTarget, watchfaceBinTarget, watchfaceTargetHardware } from "../watchfaceTargets.mjs";
 import { decodePng, imageFormatAdvice } from "../PngCodec.mjs";
 import { COLORS, FIELDS } from "../clink/fields.mjs";
-import { scaleImage } from "../clink/scale.mjs";
+import { scaleImage, shrinkImage } from "../clink/scale.mjs";
+import { assertFirmwareResolutionCompatibility, buildWatchfaceArchive } from "../clink/archiveBuild.mjs";
+/* CLINK-G26：根预览/设计稿重导出的缩放与编码复用 C-LINK 已入库实现（build.ts artworkAt 同一份 shrinkImage+encodePng）。 */
+import { decodePng as decodeClinkPng, encodePng as encodeClinkPng } from "../clink/png.mjs";
 import { resizePngBytes } from "../ServerImageScale.mjs";
 import { encodePngRgba } from "../ThumbnailPng.mjs";
 /* FX-1209：渐变/辉光背景与预览共用同一份像素算法。 */
@@ -71,7 +75,8 @@ import { withProjectedLayers } from "./DesignLayerModel.mjs";
 /* FX-1343：配置图标覆盖层（负号）——编译与预览共用同一份计划。 */
 import { configAssetDeleteKeys, configAssetPlan, configAssetPreserveKeys } from "./ConfigAssets.mjs";
 /* FX-1363：勾了「显示图标」时，固件 rect 要让出图标那一段（与预览/烘焙同一份几何）。 */
-import { metricIconReservesText, complicationIconChosen } from "./DesignRenderIcons.mjs";
+import { metricIconReservesText, complicationIconChosen, defaultControlIconGlyph } from "./DesignRenderIcons.mjs";
+import { controlSlotIconDecision } from "./ControlSlotIcons.mjs";
 import { metricIconSlot, textBoxAfterIcon, clampIconScale } from "./IconSlot.mjs";
 
 const FIRMWARE_TYPES = new Set(["time", "analog", "number", "heartRate", "date", "battery", "progress", "stateIcon"]);
@@ -562,6 +567,9 @@ function resolveComponentFont(component, role, fallbackType, style, screen, font
   }
   /* 没有自定义字库：优先用**源模板自己的字体目录**（转换/恢复包常见
      `recovered\group-*`，它们根本没有 01/02/03）。 */
+  if (options.sourceBuiltinValue && isBuiltinFontRef(options.sourceBuiltinValue)) {
+    return { value: String(options.sourceBuiltinValue).trim(), folderId: "" };
+  }
   if (options.fallback && options.baseLayoutPresent !== false) {
     const fallback = String(options.fallback);
     /* FX-1726：模板的星期/月份字库可能只存在于**另一个布局**（如 800 有、390 没有）。
@@ -1157,6 +1165,8 @@ export function buildCorosConfig({
     if (plan.hour) emit("time_hour_icon", fromSourceHand(plan.hour) && sourceExistingFileValue("time_hour_icon") || plan.hour.file);
     if (plan.minute) emit("time_minute_icon", fromSourceHand(plan.minute) && sourceExistingFileValue("time_minute_icon") || plan.minute.file);
     if (!aod && plan.second) emit("time_second_icon", fromSourceHand(plan.second) && sourceExistingFileValue("time_second_icon") || plan.second.file);
+    /* V2-12：固件叠放中心层 1（minute 之上、second 之下）。只在亮屏写，息屏 icon1 保留前景语义。 */
+    if (!aod && plan.center1) emit("time_center_polygon_icon1", fromSourceHand(plan.center1) && sourceExistingFileValue("time_center_polygon_icon1") || plan.center1.file);
     /* 中心盖片：关掉就不写这个键（也不再发 cap.png）。 */
     if (plan.cap) emit("time_center_polygon_icon2", fromSourceHand(plan.cap) && sourceExistingFileValue("time_center_polygon_icon2") || plan.cap.file);
   };
@@ -1170,6 +1180,7 @@ export function buildCorosConfig({
     const box = componentBox(c, "time");
     const font = resolveComponentFont(c, "digits", "time", style, s, fonts, fontsUsed, aod, "", {
       fallback: templateFonts?.digits, defaultFolder: "auto", builtinCodes: templateFonts?.builtin,
+      sourceBuiltinValue: templateFonts?.sourceBuiltin?.digits,
     });
     /* 自定义字模已经压暗成 __aod 副本，`_font_color` 不再二次压暗（避免亮度被乘两次）；
        内置 01/02/03 是白色蒙版，仍靠 `_font_color` 压暗。 */
@@ -1364,15 +1375,18 @@ export function buildCorosConfig({
     const digitFont = dateUsesDigits
       ? resolveComponentFont(c, "digits", "date", style, s, fonts, fontsUsed, aod, "", {
         fallback: templateFonts?.day || templateFonts?.digits, defaultFolder: "auto", builtinCodes: templateFonts?.builtin, baseLayoutPresent, baseAssetDirs,
+        sourceBuiltinValue: templateFonts?.sourceBuiltin?.dayDefault || templateFonts?.sourceBuiltin?.digits,
       })
       : { value: "", folderId: "" };
     const weekOptions = (language) => ({
       fallback: templateFonts?.weekByLanguage?.[language] || templateFonts?.week,
       allowBuiltin: false, defaultFolder: "df_week", baseLayoutPresent, baseAssetDirs,
+      sourceBuiltinValue: templateFonts?.sourceBuiltin?.week?.[language] || templateFonts?.sourceBuiltin?.weekDefault,
     });
     const monthOptions = (language) => ({
       fallback: templateFonts?.monthByLanguage?.[language] || templateFonts?.month,
       allowBuiltin: false, defaultFolder: "df_month", baseLayoutPresent, baseAssetDirs,
+      sourceBuiltinValue: templateFonts?.sourceBuiltin?.month?.[language] || templateFonts?.sourceBuiltin?.monthDefault,
     });
     /* FX-1520t：导入稿带着**每种语言各自的字库**（style.langFonts，源包实测 english/chinese 不同目录）。
        有就按语言各用各的（固件就是逐语言读一张表），没有才退回"一套字模打天下"。 */
@@ -1526,7 +1540,7 @@ export function buildCorosConfig({
     const dayDir = wantsIcon ? (iconSetDir(dayRef) || templateFonts?.weatherDay || "") : "";
     /* FX-1350：夜间目录同样是 41 帧（本机导入的 id 走 studio\…）；没有夜间帧才退回模板 / 日间。 */
     const nightDir = wantsIcon ? (iconSetDir(nightRef, 41) || templateFonts?.weatherNight || dayDir) : "";
-    const blankFrames = fonts instanceof Map ? fonts.get("wi_weather_blank") : null;
+    /* V2-11：不再读取透明占位天气图标集；缺图只诊断，不写占位图。 */
     /* FX-1520n：导入的天气图标有**自己的绝对位置**（`style.iconAt`，来自 `weather_icon_pos`）；
         没有它才按「文字盒 + 图标偏移」推。左上角语义两者一致。 */
     const at = style?.iconAt && typeof style.iconAt === "object" ? style.iconAt : null;
@@ -1544,23 +1558,14 @@ export function buildCorosConfig({
       }
       return { x: Math.max(0, x), y: Math.max(0, y) };
     };
-    /* 没勾“显示天气图标”时，温度块仍需要一个不可见的天气图标位（官方固件的
-       weather 块是整套的；缺了它，部分机型的最低/最高温不显示）。 */
-    if (!dayDir && blankFrames?.size) {
-      fontsUsed.add("wi_weather_blank");
-      const { x, y } = iconPos(s / 800);
-      emit("weather_icon_pos", `{${x},${y}}`);
-      emit("weather_icon_dir", "studio\\wi_weather_blank");
-      emit("weather_dark_icon_dir", "studio\\wi_weather_blank");
-      return;
-    }
     if (!dayDir) {
       /* 只有夜间帧、没有日间帧：固件的 weather 块以日间目录为主 ⇒ 不写夜间目录（否则表上会出现
-         一个没有日间图标的半套图标），明确告警而不是假装成功。 */
+         一个没有日间图标的半套图标），明确告警而不是假装成功。
+         V2-11：缺图只给编辑器诊断 —— 不再写透明占位天气图标集。 */
       const nightOnly = hasNightFrames(nightRef);
       warnings.push(nightOnly
-        ? `${c.id}: 只导入了夜间天气图标、没有日间帧 ⇒ 这次只输出天气数字（不写 weather_dark_icon_dir）。`
-        : `${c.id}: 当前模板里没有天气图标（weather_icon_dir），这次只输出天气数字。`);
+        ? `${c.id}: 只导入了夜间天气图标、没有日间帧 ⇒ 这次只输出天气数字（不写 weather_dark_icon_dir；不写占位图）。`
+        : `${c.id}: 当前模板里没有天气图标（weather_icon_dir），这次只输出天气数字（不写占位图）。`);
       return;
     }
     const { x, y } = iconPos(s / 800);
@@ -1659,7 +1664,6 @@ export function buildCorosConfig({
       const file = /\.png$/i.test(raw) ? raw : `${raw.replace(/[\\/]+$/, "")}/00.png`;
       return { dir: file.replace(/\\/g, "/").replace(/\/00\.png$/i, ""), file };
     };
-    const blankId = (fonts instanceof Map && fonts.get("wi_status_blank")?.size) ? "studio\\wi_status_blank\\00.png" : "";
     const pos = (key) => {
       /* FX-1520y：息屏的状态图标位置由 AODconfig 决定（源包常把它挪到别处）。 */
       const own = aodPosPx(key);
@@ -1667,6 +1671,8 @@ export function buildCorosConfig({
       const y = own ? own.y : posFloor(Math.round(((Number(box.y) || 0) + (Number(style?.iconOffsetY) || 0)) * px));
       emit(key, `{${x},${y}}`);
     };
+    /* V2-11：缺件只给编辑器诊断，绝不写透明占位状态图标集。
+       配对判定：on/off 至少要有一张真实图；只有模式位（airplane/sleep）视为缺配对，整组不写。 */
     if (kind === "bluetooth") {
       const on = pick("on", t.bluetoothOn);
       const off = pick("off", t.bluetoothOff);
@@ -1675,11 +1681,15 @@ export function buildCorosConfig({
         warnings.push(`${c.id}: 当前模板里没有蓝牙/飞行状态图标，这次不显示状态层。`);
         return;
       }
+      if (!on && !off) {
+        warnings.push(`STATE_ICON_PAIR_MISSING: ${c.id}: 蓝牙只有 airplane_icon、缺少开/关配对图；不写占位图，这次不输出该状态层。`);
+        return;
+      }
       pos("bluetooth_icon_pos");
       if (on) emit("bluetooth_icon", on.file);
-      else if (off && blankId) emit("bluetooth_icon", blankId);
+      else warnings.push(`STATE_ICON_PARTIAL_PAIR: ${c.id}: 蓝牙状态缺 bluetooth_icon（不写占位图）。`);
       if (off) emit("bluetooth_off_icon", off.file);
-      else if (on && blankId) emit("bluetooth_off_icon", blankId);
+      else warnings.push(`STATE_ICON_PARTIAL_PAIR: ${c.id}: 蓝牙状态缺 bluetooth_off_icon（不写占位图）。`);
       if (air) emit("airplane_icon", air.file);
       return;
     }
@@ -1691,6 +1701,10 @@ export function buildCorosConfig({
         warnings.push(`${c.id}: 当前模板里没有勿扰/睡眠状态图标，这次不显示状态层。`);
         return;
       }
+      if (!on && !off) {
+        warnings.push(`STATE_ICON_PAIR_MISSING: ${c.id}: 勿扰只有 sleep_mode_icon、缺少开/关配对图；不写占位图，这次不输出该状态层。`);
+        return;
+      }
       pos("no_disturb_icon_pos");
       /* FX-1725：官方两种写法都在用（`no_disturb_icon` / `no_disturb_on_icon`）。
          源包用哪个就写哪个；FX-1965：只有 on 帧、没有 off 帧的导入层必须写
@@ -1698,9 +1712,9 @@ export function buildCorosConfig({
       const dndOnKey = (!off && on) || (importSrc && sourceHasKey("no_disturb_on_icon"))
         ? "no_disturb_on_icon" : "no_disturb_icon";
       if (on) emit(dndOnKey, on.file);
-      else if (off && blankId) emit(dndOnKey, blankId);
+      else warnings.push(`STATE_ICON_PARTIAL_PAIR: ${c.id}: 勿扰状态缺 ${dndOnKey}（不写占位图）。`);
       if (off) emit("no_disturb_off_icon", off.file);
-      else if (on && blankId) emit("no_disturb_off_icon", blankId);
+      else warnings.push(`STATE_ICON_PARTIAL_PAIR: ${c.id}: 勿扰状态缺 no_disturb_off_icon（不写占位图）。`);
       if (sleep) emit("sleep_mode_icon", sleep.file);
       return;
     }
@@ -1754,6 +1768,7 @@ export function buildCorosConfig({
   /* FX-1520z：本次真正写进 config 的控件槽指标（union），用来把没勾的同族键发空。 */
   const controlSlotSelected = new Set();
   let controlSlotSeen = false;
+  const controlIconClaims = new Map();
   const addComplication = (c) => {
     const d = defaultsFor("number");
     const style = { ...(d.style || {}), ...(c.style || {}) };
@@ -1884,25 +1899,64 @@ export function buildCorosConfig({
          生成的那套和原版不一致，而且会在表上叠成一堆。手绘稿就只写数字/时间。 */
       const slotIcon = slot && slot.icon && typeof slot.icon === "object" ? slot.icon : null;
       const importedIcon = slotIcon && (slotIcon.file || slotIcon.pos) ? slotIcon : null;
-      if (importedIcon) {
+      /* V2 10：图标最终优先级唯一真源 ControlSlotIcons.mjs
+         明确关闭 > 显式替换 > 源包原件透传 > 手绘默认/旧帧兜底。
+         源图未改（source-original）绝不走默认生成；替换/默认无帧时只清继承键并告警，不回退默认。 */
+      const iconDecision = controlSlotIconDecision(c, id, {
+        defaultGlyphOf: defaultControlIconGlyph,
+        page: aod ? "aod" : "light",
+      });
+      const iconKeyPrefix = iconDecision.iconKeyPrefix || (def.id === "battery" ? "battery_level" : (def.iconPrefix || def.prefix));
+      /* 旧键名表达式 control_${def.iconPrefix}_icon（battery 特例 control_battery_level_icon）；
+         实际统一走 control_${iconKeyPrefix}_icon。 */
+      const iconKey = `control_${iconKeyPrefix}_icon`;
+      const iconPosKey = `control_${iconKeyPrefix}_icon_pos`;
+      const claimIconKey = (sig, label) => {
+        const prev = controlIconClaims.get(iconKey);
+        if (prev) {
+          const conflict = prev.sig !== sig;
+          warnings.push(`${c.id}: 控件槽「${label}」${iconKey} ${conflict ? `与 ${prev.where} 冲突（${prev.sig} vs ${sig}）` : `已由 ${prev.where} 占用（同页同指标只保留先出现的槽）`}，本槽不覆盖`);
+          return false;
+        }
+        controlIconClaims.set(iconKey, {sig, where: `${c.id}#${aod ? "aod" : "light"}/${id}`});
+        return true;
+      };
+      const emitCtlFolderIcon = (folder, label) => {
+        const frames = fonts instanceof Map ? fonts.get(folder) : null;
+        if (!(frames && frames.size)) return false;
+        if (!claimIconKey(`ctl:${folder}`, label)) return false;
+        fontsUsed.add(folder);
+        emit(`control_${iconKeyPrefix}_icon`, `studio\\${folder}\\00.png`);
+        const iconBox = aod && aodRect ? aodRect : (slotRect || box);
+        const geom = metricIconSlot({
+          x: Number(iconBox.x) || 0,
+          y: Number(iconBox.y) || 0,
+          w: Number(iconBox.w) || 0,
+          h: Number(iconBox.h) || 0,
+        }, { iconScale: style.iconScale });
+        const ix = posFloor(Math.round(geom.x * px - originTarget.x));
+        const iy = posFloor(Math.round(geom.y * px - originTarget.y));
+        emit(`control_${iconKeyPrefix}_icon_pos`, `{${ix},${iy}}`);
+        return true;
+      };
+      const clearInheritedIcon = () => {
+        if (importSrc && sourceHasKey(iconKey)) emit(iconKey, "");
+      };
+      const emitImportedSourceIcon = (label) => {
+        const sourceIcon = importedIcon;
+        if (!sourceIcon) return;
+        if (sourceIcon.file && !claimIconKey(`source:${String(sourceIcon.file)}`, label)) return;
         /* 源包带来的图标：原样透传（亮屏与 AOD 各写一份，固件自己按当前选中指标画）。 */
         const aodIcon = aod ? aodPosPx(`control_${def.prefix}_icon_pos`) : null;
         if (aodIcon) {
-          /* AODconfig 里的图标位置是**绝对**设备 px（实测 origin={3,0} 的包里源值就是绝对坐标）。 */
-          emit(`control_${def.prefix}_icon_pos`, `{${posFloor(aodIcon.x)},${posFloor(aodIcon.y)}}`);
-        } else if (importedIcon.pos) {
-          const ix = posFloor(Math.round((Number(importedIcon.pos.x) || 0) * px - originTarget.x));
-          const iy = posFloor(Math.round((Number(importedIcon.pos.y) || 0) * px - originTarget.y));
-          emit(`control_${def.prefix}_icon_pos`, `{${ix},${iy}}`);
+          emit(iconPosKey, `{${posFloor(aodIcon.x)},${posFloor(aodIcon.y)}}`);
+        } else if (sourceIcon.pos) {
+          const ix = posFloor(Math.round((Number(sourceIcon.pos.x) || 0) * px - originTarget.x));
+          const iy = posFloor(Math.round((Number(sourceIcon.pos.y) || 0) * px - originTarget.y));
+          emit(iconPosKey, `{${ix},${iy}}`);
         }
-        if (importedIcon.file) {
-          /* FX-1830（真包实测）：图标以**目录**形式引用（`studio\ctl_step`）时，必须把该目录的帧
-             登记进 fontsUsed —— 否则配置里写着 `studio\ctl_step`、包里却没有这个文件夹，
-             表上图标直接不见（站长的 ZIP：config 引用了 ctl_step/ctl_hr/ctl_kcal，包里一个都没有）。
-             只登记本地确实有帧的目录；源包单文件路径（`studio\xxx\00.png`）同理取目录名。
-             ⚠ 我们自己摆的图标（`icon-pack`）没有帧就**不写键**（写一个空目录等于让表上找不到图）；
-               源包透传的照旧写（它的文件可能走 sourceFiles 原样带进去）。 */
-          const dirId = String(importedIcon.file)
+        if (sourceIcon.file) {
+          const dirId = String(sourceIcon.file)
             .replace(/\\/g, "/")
             .replace(/\/+$/, "")
             .replace(/\/00\.png$/i, "")
@@ -1910,20 +1964,19 @@ export function buildCorosConfig({
             .trim();
           const dirIdOk = dirId && /^[A-Za-z0-9_-]{1,64}$/.test(dirId);
           const hasFrames = Boolean(dirIdOk && fonts instanceof Map && fonts.get(dirId)?.size);
-          const oursIcon = importedIcon.source === "icon-pack" || importedIcon.source === "editor-glyph";
-          /* FX-1841（真包实测 2144 处）：`control_<prefix>_icon` 的值**永远是文件**（`xxx\00.png`），
-             从来没有目录形态 —— 写目录时固件加载不到，整行控件槽在表上就不出现。
-             我们内部用目录名做 id，这里补成 `\00.png` 再写键。 */
-          const iconFileValue = /\.png$/i.test(String(importedIcon.file))
-            ? String(importedIcon.file)
-            : `${String(importedIcon.file).replace(/[\\/]+$/, "")}\\00.png`;
-          if (!oursIcon || hasFrames) emit(`control_${def.prefix}_icon`, iconFileValue);
+          const oursIcon = sourceIcon.source === "icon-pack" || sourceIcon.source === "editor-glyph";
+          const iconFileValue = /\.png$/i.test(String(sourceIcon.file))
+            ? String(sourceIcon.file)
+            : `${String(sourceIcon.file).replace(/[\\/]+$/, "")}\\00.png`;
+          if (!oursIcon || hasFrames) {
+            if (iconKey === `control_${def.prefix}_icon`) emit(`control_${def.prefix}_icon`, iconFileValue);
+            else emit(iconKey, iconFileValue);
+          }
           if (hasFrames) fontsUsed.add(dirId);
-          else if (oursIcon) warnings.push(`${c.id}: 控件槽图标「${importedIcon.file}」在本机没有帧，这次不写这个图标`);
+          else if (oursIcon) warnings.push(`${c.id}: 控件槽图标「${sourceIcon.file}」在本机没有帧，这次不写这个图标`);
+          else warnings.push(`${c.id}: 控件槽「${label}」源图 ${sourceIcon.file} 缺图片文件，保持源路径透传（不生成默认图标）`);
         }
-        /* FX-1714：我们自己铺的官方图标（发布时从云端 `editor-icons` 取）没有源包 pos 键，
-           位置按 `metricIconSlot` 算（与预览同一份几何）。源包透传的仍然一个字节不动。 */
-        if ((importedIcon.source === "icon-pack" || importedIcon.source === "editor-glyph") && !importedIcon.pos && !aodIcon) {
+        if ((sourceIcon.source === "icon-pack" || sourceIcon.source === "editor-glyph") && !sourceIcon.pos && !aodIcon) {
           const iconBox = aod && aodRect ? aodRect : (slotRect || box);
           const geom = metricIconSlot({
             x: Number(iconBox.x) || 0,
@@ -1933,47 +1986,53 @@ export function buildCorosConfig({
           }, { iconScale: style.iconScale });
           const ix = posFloor(Math.round(geom.x * px - originTarget.x));
           const iy = posFloor(Math.round(geom.y * px - originTarget.y));
-          emit(`control_${def.prefix}_icon_pos`, `{${ix},${iy}}`);
+          emit(iconPosKey, `{${ix},${iy}}`);
         }
+      };
+      if (iconDecision.decision === "explicit-off") {
+        clearInheritedIcon();
+        warnings.push(`${c.id}: 控件槽「${def.label}」图标明确关闭（${iconDecision.reason}），不写图标键${importSrc ? "并清继承键" : ""}`);
+      } else if (iconDecision.decision === "replacement-glyph" || iconDecision.decision === "replacement-image") {
+        if (!emitCtlFolderIcon(iconDecision.fontId, def.label)) {
+          clearInheritedIcon();
+          warnings.push(`${c.id}: 控件槽「${def.label}」替换图标（${iconDecision.decision}）没有可渲染帧，不写图标键（不回退默认/原件）`);
+        }
+      } else if (iconDecision.decision === "default") {
+        if (!emitCtlFolderIcon(iconDecision.fontId, def.label)) {
+          clearInheritedIcon();
+          warnings.push(`${c.id}: 控件槽「${def.label}」默认图标没有可渲染帧，不写图标键`);
+        }
+      } else if (iconDecision.decision === "source-original") {
+        emitImportedSourceIcon(def.label);
       } else if (def.id === "sunrise" || def.id === "sunset") {
-        /* 手绘稿：只有源模板真有这张 PNG 才写（日出/日落）。 */
-        const icon = (def.id === "sunrise" || def.id === "sunset") ? templateFonts?.icons?.[def.id] : null;
-        if (icon?.file) {
-          emit(`control_${def.iconPrefix}_icon_pos`, `{${posFloor(Math.round((Number(box.x) || 0) * px))},${posFloor(Math.round((Number(box.y) || 0) * px))}}`);
-          emit(`control_${def.iconPrefix}_icon`, icon.file);
+        if (importedIcon) {
+          emitImportedSourceIcon(def.label);
         } else {
-          warnings.push(`${c.id}: 控件槽的「${def.label}」只有数字/时间；当前模板没有对应图标，这次不写图标键。`);
+          const icon = (def.id === "sunrise" || def.id === "sunset") ? templateFonts?.icons?.[def.id] : null;
+          if (icon?.file) {
+            const k = def.iconPrefix || def.prefix;
+            emit(`control_${k}_icon_pos`, `{${posFloor(Math.round((Number(box.x) || 0) * px))},${posFloor(Math.round((Number(box.y) || 0) * px))}}`);
+            emit(`control_${k}_icon`, icon.file);
+          } else {
+            warnings.push(`${c.id}: 控件槽的「${def.label}」只有数字/时间；当前模板没有对应图标，这次不写图标键。`);
+          }
         }
-      } else {
-        /* FX-1714（站长 2026-11-30：「完全跟官方一致」）：控件槽图标回到官方键。
-           官方口径 = 每个指标一套 `control_<prefix>_icon`（目录）+ `control_<prefix>_icon_pos`：
-             · 换指标时由固件按当前选中的那一项画 ⇒ 图标自动跟着换；
-             · AODconfig 也写同一套键 ⇒ 息屏同样有图标；
-             · 文字矩形完全不动（不再「让位」）。
-           手绘稿的 PNG 由浏览器在发布前铺进 `studio\ctl_<prefix>\00.png`
-           （云端 `editor-icons` 的 `control_*_icon`，按目标屏挑），这里只写目录键。
-           没有帧就不写 —— 不造占位图、也不清空源包值。 */
-        const folder = `ctl_${def.iconPrefix || def.prefix}`;
-        const frames = fonts instanceof Map ? fonts.get(folder) : null;
-        const suppressed = slotIcon && slotIcon.hidden === true;
-        if (frames && frames.size && !suppressed) {
-          /* 电量在字段表里走 `control_battery_level_icon`（`control_battery_icon_dir` 是别名）。 */
-          const iconKeyPrefix = def.id === "battery" ? "battery_level" : (def.iconPrefix || def.prefix);
-          fontsUsed.add(folder);
-          /* FX-1841：真包 2144 处 `control_*_icon` 全是**文件**（`...\00.png`），没有目录形态。 */
-          emit(`control_${iconKeyPrefix}_icon`, `studio\\${folder}\\00.png`);
-          const iconBox = aod && aodRect ? aodRect : (slotRect || box);
-          const geom = metricIconSlot({
-            x: Number(iconBox.x) || 0,
-            y: Number(iconBox.y) || 0,
-            w: Number(iconBox.w) || 0,
-            h: Number(iconBox.h) || 0,
-          }, { iconScale: style.iconScale });
-          const ix = posFloor(Math.round(geom.x * px - originTarget.x));
-          const iy = posFloor(Math.round(geom.y * px - originTarget.y));
-          emit(`control_${iconKeyPrefix}_icon_pos`, `{${ix},${iy}}`);
+      } else if (iconDecision.decision === "source-none" || iconDecision.decision === "none") {
+        /* FX-1714 兼容：手绘稿/源模板无图标但调用方已提供 ctl_ 帧（例如 editor-icons 官方包）→ 写官方键；
+           发布链 collectSlotIconFonts 不会为 source-none 生成默认帧，所以未改源图不会被补图。 */
+        if (slotIcon?.hidden !== true && !(c.binding && c.binding.showIcon === false)) {
+          const folder = iconDecision.fontId || `ctl_${def.iconPrefix || def.prefix}`;
+          const frames = fonts instanceof Map ? fonts.get(folder) : null;
+          if (frames && frames.size) {
+            emitCtlFolderIcon(folder, def.label);
+          } else if (def.id === "sunrise" || def.id === "sunset") {
+            warnings.push(`${c.id}: 控件槽的「${def.label}」只有数字/时间；当前模板没有对应图标，这次不写图标键。`);
+          }
         }
-      }    }
+      } else if (importedIcon) {
+        emitImportedSourceIcon(def.label);
+      }
+    }
     /* FX-1956（站长 2026-12-04）：「添加控件槽，它一直都有冒号」——
        值冒号只给「时:分」双值（运动时长 / 日出 / 日落）。选的是步数/心率/电量这种单值时，
        模板自带的 `control_colon_icon` / `sunriseset_colon_icon` 必须显式写空，
@@ -2251,6 +2310,9 @@ export function buildCorosConfig({
       if (folder) {
         const frames = fonts instanceof Map ? fonts.get(folder) : null;
         if (frames && frames.size) {
+          if (frames.size !== 12) {
+            warnings.push(`BATTERY_FRAME_COUNT_PARTIAL: ${c.id}: 电量图标字库只有 ${frames.size} 帧（应为 12 帧：00 充电 + 01–11 电量）；不补占位帧。`);
+          }
           const folderId = aod ? `${folder}__aod` : folder;
           fontsUsed.add(folderId);
           explicitBatteryFont = { value: `studio\\${folderId}`, folderId };
@@ -2398,9 +2460,15 @@ export function buildCorosConfig({
     }
     const plan = stateIconPlan(c);
     if (!plan.on && !plan.off) {
-      warnings.push(`${c.id}: 状态图标没有帧（on/off 都空），这层不写`);
+      if (plan.mode) {
+        warnings.push(`STATE_ICON_PAIR_MISSING: ${c.id}: 状态图标只有模式帧（${def.modeKey}）、缺少 on/off 配对；不写占位图，这层不写`);
+      } else {
+        warnings.push(`${c.id}: 状态图标没有帧（on/off 都空），这层不写`);
+      }
       return;
     }
+    if (!plan.on) warnings.push(`STATE_ICON_PARTIAL_PAIR: ${c.id}: 状态图标缺 on 帧（不写占位图）`);
+    if (!plan.off) warnings.push(`STATE_ICON_PARTIAL_PAIR: ${c.id}: 状态图标缺 off 帧（不写占位图）`);
     const box = componentBox(c, "stateIcon");
     const px = s / 800;
     /* FX-1520y：息屏的状态图标位置由 AODconfig 决定（实测 bluetooth_icon_pos {0,0} 表示息屏不显示）。 */
@@ -2421,6 +2489,13 @@ export function buildCorosConfig({
     const normRel = (value) => String(value || "").replace(/\\/g, "/").replace(/^watchface_\d+x\d+\//i, "").replace(/^\.?\//, "");
     const emitSlot = (slot, frame) => {
       if (!frame) return;
+      if (slot === "airplane" || slot === "sleep") {
+        const key = def.modeKey;
+        const sourceValue = sourceStatusValue(key);
+        const sameSourceFrame = Boolean(sourceValue) && normRel(sourceValue) === normRel(frame.assetId);
+        emit(key, sameSourceFrame ? sourceValue : frame.file.replace(/\//g, "\\"));
+        return;
+      }
       const candidates = slot === "on"
         ? (b.kind === "bluetooth" ? ["bluetooth_icon", "bluetooth_on_icon"] : ["no_disturb_icon", "no_disturb_on_icon"])
         : (b.kind === "bluetooth" ? ["bluetooth_off_icon"] : ["no_disturb_off_icon"]);
@@ -2430,8 +2505,10 @@ export function buildCorosConfig({
       const sameSourceFrame = Boolean(sourceValue) && normRel(sourceValue) === normRel(frame.assetId);
       emit(key, sameSourceFrame ? sourceValue : frame.file.replace(/\//g, "\\"));
     };
+    /* V2-11：固定写回顺序 on → off → 模式位（airplane_icon / sleep_mode_icon）。 */
     emitSlot("on", plan.on);
     emitSlot("off", plan.off);
+    emitSlot(def.mode, plan.mode);
   };
 
   /* FX-1224：AOD「只显示已单独调整的元素」——与预览同一条规则。
@@ -3109,19 +3186,23 @@ export function controlColonFallback(design, screen, templateFonts) {
     return list.some(isControlTimeMetric);
   });
   if (!slot) return null;
-  const k = Number(screen) > 0 ? Number(screen) / 466 : 1;
+  /* FX-2655：设计稿里的 style.fontSize 是 800 母版 px（编译全链 `s / 800`），
+    以前这里误用 `screen / 466`，生成的冒号比同字号数字高 1.7 倍（实测 390 屏 80→67 vs 数字 39）。 */
+  const k = Number(screen) > 0 ? Number(screen) / 800 : 1;
   /* 冒号高度跟数字字号走（不是整个槽盒高）—— 槽盒可能比字高很多。 */
   const fontSize = Number(slot.style?.fontSize) > 0 ? Number(slot.style.fontSize) : (Number(slot.box?.h) || 40) * 0.8;
-  const height = Math.max(8, Math.round(fontSize * k));
-  const width = Math.max(4, Math.round(height * 0.5));
+  const height = Math.max(3, Math.round(fontSize * k));
+  /* 与内核 `renderControlColonIcon(width, height, color)` 同形：
+     宽 = 半格数字宽；半径 = min(宽×0.3, 高×0.08)；两个圆点在 0.32 / 0.72 高度。 */
+  const width = Math.max(3, Math.round(height * 0.5));
   const rgb = /^#[0-9a-f]{6}$/i.test(String(slot.style?.color || ""))
     ? [parseInt(slot.style.color.slice(1, 3), 16), parseInt(slot.style.color.slice(3, 5), 16), parseInt(slot.style.color.slice(5, 7), 16)]
     : [255, 255, 255];
   const rgba = Buffer.alloc(width * height * 4);
-  const dot = Math.max(1, height * 0.09);
+  const dot = Math.max(1, Math.min(width * 0.3, height * 0.08));
   const cx = width / 2;
-  const cy1 = height * 0.34;
-  const cy2 = height * 0.66;
+  const cy1 = height * 0.32;
+  const cy2 = height * 0.72;
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const inside = (x - cx) ** 2 + (y - cy1) ** 2 <= dot * dot || (x - cx) ** 2 + (y - cy2) ** 2 <= dot * dot;
@@ -3419,6 +3500,27 @@ export function templateFontPlanFromEntries(entries, layout) {
     return true;
   };
   for (const code of ["01", "02", "03"]) if (hasDigits(code)) plan.builtin.add(code);
+  /* 17B：源 config 里合法写着的固件内置字模号/语言字库（01/02/03/english_week…），
+     即使包内没有对应目录，也是固件能画的合法引用 —— 重新生成 config 时必须原值沿用，
+     不能擅自改成 studio\df_* 或 chinese_week。 */
+  plan.sourceBuiltin = { digits: "", week: {}, weekDefault: "", month: {}, monthDefault: "", day: {}, dayDefault: "", battery: "" };
+  for (const [key, rawValue] of cfg) {
+    if (!/_font$/.test(key)) continue;
+    const value = String(rawValue || "").trim();
+    if (!value || !isBuiltinFontRef(value)) continue;
+    if (/^\d{1,2}[A-Za-z]?$/.test(value)) plan.builtin.add(value);
+    if (["time_hour_high_font", "time_hour_low_font", "time_minute_high_font", "time_minute_low_font"].includes(key) && !plan.sourceBuiltin.digits) plan.sourceBuiltin.digits = value;
+    if (key === "battery_level_font" && !plan.sourceBuiltin.battery) plan.sourceBuiltin.battery = value;
+    if (key === "date_week_font" && !plan.sourceBuiltin.weekDefault) plan.sourceBuiltin.weekDefault = value;
+    if (key === "date_month_font" && !plan.sourceBuiltin.monthDefault) plan.sourceBuiltin.monthDefault = value;
+    if (key === "date_day_font" && !plan.sourceBuiltin.dayDefault) plan.sourceBuiltin.dayDefault = value;
+    const w = /^(.+)_date_week_font$/.exec(key);
+    if (w && !plan.sourceBuiltin.week[w[1]]) plan.sourceBuiltin.week[w[1]] = value;
+    const mo = /^(.+)_date_month_font$/.exec(key);
+    if (mo && !plan.sourceBuiltin.month[mo[1]]) plan.sourceBuiltin.month[mo[1]] = value;
+    const da = /^(.+)_date_day_font$/.exec(key);
+    if (da && !plan.sourceBuiltin.day[da[1]]) plan.sourceBuiltin.day[da[1]] = value;
+  }
   /* 只量模板真正会用到的字体目录，避免解码整包 600+ 张图。 */
   plan.fontMetrics = new Map();
   const values = new Set([
@@ -3589,8 +3691,11 @@ export function buildBackgroundPng({ design, screen, previewPng, assets, staticM
       if (src && src.width === screen && src.height === screen && neutral
         && (backgroundCropShape(bg) !== "circle" || alreadyRound)
         && rgba && rgba.length >= screen * screen * 4) {
-        /* 不重采样，但重新编码成合法 PNG（有些历史包的背景字节本身损坏/被截断）。 */
-        return encodePngRgba(Buffer.from(rgba), screen, screen);
+        /* CLINK-G26：未改动的导入背景，RGBA 与源模板一致 ⇒ 原字节返回（不重编码）。
+           C-LINK 对未改动的模板背景是原样保留字节（build.ts keepTemplateBackground），
+           之前这里再 encode 一次会让 background.png 字节与源包不同（RGBA 虽同，normalized ZIP 哈希不同）。
+           decodePng 已成功 ⇒ 源字节是可解码的合法 PNG，无需再“修成合法 PNG”。 */
+        return Buffer.from(asset.bytes);
       }
       const rawZoom = Number(bg.zoom);
       const zoomValue = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
@@ -3751,6 +3856,11 @@ function baseAssetEntries(baseZipBytes, layout, { keepLayoutCustomize = false } 
  * @param {string[]} [input.sourceFileNames] 其中来自「未建模键引用」的那一批（跨分辨率时按比例重采样）
  * @returns {{ok:boolean, code?:string, message?:string, bytes?:Buffer, sha256?:string, report?:object}}
  */
+/** 17B：最小编辑判定辅助 —— 除背景/主题色以外的设计区块是否有变化。 */
+function sectionsHasNonBackground(changedSections) {
+  return (changedSections || []).some((s) => s !== "background" && s !== "watchThemeColor");
+}
+
 export function compileDesignPackageToCoros(input = {}) {
   try {
     return compileDesignPackageToCorosBody(input);
@@ -3764,6 +3874,16 @@ function compileDesignPackageToCorosBody(input = {}) {
   if (!parsed.ok) return parsed;
   CURRENT_PACKAGE_EXTRA_DIRS = parsed.extraDirs instanceof Set ? parsed.extraDirs : new Set();
   CURRENT_PACKAGE_EXTRA_FILES = new Set(parsed.extraEntries instanceof Map ? parsed.extraEntries.keys() : []);
+  /* 17B：投影脏跟踪 —— 用**落盘原样**的 design.json 对照导入基线（后续
+     withProjectedLayers/applyTheme 是编译期投影，不算用户修改）。 */
+  const projection = diffProjection({
+    design: parsed.design,
+    baseline: parsed.design?.importMeta?.sourceProjection,
+    previewPng: parsed.previewPng,
+    assets: parsed.assets,
+    fonts: parsed.fonts,
+  });
+  const changedSections = projection.sectionsChanged || [];
 
   const srcTemplateId = String(input.srcTemplateId ?? "").trim();
   if (!/^\d{1,20}$/.test(srcTemplateId)) {
@@ -3812,6 +3932,8 @@ function compileDesignPackageToCorosBody(input = {}) {
   const layout = bin.layout;
   const firmwareType = String(target.firmwareType || "");
   const modelCode = watchfaceTargetHardware(target);
+  /* FX-2638：源模板本身就是空 config（如官方裁剪模板）时，审计不再把它判成产物错误；C-LINK 编译链接受这种包。 */
+  const sourceConfigEmpty = (() => { try { const raw = readBaseConfigText(input.baseZipBytes, layout); return Boolean(input.baseZipBytes) && raw.trim().length === 0 && Boolean(readZipEntries(Buffer.from(input.baseZipBytes)).find((e) => String(e.name) === `${layout}/config.txt`)); } catch { return false; } })();
 
   /* FX-1228：混排/烘焙背景由浏览器合成，服务端只校验尺寸后落盘。
      FX-2007：落盘前**再裁一次圆** —— 旧客户端/任何未来新增的烘焙类型都逃不过这一道，
@@ -3852,9 +3974,323 @@ function compileDesignPackageToCorosBody(input = {}) {
     }
   }
   const staticMode = firmware.length === 0;
+  /* 17B：用户直接打开原始表盘 / 保存未修改的表盘 —— 源包资源逐字节直通
+     （C-LINK original 路径就是源归档直接进 prepareWatchfaceArchive + compileWatchface，
+     不经过 studio 重导出）。这里仍然完成全部导入校验、字体真实缺失校验、元数据与安装性审计，
+     复制的是**未修改资源**而不是绕过编译。 */
+  const explicitMetaOverride = input.name !== undefined || input.language !== undefined
+    || input.watchfaceVersion !== undefined || input.mName !== undefined || input.lineageTemplateId !== undefined;
+  const untouchedPassthrough = Boolean(
+    input.baseZipBytes
+    && (input.verbatimConfig === true || input.forceRecompile !== true)
+    && input.forceRecompile !== true
+    && projection.available && projection.pristine
+    && !explicitMetaOverride
+    && !clearEmptyKeys
+    && !hasBgOverrides && !overrideBg && !overrideBg800 && !overrideAodBg && !overrideAodBg800
+    && !input.coverPng && (input.watchThemeColor === undefined || input.watchThemeColor === null || input.watchThemeColor === ""),
+  );
+  if (untouchedPassthrough) {
+    const sourceEntries = readZipEntries(Buffer.from(input.baseZipBytes)).filter((e) => {
+      const name = String(e?.name || "");
+      return name && !name.endsWith("/");
+    });
+    const sourceNames = new Set(sourceEntries.map((e) => String(e.name)));
+    /* 真实缺失的外置字模目录仍拒绝；固件内置字模号/语言字库合法放行。
+       800 预览目录常是母版模板的悬空引用（如 Vertix 800 config 引 group-42，字体只在 466 真机目录），
+       C-LINK 原包直出只 warn、不拒；这里只校验真机运行的目标布局（含 AOD）。 */
+    const fontMiss = findMissingExternalFont(readBaseConfigText(input.baseZipBytes, layout), layout, sourceNames)
+      || findMissingExternalFont(readBaseConfigText(input.baseZipBytes, layout, "AODconfig.txt"), layout, sourceNames);
+    if (fontMiss) {
+      return fail("FONT_ASSETS_MISSING", `源模板里缺少字体素材 ${fontMiss}，生成出来会在手表上缺字/黑屏。请换一个带完整字体的源模板，或先在官方 App 用该机型建一个表盘。`, { missing: fontMiss });
+    }
+    const outputEntries = sourceEntries.map((e) => ({ name: String(e.name), data: Buffer.from(e.data) }));
+    let bytes;
+    try { bytes = writeZipDeflate(outputEntries, { level: 9 }); }
+    catch (e) { return fail("COMPILE_ZIP_FAILED", `可安装包 ZIP 生成失败：${e?.message || e}`); }
+    if (bytes.length > 10 * 1024 * 1024) {
+      const mb = (bytes.length / 1024 / 1024).toFixed(2);
+      return fail("PUBLISH_PACKAGE_TOO_LARGE",
+        `生成的可安装包 ${mb}MB，超过高驰 10MB 上限：把壁纸 / 封面换小一点（或压缩后再上传），再发一次。`,
+        { bytes: bytes.length, limit: 10 * 1024 * 1024 });
+    }
+    let metadata;
+    try { metadata = extractMetadata(bytes); }
+    catch (e) { return fail("SELF_CHECK_FAILED", `产物没有通过发布元数据校验：${e?.message || e}`); }
+    const audit = auditDeviceArchive(bytes, firmwareType, { allowEmptyConfig: sourceConfigEmpty });
+    if (!audit.ok) {
+      return fail("SELF_CHECK_FAILED", `产物没有通过安装性审计：${(audit.problems || []).join("；")}`, { audit });
+    }
+    const hasAod = sourceNames.has(`${layout}/AODconfig.txt`) || sourceNames.has("AODconfig.txt");
+    const report = {
+      format: "coros-watchface-package",
+      model,
+      modelCode,
+      firmwareType,
+      resolution: `${screen}x${screen}`,
+      layout,
+      static: staticMode,
+      aod: hasAod,
+      aodForeground: sourceNames.has(`${layout}/AODfg.png`),
+      fonts: [],
+      sourceTemplateId: srcTemplateId,
+      lineageTemplateId: String(lineageTemplateId || srcTemplateId),
+      watchfaceVersion: version,
+      language,
+      name,
+      configAssets: [],
+      entries: outputEntries.map((e) => ({ name: e.name, bytes: e.data.length, crc32: crc32of(e.data) })),
+      warnings: [...(parsed.warnings || []), "未编辑：源包快照资源逐字节保留（source-passthrough）"],
+      audit: { ok: audit.ok, warnings: audit.warnings || [], problems: audit.problems || [] },
+      passthrough: true,
+      dirty: { state: projection.state, pristine: true, modelChanged: false, assetsChanged: [], assetsRemoved: [], previewChanged: false, fontsChanged: [] },
+      resourceState: { config: "passthrough", aod: hasAod ? "passthrough" : "absent", fonts: "passthrough", images: "passthrough", preview: "passthrough" },
+      metadata: {
+        sourceTemplateId: metadata.sourceTemplateId,
+        diyVersion: metadata.diyVersion,
+        watchfaceVersion: metadata.watchfaceVersion,
+        watchFaceTemplateName: metadata.watchFaceTemplateName,
+        firmwareType: metadata.firmwareType,
+      },
+    };
+    return {
+      ok: true,
+      bytes,
+      sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+      report,
+    };
+  }
+  /* 17D：未改动的归档强制重编（force）必须走 C-LINK Studio 同一条入口：
+     studio.ts buildFinal → archive/build.ts buildWatchfaceArchive。
+     参考端从归档强制导出时与 Studio 同等输入：
+       · 800 母版背景 = 源归档自己的 watchface_800x800/background.png（不允许从低分辨率放大伪装）
+       · 可选 800 预览 = 源归档 800/watchface_customize.png 或 800/thmb.png；缺失时**不传**，
+         由 build.ts:156 原生回退到背景（不能由本端补画或放大）
+       · keepTemplateBackground=true（未改动的模板背景原样保留）
+       · 不传元数据覆盖 / configOverrides / assetReplacements
+     这样 force 不再绕道“按设计包整表重画”，也不会伪造不存在的 800 母版。 */
+  const forcedPristineRebuild = Boolean(
+    input.baseZipBytes
+    && input.forceRecompile === true
+    && input.verbatimConfig === false
+    && projection.available
+    && projection.pristine
+    && !explicitMetaOverride
+    && !clearEmptyKeys
+    && !hasBgOverrides && !overrideBg && !overrideBg800 && !overrideAodBg && !overrideAodBg800
+    && !input.coverPng && (input.watchThemeColor === undefined || input.watchThemeColor === null || input.watchThemeColor === ""),
+  );
+  if (forcedPristineRebuild) {
+    try {
+      const sourceEntries = readZipEntries(Buffer.from(input.baseZipBytes)).filter((e) => {
+        const n = String(e?.name || "");
+        return n && !n.endsWith("/");
+      });
+      const sourceBytes = new Map(sourceEntries.map((e) => [String(e.name), Buffer.from(e.data)]));
+      /* build.ts:154 在读取 backgroundDataUrl 之前先做目标机型分辨率兼容检查。这里保持同一顺序，
+         否则 PACE 4 无 800 布局的归档会被误报成“缺背景母版”，掩盖真正的结构不合格。 */
+      const resolutionDirs = [...new Set([...sourceBytes.keys()]
+        .map((n) => n.split("/", 1)[0])
+        .filter((d) => /^watchface_\d+x\d+$/.test(d)))];
+      try {
+        assertFirmwareResolutionCompatibility(resolutionDirs, firmwareType, model);
+      } catch (e) {
+        return fail("EXECUTION_FAILED", String(e?.message || e));
+      }
+      const bg800 = sourceBytes.get("watchface_800x800/background.png");
+      if (!bg800) {
+        return fail("STUDIO_MASTER_MISSING", "archive has no watchface_800x800 background master");
+      }
+      const pv800 = sourceBytes.get("watchface_800x800/watchface_customize.png")
+        || sourceBytes.get("watchface_800x800/thmb.png");
+      const dataUrl = (b) => `data:image/png;base64,${Buffer.from(b).toString("base64")}`;
+      let archived;
+      try {
+        archived = buildWatchfaceArchive(Buffer.from(input.baseZipBytes), {
+          backgroundDataUrl: dataUrl(bg800),
+          ...(pv800 ? { previewDataUrl: dataUrl(pv800) } : {}),
+          watchModel: model,
+          firmwareType,
+          keepTemplateBackground: true,
+        });
+      } catch (e) {
+        return fail("EXECUTION_FAILED", String(e?.message || e));
+      }
+      const bytes = Buffer.from(archived);
+      if (bytes.length > 10 * 1024 * 1024) {
+        const mb = (bytes.length / 1024 / 1024).toFixed(2);
+        return fail("PUBLISH_PACKAGE_TOO_LARGE",
+          `生成的可安装包 ${mb}MB，超过高驰 10MB 上限：把壁纸 / 封面换小一点（或压缩后再上传），再发一次。`,
+          { bytes: bytes.length, limit: 10 * 1024 * 1024 });
+      }
+      let metadata;
+      try { metadata = extractMetadata(bytes); }
+      catch (e) { return fail("SELF_CHECK_FAILED", `产物没有通过发布元数据校验：${e?.message || e}`); }
+      const audit = auditDeviceArchive(bytes, firmwareType, { allowEmptyConfig: sourceConfigEmpty });
+      if (!audit.ok) {
+        return fail("SELF_CHECK_FAILED", `产物没有通过安装性审计：${(audit.problems || []).join("；")}`, { audit });
+      }
+      const outEntries = readZipEntries(bytes).filter((e) => e.name && !String(e.name).endsWith("/"));
+      const names = new Set(outEntries.map((e) => String(e.name)));
+      const fontMiss = findMissingExternalFont(Buffer.from(outEntries.find((e) => e.name === `${layout}/config.txt`)?.data || "").toString("utf8"), layout, names)
+        || findMissingExternalFont(Buffer.from(outEntries.find((e) => e.name === `${layout}/AODconfig.txt`)?.data || "").toString("utf8"), layout, names);
+      if (fontMiss) {
+        return fail("FONT_ASSETS_MISSING", `源模板里缺少字体素材 ${fontMiss}，生成出来会在手表上缺字/黑屏。请换一个带完整字体的源模板，或先在官方 App 用该机型建一个表盘。`, { missing: fontMiss });
+      }
+      const hasAod = names.has(`${layout}/AODconfig.txt`);
+      const report = {
+        format: "coros-watchface-package",
+        model, modelCode, firmwareType,
+        resolution: `${screen}x${screen}`,
+        layout,
+        static: staticMode,
+        aod: hasAod,
+        aodForeground: names.has(`${layout}/AODfg.png`),
+        fonts: [],
+        sourceTemplateId: srcTemplateId,
+        lineageTemplateId: String(lineageTemplateId || srcTemplateId),
+        watchfaceVersion: version,
+        language,
+        name,
+        configAssets: [],
+        passthrough: false,
+        dirty: {
+          state: "forced_recompile",
+          available: true, pristine: true, modelChanged: false,
+          sectionsChanged: [],
+          assetsChanged: [], assetsRemoved: [],
+          previewChanged: false, fontsChanged: [],
+        },
+        resourceState: {
+          config: "clink_build",
+          aod: hasAod ? "clink_build" : "absent",
+          fonts: "clink_build",
+          images: "clink_build",
+          preview: "clink_build",
+        },
+        entries: outEntries.map((e) => ({ name: String(e.name), bytes: e.data.length, crc32: crc32of(Buffer.from(e.data)) })),
+        warnings: [...(parsed.warnings || []), "强制重编：按 C-LINK buildWatchfaceArchive 同源构建器重编（clink-archive-build）"],
+        audit: { ok: audit.ok, warnings: audit.warnings || [], problems: audit.problems || [] },
+        metadata: {
+          sourceTemplateId: metadata.sourceTemplateId,
+          diyVersion: metadata.diyVersion,
+          watchfaceVersion: metadata.watchfaceVersion,
+          watchFaceTemplateName: metadata.watchFaceTemplateName,
+          firmwareType: metadata.firmwareType,
+        },
+      };
+      return { ok: true, bytes, sha256: crypto.createHash("sha256").update(bytes).digest("hex"), report };
+    } catch (e) {
+      return fail("FORCE_REBUILD_FAILED", `强制重编失败：${e?.message || e}`);
+    }
+  }
   /* FX-1171：没有源模板底包不再拒绝。空白新建/底包缺字体时，
      用内置兜底字库（studio/df_*）与内置图标生成，先保证能发布、能显示。
      `requireBase` 仍保留参数名（旧调用方传 true 不报错），但不再是硬闸。 */
+
+  /* 17C：用户只修改背景图/背景颜色（没有动组件、AOD、字模、动画、图标）——
+     直接走 C-LINK 同源 `buildWatchfaceArchive`，输入与 Studio 同等：
+       · 800 母版背景 = 设计包当前背景图按圆裁切后的 800 PNG（maskCanvasToCircle 几何/面积口径）
+       · preview = 设计包 preview.png 按同一圆裁切（幂等）
+       · keepTemplateBackground=false；config 无额外覆盖（Studio 不会把 background.color 写成 [bg_color]）
+     这样归档的逐条目内容（背景/缩略图/自定义背景缩放、config 规范化、字模去重与未引用 studio sprite 清理）
+     与参考构建器同源，而不是另写一份近似补丁。 */
+  const surgicalBackgroundEdit = Boolean(
+    input.baseZipBytes
+    && input.verbatimConfig === false
+    && projection.available
+    && !sectionsHasNonBackground(changedSections)
+    && (changedSections.includes("background") || (projection.assetsChanged || []).length > 0 || projection.previewChanged)
+    && !(projection.assetsRemoved || []).length
+    && !clearEmptyKeys && !hasBgOverrides && !overrideBg && !overrideBg800 && !overrideAodBg && !overrideAodBg800 && !input.coverPng,
+  );
+  if (surgicalBackgroundEdit) {
+    try {
+      const bg800 = buildBackgroundPng({ design, screen: 800, previewPng: parsed.previewPng, assets: parsed.assets, staticMode });
+      if (bg800?.ok === false) return bg800;
+      if (!bg800) return fail("BACKGROUND_MISSING", "设计稿没有可用的背景图，无法执行背景编辑。");
+      const maskedPreview = circleMaskPng(parsed.previewPng);
+      const dataUrl = (b) => `data:image/png;base64,${Buffer.from(b).toString("base64")}`;
+      let archived;
+      try {
+        archived = buildWatchfaceArchive(Buffer.from(input.baseZipBytes), {
+          backgroundDataUrl: dataUrl(circleMaskPng(bg800)),
+          previewDataUrl: dataUrl(maskedPreview),
+          watchModel: model,
+          firmwareType,
+          keepTemplateBackground: false,
+        });
+      } catch (e) {
+        return fail("EXECUTION_FAILED", String(e?.message || e));
+      }
+      const bytes = Buffer.from(archived);
+      if (bytes.length > 10 * 1024 * 1024) {
+        const mb = (bytes.length / 1024 / 1024).toFixed(2);
+        return fail("PUBLISH_PACKAGE_TOO_LARGE",
+          `生成的可安装包 ${mb}MB，超过高驰 10MB 上限：把壁纸 / 封面换小一点（或压缩后再上传），再发一次。`,
+          { bytes: bytes.length, limit: 10 * 1024 * 1024 });
+      }
+      let metadata;
+      try { metadata = extractMetadata(bytes); }
+      catch (e) { return fail("SELF_CHECK_FAILED", `产物没有通过发布元数据校验：${e?.message || e}`); }
+      const audit = auditDeviceArchive(bytes, firmwareType, { allowEmptyConfig: sourceConfigEmpty });
+      if (!audit.ok) {
+        return fail("SELF_CHECK_FAILED", `产物没有通过安装性审计：${(audit.problems || []).join("；")}`, { audit });
+      }
+      const outEntries = readZipEntries(bytes).filter((e) => e.name && !String(e.name).endsWith("/"));
+      const names = new Set(outEntries.map((e) => String(e.name)));
+      const fontMiss = findMissingExternalFont(Buffer.from(outEntries.find((e) => e.name === `${layout}/config.txt`)?.data || "").toString("utf8"), layout, names)
+        || findMissingExternalFont(Buffer.from(outEntries.find((e) => e.name === `${layout}/AODconfig.txt`)?.data || "").toString("utf8"), layout, names);
+      if (fontMiss) {
+        return fail("FONT_ASSETS_MISSING", `源模板里缺少字体素材 ${fontMiss}，生成出来会在手表上缺字/黑屏。请换一个带完整字体的源模板，或先在官方 App 用该机型建一个表盘。`, { missing: fontMiss });
+      }
+      const hasAod = names.has(`${layout}/AODconfig.txt`);
+      const report = {
+        format: "coros-watchface-package",
+        model, modelCode, firmwareType,
+        resolution: `${screen}x${screen}`,
+        layout,
+        static: staticMode,
+        aod: hasAod,
+        aodForeground: names.has(`${layout}/AODfg.png`),
+        fonts: [],
+        sourceTemplateId: srcTemplateId,
+        lineageTemplateId: String(lineageTemplateId || srcTemplateId),
+        watchfaceVersion: version,
+        language,
+        name,
+        configAssets: [],
+        passthrough: false,
+        dirty: {
+          state: "explicitly_modified",
+          available: true, pristine: false, modelChanged: projection.modelChanged,
+          sectionsChanged: changedSections,
+          assetsChanged: projection.assetsChanged || [], assetsRemoved: [],
+          previewChanged: projection.previewChanged, fontsChanged: [],
+        },
+        resourceState: {
+          config: "clink_build",
+          aod: hasAod ? "clink_build" : "absent",
+          fonts: "clink_build",
+          images: (projection.assetsChanged || []).length ? "clink_build" : "passthrough",
+          preview: projection.previewChanged ? "clink_build" : "passthrough",
+        },
+        entries: outEntries.map((e) => ({ name: String(e.name), bytes: e.data.length, crc32: crc32of(Buffer.from(e.data)) })),
+        warnings: [...(parsed.warnings || []), "背景编辑：按 C-LINK buildWatchfaceArchive 同源构建器重建受影响资源（clink-archive-build）"],
+        audit: { ok: audit.ok, warnings: audit.warnings || [], problems: audit.problems || [] },
+        metadata: {
+          sourceTemplateId: metadata.sourceTemplateId,
+          diyVersion: metadata.diyVersion,
+          watchfaceVersion: metadata.watchfaceVersion,
+          watchFaceTemplateName: metadata.watchFaceTemplateName,
+          firmwareType: metadata.firmwareType,
+        },
+      };
+      return { ok: true, bytes, sha256: crypto.createHash("sha256").update(bytes).digest("hex"), report };
+    } catch (e) {
+      return fail("SURGICAL_EDIT_FAILED", `最小编辑失败：${e?.message || e}`);
+    }
+  }
 
   /* FX-1197/1199：AOD 可以是**另一份布局 + 另一张背景**。
      AOD 专属背景（modeOverrides.aod.background）原样使用，不再二次压暗；
@@ -3883,6 +4319,21 @@ function compileDesignPackageToCorosBody(input = {}) {
     } catch { /* 同上 */ }
     return map;
   })();
+  /* 17B：源包本来没有 AOD 的导入稿，只有用户明确改动/清除了 AOD（sections.aod 变了）
+     才新生成 AODconfig/AODbg；未修改的 AOD 资源（哪怕 MIP 机型）一律按源包保留。 */
+  const sourceHasAodConfig = baseNameSet.has(`${layout}/AODconfig.txt`) || baseNameSet.has("AODconfig.txt");
+  const explicitAodClear = Boolean(
+    design?.aodCleared === true
+    || design?.modeOverrides?.aod?.enabled === false
+    || (Array.isArray(design?.removedLayers) && design.removedLayers.some((x) => /aod/i.test(typeof x === "string" ? x : JSON.stringify(x || "")))),
+  );
+  const supportsAodEffective = supportsAod && (
+    !input.baseZipBytes
+    || !design?.importMeta?.sourceConfig
+    || sourceHasAodConfig
+    || explicitAodClear
+    || changedSections.includes("aod")
+  );
   /* FX-1724：目录只要**有任何一帧 PNG**就算存在（真包有从 01.png 开始的字库）。 */
   const baseDirNames = (() => {
     const set = new Set();
@@ -3980,7 +4431,7 @@ function compileDesignPackageToCorosBody(input = {}) {
   const verbatimAodBg800 = null;
   const verbatimThmb = verbatim ? baseEntryBytes(layout, "thmb.png") : null;
   const verbatimThmb800 = verbatimThmb;
-  const aodDesign = supportsAod ? applyModeOverrides(design, "aod") : null;
+  const aodDesign = supportsAodEffective ? applyModeOverrides(design, "aod") : null;
   const aodBgOverride = design?.modeOverrides?.aod?.background;
   const hasOwnAodBg = Boolean(aodBgOverride && (aodBgOverride.imageId || aodBgOverride.color));
 
@@ -4007,7 +4458,7 @@ function compileDesignPackageToCorosBody(input = {}) {
       if (fg8?.ok === false) return fg8;
       foreground800 = fg8?.bytes || null;
     }
-    if (supportsAod) {
+    if (supportsAodEffective) {
       const fgTarget = buildAodForegroundPng({ design, screen, assets: parsed.assets });
       if (fgTarget?.ok === false) return fgTarget;
       aodForegroundTarget = fgTarget?.bytes || null;
@@ -4015,7 +4466,7 @@ function compileDesignPackageToCorosBody(input = {}) {
       if (fg800?.ok === false) return fg800;
       aodForeground800 = fg800?.bytes || null;
     }
-    if (supportsAod && aodDesign) {
+    if (supportsAodEffective && aodDesign) {
       aodBackgroundTarget = overrideAodBg || verbatimAodBg || buildBackgroundPng({ design: aodDesign, screen, previewPng: parsed.previewPng, assets: parsed.assets, staticMode });
       if (aodBackgroundTarget?.ok === false) return aodBackgroundTarget;
       aodBackground800 = overrideAodBg800 || verbatimAodBg800 || buildBackgroundPng({ design: aodDesign, screen: 800, previewPng: parsed.previewPng, assets: parsed.assets, staticMode });
@@ -4046,7 +4497,20 @@ function compileDesignPackageToCorosBody(input = {}) {
        800 目录里那份仍是 800 —— 只有根目录这张按 `bin.thumbnail`（官方尺寸）缩。 */
     const rootPreviewSize = Math.max(64, Math.round(Number(bin.thumbnail) || screen * 0.807));
     /* FX-2626：未编辑导入稿直出根预览（源包字节），不重采样/裁圆 —— 编译 BIN 缩略图才与源包一致。 */
-    coverRoot = verbatimRootPreview || resizePngBytes(cover, rootPreviewSize, rootPreviewSize) || cover;
+    /* CLINK-G26：设计稿重新导出时，根预览按 C-LINK build.ts 的规则来：
+       creatorImage 先把预览缩到 800×800，artworkAt 再缩到**底包根 watchface_customize.png 自己的尺寸**
+       （源包 390 是 315×315 / 416 是 295×295 / 466 是 800×800），编码用同一份 clink encodePng。
+       之前固定用 bin.thumbnail（390→295）且自己重采样，尺寸和像素都与 C-LINK 不同。 */
+    const baseRootPreviewDim = baseDims.get("watchface_customize.png");
+    let clinkRootPreview = null;
+    if (!verbatim && !verbatimRootPreview && !coverOverride && baseRootPreviewDim?.w > 0 && baseRootPreviewDim?.h > 0) {
+      try {
+        const img800 = shrinkImage(decodeClinkPng(parsed.previewPng), 800, 800);
+        const at = shrinkImage(img800, baseRootPreviewDim.w, baseRootPreviewDim.h);
+        clinkRootPreview = encodeClinkPng({ width: at.width, height: at.height, data: Buffer.from(at.data) });
+      } catch { clinkRootPreview = null; }
+    }
+    coverRoot = clinkRootPreview || verbatimRootPreview || resizePngBytes(cover, rootPreviewSize, rootPreviewSize) || cover;
     /* FX-2007：列表缩略图也必须是圆的（旧 preview 可能是方图）。 */
     thumbTarget = verbatimThmb || circleMaskPng(resizePngBytes(parsed.previewPng, thumbTargetSize, thumbTargetSize));
     thumb800 = verbatimThmb800 || circleMaskPng(resizePngBytes(parsed.previewPng, 606, 606));
@@ -4138,10 +4602,10 @@ function compileDesignPackageToCorosBody(input = {}) {
     aodOpacity.set(item.id, Number.isFinite(Number(item.opacity)) ? Number(item.opacity) : 1);
   }
   /* FX-1197：`aodDesign` 已在背景生成前算好（位置/样式/背景合并），这里直接用。 */
-  const cfgAodTarget = supportsAod
+  const cfgAodTarget = supportsAodEffective
     ? buildCorosConfig({ design: aodDesign, screen, staticMode, mode: "aod", fonts: parsed.fonts, aodOpacity, fontMetrics: metricsTarget, templateFonts: planTarget, fontPad: fontPadTarget, baseStudioDirs, baseLayoutPresent: baseLayoutPresent, baseAssetDirs, verbatimConfig: verbatim })
     : null;
-  const cfgAod800 = supportsAod
+  const cfgAod800 = supportsAodEffective
     ? buildCorosConfig({ design: aodDesign, screen: 800, staticMode, mode: "aod", fonts: parsed.fonts, aodOpacity, fontMetrics: metrics800, templateFonts: plan800, fontPad: fontPad800, baseStudioDirs: baseStudioDirs800, baseLayoutPresent: true, baseAssetDirs: baseAssetDirs800, verbatimConfig: verbatim })
     : null;
   const warnings = [
@@ -4151,7 +4615,7 @@ function compileDesignPackageToCorosBody(input = {}) {
     ...(cfgAodTarget ? cfgAodTarget.warnings.map((w) => `[aod] ${w}`) : []),
   ];
   if (staticMode) warnings.push("设计稿没有动态组件：本次生成的是静态可安装包，时间/日期不会变化。");
-  if (supportsAod) warnings.push("AODconfig.txt 已按当前表布局生成（0.55 压暗）；AMOLED 息屏效果仍建议真机确认。");
+  if (supportsAodEffective) warnings.push("AODconfig.txt 已按当前表布局生成（0.55 压暗）；AMOLED 息屏效果仍建议真机确认。");
   if (!input.baseZipBytes && !staticMode) {
     warnings.push("没有源模板归档：已使用内置点阵字库（studio/df_*）与内置电量图标生成；外观与模板无关。");
   }
@@ -4200,8 +4664,31 @@ function compileDesignPackageToCorosBody(input = {}) {
     return text;
   })();
   const info = buildInfoJson({ manifest, target, srcTemplateId, lineageTemplateId, language, watchfaceVersion: version, name, mName });
-  const infoBytes = verbatimInfoText
-    ? Buffer.from(verbatimInfoText, "utf8")
+  /* CLINK-G26：非直出（设计稿重新导出）但底包带 info.json、且调用方没有显式改任何清单元数据时，
+     沿用源包 info.json 原文 —— 与 C-LINK build.ts 未传 templateName/version 等覆盖时原样保留 info.json 一致。
+     显式传了 name/language/watchfaceVersion/mName/lineageTemplateId 的发布调用仍走 buildInfoJson（原有口径不变）。 */
+  const baseInfoKeptText = (() => {
+    if (verbatim) return "";
+    if (input.name !== undefined || input.language !== undefined || input.watchfaceVersion !== undefined
+      || input.mName !== undefined || input.lineageTemplateId !== undefined) return "";
+    const raw = baseEntryRaw("info.json");
+    if (!raw?.length) return "";
+    const text = raw.toString("utf8");
+    let obj;
+    try { obj = JSON.parse(text); } catch { return ""; }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return "";
+    /* 只保留「本身已带合法 o_template_id、且与调用方显式给的 srcTemplateId 一致」的源 info.json：
+       源底包 info.json 为空/缺模板 ID（如 {}）或调用方改指了别的模板时必须走 buildInfoJson，
+       否则发布校验会报 info.json 缺少合法 o_template_id（test/parity/package.test.mjs 的 {} 底包）。 */
+    /* 模板 ID 从原始文本抠（不经 JSON.parse，避免 >2^53 的整数丢精度），与调用方文本口径比较。 */
+    const keptMatch = text.match(/"(?:o_template_id|oTemplateId|src_template_id|srcTemplateId)"\s*:\s*"?(\d+)"?/);
+    const keptTplText = keptMatch ? keptMatch[1] : "";
+    if (!/^\d+$/.test(keptTplText)) return "";
+    if (input.srcTemplateId !== undefined && String(input.srcTemplateId).trim() !== keptTplText) return "";
+    return text;
+  })();
+  const infoBytes = (verbatimInfoText || baseInfoKeptText)
+    ? Buffer.from(verbatimInfoText || baseInfoKeptText, "utf8")
     : Buffer.from(`${JSON.stringify(info, null, 2)}\n`, "utf8");
   /* FX-1343：负号等配置图标在「停用 / 无替换」时保留模板值；只有 removedLayers 才删键。 */
   const assetPreserveKeys = configAssetPreserveKeys(design, { templateFonts: planTarget, fallbackColon: controlColonFallback(design, screen, planTarget) });
@@ -4358,6 +4845,19 @@ function compileDesignPackageToCorosBody(input = {}) {
      FX-1169：自定义字库按 `<layout>/studio/<fontId>/…` 铺进去，AOD 配置/背景随布局。 */
   const byName = new Map();
   for (const e of baseAssetEntries(input.baseZipBytes, layout, { keepLayoutCustomize: verbatim })) byName.set(e.name, e);
+  /* 17B：源包里两个布局目录之外的未建模资源（根 AODconfig.txt、custom/*、recovered/* 等）
+     属于未修改透传资源，C-LINK 模板导出会原样带走 —— 这里补回，避免「原始资源被删除」。 */
+  if (input.baseZipBytes && design?.importMeta?.sourceConfig) {
+    try {
+      for (const e of readZipEntries(Buffer.from(input.baseZipBytes))) {
+        const name = String(e.name || "");
+        if (!name || name.endsWith("/") || byName.has(name)) continue;
+        if (name.startsWith(`${layout}/`) || name.startsWith("watchface_800x800/")) continue;
+        if (name === "info.json" || name === "watchface_customize.png" || name === "manifest.json") continue;
+        byName.set(name, { name, data: Buffer.from(e.data) });
+      }
+    } catch { /* 主链已校验 */ }
+  }
   /* FX-1835：config/AODconfig 都不再引用 `AODfg.png` / `Fg.png` 时，底稿里那两张图不进包 ——
      既省体积（高驰 10MB 上限），也避免"包里躺着一张谁都没设置的骷髅图"。 */
   {
@@ -4375,7 +4875,7 @@ function compileDesignPackageToCorosBody(input = {}) {
     for (const key of [...byName.keys()]) {
       const m = /\/studio\/([^/]+)\//.exec(key);
       if (!m) continue;
-      if (!allText.includes(m[1])) byName.delete(key);
+      if (!allText.includes(m[1]) && !baseNameSet.has(key)) byName.delete(key);
     }
   }
   /* FX-1288：设计包里的 `hands/*.png`（指针手部）复制进两个布局目录 ——
@@ -4519,11 +5019,14 @@ function compileDesignPackageToCorosBody(input = {}) {
     }
   }
 
-  /* 不生成 AOD 时（MIP / 静态包），底包里带过来的 AODconfig/AODbg 必须清掉：
-     否则产物里会留一份「模板的息屏画面」，和 report.aod=false 自相矛盾。 */
+  /* 不生成 AOD 时（MIP / 静态包）：只有**源包本来就没有 AOD**（或用户明确清除）才清理；
+     17B：源包自带 AODconfig/AODbg 属于未修改资源，按 C-LINK passthrough 保留，不得顺手删。
+     「缺少编辑器字段」不等于「用户清除」。 */
   if (!cfgAodTarget) {
     for (const name of [...byName.keys()]) {
-      if (/^watchface_\d+x\d+\/AOD(config\.txt|bg\.png|fg\.png)$/i.test(name)) byName.delete(name);
+      if (!/^watchface_\d+x\d+\/AOD(config\.txt|bg\.png|fg\.png)$/i.test(name)) continue;
+      if (!explicitAodClear && design?.importMeta?.sourceConfig && baseNameSet.has(name)) continue;
+      byName.delete(name);
     }
   }
 
@@ -4553,10 +5056,14 @@ function compileDesignPackageToCorosBody(input = {}) {
         const m = /\/studio\/([^/]+)\//.exec(entry.name);
         const dir = m?.[1] || "";
         const code = dir.replace(/^df_/, "");
+        /* 17B：导入稿/直出稿里 `_font=01/02/03` 是固件内置字模号，不是对 studio/df_* 的引用，
+           绝不因此凭空生成 studio/df_*（用户没要求过这些字模）。只有 config 真的写了
+           `studio\df_xx` 才补对应帧；空白新建（无源包）仍保留旧的兜底口径。 */
+        const importedSource = Boolean(design?.importMeta?.sourceConfig);
         const referenced = Boolean(dir) && (
           cfgForFontLayout.includes(`studio\\${dir}`)
           || cfgForFontLayout.includes(`studio/${dir}`)
-          || new RegExp(`_font\\]\\s*=\\s*${code}\\s*(?:\\r?\\n|$)`).test(cfgForFontLayout)
+          || (!importedSource && new RegExp(`_font\\]\\s*=\\s*${code}\\s*(?:\\r?\\n|$)`).test(cfgForFontLayout))
         );
         if (dir && !referenced) continue;
       }
@@ -4579,8 +5086,8 @@ function compileDesignPackageToCorosBody(input = {}) {
     for (const component of iconComponents) {
       if (!component || component.type !== "stateIcon" || component.visible === false) continue;
       const plan = stateIconPlan(component);
-      for (const slot of ["on", "off"]) {
-        const frame = plan[slot];
+      /* V2-11：模式位（airplane/sleep）与 on/off 同一套包内 PNG 落盘规则。 */
+      for (const frame of [plan.on, plan.off, plan.mode]) {
         if (!frame || !frame.file) continue;
         const rel = String(frame.file).replace(/\\/g, "/").replace(/^\/+/, "");
         if (!/^icons\/[A-Za-z0-9._-]+\.png$/i.test(rel)) continue;
@@ -4618,21 +5125,11 @@ function compileDesignPackageToCorosBody(input = {}) {
      服务器发布路径会强制带底包，测试里的纯编译可单独决定。 */
   if (input.baseZipBytes) {
     const names = new Set(outputEntries.map((e) => e.name));
-    const checkFonts = (text, prefix) => {
-      for (const m of String(text).matchAll(/\[[^\]]+_font\]=([0-9]{1,2}[A-Z]?)\s*$/gm)) {
-        const code = m[1];
-        /* 内置字库至少要 0–9 十帧；只查 00.png 会让缺 1/7 的包漏过去。 */
-        for (let digit = 0; digit < 10; digit += 1) {
-          const entry = `${prefix}/${code}/${String(digit).padStart(2, "0")}.png`;
-          if (!names.has(entry)) return entry;
-        }
-      }
-      return "";
-    };
-    const miss = checkFonts(cfgTargetText, layout)
-      || checkFonts(cfg800Text, "watchface_800x800")
-      || (cfgAodTarget ? checkFonts(cfgAodTargetText, layout) : "")
-      || (cfgAod800 ? checkFonts(cfgAod800Text, "watchface_800x800") : "");
+    /* 17B：固件内置字模（01/02/03/01A 与 english_week 等语言字库）不要求包内帧；
+       只有 config 指向的**外置自定义字模目录**在产物里查无任何 PNG 帧才是真缺失。 */
+    const checkFonts = (text, prefix) => findMissingExternalFont(text, prefix, names);
+    const miss = checkFonts(cfgFinalTargetText, layout)
+      || (cfgAodTarget ? checkFonts(cfgFinalAodTargetText, layout) : "");
     if (miss) {
       return fail("FONT_ASSETS_MISSING", `源模板里缺少字体素材 ${miss}，生成出来会在手表上缺字/黑屏。请换一个带完整字体的源模板，或先在官方 App 用该机型建一个表盘。`, { missing: miss });
     }
@@ -4653,7 +5150,7 @@ function compileDesignPackageToCorosBody(input = {}) {
   let metadata;
   try { metadata = extractMetadata(bytes); }
   catch (e) { return fail("SELF_CHECK_FAILED", `产物没有通过发布元数据校验：${e?.message || e}`); }
-  const audit = auditDeviceArchive(bytes, firmwareType);
+  const audit = auditDeviceArchive(bytes, firmwareType, { allowEmptyConfig: sourceConfigEmpty });
   if (!audit.ok) {
     return fail("SELF_CHECK_FAILED", `产物没有通过安装性审计：${(audit.problems || []).join("；")}`, { audit });
   }
@@ -4666,7 +5163,7 @@ function compileDesignPackageToCorosBody(input = {}) {
     resolution: `${screen}x${screen}`,
     layout,
     static: staticMode,
-    aod: Boolean(cfgAodTarget),
+    aod: Boolean(cfgAodTarget || outputEntries.some((e) => e.name === `${layout}/AODconfig.txt`)),
     /* FX-1370：息屏前景层是否随包（有图才 true）。 */
     aodForeground: Boolean(aodForegroundTarget),
     fonts: [...usedFonts].sort().map((id) => ({ id, frames: parsed.fonts.get(id.endsWith("__aod") ? id.slice(0, -"__aod".length) : id)?.size || 0 })),
@@ -4683,6 +5180,27 @@ function compileDesignPackageToCorosBody(input = {}) {
       ...(item.action === "replace" ? { relativePath: item.relativePath, width: item.width, height: item.height } : {}),
       ...(item.positionKey ? { positionKey: item.positionKey, positionValue: item.positionValue || "" } : {}),
     })),
+    passthrough: false,
+    dirty: {
+      state: projection.available
+        ? (projection.pristine ? (input.forceRecompile === true ? "forced_recompile" : projection.state) : projection.state)
+        : (input.forceRecompile === true ? "forced_or_edited_unmeasured" : "unmeasured"),
+      available: projection.available,
+      pristine: projection.pristine,
+      modelChanged: projection.modelChanged,
+      sectionsChanged: projection.sectionsChanged || [],
+      assetsChanged: projection.assetsChanged || [],
+      assetsRemoved: projection.assetsRemoved || [],
+      previewChanged: projection.previewChanged,
+      fontsChanged: projection.fontsChanged || [],
+    },
+    resourceState: {
+      config: projection.pristine ? "passthrough" : "rebuilt_or_merged",
+      aod: explicitAodClear ? "explicitly_cleared" : (baseNameSet.has(`${layout}/AODconfig.txt`) ? "preserved_from_source" : (cfgAodTarget ? "generated" : "absent")),
+      fonts: projection.pristine ? "passthrough" : "modified_or_modeled",
+      images: projection.assetsChanged?.length || projection.assetsRemoved?.length ? "explicitly_modified" : "passthrough",
+      preview: projection.previewChanged ? "explicitly_modified" : "passthrough",
+    },
     entries: outputEntries.map((e) => ({ name: e.name, bytes: e.data.length, crc32: crc32of(e.data) })),
     warnings,
     audit: { ok: audit.ok, warnings: audit.warnings || [], problems: audit.problems || [] },
@@ -4701,3 +5219,5 @@ function compileDesignPackageToCorosBody(input = {}) {
     report,
   };
 }
+
+

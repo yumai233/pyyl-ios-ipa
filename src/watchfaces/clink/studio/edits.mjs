@@ -5,13 +5,20 @@
    `undo` 是逆命令，可直接再喂给 applyStudioEdit（与内核「一条命令一次撤销」一致）。
    未知命令/非法值一律抛错（不静默）。
    ============================================================ */
-import { normalizeDesignState, isHexColor } from "./designState.mjs";
+import { normalizeDesignState, isHexColor, TIME_PARTS, DATE_PARTS } from "./designState.mjs";
 
 const clone = (v) => JSON.parse(JSON.stringify(v == null ? null : v));
 
-function requirePart(state, kind, part) {
+function requirePart(state, kind, part, allowDeclared = false) {
   const table = kind === "time" ? state.timeStyles : state.dateStyles;
-  if (!table || !table[part]) throw new Error(`没有 ${kind} 部件 ${part}`);
+  if (table?.[part]) return;
+  const known = (kind === "time" ? TIME_PARTS : DATE_PARTS).includes(part);
+  const declared = allowDeclared && known && (state.sourceLayouts || []).some((layout) =>
+    [layout.config, layout.aod].filter(Boolean).some((config) => Object.keys(config).some((key) =>
+      kind === "time"
+        ? new RegExp(`^time_${part}_(?:high|low)_(?:pos|font|rect)$`).test(key)
+        : new RegExp(`^[a-z_]+_date_${part}_(?:rect|font)$`).test(key))));
+  if (!declared) throw new Error(`没有 ${kind} 部件 ${part}`);
 }
 
 export const STUDIO_EDIT_COMMANDS = Object.freeze([
@@ -26,23 +33,25 @@ export function applyStudioEdit(state, edit) {
   switch (e.type) {
     case "replace_time_style": {
       requirePart(s, "time", e.part);
-      s.timeStyles[e.part] = clone(e.style || { scale: 1 });
-      return { design: s, undo: { type: "replace_time_style", part: e.part, style: before.timeStyles[e.part] }, changed: JSON.stringify(before) !== JSON.stringify(s) };
+      if (e.style === null) delete s.timeStyles[e.part];
+      else s.timeStyles[e.part] = clone(e.style || { scale: 1 });
+      return { design: s, undo: { type: "replace_time_style", part: e.part, style: before.timeStyles[e.part] ?? null }, changed: JSON.stringify(before) !== JSON.stringify(s) };
     }
     case "replace_date_style": {
       requirePart(s, "date", e.part);
-      s.dateStyles[e.part] = clone(e.style || { scale: 1 });
-      return { design: s, undo: { type: "replace_date_style", part: e.part, style: before.dateStyles[e.part] }, changed: JSON.stringify(before) !== JSON.stringify(s) };
+      if (e.style === null) delete s.dateStyles[e.part];
+      else s.dateStyles[e.part] = clone(e.style || { scale: 1 });
+      return { design: s, undo: { type: "replace_date_style", part: e.part, style: before.dateStyles[e.part] ?? null }, changed: JSON.stringify(before) !== JSON.stringify(s) };
     }
     case "set_time_style": {
-      requirePart(s, "time", e.part);
+      requirePart(s, "time", e.part, true);
       const patch = e.patch || {};
       if (patch.color !== undefined && !isHexColor(patch.color)) throw new Error("颜色必须是 #rrggbb");
       s.timeStyles[e.part] = { ...s.timeStyles[e.part], ...patch };
       break;
     }
     case "set_date_style": {
-      requirePart(s, "date", e.part);
+      requirePart(s, "date", e.part, true);
       const patch = e.patch || {};
       if (patch.color !== undefined && !isHexColor(patch.color)) throw new Error("颜色必须是 #rrggbb");
       s.dateStyles[e.part] = { ...s.dateStyles[e.part], ...patch };
@@ -105,8 +114,8 @@ export function applyStudioEdit(state, edit) {
 
 function invertSimple(edit, before, after) {
   switch (edit.type) {
-    case "set_time_style": return { type: "replace_time_style", part: edit.part, style: before.timeStyles[edit.part] };
-    case "set_date_style": return { type: "replace_date_style", part: edit.part, style: before.dateStyles[edit.part] };
+    case "set_time_style": return { type: "replace_time_style", part: edit.part, style: before.timeStyles[edit.part] ?? null };
+    case "set_date_style": return { type: "replace_date_style", part: edit.part, style: before.dateStyles[edit.part] ?? null };
     default: throw new Error("没有逆命令");
   }
 }

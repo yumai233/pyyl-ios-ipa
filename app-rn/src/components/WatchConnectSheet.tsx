@@ -52,8 +52,8 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
     }
     if (started.current) return;
     started.current = true;
-    /* FX-2321（对齐 Link）：记住过手表 → 直接显示「上次连过 · 直接连接」，不自动扫描；
-       没有任何记住设备（首次使用）才自动扫描。想换一只表时点「扫描附近手表」。 */
+    /* 对齐 Link：打开面板不自动连表。记住过手表 → 只显示「上次连过 · 直接连接」；
+       没有任何记住设备（首次使用）或用户明确要求扫描时，才发起扫描。 */
     void watchConnection.refreshKnown().then(known => {
       if (scanOnOpen || !known.length) void watchConnection.startScan();
     });

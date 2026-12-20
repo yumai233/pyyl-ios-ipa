@@ -12,8 +12,16 @@ import type {Design, EditorDesign, Layer} from '../domain/types';
 import {sha256Hex} from './sha256';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {callEngine, isEngineReady} from './host/client';
+import {componentOfLayer} from '../editor-core/designFromEditor.mjs';
+import {SOURCE_EDIT_MODEL_VERSION, makeSourceRef, uiSourceId} from '../editor-core/SourceEditModel.mjs';
 import {WATCH_TARGETS} from '../domain/fixtures';
 import {normalizeTargetId} from './targetId';
+import {
+  resolveResourceEntry,
+  entryDataUrl as resourceEntryDataUrl,
+  imageSizeOfEntry,
+  mimeOfEntry,
+} from '../../../src/watchfaces/editor/ResourceResolver.mjs';
 
 export {normalizeTargetId};
 
@@ -404,12 +412,27 @@ export async function renderDesignPreview(payload: RenderDesignPayload): Promise
 
 /** 2026-12-15：配置图标替换帧（与网页 buildConfigAssetNativeFrames 同口径：drawImage 到目标尺寸）。 */
 export async function renderScaledPngs(
-  items: {dataUrl: string; width: number; height: number}[],
+  items: {dataUrl: string; width?: number; height?: number; maxSize?: number}[],
 ): Promise<string[]> {
   if (!items.length) return [];
   const res = await callEngine('renderScaledPngs', {items}, 45000);
   if (res.ok === false) throw new Error(String(res.message || '配置图标缩放失败'));
   return Array.isArray(res.dataUrls) ? res.dataUrls.map(String) : [];
+}
+
+/** 2026-12-18：任意位图 data URL → 真 PNG data URL（引擎 canvas 转码；PNG 原样返回）。
+ *  jpg/webp/gif 照片不再出现「包里是 bgphoto.jpg、校验却找 bgphoto.png」的爆红。 */
+export async function imageDataUrlToPng(dataUrl: string, maxSize = 800): Promise<string> {
+  const url = String(dataUrl || '');
+  if (!url || /^data:image\/png[;,]/i.test(url)) return url;
+  if (!url.startsWith('data:image/')) return url;
+  try {
+    const [png] = await renderScaledPngs([{dataUrl: url, maxSize}]);
+    if (png && /^data:image\/png[;,]/.test(png)) return png;
+  } catch {
+    /* 引擎没挂上/解码失败时保留原图，由后续统一校验给出明确错误 */
+  }
+  return url;
 }
 
 /** FX-2186：CorosLink Studio 模型（`describeCorosWatchfaceTemplate` 同形）。 */
@@ -482,14 +505,69 @@ export async function registerFont(
   );
 }
 
-/** 解析设计包（manifest.json + design.json）。 */
+export type PackageEntry = {
+  index: number;
+  path: string;
+  name: string;
+  data: Uint8Array;
+  method: number;
+  size: number;
+  crc32?: number;
+};
+
+export type PackageParseResult = {
+  manifest: Record<string, unknown>;
+  design: Record<string, unknown>;
+  kind: 'design' | 'layers' | 'archive' | 'bin' | 'unknown' | string;
+  editable: boolean;
+  handle: string;
+  entryIndex: Array<Record<string, unknown>>;
+  entries: PackageEntry[];
+};
+
+/** 解析设计源包（manifest.json + design.json / layers 历史包 / 原始包识别）。
+    桥只拿句柄与索引：引擎存源包快照，读条目时传 handle + indexes，不重复传整包。 */
 export async function parseDesignPackage(
   bytes: Uint8Array,
-): Promise<{manifest: Record<string, unknown>; design: Record<string, unknown>}> {
+): Promise<PackageParseResult> {
   const res = await callEngine('parsePackage', {zipBase64: encodeBase64(bytes)}, 30000);
+  const handle = String(res.handle || '');
+  const entryIndex = Array.isArray(res.entryIndex) ? (res.entryIndex as Array<Record<string, unknown>>) : [];
+  let entries: PackageEntry[] = [];
+  if (handle && entryIndex.length) {
+    const fetched = await callEngine(
+      'readPackageEntries',
+      {handle, indexes: entryIndex.map((item) => Number(item.index))},
+      60000,
+    );
+    entries = (Array.isArray(fetched.entries) ? fetched.entries : []).map((item: any) => {
+      const data = decodeBase64(String(item.base64 || ''));
+      const name = String(item.name || '');
+      return {
+        index: Number(item.index),
+        path: name,
+        name,
+        data,
+        method: Number(item.method || 0),
+        size: data.length,
+      };
+    });
+  }
+  if (handle) {
+    try {
+      await callEngine('releasePackage', {handle}, 10000);
+    } catch {
+      /* 释放失败不拦导入（引擎内存随进程回收） */
+    }
+  }
   return {
     manifest: (res.manifest as Record<string, unknown>) ?? {},
     design: (res.design as Record<string, unknown>) ?? {},
+    kind: String(res.kind || 'unknown'),
+    editable: res.editable !== false,
+    handle,
+    entryIndex,
+    entries,
   };
 }
 
@@ -499,7 +577,13 @@ export function editorDesignFromPackage(
   design: Record<string, unknown>,
   targetId: string,
   entries?: {name?: string; path?: string; dataUrl?: string; data?: Uint8Array; width?: number; height?: number}[],
-  extras?: {fonts?: any[]; aodBackgroundDataUrl?: string},
+  extras?: {
+    fonts?: any[];
+    aodBackgroundDataUrl?: string;
+    /** FX-2659：源包条目已在磁盘上有原始字节文件（如 pyyl-sources 快照 entry-<i>.bin）时，
+     *  直接返回该 file:// 地址，避免把 300+ 张图重复 base64 编码/写第二份资产。 */
+    entryUri?: (entry: unknown) => string;
+  },
 ): EditorDesign {
   const components = Array.isArray(design.components) ? (design.components as Record<string, unknown>[]) : [];
   /* FX-2237u：简单编辑器导入官方包时，尽量把官方字模和背景图带过去。
@@ -517,27 +601,41 @@ export function editorDesignFromPackage(
     if (sourceDir && p.startsWith(`${sourceDir}/`)) p = p.slice(sourceDir.length + 1);
     return p;
   };
-  const dimsOfEntry = (entry: {width?: number; height?: number; dataUrl?: string} | null) => {
+  const dimsOfEntry = (entry: {width?: number; height?: number; dataUrl?: string; data?: Uint8Array; mime?: string; path?: string; name?: string} | null) => {
     if (!entry) return {w: 0, h: 0};
-    const w = Number(entry.width) || 0;
-    const h = Number(entry.height) || 0;
-    if (w > 0 && h > 0) return {w, h};
-    const m = String(entry.dataUrl || '').match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
-    if (!m) return {w, h};
-    try {
-      const head = decodeBase64(m[1]).slice(0, 24);
-      if (head.length >= 24) {
-        const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
-        return {w: view.getUint32(16), h: view.getUint32(20)};
-      }
-    } catch {
-      /* 读不到就当没有尺寸 */
-    }
-    return {w, h};
+    const dim = imageSizeOfEntry(entry);
+    return {w: dim.width, h: dim.height};
   };
+  /* FX-2659：同一条目只编码一次、同一个字模目录只扫描/排序一次。
+     以前同 99 张图被字模帧/槽图标/背景/sourceEntries 重复编码了 481 次；Hermes 上是实打实的卡顿。 */
+  const entryUrlCache = new Map<object, string>();
+  const entryDataUrl = (entry: {dataUrl?: string; data?: Uint8Array; mime?: string; path?: string; name?: string}) => {
+    const key = entry as unknown as object;
+    const cached = entryUrlCache.get(key);
+    if (cached !== undefined) return cached;
+    const existing = String(entry?.dataUrl || '');
+    if (existing.startsWith('data:')) {
+      entryUrlCache.set(key, existing);
+      return existing;
+    }
+    let url = String(extras?.entryUri?.(entry) || '');
+    if (!url) url = resourceEntryDataUrl(entry);
+    entryUrlCache.set(key, url);
+    return url;
+  };
+  /** 背景图会被 RN 的 <Image> 直接显示（第 2/5 步壁纸）；继续用 data: → materialize 写真实 .png。 */
+  const entryDataUrlForFile = (entry: {dataUrl?: string; data?: Uint8Array; mime?: string; path?: string; name?: string}) => {
+    const existing = String(entry?.dataUrl || '');
+    if (existing.startsWith('data:')) return existing;
+    return resourceEntryDataUrl(entry);
+  };
+  const fontFramesCache = new Map<string, {dataUrl: string; w: number; h: number}[]>();
   const fontFramesFor = (dirValue: unknown) => {
     const rel = normPath(dirValue).replace(new RegExp(`^${sourceDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/`), '').replace(/\/+$/, '');
     if (!rel) return [];
+    const cacheKey = `${rel}|${sourceDir}`;
+    const known = fontFramesCache.get(cacheKey);
+    if (known) return known;
     const png = (entry: {name?: string; path?: string}) => {
       const path = normPath(entry.name || entry.path);
       return /\.png$/i.test(path) ? path : '';
@@ -548,38 +646,25 @@ export function editorDesignFromPackage(
       const relp = relPathOf(entry);
       return relp === rel || relp.startsWith(`${rel}/`);
     });
-    return matched
+    const frames = matched
       .sort((a, b) => relPathOf(a).localeCompare(relPathOf(b), undefined, {numeric: true}))
       .map(entry => {
-        const dataUrl = String(entry.dataUrl || `data:image/png;base64,${encodeBase64(entry.data || new Uint8Array())}`);
+        const dataUrl = entryDataUrl(entry as {dataUrl?: string; data?: Uint8Array; path?: string; name?: string});
         const dim = dimsOfEntry({...entry, dataUrl});
         return {dataUrl, w: dim.w, h: dim.h};
       });
+    fontFramesCache.set(cacheKey, frames);
+    return frames;
   };
   /* FX-2237am：控件槽的**源包图标**（`control_<metric>_icon`）。
      官方 Link 的表上是「一枚原图 + 读数」，图标尺寸就是帧图本身。
      简易编辑器以前只能用一个通用字形（还比原图小），于是看起来「两个图标 / 少图标 / 特别小」——
      这里按 metric 把原图（dataUrl）+ 原尺寸 / 原位置一起带过去，画布直接贴原图。 */
   const pngSizeCache = new Map<string, {w: number; h: number}>();
-  const entryDataUrl = (entry: {dataUrl?: string; data?: Uint8Array}) =>
-    String(entry.dataUrl || `data:image/png;base64,${encodeBase64(entry.data || new Uint8Array())}`);
+  /** 统一资源解析：精确路径 > 源目录 > 去尺寸目录 > 后缀；同分按源目录/路径字典序，绝不按遍历顺序或最短长度。 */
   const findAssetEntry = (assetId: unknown) => {
-    const rel = normPath(assetId);
-    if (!rel) return null;
-    let best: (typeof allEntries)[number] | null = null;
-    let bestLen = Infinity;
-    for (const entry of allEntries) {
-      const path = relPathOf(entry);
-      const full = normPath(entry.name || entry.path);
-      if (!path) continue;
-      if (path === rel || path.endsWith(`/${rel}`) || full === rel || full.endsWith(`/${rel}`)) {
-        if (path.length < bestLen) {
-          best = entry;
-          bestLen = path.length;
-        }
-      }
-    }
-    return best;
+    const resolved = resolveResourceEntry(allEntries, assetId, {sourceDir});
+    return resolved.ok && resolved.entry ? resolved.entry : null;
   };
   const assetSize = (entry: {width?: number; height?: number; dataUrl?: string} | null) => dimsOfEntry(entry);
   /**
@@ -646,7 +731,7 @@ export function editorDesignFromPackage(
   const backgroundDataUri = typeof background.dataUri === 'string' && background.dataUri
     ? background.dataUri
     : backgroundEntry
-      ? entryDataUrl(backgroundEntry)
+      ? entryDataUrlForFile(backgroundEntry)
       : '';
   const layers: Layer[] = [];
   /* FX-2237bv（站长：「analog 指针在简易编辑器里没建模」）：
@@ -658,6 +743,7 @@ export function editorDesignFromPackage(
      ⇒ 字体目录变成 f_imp-*、id 对不上源模板。 */
   const usedLayerIds = new Set<string>();
   const sourceModeledIds: string[] = [];
+  const sourceItems: {mode: 'light' | 'aod'; id: string; index: number; key: string; modeled: boolean; layerId?: string}[] = [];
   for (let i = 0; i < components.length; i++) {
     const c = components[i];
     const type = String(c.type ?? '');
@@ -697,7 +783,9 @@ export function editorDesignFromPackage(
         ? 'slot'
         : metric.startsWith('status_')
           ? (statusFill ? 'image' : null)
-          : metric === 'calories' ? 'calories' : 'steps';
+          : metric === 'calories'
+            ? 'calories'
+            : metric === 'steps' ? 'steps' : null;
     }
     else if (type === 'stateIcon') kind = stateIconEntry ? 'image' : null;
     else if (type === 'heartRate') kind = 'heart';
@@ -707,8 +795,11 @@ export function editorDesignFromPackage(
     else if (type === 'shape') kind = 'shape';
     else if (type === 'image') kind = 'image';
     if (!kind) {
-      /* 指针（analog）这类暂未建模的组件：原样保留，别在简易编辑器里凭空消失。 */
+      /* 指针（analog）这类暂未建模的组件：原样保留，别在简易编辑器里凭空消失。
+         未知 metric 的 number 也不能再冒充 steps（否则会被当普通步数层改坏）。 */
       if (type === 'analog') rawComponents.push(JSON.parse(JSON.stringify(c)));
+      const unmodeledRef = makeSourceRef('light', c.id, i);
+      sourceItems.push({mode: 'light', id: String(c.id ?? ''), index: i, key: unmodeledRef.key, modeled: false});
       continue;
     }
     const w = Number(box.w ?? 200) / master;
@@ -730,13 +821,32 @@ export function editorDesignFromPackage(
     const layerId = sourceId && !usedLayerIds.has(sourceId) ? sourceId : `imp-${i}`;
     usedLayerIds.add(layerId);
     if (typeof c.id === 'string' && c.id) sourceModeledIds.push(c.id);
-    layers.push({
+    /* FX-2630：官方源稿的电量层可能是「仅图标」或「仅数字」；把源包 binding 口径带回简易图层，
+       编辑画布才会与最终渲染一致（以前矢量一律画 86% 数字、源图标被排除后消失）。 */
+    const batteryShowPercent = kind === 'battery'
+      ? (Object.prototype.hasOwnProperty.call(binding, 'showPercent') ? binding.showPercent === true : undefined)
+      : undefined;
+    const batteryShowIcon = kind === 'battery'
+      ? (Object.prototype.hasOwnProperty.call(binding, 'showIcon') ? binding.showIcon !== false : undefined)
+      : undefined;
+    const metricIconKind = kind === 'steps' || kind === 'heart' || kind === 'calories';
+    const metricIconGlyph = metricIconKind && typeof style.iconGlyph === 'string' ? style.iconGlyph.trim() : '';
+    const metricIconAsset = metricIconKind && typeof style.iconAssetId === 'string' ? style.iconAssetId.trim() : '';
+    const metricIconEntry = metricIconAsset ? findAssetEntry(metricIconAsset) : null;
+    const metricIconImage = metricIconEntry ? entryDataUrl(metricIconEntry) : '';
+    const layer: Layer & Record<string, any> = {
       id: layerId,
       kind,
       /* 2026-12-15：导入稿的颜色是源包官方设计，不参与「壁纸明暗自动黑/白字」重刷；
          以前没写 autoContrast:false ⇒ Wizard 载入时把官方白字改成黑字，装到表上像黑块/像素糊字。 */
       autoContrast: false,
       name: String(c.name ?? kind),
+      ...(kind === 'battery'
+        ? {
+            ...(batteryShowPercent !== undefined ? {batteryShowPercent} : null),
+            ...(batteryShowIcon !== undefined ? {batteryShowIcon} : null),
+          }
+        : null),
       x: Math.min(1, Math.max(0, x)),
       y: Math.min(1, Math.max(0, y)),
       scale: 1,
@@ -761,6 +871,8 @@ export function editorDesignFromPackage(
       iconScale: Number(style.iconScale ?? 1) || 1,
       iconOffsetX: (Number(style.iconOffsetX ?? 0) || 0) * geomScale,
       iconOffsetY: (Number(style.iconOffsetY ?? 0) || 0) * geomScale,
+      ...(metricIconGlyph ? {iconGlyph: metricIconGlyph} : null),
+      ...(metricIconImage ? {iconImage: metricIconImage} : null),
       italicAngle: Number(style.italicAngle ?? 0) || 0,
       skewX: Number(style.skewX ?? 0) || 0,
       skewY: Number(style.skewY ?? 0) || 0,
@@ -893,7 +1005,13 @@ export function editorDesignFromPackage(
       ...(style.gradient && typeof style.gradient === 'object' ? {textGradient: style.gradient as Layer['textGradient']} : null),
       ...(style.iconGradient && typeof style.iconGradient === 'object' ? {iconGradient: style.iconGradient as Layer['iconGradient']} : null),
       ...(binding.gradient && typeof binding.gradient === 'object' ? {shapeGradient: binding.gradient as Layer['shapeGradient']} : null),
-    });
+    };
+    const sourceRef = makeSourceRef('light', c.id, i);
+    const baseline = componentOfLayer(layer, i);
+    layer.sourceRef = sourceRef;
+    layer.sourceBaseline = baseline ? JSON.parse(JSON.stringify(baseline)) : null;
+    layers.push(layer);
+    sourceItems.push({mode: 'light', id: String(c.id ?? ''), index: i, key: sourceRef.key, modeled: true, layerId: String(layerId)});
   }
   /* 2026-12-15（站长）：导入官方模板/官方表盘后，息屏不是一张空白黑画布重建 ——
      先读源包自己的 AOD（`modeOverrides.aod` 覆盖组件 + AOD 字模 + AOD 底色），
@@ -912,12 +1030,39 @@ export function editorDesignFromPackage(
     if (!override || typeof override !== 'object') continue;
     const id = String(override.id ?? '');
     const base = baseById.get(id) || null;
+    const baseAodStyle = (base?.style && typeof base.style === 'object' ? base.style : {}) as Record<string, unknown>;
+    const overrideAodStyle = (override.style && typeof override.style === 'object' ? override.style : {}) as Record<string, unknown>;
+    const mergedAodStyle: Record<string, unknown> = {...baseAodStyle, ...overrideAodStyle};
+    if (baseAodStyle.controlIcons && typeof baseAodStyle.controlIcons === 'object'
+      || overrideAodStyle.controlIcons && typeof overrideAodStyle.controlIcons === 'object') {
+      mergedAodStyle.controlIcons = {
+        ...((baseAodStyle.controlIcons && typeof baseAodStyle.controlIcons === 'object') ? baseAodStyle.controlIcons as Record<string, unknown> : {}),
+        ...((overrideAodStyle.controlIcons && typeof overrideAodStyle.controlIcons === 'object') ? overrideAodStyle.controlIcons as Record<string, unknown> : {}),
+      };
+    }
+    if (baseAodStyle.officialFont && typeof baseAodStyle.officialFont === 'object'
+      || overrideAodStyle.officialFont && typeof overrideAodStyle.officialFont === 'object') {
+      mergedAodStyle.officialFont = {
+        ...((baseAodStyle.officialFont && typeof baseAodStyle.officialFont === 'object') ? baseAodStyle.officialFont as Record<string, unknown> : {}),
+        ...((overrideAodStyle.officialFont && typeof overrideAodStyle.officialFont === 'object') ? overrideAodStyle.officialFont as Record<string, unknown> : {}),
+      };
+    }
+    const baseAodBinding = (base?.binding && typeof base.binding === 'object' ? base.binding : {}) as Record<string, unknown>;
+    const overrideAodBinding = (override.binding && typeof override.binding === 'object' ? override.binding : {}) as Record<string, unknown>;
+    const mergedAodBinding: Record<string, unknown> = {...baseAodBinding, ...overrideAodBinding};
+    if (baseAodBinding.controlIcons && typeof baseAodBinding.controlIcons === 'object'
+      || overrideAodBinding.controlIcons && typeof overrideAodBinding.controlIcons === 'object') {
+      mergedAodBinding.controlIcons = {
+        ...((baseAodBinding.controlIcons && typeof baseAodBinding.controlIcons === 'object') ? baseAodBinding.controlIcons as Record<string, unknown> : {}),
+        ...((overrideAodBinding.controlIcons && typeof overrideAodBinding.controlIcons === 'object') ? overrideAodBinding.controlIcons as Record<string, unknown> : {}),
+      };
+    }
     const merged: Record<string, any> = {
       ...(base || {}),
       ...override,
       box: {...((base?.box as Record<string, unknown>) || {}), ...((override.box as Record<string, unknown>) || {})},
-      style: {...((base?.style as Record<string, unknown>) || {}), ...((override.style as Record<string, unknown>) || {})},
-      binding: {...((base?.binding as Record<string, unknown>) || {}), ...((override.binding as Record<string, unknown>) || {})},
+      style: mergedAodStyle,
+      binding: mergedAodBinding,
     };
     const type = String(merged.type ?? '');
     if (!type) continue;
@@ -934,30 +1079,61 @@ export function editorDesignFromPackage(
     }
     else if (type === 'number') {
       const metric = String(binding.metric || '');
-      kind = metric === 'complication' ? 'slot' : metric === 'calories' ? 'calories' : 'steps';
+      kind = metric === 'complication'
+        ? 'slot'
+        : metric === 'calories' ? 'calories' : metric === 'steps' ? 'steps' : null;
     } else if (type === 'heartRate') kind = 'heart';
     else if (type === 'battery') kind = 'battery';
     else if (type === 'progress') kind = 'progress';
     else if (type === 'text') kind = 'text';
     else if (type === 'shape') kind = 'shape';
     else if (type === 'image') kind = 'image';
-    if (!kind) continue;
+    if (!kind) {
+      const unmodeledRef = makeSourceRef('aod', override.id, oi);
+      sourceItems.push({mode: 'aod', id: String(override.id ?? ''), index: oi, key: unmodeledRef.key, modeled: false});
+      continue;
+    }
     const aodFontStyle = style.aodFont && typeof style.aodFont === 'object' ? style.aodFont as Record<string, any> : null;
     const genericFont = style.officialFont && typeof style.officialFont === 'object' ? style.officialFont as Record<string, any> : null;
     /* AOD 自己的字模（源包 AODconfig 的目录，如 recovered/group-25）；没有才退回亮屏官方字模。 */
     const fontMeta = aodFontStyle?.sourceDir ? aodFontStyle : genericFont;
     const fontFrames = fontMeta?.sourceDir ? fontFramesFor(fontMeta.sourceDir) : [];
-    const layerId = id && !aodSeenIds.has(id) ? id : `aod-${id || oi}`;
+    const aodSourceId = uiSourceId(id);
+    let layerId = aodSourceId && !aodSeenIds.has(aodSourceId) ? aodSourceId : `aod-${aodSourceId || oi}`;
+    let aodSuffix = 2;
+    while (aodSeenIds.has(layerId)) layerId = `${aodSourceId || `aod-${oi}`}-${aodSuffix++}`;
     aodSeenIds.add(layerId);
     const lw = Number(box.w ?? 200) / master;
     const lh = Number(box.h ?? 80) / master;
     const lx = (Number(box.x ?? 0) + Number(box.w ?? 200) / 2) / master;
     const ly = (Number(box.y ?? 0) + Number(box.h ?? 80) / 2) / master;
-    aodLayers.push({
+    const aodBatteryShowPercent = kind === 'battery'
+      ? (Object.prototype.hasOwnProperty.call(binding, 'showPercent') ? binding.showPercent === true : undefined)
+      : undefined;
+    const aodBatteryShowIcon = kind === 'battery'
+      ? (Object.prototype.hasOwnProperty.call(binding, 'showIcon') ? binding.showIcon !== false : undefined)
+      : undefined;
+    const aodMetricIconKind = kind === 'steps' || kind === 'heart' || kind === 'calories';
+    const aodMetricIconGlyph = aodMetricIconKind && typeof style.iconGlyph === 'string' ? style.iconGlyph.trim() : '';
+    const aodMetricIconAsset = aodMetricIconKind && typeof style.iconAssetId === 'string' ? style.iconAssetId.trim() : '';
+    const aodMetricIconEntry = aodMetricIconAsset ? findAssetEntry(aodMetricIconAsset) : null;
+    const aodMetricIconImage = aodMetricIconEntry ? entryDataUrl(aodMetricIconEntry) : '';
+    const aodImageEntry = kind === 'image' && binding.imageId ? findAssetEntry(binding.imageId) : null;
+    const aodImageLocalUri = kind === 'image' ? String(style.localUri || '') : '';
+    const aodResolvedImageData = kind === 'image'
+      ? (aodImageEntry ? entryDataUrl(aodImageEntry) : aodImageLocalUri)
+      : '';
+    const aodLayer: Layer & Record<string, any> = {
       id: layerId,
       kind,
       autoContrast: false,
       name: String(merged.name ?? kind),
+      ...(kind === 'battery'
+        ? {
+            ...(aodBatteryShowPercent !== undefined ? {batteryShowPercent: aodBatteryShowPercent} : null),
+            ...(aodBatteryShowIcon !== undefined ? {batteryShowIcon: aodBatteryShowIcon} : null),
+          }
+        : null),
       x: Math.min(1, Math.max(0, lx)),
       y: Math.min(1, Math.max(0, ly)),
       scale: 1,
@@ -980,6 +1156,13 @@ export function editorDesignFromPackage(
       glowAlpha: Number(style.glowAlpha ?? 0) || undefined,
       iconColor: typeof style.iconColor === 'string' ? style.iconColor : undefined,
       iconScale: Number(style.iconScale ?? 1) || 1,
+      iconOffsetX: (Number(style.iconOffsetX ?? 0) || 0) * geomScale,
+      iconOffsetY: (Number(style.iconOffsetY ?? 0) || 0) * geomScale,
+      ...(aodMetricIconGlyph ? {iconGlyph: aodMetricIconGlyph} : null),
+      ...(aodMetricIconImage ? {iconImage: aodMetricIconImage} : null),
+      italicAngle: Number(style.italicAngle ?? 0) || 0,
+      skewX: Number(style.skewX ?? 0) || 0,
+      skewY: Number(style.skewY ?? 0) || 0,
       fontSource: (style.fontSource === 'official' || style.fontSource === 'upload' || style.fontSource === 'template'
         ? style.fontSource
         : 'open') as Layer['fontSource'],
@@ -1013,6 +1196,74 @@ export function editorDesignFromPackage(
             ...(typeof style.labelStyle === 'string' ? {dateLabelStyle: style.labelStyle} : null),
           }
         : null),
+      /* V2-14：AOD 控件槽 / 图片 / 渐变 / 图标偏移等字段补齐，与亮屏导入层对等；
+         否则官方稿 AOD 槽位在简易编辑器里水合丢失，显式补丁的 sourceBaseline 也缺字段。 */
+      ...(kind === 'slot'
+        ? (() => {
+            const explicit = binding.controlIcons && typeof binding.controlIcons === 'object'
+              ? binding.controlIcons as Record<string, Record<string, any>>
+              : {};
+            const styleIcons = style.controlIcons && typeof style.controlIcons === 'object'
+              ? style.controlIcons as Record<string, Record<string, any>>
+              : {};
+            const slotIcons: Record<string, {icon?: string; color?: string; image?: string; size?: number; x?: number; y?: number}> = {};
+            const metrics = new Set([...Object.keys(styleIcons), ...Object.keys(explicit)]);
+            for (const metric of metrics) {
+              const mergedIcon = {...(styleIcons[metric] || {}), ...(explicit[metric] || {})};
+              const assetId = String(mergedIcon.iconAssetId || '').trim();
+              const entry = assetId ? findAssetEntry(assetId) : null;
+              const image = entry ? entryDataUrl(entry) : '';
+              const at = mergedIcon.iconAt && typeof mergedIcon.iconAt === 'object' ? mergedIcon.iconAt : null;
+              const frame = assetSize(entry);
+              const atSize = Number(at?.size) > 0 ? Number(at.size) * geomScale : Math.max(frame.w, frame.h) * geomScale;
+              slotIcons[metric] = {
+                ...(typeof mergedIcon.icon === 'string' && mergedIcon.icon ? {icon: mergedIcon.icon} : null),
+                ...(typeof mergedIcon.color === 'string' && mergedIcon.color ? {color: mergedIcon.color} : null),
+                ...(image ? {image} : null),
+                ...(atSize > 0 ? {size: Math.max(6, Math.round(atSize))} : null),
+                ...(at && Number.isFinite(Number(at.x)) && Number.isFinite(Number(at.y))
+                  ? {x: Number(at.x) * geomScale, y: Number(at.y) * geomScale}
+                  : null),
+              };
+            }
+            if (Array.isArray(binding.controlSlots)) {
+              for (const slot of binding.controlSlots as Record<string, any>[]) {
+                const metric = String(slot?.id || '').trim();
+                if (!metric || slotIcons[metric]) continue;
+                const icon = slot?.icon && typeof slot.icon === 'object' ? slot.icon : null;
+                if (!icon) continue;
+                const file = String(icon.file || '').replace(/\\/g, '/').replace(/^\/+/, '');
+                const pos = icon.pos && typeof icon.pos === 'object' ? icon.pos : null;
+                const entry = file ? findAssetEntry(file) : null;
+                const image = entry ? entryDataUrl(entry) : '';
+                const frame = assetSize(entry);
+                const size = Math.max(6, Math.round(Math.max(frame.w, frame.h) * geomScale));
+                slotIcons[metric] = {
+                  ...(image ? {image} : null),
+                  size,
+                  ...(pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y))
+                    ? {x: Number(pos.x) * geomScale, y: Number(pos.y) * geomScale}
+                    : null),
+                };
+              }
+            }
+            return {
+              slotMetrics: Array.isArray(binding.controlMetrics) ? binding.controlMetrics.map(String) : ['steps', 'heartRate', 'calories'],
+              slotPreview: String(binding.controlPreview || 'steps'),
+              slotShowIcon: binding.showIcon !== false,
+              slotIcons,
+              ...(Array.isArray(binding.controlSlots) && binding.controlSlots.length
+                ? {
+                    slotSource: {
+                      slots: JSON.parse(JSON.stringify(binding.controlSlots)),
+                      showIcon: binding.showIcon !== false,
+                      box: {x: Number(box.x) || 0, y: Number(box.y) || 0, w: Number(box.w) || 0, h: Number(box.h) || 0},
+                    },
+                  }
+                : null),
+            };
+          })()
+        : null),
       ...(kind === 'shape'
         ? {
             shape: (binding.shape === 'circle' || binding.shape === 'ellipse') ? 'circle' : 'rect',
@@ -1022,7 +1273,23 @@ export function editorDesignFromPackage(
             shapeStrokeColor: typeof binding.strokeColor === 'string' ? binding.strokeColor : undefined,
           }
         : null),
-    });
+      ...(kind === 'image'
+        ? {
+            imageId: String(binding.imageId ?? `imp-img-aod-${oi}`),
+            ...(aodResolvedImageData && /^(data:|file:)/.test(aodResolvedImageData) ? {imageData: aodResolvedImageData} : null),
+            imageLayer: binding.layer === 'foreground' ? 'foreground' : 'background',
+          }
+        : null),
+      ...(style.gradient && typeof style.gradient === 'object' ? {textGradient: style.gradient as Layer['textGradient']} : null),
+      ...(style.iconGradient && typeof style.iconGradient === 'object' ? {iconGradient: style.iconGradient as Layer['iconGradient']} : null),
+      ...(binding.gradient && typeof binding.gradient === 'object' ? {shapeGradient: binding.gradient as Layer['shapeGradient']} : null),
+    };
+    const aodRef = makeSourceRef('aod', override.id, oi);
+    const aodBaseline = componentOfLayer(aodLayer, oi);
+    aodLayer.sourceRef = aodRef;
+    aodLayer.sourceBaseline = aodBaseline ? JSON.parse(JSON.stringify(aodBaseline)) : null;
+    aodLayers.push(aodLayer);
+    sourceItems.push({mode: 'aod', id: String(override.id ?? ''), index: oi, key: aodRef.key, modeled: true, layerId: String(layerId)});
   }
   const aodBgMeta = (design.modeOverrides as Record<string, any> | undefined)?.aod?.background;
   const aodColor = typeof aodBgMeta?.color === 'string' && /^#[0-9a-f]{6}$/i.test(aodBgMeta.color)
@@ -1042,20 +1309,24 @@ export function editorDesignFromPackage(
   })();
   const sourceEntries = (() => {
     if (!Array.isArray(entries) || !entries.length) return null;
-    const out: {name: string; dataUrl: string; width: number; height: number}[] = [];
+    const out: {name: string; dataUrl: string; width: number; height: number; mime?: string}[] = [];
     for (const entry of entries) {
-      const entryName = String((entry as any)?.name || (entry as any)?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      /* 严格 V2 07：保留完整源路径（含 watchface_NxN 目录）与真实 MIME，
+         两个尺寸同名异图时不再被去前缀压成同名。 */
+      const entryName = normPath((entry as any)?.path || (entry as any)?.name || '');
       if (!entryName) continue;
       let dataUrl = String((entry as any)?.dataUrl || '');
       if (!dataUrl && (entry as any)?.data?.length) {
-        dataUrl = `data:image/png;base64,${encodeBase64((entry as any).data)}`;
+        /* FX-2659：走缓存/快照文件地址；同一张图不再为 sourceEntries 再 base64 一次。 */
+        dataUrl = entryDataUrl(entry as any);
       }
       if (!dataUrl) continue;
       out.push({
-        name: entryName.replace(/^watchface_\d+x\d+\//, ''),
+        name: entryName,
         dataUrl,
-        width: Number((entry as any)?.width) || 0,
-        height: Number((entry as any)?.height) || 0,
+        width: Number((entry as any)?.width) || Number(dimsOfEntry(entry as any).w) || 0,
+        height: Number((entry as any)?.height) || Number(dimsOfEntry(entry as any).h) || 0,
+        mime: mimeOfEntry({path: entryName, mime: (entry as any)?.mime, type: (entry as any)?.type, dataUrl}),
       });
     }
     return out.length ? out : null;
@@ -1088,8 +1359,29 @@ export function editorDesignFromPackage(
       : null),
     aod: {mode: 'custom', backgroundColor: aodColor, layers: aodLayers},
     ...(rawComponents.length ? {rawComponents} : null),
+    ...(sourceCopy
+      ? {
+          sourceDesign: sourceCopy,
+          sourceEditModel: {
+            version: SOURCE_EDIT_MODEL_VERSION,
+            master,
+            items: sourceItems,
+            deleted: [],
+            backgroundBaseline: {
+              present: Boolean(backgroundDataUri),
+              overscan: (design as Record<string, any>).backgroundOverscan === true,
+              zoom: Number.isFinite(Number((design as Record<string, any>).backgroundZoom))
+                ? Number((design as Record<string, any>).backgroundZoom)
+                : 1,
+              x: Number((design as Record<string, any>).backgroundX) || 0,
+              y: Number((design as Record<string, any>).backgroundY) || 0,
+            },
+            aodBackgroundColor: aodColor,
+          },
+        }
+      : null),
     ...(design.importMeta && sourceEntries && sourceCopy
-      ? {sourceEntries, sourceModeledIds, sourceAodIds: aodLayers.map(l => String(l.id)), sourceDesign: sourceCopy}
+      ? {sourceEntries, sourceModeledIds, sourceAodIds: aodLayers.map(l => String(l.id))}
       : null),
     ...(extras?.aodBackgroundDataUrl ? {sourceAodBackgroundDataUrl: extras.aodBackgroundDataUrl} : null),
     updatedAt: new Date().toISOString(),

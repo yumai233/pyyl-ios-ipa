@@ -8,6 +8,8 @@
    ============================================================ */
 import { COROS_CONFIG_DELETE_VALUE } from "../archiveConfig.mjs";
 import { isHexColor } from "./designState.mjs";
+import { animationConfigValues } from "../../editor/AnimationModel.mjs";
+import { composeStudioTimeStyles } from "./timeStyles.mjs";
 
 /**
  * 某一分辨率的 config 覆盖（只写有变化的键）。
@@ -15,13 +17,13 @@ import { isHexColor } from "./designState.mjs";
  * @param {number} screen
  * @returns {Array<{path:string, values:Record<string,string>}>}
  */
-export function studioOverridesForScreen(design, screen) {
+export function studioOverridesForScreen(design, screen, { deferTimeStyles = false } = {}) {
   const px = Number(screen);
   if (!Number.isFinite(px) || px <= 0) throw new Error("studioOverridesForScreen: screen 非法");
-  const values = {};
-  for (const [part, style] of Object.entries(design?.timeStyles || {})) {
-    if (style?.color && isHexColor(style.color)) values[`time_${part}_font_color`] = style.color;
+  if (Object.keys(design?.timeStyles || {}).length && !deferTimeStyles) {
+    throw new Error("STUDIO_ARCHIVE_REQUIRED: 时间颜色/字模必须带真实模板 ZIP 合成，不能只写 config 颜色键");
   }
+  const values = {};
   for (const [part, style] of Object.entries(design?.dateStyles || {})) {
     if (style?.color && isHexColor(style.color)) values[`english_date_${part}_font_color`] = style.color;
   }
@@ -31,12 +33,82 @@ export function studioOverridesForScreen(design, screen) {
   return Object.keys(values).length ? [{ path: `watchface_${px}x${px}/config.txt`, values }] : [];
 }
 
+function layoutOverrides(design, overrides) {
+  const layouts = design.sourceLayouts || [];
+  const master = Math.max(0,...layouts.map(l=>l.screen));
+  if (!master) return overrides;
+  for (const layout of layouts) {
+    for (const aod of [false,true]) {
+      const config = aod ? layout.aod : layout.config;
+      if (!config) continue;
+      const edits = aod ? (design.modeDesigns?.aod?.components || []) :
+        Object.entries(design.layoutOffsets || {}).map(([id,v])=>({...v,id}));
+      const values = {};
+      if (design.animation && (!aod || Object.keys(config).length)) {
+        const anim = design.animation;
+        const fields = animationConfigValues(anim, layout.screen/master);
+        for (const [key,value] of Object.entries(fields)) {
+          values[key] = !aod && anim.enabled && anim.frames?.length ? value : COROS_CONFIG_DELETE_VALUE;
+        }
+      }
+      for (const {id,dx,dy} of edits) {
+        const x = Math.round((Number(dx)||0)*layout.screen/master);
+        const y = Math.round((Number(dy)||0)*layout.screen/master);
+        if (!x && !y) continue;
+        const part = /^(hour|minute|second)s?$/.exec(id)?.[1];
+        const control = /^control[.](\w+)$/.exec(id)?.[1];
+        const prefix = control === 'heartRate' ? 'hr' : control;
+        const keys = part ? ['high_pos','low_pos','pos'].map(k=>'time_'+part+'_'+k) :
+          prefix ? ['control_'+prefix+'_icon_pos'] : [];
+        for (const key of keys) {
+          const pos = /^\{\s*(-?\d+)\s*,\s*(-?\d+)\s*\}$/.exec(config[key]);
+          if (pos) values[key] = '{'+(+pos[1]+x)+','+(+pos[2]+y)+'}';
+        }
+      }
+      if (!Object.keys(values).length) continue;
+      const path = layout.dir + (aod ? '/AODconfig.txt' : '/config.txt');
+      const existing = overrides.find(v=>v.path===path);
+      if (existing) Object.assign(existing.values,values);
+      else overrides.push({path,values});
+    }
+  }
+  return overrides;
+}
+
 /** 完整片段（P17 的适配层可以直接把它并进 input）。 */
-export function studioBuildInputFragment(design, screen) {
+export function studioBuildInputFragment(design, screen, options = {}) {
   return {
-    configOverrides: studioOverridesForScreen(design, screen),
+    configOverrides: layoutOverrides(design,studioOverridesForScreen(design, screen, options)),
     configTextEdits: { ...(design?.configTextEdits || {}) },
     stripBlankConfigKeys: design?.stripBlankConfigKeys !== false,
+  };
+}
+
+/**
+ * The actual archive boundary: keep the UI-facing edit object, and expose the
+ * array shape consumed by buildWatchfaceArchive (archive/config.ts).
+ */
+export function studioBuildInputForArchive(design, screen, base = {}, archive = null) {
+  const hasTimeStyles = Object.keys(design?.timeStyles || {}).length > 0;
+  if (hasTimeStyles && !archive) {
+    throw new Error("STUDIO_ARCHIVE_REQUIRED: 时间样式导出需要原始模板 ZIP");
+  }
+  const fragment = studioBuildInputFragment(design, screen, { deferTimeStyles: hasTimeStyles });
+  const time = hasTimeStyles
+    ? composeStudioTimeStyles(archive, design.timeStyles, { fontFamily: design?.fontFamily || "" })
+    : { configOverrides: [], assetReplacements: [] };
+  const configs = new Map();
+  for (const override of [...(base.configOverrides || []), ...fragment.configOverrides, ...time.configOverrides]) {
+    configs.set(override.path, { ...(configs.get(override.path) || {}), ...(override.values || {}) });
+  }
+  const sprites = new Map();
+  for (const asset of [...(base.assetReplacements || []), ...time.assetReplacements]) sprites.set(asset.path, asset);
+  return {
+    ...base,
+    configOverrides: [...configs].map(([path, values]) => ({ path, values })),
+    assetReplacements: [...sprites.values()],
+    configTextReplacements: Object.entries(fragment.configTextEdits).map(([path, text]) => ({ path, text })),
+    stripBlankConfigKeys: fragment.stripBlankConfigKeys,
   };
 }
 

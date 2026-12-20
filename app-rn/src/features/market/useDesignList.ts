@@ -62,6 +62,11 @@ export function useDesignList({repo, pageSize = 8, q, groupId, enabled = true}: 
         setError(null);
         /* 已有结果时不清空列表：输入/切词不再白屏闪骨架；首次加载才显示 loading。 */
         if (!itemsRef.current.length) setLoading(true);
+        /* 2026-12-18：新一轮刷新/搜索开始时清掉上一轮「加载更多」的锁 ——
+           旧代码里在途的 loadMore 回来发现序号过期，finally 不执行清理，loadingMoreRef 永远是 true，
+           之后所有 loadMore 都被挡在门口（表现就是「加载更多点了没反应」）。 */
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
       } else {
         loadingMoreRef.current = true;
         setLoadingMore(true);

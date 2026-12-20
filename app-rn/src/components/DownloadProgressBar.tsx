@@ -6,26 +6,29 @@
  * 只显示百分比（或不确定态）。
  */
 import React, {useEffect, useRef} from 'react';
-import {Animated, StyleSheet, View} from 'react-native';
+import {Animated as RNAnimated, StyleSheet, View} from 'react-native';
+import Animated, {useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import {Text} from '../ui/Text';
 import {colors, radius, space} from '../design/tokens';
 import {dur, easing} from '../design/motion';
+import {animateProgress, isProgressReset} from '../ui/progressMotion';
 import {useDownloadProgress} from '../data/local/downloadProgress';
 
 export function DownloadProgressBar() {
   const {active, label, ratio} = useDownloadProgress();
-  const pulse = useRef(new Animated.Value(0.45)).current;
-  const fill = useRef(new Animated.Value(0)).current;
+  const pulse = useRef(new RNAnimated.Value(0.45)).current;
+  const fill = useSharedValue(0);
+  const fillTarget = useRef(0);
 
   useEffect(() => {
     if (!active || ratio != null) {
       pulse.setValue(0.45);
       return;
     }
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulse, {toValue: 1, duration: dur.pulse, easing: easing.standard, useNativeDriver: true}),
-        Animated.timing(pulse, {toValue: 0.35, duration: dur.pulse, easing: easing.standard, useNativeDriver: true}),
+    const loop = RNAnimated.loop(
+      RNAnimated.sequence([
+        RNAnimated.timing(pulse, {toValue: 1, duration: dur.pulse, easing: easing.standard, useNativeDriver: true}),
+        RNAnimated.timing(pulse, {toValue: 0.35, duration: dur.pulse, easing: easing.standard, useNativeDriver: true}),
       ]),
     );
     loop.start();
@@ -34,15 +37,24 @@ export function DownloadProgressBar() {
 
   const percent = ratio == null ? null : Math.round(ratio * 100);
   useEffect(() => {
+    if (!active) {
+      fill.value = 0;
+      fillTarget.current = 0;
+      return;
+    }
     if (percent == null) return;
-    Animated.timing(fill, {
-      toValue: Math.max(0.03, percent / 100),
-      duration: dur.accent,
-      easing: easing.decel,
-      useNativeDriver: false,
-    }).start();
-  }, [percent, fill]);
-  const fillWidth = fill.interpolate({inputRange: [0, 1], outputRange: ['0%', '100%']});
+    /* 2026-12-18（站长）：0→80/90 这种大跨度也要丝滑补过去（UI 线程补间，时长随跨度走）。 */
+    const to = Math.max(0.03, Math.min(1, percent / 100));
+    const from = fillTarget.current;
+    fillTarget.current = to;
+    if (isProgressReset(from, to)) {
+      fill.value = to;
+      return;
+    }
+    if (Math.abs(to - from) < 0.0005) return;
+    animateProgress(fill, from, to);
+  }, [active, percent, fill]);
+  const fillStyle = useAnimatedStyle(() => ({width: `${Math.max(0, Math.min(1, fill.value)) * 100}%`}));
 
   /* 2026-12-14（真机闪退）：
      `IllegalStateException: SafeAreaProvider contains null child at index 2 …` ——
@@ -65,7 +77,7 @@ export function DownloadProgressBar() {
             <Animated.View
               style={[
                 styles.fill,
-                percent == null ? {width: '36%', opacity: pulse} : {width: fillWidth},
+                percent == null ? {width: '36%', opacity: pulse} : fillStyle,
               ]}
             />
           </View>

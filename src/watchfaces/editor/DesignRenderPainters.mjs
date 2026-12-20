@@ -34,7 +34,7 @@ import { metricIconSlot, textBoxAfterIcon, clampIconScale } from "./IconSlot.mjs
 /* FX-1638（S24）：控件槽日期的语言 / 三段几何 / 样例（预览与编译同一份）。 */
 import { controlDateBoxes, controlDateLanguageOf, controlDatePartsAt, controlPreviewOf } from "./ControlDate.mjs";
 /* FX-1927：控件槽双值时间（运动时长 / 日出 / 日落）的时/分切分与冒号位置（预览与编译同一份）。 */
-import { controlValueSplit, controlSlotParts, isControlTimeMetric } from "./ControlValue.mjs";
+import { controlValueSplit, controlSlotParts, isControlTimeMetric, controlColonMetrics } from "./ControlValue.mjs";
 /* FX-1192：官方字体的「这套字形能干什么」只有一个判据（DesignFontExport.officialKindFor），
    预览、发布、界面都读它，避免第 N 份「哪些组件能选官方字体」的清单。 */
 import { officialKindFor } from "./DesignFontExport.mjs";
@@ -282,6 +282,14 @@ export function alignVStartY(info, cellHeight) {
   return (Number(box.y) || 0) + ((Number(box.h) || 0) - h) / 2;
 }
 
+/** V2-11：电量 12 帧（00 充电 / 01 0% / 02…11 10%…100%）的预览帧号。 */
+export function batteryFrameIndexOf(percent, charging = false) {
+  if (charging === true) return 0;
+  const value = Number(percent);
+  const raw = Math.max(0, Math.min(100, Number.isFinite(value) ? value : 0));
+  return raw >= 100 ? 11 : 1 + Math.floor(raw / 10);
+}
+
 function firmwareCellLayout(ctx, info, slots, { expandItalic = true } = {}) {  const style = { ...DEFAULT_TEXT_STYLE, ...(info.style || {}) };
   const face = faceFromStyle(style);
   if (!face.fontSize) return null;
@@ -513,7 +521,9 @@ function paintOfficialDigits(ctx, info, text, { slots = [...String(text)].length
     const item = entryAt(i);
     const image = item.images[Number(chars[i])];
     const at = anchors?.[i];
-    const x = at ? at.x : cursorX;
+    /* V2-09：官方时间两位字模使用显式槽位时，字距与编译 addTime 一样按槽序累加
+       （`x = explicit.x + index * tracking`；负字距不再被显式锚点吞掉）。 */
+    const x = at ? at.x + i * tracking : cursorX;
     const y = at ? at.y : startYFor(cells[i]);
     if (image) ctx.drawImage(image, x, y, cells[i].w, cells[i].h);
     topY = Math.min(topY, y);
@@ -584,7 +594,11 @@ function paintTemplateDigits(ctx, info, text, { slots = [...String(text)].length
   if (!role) return null;
   const cell = templateCell(info, role);
   const count = Math.max(1, slots);
-  const totalW = cell.w * count;
+  /* V2-09：模板字模与编译 addTime 共用时间字距（仅时间层；其它数字没有逐槽坐标）。 */
+  const tracking = info.component?.type === "time"
+    ? Math.max(-0.35, Math.min(0.25, Number(info.style?.letterSpacing) || 0)) * ((Number(info.style?.fontSize) || 0) * (Number(info.scale) || 1))
+    : 0;
+  const totalW = cell.w * count + tracking * Math.max(0, count - 1);
   const align = (info.style?.align === "left") ? "left" : (info.style?.align === "right") ? "right" : "center";
   const startX = Math.round(align === "left" ? info.boxPx.x
     : align === "right" ? info.boxPx.x + info.boxPx.w - totalW
@@ -596,7 +610,7 @@ function paintTemplateDigits(ctx, info, text, { slots = [...String(text)].length
     if (!/[0-9]/.test(chars[i])) continue;
     const image = role.frames[Number(chars[i])];
     const at = anchors?.[i];
-    if (image) ctx.drawImage(image, at ? at.x : startX + i * cell.w, at ? at.y : startY, cell.w, cell.h);
+    if (image) ctx.drawImage(image, at ? at.x + i * tracking : startX + i * (cell.w + tracking), at ? at.y : startY, cell.w, cell.h);
   }
   if (colonAt >= 0) {
     /* FX-1312：模板帧宽同样自带留白，几何不动（fx1180② 钉着「按帧宽排」）。 */
@@ -1090,6 +1104,22 @@ function paintControlDate(ctx, info) {
 }
 
 /**
+ * FX-2655：控件槽双值时间的数字格高（画布 px）—— 冒号按它而不是按 style.fontSize 画。
+ * 与 paintFirmwareDigits 的取字体顺序一致：官方字模 → 源模板字模 → 画布字（整族墨迹格高）。
+ */
+function controlTimeDigitHeight(ctx, info, style, scale) {
+  const official = officialEntryOf(info);
+  if (official && official.kind === "digits") return officialCell(info, official).h;
+  const template = templateRole(info, "digits");
+  const usesTemplate = templateSourceOf(info) === "template" || Boolean(officialRefOf(info));
+  if (usesTemplate && template) return templateCell(info, template).h;
+  const face = faceFromStyle(style);
+  if (!face.fontSize) return 0;
+  const canvasFace = { ...face, fontSize: face.fontSize * scale };
+  return cellSizeFromInk(digitInkBox(ctx, canvasFace, { expandItalic: true })).height;
+}
+
+/**
  * 控件槽的双值时间（运动时长 1:24 / 日出 6:30 / 日落 19:45）。
  * 与内核同一条几何：值盒切成时/分两段（中间留 gap），时数字右对齐、分数字左对齐，
  * 冒号画在两段中点 —— 因此冒号永远不会压在数字上。
@@ -1118,13 +1148,15 @@ function paintControlTime(ctx, info) {
     hourDigits, { slots: Math.max(1, hourDigits.length) });
   const minute = paintFirmwareDigits(ctx, { ...info, boxPx: minuteBox, style: { ...style, align: minuteAlign } },
     minuteDigits, { slots: 2 });
-  /* 冒号用两个圆点（内核的默认冒号也是画出来的两个点，不依赖字体/官方字模）。 */
-  const size = Math.max(8, Number(style.fontSize) || 40) * scale;
+  /* FX-2655：冒号用内核同款两个圆点（`renderControlColonIcon`），高度跟数字格高走：
+     宽 = 半格字宽、半径 = min(宽×0.3, 高×0.08)、圆点在 0.32/0.72 —— 不再按可能错位的
+     style.fontSize 画，也不会比数字大一圈（预览与编译 fallback 同一份几何）。 */
+  const digitHeight = controlTimeDigitHeight(ctx, info, { ...DEFAULT_TEXT_STYLE, ...style }, scale);
+  const fallbackHeight = Math.max(8, (Number(style.fontSize) || 40) * scale * 0.78);
+  const { radius, offset } = controlColonMetrics(digitHeight > 0 ? digitHeight : fallbackHeight);
   const color = colorOf(style, "color", info.warnings) || "#FFFFFF";
-  const radius = Math.max(1.2, size * 0.065);
-  const offset = Math.max(radius * 1.6, size * 0.16);
   const cx = colonX;
-  const cy = hourBox.y + hourBox.h / 2;
+  const cy = ((hourBox.y + hourBox.h / 2) + (minuteBox.y + minuteBox.h / 2)) / 2;
   ctx.save();
   ctx.fillStyle = color;
   ctx.beginPath();
@@ -1149,23 +1181,28 @@ export const RENDER_PAINTERS = {
     if (!at) warnings.push("ANALOG_TIME_MISSING: 指针时钟没有拿到时间，预览按 00:00 画");
     const now = at || new Date(Date.UTC(2000, 0, 1, 0, 0, 0));
     const k = Math.max(0.1, Number(info.scale) || 1);
-    const face = Math.min(boxPx.w, boxPx.h);
+    /* V2-12：默认 baton 导出时以**整屏宽**为脸宽（faceWidth = 目标分辨率）；
+       预览必须用同一比例，否则针会短 4 倍。导入稿按原图像素画，不受这里影响。 */
+    const masterW = Number(info.master?.width) || 800;
+    const faceSpan = Math.max(1, masterW * k);
     const handScale = Math.max(0.4, Math.min(2, Number(binding.handScale) || 1));
     const cx = boxPx.x + boxPx.w / 2;
     const cy = boxPx.y + boxPx.h / 2;
+    /* G34J：固件 `time_center_pos` 是整数，预览轴心也取同一整数。 */
+    const px = Math.round(cx), py = Math.round(cy);
     const SHAPES = {
       hour: { length: 0.25, tail: 0.045, base: 0.042, tip: 0.03 },
       minute: { length: 0.39, tail: 0.045, base: 0.032, tip: 0.02 },
       second: { length: 0.43, tail: 0.11, base: 0.009, tip: 0.009 },
     };
     const drawHand = (shape, angleDeg, color) => {
-      const length = shape.length * face * handScale;
-      const tail = shape.tail * face * handScale;
-      const base = Math.max(1.5 * k, shape.base * face * handScale);
-      const tip = Math.max(1.5 * k, shape.tip * face * handScale);
+      const length = shape.length * faceSpan * handScale;
+      const tail = shape.tail * faceSpan * handScale;
+      const base = Math.max(2 * k, shape.base * faceSpan * handScale);
+      const tip = Math.max(2 * k, shape.tip * faceSpan * handScale);
       const inset = tip / 2;
       ctx.save();
-      ctx.translate(cx, cy);
+      ctx.translate(px, py);
       ctx.rotate(((angleDeg % 360) * Math.PI) / 180);
       ctx.beginPath();
       ctx.moveTo(-(base - tip) / 2, tail - inset);
@@ -1173,7 +1210,11 @@ export const RENDER_PAINTERS = {
       ctx.lineTo((base - tip) / 2, tail - inset);
       ctx.closePath();
       ctx.fillStyle = color;
+      ctx.strokeStyle = color;
+      ctx.lineJoin = "round";
+      ctx.lineWidth = tip;
       ctx.fill();
+      ctx.stroke();
       ctx.restore();
     };
     /* FX-1520k：导入稿带的是**原包指针 PNG**（本机素材）。固件绕图片几何中心旋转，
@@ -1185,23 +1226,24 @@ export const RENDER_PAINTERS = {
       const asset = info.assets instanceof Map ? info.assets.get(id) : null;
       if (!asset || !asset.image) return null;
       const nativeScreen = Number(ref.screen) || 0;
-      const masterW = info.master?.width || 800;
       const ratio = nativeScreen > 0 ? masterW / nativeScreen : 1;
       const w = Math.max(1, (Number(asset.width) || 1) * ratio) * k;
       const h = Math.max(1, (Number(asset.height) || 1) * ratio) * k;
       return { image: asset.image, w, h };
     };
     const drawHandImage = (art, angleDeg) => {
-      /* G34J：固件 `time_center_pos` 是整数、图片按整数左上角贴；预览也取整，
-         否则 0.5px 的浮点中心会让「预览/包内」逐像素差一列。 */
-      const px = Math.round(cx), py = Math.round(cy);
       ctx.save();
       ctx.translate(px, py);
       ctx.rotate(((angleDeg % 360) * Math.PI) / 180);
       ctx.drawImage(art.image, Math.round(-art.w / 2), Math.round(-art.h / 2), art.w, art.h);
       ctx.restore();
     };
-    const seconds = now.getUTCSeconds();
+    const drawCenterImage = (art) => {
+      ctx.drawImage(art.image, Math.round(px - art.w / 2), Math.round(py - art.h / 2), art.w, art.h);
+    };
+    /* 上游 `(S + ms/1000) * 6`：秒针要有毫秒精度（03:15:30.750 ⇒ 184.5°）。 */
+    const ms = now.getUTCMilliseconds();
+    const seconds = now.getUTCSeconds() + ms / 1000;
     const minutes = now.getUTCMinutes() + seconds / 60;
     const hours = (now.getUTCHours() % 12) + minutes / 60;
     const hourColor = hexColorOf(style.color) || "#FFFFFF";
@@ -1209,33 +1251,51 @@ export const RENDER_PAINTERS = {
     const secondColor = hexColorOf(style.secondColor) || "#51E0B5";
     const hourArt = handImageOf("hour");
     const minuteArt = handImageOf("minute");
+    const center1Art = handImageOf("center1");
     const secondArt = handImageOf("second");
+    const capArt = handImageOf("cap");
     const showHour = binding.showHour !== false;
     const showMinute = binding.showMinute !== false;
+    const showCenter = style.showCenter !== false;
     if (showHour) { if (hourArt) drawHandImage(hourArt, hours * 30); else drawHand(SHAPES.hour, hours * 30, hourColor); }
     if (showMinute) { if (minuteArt) drawHandImage(minuteArt, minutes * 6); else drawHand(SHAPES.minute, minutes * 6, minuteColor); }
-    if (binding.showSecond !== false) {
+    /* 上游叠放顺序：hour → minute → center1 → second → center2（showCenter=false 时两层中心都不画）。 */
+    if (showCenter) {
+      if (center1Art) drawCenterImage(center1Art);
+      if (binding.showSecond !== false) {
+        if (secondArt) drawHandImage(secondArt, seconds * 6); else drawHand(SHAPES.second, seconds * 6, secondColor);
+      }
+      if (capArt) {
+        drawCenterImage(capArt);
+      } else if (!center1Art) {
+        /* 默认圆盖与导出 renderCap 同一几何：外层 style.color、内圈 45% 用 secondColor。
+           源稿已经有 center1 层时绝不补默认圆盖（上游顺序里它们是各自独立的层）。 */
+        const targetScreen = Number(info.screen) || masterW;
+        const radius = Math.max(3 * faceSpan / targetScreen, 0.028 * faceSpan * handScale);
+        ctx.beginPath();
+        ctx.arc(px, py, radius, 0, Math.PI * 2);
+        ctx.fillStyle = hourColor;
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(px, py, radius * 0.45, 0, Math.PI * 2);
+        ctx.fillStyle = secondColor;
+        ctx.fill();
+      }
+    } else if (binding.showSecond !== false) {
       if (secondArt) drawHandImage(secondArt, seconds * 6); else drawHand(SHAPES.second, seconds * 6, secondColor);
     }
-    /* 中心盖片：导入稿有原图就贴原图，没有就用圆盖（上游 time_center_polygon_icon2 的等价物）。 */
-    const capArt = handImageOf("cap");
-    if (capArt) {
-      ctx.drawImage(capArt.image, Math.round(cx - capArt.w / 2), Math.round(cy - capArt.h / 2), capArt.w, capArt.h);
-    } else {
-      const radius = Math.max(2 * k, 0.014 * face * handScale);
-      ctx.beginPath();
-      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-      ctx.fillStyle = hexColorOf(style.capColor) || "#FFFFFF";
-      ctx.fill();
-    }
-    return { paint: { x: cx - face / 2, y: cy - face / 2, w: face, h: face } };
+    return { paint: { x: cx - faceSpan / 2, y: cy - faceSpan / 2, w: faceSpan, h: faceSpan } };
   },
   /* FX-1520m：固件状态图标（蓝牙 / 勿扰）。预览只画**当前状态那一帧**（`binding.state`），
      上表由固件按连接状态自己切 —— 所以这里不烘、不改图。 */
   stateIcon(ctx, info) {
     const b = info.binding || {};
     const frames = b.frames && typeof b.frames === "object" ? b.frames : {};
-    const slot = Number(b.state) === 1 && frames.off ? "off" : (frames.on ? "on" : "off");
+    const modeSlot = String(b.kind || "") === "no_disturb" ? "sleep" : "airplane";
+    /* V2-11：状态预览顺序 on → off → 模式位（airplane/sleep）；state=2 画模式帧。 */
+    const slot = Number(b.state) === 2 && frames[modeSlot]
+      ? modeSlot
+      : (Number(b.state) === 1 && frames.off ? "off" : (frames.on ? "on" : "off"));
     const frame = frames[slot] || null;
     const assetId = String(frame?.assetId || "").trim();
     const asset = assetId && info.assets instanceof Map ? info.assets.get(assetId) : null;
@@ -1267,23 +1327,9 @@ export const RENDER_PAINTERS = {
       /* FX-1191：时间字模扩边 + 槽位补偿，效果完整（别的数字只能裁切）。 */
       effectsExpand: true,
     });
-    /* 2026-12-16：源包自带 `colon_icon` 的冒号图标（Link 预览同款源图），由 ImportSourceAssets
-       算好中点位置挂到小时层；以前这里只画系统字体 ":" 或干脆没有冒号。 */
-    const sourceColon = info.style?.sourceColon;
-    if (part === "hours" && sourceColon && info.mode !== "aod" && info.assets instanceof Map) {
-      const asset = info.assets.get(String(sourceColon.assetId || ""));
-      const image = asset && (asset.image || asset);
-      const scale = Number(info.scale) > 0 ? Number(info.scale) : 1;
-      if (image && typeof ctx.drawImage === "function") {
-        ctx.drawImage(
-          image,
-          Number(sourceColon.x) * scale,
-          Number(sourceColon.y) * scale,
-          Math.max(1, Number(sourceColon.w)) * scale,
-          Math.max(1, Number(sourceColon.h)) * scale,
-        );
-      }
-    }
+    /* FX-2632：不再给源稿小时层叠画源包冒号 —— 官方导入稿的 `colon_icon` 在
+       Link / 手表上不会自己冒出一个冒号，预览只画固件真正会画的
+       （hourMinute + hideColon !== true 时由数字帧间固件冒号口径负责）。 */
     return painted;
   },
 
@@ -1444,10 +1490,12 @@ export const RENDER_PAINTERS = {
     };
     /* FX-1177：表上是**12 帧量化**（00 充电 / 01 0% / 02–11 = 10%…100%）。
        预览必须画同一帧，否则 82% 的预览是 82%、表上是 80% —— 差一格就是差一格。
-       数字本身仍显示真实百分比（固件画的是实时值）。 */
+       数字本身仍显示真实百分比（固件画的是实时值）。
+       V2-11：charging=true 时固件贴 00 充电帧，预览同样取 0；边界 0/9/10/99/100 夹到 01–11。 */
     const raw = Math.max(0, Math.min(100, percent));
-    const stateIndex = raw >= 100 ? 11 : 1 + Math.floor(raw / 10);
-    const framePercent = stateIndex <= 1 ? 0 : (stateIndex - 1) * 10;
+    const pctIndex = raw >= 100 ? 11 : 1 + Math.floor(raw / 10);
+    const framePercent = pctIndex <= 1 ? 0 : (pctIndex - 1) * 10;
+    const stateIndex = batteryFrameIndexOf(percent, info.binding?.charging === true);
     /* FX-1180：模板字模模式直接贴模板的 12 帧电池图标（与表上同一批 PNG）。
        FX-1192：官方字体只有数字/星期/月份，没有电量图标 ⇒ 电量条仍用模板的 12 帧
        （发布时编译器也会按 `<fontId>__battery` 找不到而回退模板，预览必须同口径）。 */

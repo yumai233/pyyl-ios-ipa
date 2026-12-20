@@ -42,6 +42,14 @@ import {useWatchConnection} from '../../ble/useWatchConnection';
 import type {InstallPhase} from '../../ble/transport';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {trackInstallStep} from '../../app/appStats';
+import {sha256Hex} from '../../engine/sha256';
+import {
+  INSTALL_VERIFICATION,
+  LEGACY_PACKAGE_TARGET_PREFIX,
+  PACKAGE_META_PREFIX,
+  classifyInstallError,
+  verifyCacheHandoff,
+} from '../../../../src/watchfaces/editor/InstallHandoff.mjs';
 
 const EMPTY = 0xffffffff;
 const slotEmpty = (id: number | undefined) => id === undefined || (id >>> 0) === EMPTY;
@@ -81,6 +89,11 @@ export function InstallScreen() {
   const [sendPhase, setSendPhase] = useState<InstallPhase>('auth');
   const [autoPending, setAutoPending] = useState(route.params?.autoStart === true);
   const [error, setError] = useState('');
+  /* 第 16 轮：区分「传输已被手表确认」与「槽位清单已看到新 faceId」——都不是屏幕显示正确的证明。 */
+  const [verification, setVerification] = useState('');
+  const [warn, setWarn] = useState('');
+  const [cancelRequested, setCancelRequested] = useState(false);
+  const cancelRef = useRef(false);
   const [scanVisible, setScanVisible] = useState(false);
   const [bindOpen, setBindOpen] = useState(false);
   /* FX-2199：我们装过的槽位自己记（手表只回 faceId，读不出封面）。 */
@@ -99,6 +112,7 @@ export function InstallScreen() {
   }, [designId, name]);
 
   const connected = Boolean(conn.connected);
+  const connectedTargetId = conn.connected?.target?.id || '';
 
   const loadSlots = useCallback(async () => {
     if (!bleSession.connected) return;
@@ -167,6 +181,13 @@ export function InstallScreen() {
         );
         return;
       }
+      /* FX-2658：蓝牙没连上绝不允许开始发送（以前断连/空连接直接进传输层会闪退）。 */
+      if (!bleSession.connected || !transport.isConnected) {
+        track('blocked_disconnected', {ok: false, message: 'no_ble_connection'});
+        setError('还没有连接手表，请先连接蓝牙后再安装。');
+        setScanVisible(true);
+        return;
+      }
       /* 2026-12-15：会话可能还在从本机固化凭据恢复（冷启动/刚连上）——
          先等 restore 再判断，别明明登录过了还弹「登录高驰」。 */
       if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
@@ -177,6 +198,10 @@ export function InstallScreen() {
       }
       setSelected(slot);
       setError('');
+      setWarn('');
+      setVerification('');
+      setCancelRequested(false);
+      cancelRef.current = false;
       /* FX-2323（对齐 Link）：进入本屏前安装包已经下载/编译好；这里只有发送 + 核对一条进度。
          进度弧 0..100 完全按 BLE 真实 sent/total（每发完一块推进），不再混入下载/编译阶段。 */
       setStage('sending');
@@ -184,10 +209,31 @@ export function InstallScreen() {
       setSendPhase('auth');
       const sendStartedAt = Date.now();
       let lastPhase = '';
-      track('send_start', {ok: true});
+      track('send_start', {ok: true, message: `slot=${slot};target=${trackTarget}`});
       try {
         const bin = await files.readPackage(designId);
         if (!bin) throw new Error('安装包还没准备好，请返回作品页重新点「安装」');
+        /* 第 16 轮：交给传输层之前核对「缓存包 → 当前手表目标 → 摘要」，旧缓存（别的机型）/损坏缓存
+           在写任何 BLE 数据之前就拒绝；封装（HF 文件头/块头）由传输层按共享计划生成，与净载荷分开算摘要。 */
+        const digest = sha256Hex(bin);
+        const meta = await kv.get<Record<string, any>>(`${PACKAGE_META_PREFIX}${designId}`).catch(() => null);
+        const legacyTarget = await kv.get<string>(`${LEGACY_PACKAGE_TARGET_PREFIX}${designId}`).catch(() => '');
+        const handoff = verifyCacheHandoff({
+          meta,
+          legacyTarget: legacyTarget || '',
+          currentTargetId: trackTarget,
+          bytes: bin,
+          sha256: digest,
+        });
+        if (!handoff.ok) {
+          const stale = new Error(handoff.message) as Error & {code?: string};
+          stale.code = handoff.code;
+          throw stale;
+        }
+        track('handoff_checked', {
+          ok: true,
+          message: `target=${trackTarget || 'unknown'};sha256=${digest};bytes=${bin.length};meta=${meta?.version || 'legacy'};slot=${slot}`,
+        });
         /* 2026-12-15（对齐 Link）：把加载槽位时的 faceId 作为预期值交给传输层，
            写入前再读一次槽位，若期间被手表/别的 App 改了就不覆盖；占用槽必须确认覆盖。 */
         const slotId = (slots?.[slot] ?? EMPTY) >>> 0;
@@ -195,6 +241,9 @@ export function InstallScreen() {
           replaceSlot: slot,
           expectedFaceId: slotId === EMPTY ? null : slotId,
           replaceExisting: slotId !== EMPTY,
+          /* 2026-12-18：槽位刚在进屏时读过，直接交下去，省一次 0x96 往返。 */
+          knownSlots: slots ?? undefined,
+          shouldCancel: () => cancelRef.current,
           onStage: phase => {
             setSendPhase(phase);
             if (phase !== lastPhase) {
@@ -207,8 +256,21 @@ export function InstallScreen() {
             setPct(Math.max(0, Math.min(100, Math.round(ratio * 100))));
           },
         });
-        track('send_ok', {ok: true, ms: Date.now() - sendStartedAt});
+        const resultAny = result as unknown as Record<string, any>;
+        const confirmKind = String(resultAny.verification || INSTALL_VERIFICATION.INVENTORY);
+        /* 2026-12-18（提速取证）：把吞吐和链路优先级一起写进埋点。
+           以前只有总耗时，看不出「是不是一个连接间隔只发一个包」，也没法证明 HIGH 是否真的生效。 */
+        const spendMs = Date.now() - sendStartedAt;
+        const netBytes = Number(resultAny.fileBytes ?? 0) || 0;
+        const kbs = spendMs > 0 && netBytes > 0 ? Math.round((netBytes / (spendMs / 1000)) / 1024) : 0;
+        const prio = transport.connectionProfile?.priority || 'unknown';
+        track('send_ok', {
+          ok: true,
+          ms: spendMs,
+          message: `verification=${confirmKind};slot=${result.slot};sha256=${digest};wrapper=${resultAny.fileBytes ?? 0};blocks=${resultAny.blockCount ?? 0};resends=${resultAny.resends ?? 0};kbs=${kbs};prio=${prio}`,
+        });
         setPct(100);
+        setVerification(confirmKind);
         const deviceId = bleSession.connected?.id || '';
         /* 2026-12-15：安装页没带 coverUrl 时，从草稿里补封面（完整编辑器/旧入口都能记住槽位图）。 */
         let coverForSlot = String(coverUrl || '');
@@ -217,16 +279,37 @@ export function InstallScreen() {
           const fromDraft = String((draft?.design as Record<string, any> | undefined)?.coverUri || '');
           if (fromDraft) coverForSlot = fromDraft;
         }
-        await rememberSlotFace(deviceId, slot, {designId, name: cleanName, coverUrl: coverForSlot, faceId: result.faceId}).catch(() => null);
-        /* FX-2237al：「已装到手表」标记只在这里写（简易编辑器回来时据此显示），
-           以前写完被别的重构删掉了，徽章就再也没出现过。 */
-        await kv.set(`installed:design:${designId}`, new Date().toISOString()).catch(() => {});
+        /* 第 16 轮：本机附属记录保存失败不再静默吞掉 —— 单独留痕并在完成页明确提示，但不抹掉已经确认的安装结果。 */
+        const warnings: string[] = [];
+        try {
+          await rememberSlotFace(deviceId, slot, {designId, name: cleanName, coverUrl: coverForSlot, faceId: result.faceId});
+        } catch (e) {
+          warnings.push('槽位封面记录');
+          track('slot_meta_fail', {ok: false, message: e instanceof Error ? e.message : String(e)});
+        }
+        /* FX-2237al：「已装到手表」标记只在这里写（简易编辑器回来时据此显示）。 */
+        try {
+          await kv.set(`installed:design:${designId}`, new Date().toISOString());
+        } catch (e) {
+          warnings.push('已安装标记');
+          track('installed_mark_fail', {ok: false, message: e instanceof Error ? e.message : String(e)});
+        }
+        if (warnings.length) setWarn(`手表已确认这个槽位，但本机${warnings.join('、')}没保存成功；不影响手表上的表盘。`);
         setStage('done');
         await loadSlots();
       } catch (e) {
-        track('send_fail', {ok: false, ms: Date.now() - sendStartedAt, message: e instanceof Error ? e.message : 'install_failed'});
-        setError(e instanceof Error ? e.message : '安装失败');
+        const info = classifyInstallError(e);
+        track(info.trackStep, {
+          ok: false,
+          ms: Date.now() - sendStartedAt,
+          message: `${info.code || info.kind}: ${info.message}`,
+        });
+        if (info.kind === 'cancelled') setError('已取消发送，安装没有完成。请重新连接手表后再试。');
+        else if (info.kind === 'disconnected') setError('传输中手表断开了，安装没有完成。请重新连接后重试。');
+        else if (info.kind === 'timeout') setError(`传输超时，安装没有完成：${info.message}`);
+        else setError(info.message);
         setStage('choose');
+        setCancelRequested(false);
         /* 如果还没开始写块就失败（认证 / 槽位已变），链路还在：立即重读槽位让用户看到最新状态。 */
         if (bleSession.connected) void loadSlots();
       }
@@ -274,7 +357,8 @@ export function InstallScreen() {
 
   const pickSlot = (index: number) => {
     if (stage === 'sending') return;
-    if (slotEmpty(slots?.[index])) {
+    if (!slots || index < 0 || index >= slots.length) return;
+    if (slotEmpty(slots[index])) {
       setSelected(index);
       return;
     }
@@ -318,8 +402,15 @@ export function InstallScreen() {
                 已安装{nameReady ? `「${cleanName}」` : '表盘'}
               </Text>
               <Text variant="caption" color="muted" align="center" style={styles.sendingMeta}>
-                快去手表上看看吧
+                {verification === INSTALL_VERIFICATION.TRANSFER_ONLY
+                  ? '传输已确认（重装同款时槽位清单分不出新旧），请到手表上确认实际显示。'
+                  : '手表槽位清单已确认，请到手表上确认实际显示。'}
               </Text>
+              {warn ? (
+                <Text variant="caption" color="warn" align="center" style={styles.sendingMeta}>
+                  {warn}
+                </Text>
+              ) : null}
               <Button label="完成" full onPress={() => nav.goBack()} style={styles.doneBtn} />
             </>
           ) : (
@@ -330,6 +421,24 @@ export function InstallScreen() {
               <Text variant="label" color="muted2" align="center" style={styles.sendingHint}>
                 {sendingHint}
               </Text>
+              <Button
+                label={cancelRequested ? '正在取消…' : '取消发送'}
+                variant="secondary"
+                full
+                disabled={cancelRequested}
+                onPress={() => {
+                  if (cancelRequested) return;
+                  cancelRef.current = true;
+                  setCancelRequested(true);
+                  trackInstallStep('cancel_request', {
+                    ok: true,
+                    mode: 'ble',
+                    watchfaceId: watchKey,
+                    firmwareType: connectedTargetId,
+                  });
+                }}
+                style={styles.cancelBtn}
+              />
             </>
           )}
         </View>
@@ -352,50 +461,35 @@ export function InstallScreen() {
       <ScrollView
         contentContainerStyle={{paddingHorizontal: space.screenPadding, paddingBottom: insets.bottom + 120}}
         showsVerticalScrollIndicator={false}>
-        {/* FX-2318：市场/上架作品按上架名安装（只读，不能改名）；自己的作品/改编稿才给输入框改名。 */}
-        <View style={styles.nameCard}>
-          <View style={styles.nameHead}>
-            <Icon name="text" size={18} color={allowRename && !nameReady ? colors.err : colors.accent} />
-            <Text variant="secondary" weight="700">
-              表盘名称
+        {/* 2026-12-18（站长）：安装别人的表盘（市场/官方模板/导入/改编）不显示名称卡，
+            直接用对方原名；只有自己原创的作品才在这里给输入框改名。 */}
+        {allowRename ? (
+          <View style={styles.nameCard}>
+            <View style={styles.nameHead}>
+              <Icon name="text" size={18} color={!nameReady ? colors.err : colors.accent} />
+              <Text variant="secondary" weight="700">
+                表盘名
+              </Text>
+            </View>
+            <TextInput
+              value={name}
+              onChangeText={value => {
+                setName(value);
+                if (error) setError('');
+              }}
+              placeholder="输入表盘名"
+              placeholderTextColor={colors.muted2}
+              maxLength={40}
+              style={[styles.nameInput, !nameReady && styles.nameInputMissing]}
+              accessibilityLabel="表盘名"
+            />
+            <Text variant="label" color={nameReady ? 'muted2' : 'err'} style={styles.nameHint}>
+              {nameReady
+                ? '安装后，手表槽位和「我的表盘」都会用这个名字；自己的作品可以在这里改名。'
+                : '先给它起个名字，再安装。'}
             </Text>
-            {allowRename && !nameReady ? (
-              <Text variant="label" weight="700" color="err">
-                必填
-              </Text>
-            ) : null}
           </View>
-          {allowRename ? (
-            <>
-              <TextInput
-                value={name}
-                onChangeText={value => {
-                  setName(value);
-                  if (error) setError('');
-                }}
-                placeholder="安装前给这块表盘起个名字"
-                placeholderTextColor={colors.muted2}
-                maxLength={40}
-                style={[styles.nameInput, !nameReady && styles.nameInputMissing]}
-                accessibilityLabel="表盘名称，必填"
-              />
-              <Text variant="label" color={nameReady ? 'muted2' : 'err'} style={styles.nameHint}>
-                {nameReady
-                  ? '安装后，手表槽位和「我的表盘」都会用这个名字；自己的作品可以在这里改名。'
-                  : '请填一个名字再安装；装完后这个名字会留在手表槽位记录里。'}
-              </Text>
-            </>
-          ) : (
-            <>
-              <Text variant="secondary" weight="700" numberOfLines={2} style={styles.nameFixed}>
-                {cleanName || '未命名表盘'}
-              </Text>
-              <Text variant="label" color="muted2" style={styles.nameHint}>
-                按上架名称安装，安装后手表上显示的名字与这里一致，不能在这里改名。
-              </Text>
-            </>
-          )}
-        </View>
+        ) : null}
 
         {conn.connected ? (
           <Text variant="caption" color="muted" style={styles.lead}>
@@ -423,6 +517,10 @@ export function InstallScreen() {
                 rows.map((row, rowIndex) => (
                   <View key={`row-${rowIndex}`} style={[styles.slotRow, rowIndex === 0 && styles.slotRowGap]}>
                     {row.map(index => {
+                      /* 手表只报告了 N 个槽位时，不显示/不响应超出 N 的格子（否则会误点不存在的槽位）。 */
+                      if (slots && index >= slots.length) {
+                        return <View key={index} style={styles.slotCell} />;
+                      }
                       const occupied = !slotEmpty(slots[index]);
                       const on = selected === index;
                       /* 本地记的封面只在「槽位里还是那个 faceId」时才可信。 */
@@ -512,7 +610,7 @@ export function InstallScreen() {
             ) : null}
             {slots && !slotsError && usedCount >= slots.length ? (
               <Text variant="label" color="muted2" style={styles.fullNote}>
-                10 个槽位都占满了 —— 直接点一个槽位就能用新表盘替换它，不需要先删表盘。
+                这 ${slots.length} 个槽位都占满了 —— 直接点一个槽位就能用新表盘替换它，不需要先删表盘。
               </Text>
             ) : null}
           </>
@@ -711,13 +809,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   nameInputMissing: {borderWidth: 1, borderColor: colors.err},
-  nameFixed: {
-    borderRadius: radius.md,
-    backgroundColor: colors.panel2,
-    paddingHorizontal: space.m,
-    paddingVertical: 12,
-    fontSize: 16,
-  },
   nameHint: {marginTop: space.s, lineHeight: 18},
   connectCard: {
     marginTop: space.l,
@@ -809,4 +900,5 @@ const styles = StyleSheet.create({
   sendingMeta: {marginTop: space.s, lineHeight: 20},
   sendingHint: {marginTop: space.xl},
   doneBtn: {marginTop: space.xxl, alignSelf: 'stretch'},
+  cancelBtn: {marginTop: space.xl, alignSelf: 'stretch'},
 });

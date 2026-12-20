@@ -18,26 +18,31 @@ import RNFS from 'react-native-fs';
 import {decodeBase64, encodeBase64} from '../../data/local/base64';
 import {PUBLISH_MODELS} from '../../domain/publishModels';
 import {buildProjectPackage} from '../../editor-core/package.mjs';
-import {componentOfLayer, designJsonFromEditor, simpleBackgroundZoom, buildHybridDesignFromSource as buildHybridDesignFromSourceCore} from '../../editor-core/designFromEditor.mjs';
+import {componentOfLayer, designJsonFromEditor, simpleBackgroundZoom, metricIconAssetBase, buildHybridDesignFromSource as buildHybridDesignFromSourceCore, AOD_BG_IMAGE_ID} from '../../editor-core/designFromEditor.mjs';
+import {sourceSnapshotRequirement} from '../../editor-core/SourceEditModel.mjs';
+import {slotIconKey, stableHash, mimeOfPath} from '../../../../src/watchfaces/editor/ResourceResolver.mjs';
 import {normalizeDesignForPublish} from '../../../../src/watchfaces/editor/DesignRepair.mjs';
 import {buildZipStored} from '../../../../src/watchfaces/editor/DesignPackage.mjs';
 import {resolveImportSourceAssets} from '../../../../src/watchfaces/editor/ImportSourceAssets.mjs';
+import {previewDateRole} from '../../../../src/watchfaces/editor/PreviewDateLanguage.mjs';
 import {batteryFrameSizingPlan} from '../../../../src/watchfaces/editor/BatteryIconSizing.mjs';
 import {stateIconPlan} from '../../../../src/watchfaces/editor/StateIcons.mjs';
-import {applyModeOverrides} from '../../../../src/watchfaces/editor/DesignModes.mjs';
+import {aodPreviewDesign} from '../../../../src/watchfaces/editor/AodPreview.mjs';
 import {withProjectedLayers} from '../../../../src/watchfaces/editor/DesignLayerModel.mjs';
 import {filterHiddenGroupsForPublish} from '../../../../src/watchfaces/editor/EditorGroups.mjs';
 import {fontIdForComponent, officialKindFor, withFontIds} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {getIconPaint, registerIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {defaultControlIconGlyph} from '../../../../src/watchfaces/editor/DesignRenderIcons.mjs';
+import {collectControlSlotIconFonts, formatControlIconIssue} from '../../../../src/watchfaces/editor/ControlSlotIcons.mjs';
 import {DESIGN_CONTROL_METRICS, DESIGN_TYPE_DEFAULTS} from '../../../../src/watchfaces/editor/DesignComponentDefaults.mjs';
 import {configAssetPlan} from '../../../../src/watchfaces/editor/ConfigAssets.mjs';
 import {metricIconSlot} from '../../../../src/watchfaces/editor/IconSlot.mjs';
 import {planStateIconFrame, statusFrameHeight} from '../../../../src/watchfaces/editor/StatusFramePlan.mjs';
 import {toAuthoringCoords, toEditorCoords} from '../../../../src/watchfaces/editor/EditorMaster.mjs';
 import {fetchIconsByIds} from '../../data/remote/iconLibrary';
-import {compilePackage, normalizeOfficialFont, normalizeTargetId, renderDesignPreview, renderIconPng, renderScaledPngs} from '../../engine/bridge';
+import {compilePackage, imageDataUrlToPng, normalizeOfficialFont, normalizeTargetId, renderDesignPreview, renderIconPng, renderScaledPngs} from '../../engine/bridge';
 import {buildWizardPayload} from '../editor/wizard/wizardPreview';
+import {materializePaintedGlyphLayers} from '../editor/wizard/paintedGlyphs';
 import {PUBLISH_PREVIEW_AT} from '../../../../src/watchfaces/editor/PreviewSamples.mjs';
 import {buildRenderPayload} from '../editor-pro/renderPayload';
 import {buildPublishZip} from '../editor-pro/projectPackage';
@@ -115,6 +120,88 @@ async function bytesOfUri(uri: string): Promise<Uint8Array | null> {
   }
 }
 
+/** 2026-12-18：相册 JPEG/WebP/GIF 位图 → 真 PNG data URL（PNG 原样返回）。
+ *  为什么必须转：设计包/编译链的图片资产路径按 `assets/images/<id>.png`，
+ *  而校验/编译器只解 PNG；相册默认返回 jpeg，过去打出来是 bgphoto.jpg ⇒
+ *  安装页爆红 `[IMAGE_ASSET_MISSING] design/background/imageId ... assets/images/bgphoto.png`。
+ *  这里在打包前统一转 PNG（最长边 ≤ maxSide），设计引用与包内文件就一致了。 */
+async function normalizeImageUriToPng(uri: unknown, maxSide = 800): Promise<string> {
+  const text = String(uri || '').trim();
+  if (!text) return '';
+  if (/^data:image\/png[;,]/i.test(text)) return text;
+  let source = text;
+  if (!source.startsWith('data:')) {
+    source = await uriToDataUrl(source);
+    if (!source) return '';
+  }
+  if (!source.startsWith('data:image/')) return '';
+  const comma = source.indexOf(',');
+  if (comma < 0 || !source.slice(comma + 1).trim()) return '';
+  if (/^data:image\/png[;,]/i.test(source)) return source;
+  try {
+    const png = await imageDataUrlToPng(source, maxSide);
+    if (/^data:image\/png[;,]/.test(png)) return png;
+  } catch {
+    /* 转码失败保留原图，后续打包/校验会给出明确错误 */
+  }
+  return text;
+}
+
+async function normalizeImageLayerImages<T extends Record<string, any>>(layer: T): Promise<T> {
+  if (!layer || typeof layer !== 'object') return layer;
+  const next: Record<string, any> = {...layer};
+  if (typeof next.imageData === 'string' && next.imageData) {
+    const png = await normalizeImageUriToPng(next.imageData, 800);
+    if (png) next.imageData = png;
+    else {
+      /* 旧草稿指向已失效的本机文件：清掉悬空引用，别让打包/校验再报缺图爆红。 */
+      delete next.imageData;
+      if (next.kind === 'image' || next.kind === 'bgImage') next.imageId = undefined;
+    }
+  }
+  if (typeof next.iconImage === 'string' && next.iconImage) {
+    const png = await normalizeImageUriToPng(next.iconImage, 800);
+    if (png) next.iconImage = png;
+    else delete next.iconImage;
+  }
+  if (next.slotIcons && typeof next.slotIcons === 'object' && !Array.isArray(next.slotIcons)) {
+    const icons: Record<string, any> = {};
+    for (const [metric, spec] of Object.entries(next.slotIcons as Record<string, any>)) {
+      if (spec && typeof spec === 'object' && typeof spec.image === 'string') {
+        const png = await normalizeImageUriToPng(spec.image, 800);
+        if (png) icons[metric] = {...spec, image: png};
+        else {
+          const {image: _drop, ...rest} = spec;
+          if (Object.keys(rest).length) icons[metric] = rest;
+        }
+      } else {
+        icons[metric] = spec;
+      }
+    }
+    next.slotIcons = icons;
+  }
+  return next as T;
+}
+
+async function normalizeEditorImagesToPng(design: EditorDesignLike): Promise<EditorDesignLike> {
+  const out: Record<string, any> = {...(design as any)};
+  if (out.backgroundImage) out.backgroundImage = await normalizeImageUriToPng(out.backgroundImage, 800);
+  if (out.sourceAodBackgroundDataUrl) {
+    out.sourceAodBackgroundDataUrl = await normalizeImageUriToPng(out.sourceAodBackgroundDataUrl, 800);
+  }
+  if (Array.isArray(out.layers)) {
+    out.layers = await Promise.all((out.layers as any[]).map((layer) => normalizeImageLayerImages(layer)));
+  }
+  if (out.aod && typeof out.aod === 'object' && Array.isArray(out.aod.layers)) {
+    out.aod = {...out.aod, layers: await Promise.all((out.aod.layers as any[]).map((layer) => normalizeImageLayerImages(layer)))};
+  }
+  if (out.aod && typeof out.aod === 'object' && typeof (out.aod as any).backgroundImage === 'string' && (out.aod as any).backgroundImage) {
+    const aodPng = await normalizeImageUriToPng(String((out.aod as any).backgroundImage), 800);
+    out.aod = {...out.aod, ...(aodPng ? {backgroundImage: aodPng} : {backgroundImage: undefined})};
+  }
+  return out as EditorDesignLike;
+}
+
 function targetResolution(targetId: string): number {
   const normalized = normalizeTargetId(targetId);
   const hit = PUBLISH_MODELS.find(item => item.targetId === normalized);
@@ -160,6 +247,12 @@ export async function buildFontPlan(
   }
   const officialFonts: Record<string, {kind: string; dataUrls: string[]; w: number; h: number}> = {};
   const k = targetScreen > 0 ? targetScreen / 800 : 1;
+  /* FX-2655：源包导入时 langFonts/slotFonts/aodFont 里的 fontSize 记的是**源机型 px**
+     （ImportCorosPackage 的 fontSizeOf 取源帧高，没跟设计稿一起放大到 800 母版）。
+     以前直接乘 targetScreen/800，390 源包的中文星期 39px → 目标 390 只剩 19px（缩了一半 ⇒ 上表像像素块、
+     800 预览封面也小一圈）。这类自己的 fontSize 要按「源机型 → 目标机型」换算。 */
+  const sourceScreen = Number((design as any)?.importMeta?.sourceConfig?.screen) || 0;
+  const nestedK = sourceScreen > 0 && sourceScreen !== 800 ? targetScreen / sourceScreen : k;
   for (const key of Object.keys(sources)) {
     const src = sources[key];
     if (!src || !Array.isArray(src.images) || !src.images.length) continue;
@@ -172,20 +265,26 @@ export async function buildFontPlan(
        （如中文星期整幅竖排 691px，英文 66px）；以前统一按组件 66 缩成 7×32，中文字模全糊/看不见。
        槽位/AOD/语言字模都按各自条目里的 fontSize 归一化，与源 config 的 rect 高宽对得上。 */
     let fontSize = Number(style.fontSize) || 40;
+    let nestedOwnSize = false;
     if (keyParts.length >= 2 && baseId === String(component?.id || '')) {
       const role = keyParts[1];
       if ((role === 'high' || role === 'low') && style.slotFonts?.[role]?.fontSize) {
         fontSize = Number(style.slotFonts[role].fontSize) || fontSize;
+        nestedOwnSize = true;
       } else if (role === 'aod' && style.aodFont?.fontSize) {
         fontSize = Number(style.aodFont.fontSize) || fontSize;
+        nestedOwnSize = true;
       } else if (style.langFonts?.[role] && typeof style.langFonts[role] === 'object') {
         const table = style.langFonts[role] as Record<string, any>;
         const rest = keyParts.slice(2).join(':');
         const info = table[rest] || (keyParts[2] !== undefined ? table[keyParts[2]] : null);
-        if (info && Number(info.fontSize) > 0) fontSize = Number(info.fontSize);
+        if (info && Number(info.fontSize) > 0) {
+          fontSize = Number(info.fontSize);
+          nestedOwnSize = true;
+        }
       }
     }
-    const height = Math.max(8, Math.round(fontSize * k));
+    const height = Math.max(8, Math.round(fontSize * (nestedOwnSize ? nestedK : k)));
     /* 2026-12-15（对账工具 tools/watchface-recon.mjs 实测）：App 以前的 normalizeFont 只做
        「每帧各自拉高到 height」，跟网页 ensureOfficialFonts 差了三件事：
          · 导入官方稿的 mask 字模（officialFont.mask=true）没有按亮度当 alpha 并染成组件颜色
@@ -246,6 +345,17 @@ export async function buildFontPlan(
  * 之前 App 的引擎页若还是旧版（不认 fontPlan），字模没进包、fontId 被 dropMissingFontRefs 清空，
  * 固件就退回底稿里 800 母版的 recovered 字模（96×207）铺在 390 屏上 ⇒ 巨大/重叠/糊成一团。
  */
+/** 与 DesignCorosCompile.fontFrameMinimum 同一口径：字库目录至少要有多少帧。 */
+function minFontFrames(fontId: string): number {
+  const base = String(fontId).replace(/__aod$/, '');
+  if (base.startsWith('wi_') || base.startsWith('ctl_') || base.endsWith('__high')) return 1;
+  if (base.endsWith('__ampm')) return 2;
+  if (base.endsWith('__week') || base.includes('__week_')) return 7;
+  if (base.endsWith('__month') || base.includes('__month_')) return 12;
+  if (base.endsWith('__battery')) return 12;
+  return 10;
+}
+
 function materializeOfficialFontsForPackage(
   design: Record<string, any>,
   officialFonts: Record<string, {kind?: string; dataUrls?: string[]; w?: number; h?: number}>,
@@ -263,6 +373,9 @@ function materializeOfficialFontsForPackage(
       if (bytes?.length) frames.push({name: `${String(index).padStart(2, '0')}.png`, bytes});
     });
     if (!frames.length) return;
+    /* 帧数不足的官方字模不进包（进了也会被编译端 FONT_ASSETS_INCOMPLETE 整单拒绝）：
+       宁可让 dropMissingFontRefs 清空 fontId 回退模板字体，也不要安装页爆红。 */
+    if (frames.length < minFontFrames(fid)) return;
     fonts.push({id: fid, frames});
     fontIds.add(fid);
   };
@@ -422,6 +535,8 @@ async function renderSimpleBake(
   backgroundPngBase64: string;
   background800PngBase64: string;
   foregroundPngBase64?: string;
+  aodBackgroundPngBase64?: string;
+  aodBackground800PngBase64?: string;
 }> {
   const STATIC = new Set(['text', 'shape', 'image', 'bgImage']);
   const staticAll = (design.layers || []).filter((layer: any) => layer && layer.visible !== false && STATIC.has(String(layer.kind)));
@@ -432,6 +547,8 @@ async function renderSimpleBake(
     backgroundPngBase64: string;
     background800PngBase64: string;
     foregroundPngBase64?: string;
+    aodBackgroundPngBase64?: string;
+    aodBackground800PngBase64?: string;
   } = {backgroundPngBase64: '', background800PngBase64: ''};
   const bakeDesignFor = (layers: any[]): EditorDesignLike => ({
     ...design,
@@ -454,15 +571,65 @@ async function renderSimpleBake(
   };
   /* 前景图层单独烘焙成一张 800×800 透明 PNG（编译链会把它做成 Fg.png，真的盖在时间上面）；
      以前 App 只把它算进背景烘焙又被 filter 掉，结果前景图装到表上直接消失。 */
+  /* FX-2630：非官方源稿（纯简易自建稿）也与网页 bakeStaticForPublish 同链 —— 把动态数据层的
+     默认/自选图标（步数 / 心率 / 卡路里）和单位烘进背景；否则画布/预览有图标、装表后消失。 */
+  const renderBakeAt = async (layers: any[], size: number): Promise<string> => {
+    const allDesign = bakeDesignFor(design.layers || []);
+    /* 用全量设计构造 payload（动态层自选图标的素材才会进 assets）；再换回只含静态层的 design。 */
+    let built = await buildWizardPayload(allDesign as any, size, {aod: false});
+    if (!built) built = await buildWizardPayload(bakeDesignFor(layers) as any, size, {backgroundOnly: true});
+    if (!built) throw new Error('静态层烘焙失败：设计稿为空');
+    const fullJson = designJsonFromEditor(allDesign as any, {allowEmptyComponents: true}) as {ok?: boolean; design?: Record<string, any>};
+    if (!fullJson?.ok || !fullJson.design) {
+      throw new Error('静态层烘焙失败：设计稿为空');
+    }
+    /* FX-2631：静态组件从完整设计里筛（含组合日期拆出的「月 / 日」字面 text），
+       不再只看原简易图层的 kind —— 否则那些字面层只进 bakeOverlay，不会被烘焙进背景。 */
+    const staticComponents = (Array.isArray(fullJson.design.components) ? fullJson.design.components : [])
+      .filter((c: any) => c && ['text', 'shape', 'image'].includes(String(c.type))
+        && !(c.type === 'image' && (String(c.binding?.layer || '') === 'foreground' || c.style?.foreground === true)));
+    const staticDesign = {...fullJson.design, components: staticComponents};
+    const payload = built.payload as Record<string, any>;
+    payload.design = staticDesign;
+    payload.bakeMode = true;
+    payload.bakeOverlay = {
+      drawIcons: true,
+      drawExtras: true,
+      design: fullJson.design,
+      templateFonts: null,
+    };
+    const rendered = await renderDesignPreview(payload as any);
+    return dataUrlBase64(rendered.dataUrl);
+  };
   if (foreground.length) out.foregroundPngBase64 = await renderAt(foreground, 800, true);
-  out.backgroundPngBase64 = await renderAt(baked, screen);
-  out.background800PngBase64 = screen === 800 ? out.backgroundPngBase64 : await renderAt(baked, 800);
+  out.backgroundPngBase64 = await renderBakeAt(baked, screen);
+  out.background800PngBase64 = screen === 800 ? out.backgroundPngBase64 : await renderBakeAt(baked, 800);
+  /* FX-2633：息屏静态层（文字/图片/形状）要烘进 AODbg（与网页 bakeAodStaticForPublish /
+     完整编辑器 renderFullBake 同一条链）。以前简易编译只烘亮屏背景 ⇒ 息屏静态层全丢，
+     手表睡眠模式只剩 AOD 纯色底（站长 2026-12-17 实测「息屏完全纯色」）。
+     没有 AOD 静态层时返回空，让编译链按 AOD 底色/专属背景图生成。 */
+  const renderAodBakeAt = async (size: number): Promise<string> => {
+    /* V2-14：去掉 `design.aod.layers.length` 门禁 —— 「无 AOD / 继承亮屏 / 仅改息屏底色」
+       也可能有要烘进 AODbg 的静态层（继承亮屏的 text/shape）或只需走真实 AOD 口径；
+       是否真有静态层由 buildWizardPayload(aod:true) → aodPreviewDesign 后统一判定。 */
+    const built = await buildWizardPayload(design as any, size, {aod: true});
+    if (!built) return '';
+    const aodDesign = built.payload.design as Record<string, any>;
+    const staticComponents = (Array.isArray(aodDesign.components) ? aodDesign.components : [])
+      .filter((c: any) => c && c.visible !== false
+        && ['text', 'shape', 'image'].includes(String(c.type))
+        && !(String(c.type) === 'image' && (String(c.binding?.layer || '') === 'foreground' || c.style?.foreground === true)));
+    if (!staticComponents.length) return '';
+    const payload = {...built.payload, design: {...aodDesign, components: staticComponents}, bakeMode: true};
+    const rendered = await renderDesignPreview(payload as any);
+    return dataUrlBase64(rendered.dataUrl);
+  };
+  const aodBaked = await renderAodBakeAt(screen);
+  if (aodBaked) {
+    out.aodBackgroundPngBase64 = aodBaked;
+    out.aodBackground800PngBase64 = screen === 800 ? aodBaked : await renderAodBakeAt(800);
+  }
   return out;
-}
-
-/** 官方导入稿的简易编辑器：把简化图层改动叠加回源稿（实现移到 editor-core，预览与编译共用同一份）。 */
-function buildHybridDesignFromSource(design: EditorDesignLike): Record<string, any> | null {
-  return buildHybridDesignFromSourceCore(design as any) as Record<string, any> | null;
 }
 
 /** 从简易稿里保存的官方源文件清单重建原始底包（供原件直出/底稿素材/未建模键透传）。 */
@@ -476,9 +643,11 @@ async function simpleSourceEntries(design: EditorDesignLike, screen: number): Pr
     const comma = url.indexOf(',');
     if (comma < 0) continue;
     const bytes = decodeBase64(url.slice(comma + 1));
-    const rel = String(file?.name || '').replace(/^watchface_\d+x\d+\//, '').replace(/^\/+/, '');
-    if (!rel || !bytes?.length) continue;
-    entries.push({path: `${dir}/${rel}`, data: bytes});
+    const rawRel = String(file?.name || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    /* 严格 V2 07：已带源分辨率目录的条目原样保留（两尺寸同名异图不压成一个路径）。 */
+    const rel = /^watchface_\d+x\d+\//.test(rawRel) ? rawRel : `${dir}/${rawRel}`;
+    if (!rawRel || !bytes?.length) continue;
+    entries.push({path: rel, data: bytes});
   }
   const srcCfg = (design as any).importMeta?.sourceConfig || {};
   const enc = new TextEncoder();
@@ -511,12 +680,23 @@ export async function compileSimpleDesign(
   targetId: string,
   onProgress?: (ratio: number | null, label: string) => void,
 ): Promise<CompileOutcome> {
-  const normalizedTarget = normalizeTargetId(targetId || design.targetId || 'pace-4');
+  const requestedTarget = normalizeTargetId(targetId || design.targetId || 'pace-4');
+  /* 旧草稿/外部导入可能带着已下线的 targetId；不能到编译最后一步才报「未知机型」爆红，
+     收敛不到就按默认 PACE 4 继续（用户在安装页选的机型永远在 PUBLISH_MODELS 里）。 */
+  const normalizedTarget = PUBLISH_MODELS.some(item => item.targetId === requestedTarget) ? requestedTarget : 'pace-4';
   const screen = targetResolution(normalizedTarget);
+  /* FX-2631：用户从开源图标库选的远程字形（引擎字表没有）在导出前栅格成 PNG 资产，
+     单加步数/心率图标与控件槽图标都能随包烘焙，不再丢失。 */
+  design = await materializePaintedGlyphLayers(design, screen) as EditorDesignLike;
+  /* 相册 JPEG/WebP 照片在打包前统一转 PNG（否则 bgphoto.jpg 与校验器要的 .png 对不上，安装爆红）。 */
+  design = await normalizeEditorImagesToPng(design);
   onProgress?.(null, '正在准备设计稿…');
   const built = designJsonFromEditor(design as any, {
     targetId: normalizedTarget,
     name: design.name,
+    /* 纯壁纸 / 纯色表盘（用户删光了元素）也能装：编译链有 staticMode 静态包路径。
+       以前这里因为 components 为空直接抛「这一版没有任何可发布的元素」，安装页爆红。 */
+    allowEmptyComponents: true,
   } as any) as {ok?: boolean; design?: Record<string, any>; backgroundAsset?: boolean; imageIds?: string[]; message?: string};
   if (!built?.ok || !built.design) throw new Error(built?.message || '这一版没有任何可发布的元素');
   /* 2026-12-15（对账：±1px 几何差）：网页发布前会把 466 编辑稿 `toAuthoringCoords(exact)`
@@ -527,7 +707,13 @@ export async function compileSimpleDesign(
   /* 2026-12-15（站长：官方模板/官方表盘导入后字体、字模、很多元素丢失）：
      带源稿快照的导入稿走完整编译链：在官方原稿上叠加简单图层改动 + 原始源文件底包，
      不再用简化模型重造整张表；没编辑过时与原表盘（Link/库 ZIP）同一条原件直出路径。 */
-  const hybridDesign = buildHybridDesignFromSource(design);
+  const hybridDesign = buildHybridDesignFromSourceCore(design as any);
+  if (!hybridDesign) {
+    const requirement = sourceSnapshotRequirement(design as Record<string, any>);
+    if (requirement.required) {
+      throw new Error(`缺少原设计快照（${requirement.reason}），已禁止按简化图层重新编译覆盖原包；请重新导入源包。`);
+    }
+  }
   const slotImageByKey = simpleSlotImageMap(design);
   if (hybridDesign) {
     const sourceEntries = await simpleSourceEntries(design, screen);
@@ -542,11 +728,26 @@ export async function compileSimpleDesign(
       const hybridAssets: {id: string; ext: string; bytes: Uint8Array}[] = [];
       const addHybridAsset = async (id: string, uri: unknown) => {
         const key = String(id || '').trim();
-        if (!key || hybridAssets.some(a => a.id === key)) return;
+        if (!key) return;
         const bytes = await bytesOfUri(String(uri || ''));
-        if (bytes && bytes.length) hybridAssets.push({id: key, ext: extOfUri(String(uri || '')), bytes});
+        if (!bytes || !bytes.length) return;
+        const ext = extOfUri(String(uri || ''));
+        const hash = stableHash(bytes);
+        const sameId = hybridAssets.find(a => a.id === key);
+        if (sameId) {
+          /* 同键同字节共享；同键异图不覆盖也不丢：确定性内容后缀并保留两份字节。 */
+          if (sameId.bytes && stableHash(sameId.bytes) === hash) return;
+          const disambiguated = `${key}__${hash.slice(0, 8)}`;
+          if (!hybridAssets.some(a => a.id === disambiguated)) {
+            hybridAssets.push({id: disambiguated, ext, bytes});
+          }
+          return;
+        }
+        hybridAssets.push({id: key, ext, bytes});
       };
       if (design.backgroundImage) await addHybridAsset('bgphoto', design.backgroundImage);
+      /* FX-2657：用户确认烧屏风险后自选/更换的息屏壁纸，字节随包（assets/images/aod_bg_photo.png）。 */
+      if ((design.aod as any)?.backgroundImage) await addHybridAsset(AOD_BG_IMAGE_ID, (design.aod as any).backgroundImage);
       const scanHybridImages = async (layers: any[]) => {
         for (let i = 0; i < layers.length; i += 1) {
           const layer: any = layers[i];
@@ -554,6 +755,13 @@ export async function compileSimpleDesign(
           if ((layer.kind === 'image' || layer.kind === 'bgImage') && layer.imageId && layer.imageData) {
             await addHybridAsset(String(layer.imageId), layer.imageData);
           }
+          if (layer.kind === 'slot' && layer.slotIcons && typeof layer.slotIcons === 'object') {
+            for (const [metric, spec] of Object.entries(layer.slotIcons as Record<string, any>)) {
+              if (spec?.image) await addHybridAsset(slotIconKey(layer, metric, String(spec.image)), spec.image);
+            }
+          }
+          /* FX-2630：独立数据层自选官方 PNG 图标随包（assets/images/<base>.png）。 */
+          if (layer.iconImage) await addHybridAsset(metricIconAssetBase(layer, i, layer.kind), layer.iconImage);
         }
       };
       await scanHybridImages(design.layers || []);
@@ -574,11 +782,22 @@ export async function compileSimpleDesign(
 
   const assets: {id: string; ext: string; bytes: Uint8Array}[] = [];
   const addAsset = async (id: string, uri: unknown) => {
-    if (!id || assets.some(a => a.id === id)) return;
+    const key = String(id || '').trim();
+    if (!key) return;
     const bytes = await bytesOfUri(String(uri || ''));
-    if (bytes && bytes.length) assets.push({id, ext: extOfUri(String(uri || '')), bytes});
+    if (!bytes || !bytes.length) return;
+    const hash = stableHash(bytes);
+    const sameId = assets.find(a => a.id === key);
+    if (sameId) {
+      if (sameId.bytes && stableHash(sameId.bytes) === hash) return;
+      const disambiguated = `${key}__${hash.slice(0, 8)}`;
+      if (!assets.some(a => a.id === disambiguated)) assets.push({id: disambiguated, ext: extOfUri(String(uri || '')), bytes});
+      return;
+    }
+    assets.push({id: key, ext: extOfUri(String(uri || '')), bytes});
   };
   if (built.backgroundAsset && design.backgroundImage) await addAsset('bgphoto', design.backgroundImage);
+  if ((design.aod as any)?.backgroundImage) await addAsset(AOD_BG_IMAGE_ID, (design.aod as any).backgroundImage);
   const scanImages = async (layers: any[]) => {
     for (let i = 0; i < layers.length; i += 1) {
       const layer: any = layers[i];
@@ -587,11 +806,12 @@ export async function compileSimpleDesign(
         await addAsset(String(layer.imageId), layer.imageData);
       }
       if (layer.kind === 'slot' && layer.slotIcons && typeof layer.slotIcons === 'object') {
-        const layerKey = sanitizeComponentId(layer.id, i);
         for (const [metric, spec] of Object.entries(layer.slotIcons as Record<string, any>)) {
-          if (spec?.image) await addAsset(`sloticons:${layerKey}:${metric}`, spec.image);
+          if (spec?.image) await addAsset(slotIconKey(layer, metric, String(spec.image), i), spec.image);
         }
       }
+      /* FX-2630：独立数据层自选官方 PNG 图标随包（distinct 资产 id 与 designFromEditor 一致）。 */
+      if (layer.iconImage) await addAsset(metricIconAssetBase(layer, i, layer.kind), layer.iconImage);
     }
   };
   await scanImages(design.layers || []);
@@ -651,11 +871,14 @@ export async function compileSimpleDesign(
   }
 
   onProgress?.(null, '正在打包设计包…');
-  const slotIconFonts = await collectSlotIconFonts(
+  const slotIconCollect = await collectSlotIconFonts(
     packagingDesign.components || [],
     screen,
     assetId => slotImageByKey.get(assetId),
-  ).catch(() => []);
+    {extraPages: [{page: 'aod', components: packagingDesign.modeOverrides?.aod?.components || packagingDesign.aod?.components || []}]},
+  );
+  const slotIconFonts = slotIconCollect.fonts;
+  const slotIconWarnings = slotIconCollect.issues.map(formatControlIconIssue);
   const pkg = buildProjectPackageSimple(packagingDesign, design.name || '我的表盘', normalizedTarget, assets, previewPng, slotIconFonts);
   if (!pkg.ok || !pkg.zip) throw new Error(pkg.message || '打包失败');
 
@@ -666,6 +889,8 @@ export async function compileSimpleDesign(
     {
       backgroundPngBase64: bake.backgroundPngBase64,
       background800PngBase64: bake.background800PngBase64,
+      ...(bake.aodBackgroundPngBase64 ? {aodBackgroundPngBase64: bake.aodBackgroundPngBase64} : null),
+      ...(bake.aodBackground800PngBase64 ? {aodBackground800PngBase64: bake.aodBackground800PngBase64} : null),
       ...(previewPng ? {coverPngBase64: encodeBase64(previewPng)} : null),
       fontsNativeScreen: screen,
       fontPlan,
@@ -673,7 +898,8 @@ export async function compileSimpleDesign(
       ...(hasSourceTemplate ? {srcTemplateId} : null),
     },
   );
-  return {bytes: result.bytes, sha256: result.sha256, magic: result.magic, warnings: result.warnings, packageZip: pkg.zip};
+  result.warnings = [...(result.warnings || []), ...slotIconWarnings];
+return {bytes: result.bytes, sha256: result.sha256, magic: result.magic, warnings: result.warnings, packageZip: pkg.zip};
 }
 
 /** 简易编辑器里用户选的控件槽图片图标（dataURL）；键与 designFromEditor 的 iconAssetId 同形。 */
@@ -686,6 +912,8 @@ function simpleSlotImageMap(design: EditorDesignLike): Map<string, string> {
     const componentId = rawId.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80) || `c${index}`;
     for (const [metric, spec] of Object.entries(layer.slotIcons as Record<string, any>)) {
       if (typeof spec?.image === 'string' && spec.image.startsWith('data:image/')) {
+        const hashedKey = slotIconKey(layer, metric, spec.image, index);
+        map.set(hashedKey, spec.image);
         map.set(`sloticons:${rawId}:${metric}`, spec.image);
         map.set(`sloticons:${componentId}:${metric}`, spec.image);
         map.set(`${rawId}:${metric}`, spec.image);
@@ -717,67 +945,26 @@ function buildProjectPackageSimple(
  * `control_<prefix>_icon = studio\ctl_<prefix>\00.png`；以前 App 只画在预览里，所以装表没变。
  *
  * 这是**可选能力**：任何一枚画不出来都只跳过这一枚，不拖垮整单编译。
+ * 固件字体目录命名契约：fontId = `ctl_${prefix}`（由 ControlSlotIcons 生成并写入 assets/fonts/ctl_<prefix>/00.png）。
  */
 async function collectSlotIconFonts(
   components: Record<string, any>[],
   screen: number,
   imageOf: (assetId: string) => string | undefined,
-): Promise<{id: string; frames: {name: string; bytes: Uint8Array}[]}[]> {
-  const out = new Map<string, {id: string; frames: {name: string; bytes: Uint8Array}[]}>();
-  for (const component of components || []) {
-    const binding = component?.binding && typeof component.binding === 'object' ? component.binding : {};
-    const style = component?.style && typeof component.style === 'object' ? component.style : {};
-    if (String(binding.metric || '') !== 'complication' && String(component?.type || '') !== 'complication') continue;
-    if (binding.showIcon === false) continue;
-    const selected: string[] = (Array.isArray(binding.controlMetrics) ? binding.controlMetrics : [])
-      .map(String)
-      .filter(Boolean);
-    if (!selected.length) continue;
-    const previewMetric = String(binding.controlPreview || selected[0] || '');
-    const perMetric = style.controlIcons && typeof style.controlIcons === 'object'
-      ? style.controlIcons as Record<string, Record<string, any>>
-      : {};
-    for (const metric of selected) {
-      const def = DESIGN_CONTROL_METRICS.find((item: any) => String(item.id) === metric);
-      /* 日期 / 日出 / 日落走编译链自己的 6 键/两段分支，不吃 ctl_ 目录。 */
-      if (!def || def.date || metric === 'sunrise' || metric === 'sunset') continue;
-      const prefix = String(def.iconPrefix || def.prefix || '');
-      if (!prefix) continue;
-      const fontId = `ctl_${prefix}`;
-      if (out.has(fontId)) continue;
-      const chosen = (perMetric[metric] && typeof perMetric[metric] === 'object')
-        ? perMetric[metric]
-        : (metric === previewMetric ? style : {});
-      const glyph = String(chosen.iconGlyph || '').trim();
-      const assetId = String(chosen.iconAssetId || '').trim();
-      const imageDataUrl = assetId ? imageOf(assetId) : '';
-      if (!glyph && !imageDataUrl) {
-        const fallback = String(defaultControlIconGlyph(metric) || '');
-        if (!fallback) continue;
-        let paint: any = getIconPaint(fallback);
-        if (!paint) {
-          try {
-            const [loaded] = await fetchIconsByIds([fallback]);
-            if (loaded?.paint) registerIconPaint(loaded.id, loaded.paint);
-            paint = loaded?.paint || getIconPaint(fallback);
-          } catch {
-            paint = null;
-          }
-        }
-        if (!paint) continue;
-        const size800 = metricIconSlot(component.box || {}, {iconScale: style.iconScale}).size;
-        const size = Math.max(4, Math.round(size800 * screen / 800));
-        const bytes = await renderIconPng({paint, color: String(chosen.color || style.iconColor || style.color || '#FFFFFF'), size});
-        if (bytes?.length) out.set(fontId, {id: fontId, frames: [{name: '00.png', bytes}]});
-        continue;
-      }
-      const size800 = metricIconSlot(component.box || {}, {iconScale: style.iconScale}).size;
-      const size = Math.max(4, Math.round(size800 * screen / 800));
-      if (imageDataUrl) {
-        const bytes = await renderIconPng({imageDataUrl, size});
-        if (bytes?.length) out.set(fontId, {id: fontId, frames: [{name: '00.png', bytes}]});
-        continue;
-      }
+  options: {
+    page?: string;
+    extraPages?: {page: string; components: Record<string, any>[]; hasAsset?: (assetId: string) => boolean}[];
+  } = {},
+) {
+  /* V2 10：规划/逐槽渲染/逐项错误都在 ControlSlotIcons.mjs（唯一真源）；这里只注入 App 的
+     WebView 渲染器与图标库加载器。不再整组吞成空数组：单槽失败只记本槽。 */
+  const pages = [{page: options.page || 'light', components: components || []}, ...(options.extraPages || [])];
+  return collectControlSlotIconFonts({
+    pages,
+    screen,
+    imageOf: imageOf as any,
+    defaultGlyphOf: defaultControlIconGlyph as any,
+    resolveGlyphPaint: async (glyph: string) => {
       let paint: any = getIconPaint(glyph);
       if (!paint) {
         try {
@@ -788,14 +975,11 @@ async function collectSlotIconFonts(
           paint = null;
         }
       }
-      if (!paint) continue;
-      const bytes = await renderIconPng({paint, color: String(chosen.color || style.iconColor || style.color || '#FFFFFF'), size});
-      if (bytes?.length) out.set(fontId, {id: fontId, frames: [{name: '00.png', bytes}]});
-    }
-  }
-  return [...out.values()];
+      return paint;
+    },
+    renderIconPng: async (payload: any) => renderIconPng(payload),
+  });
 }
-
 /* ---------------- 完整编辑器（EditorProject） ---------------- */
 
 export type FullProject = {
@@ -988,8 +1172,11 @@ async function renderFullBake(
   /* 2026-12-15（对账补齐）：息屏静态层（文字/图片/形状）也按网页 bakeAodStaticForPublish
      同一口径烘成 aodBackgroundPng —— 以前 App 不烘 AOD 背景，息屏静态文字/图片装表后消失。 */
   try {
-    const aodBase = applyModeOverrides(filterHiddenGroupsForPublish(design), 'aod');
-    const aodAll = withProjectedLayers(aodBase) as Record<string, any>;
+    /* V2-14：与 aodPreviewDesign / 网页口径统一：无自有 AOD 背景强制纯黑（不能把亮屏壁纸/底色
+       烘进 AODbg）、onlySelected 生效、前景图/sprites/backgroundElements 排除，再按静态层筛。
+       以前直接用 applyModeOverrides ⇒ 继承亮屏背景被烘进息屏，且 onlySelected/前景排除口径分叉。 */
+    const aodView = aodPreviewDesign(filterHiddenGroupsForPublish(design)) as Record<string, any>;
+    const aodAll = withProjectedLayers(aodView) as Record<string, any>;
     const aodBaked = ((aodAll.components || []) as any[]).filter((c: any) => isStatic(c) && !isForeground(c));
     if (aodBaked.length) {
       const aodDesign = withoutLayerArrays({...aodAll, components: aodBaked});
@@ -1194,8 +1381,8 @@ async function collectFullCompileExtras(
   /* ③ 状态图标 icons/c_stateIcon_<id>-<on|off>.png */
   for (const component of (design.components || []) as any[]) {
     if (!component || component.type !== 'stateIcon') continue;
-    const plan = stateIconPlan(component) as {on?: any; off?: any};
-    for (const frame of [plan.on, plan.off]) {
+    const plan = stateIconPlan(component) as {on?: any; off?: any; mode?: any};
+    for (const frame of [plan.on, plan.off, plan.mode]) {
       if (!frame || !frame.assetId) continue;
       const asset = resolved.assets?.get?.(frame.assetId);
       let dataUrl = String(asset?.frames?.[0] || '');
@@ -1293,7 +1480,31 @@ export async function compileFullProject(
     toEditorCoords(normalizeDesignForPublish(project.design).design as Record<string, any>),
     {exact: true},
   ) as Record<string, any>;
-  const cleanProject: FullProject = {...project, design: clean};
+  /* 2026-12-18：完整编辑器的本机照片同样转真 PNG —— 设计包内图片资产统一 .png，
+     避免 jpg/webp 在服务端或编译链再撞 IMAGE_ASSET_MISSING / *_UNSUPPORTED。 */
+  if (clean.background && typeof clean.background === 'object' && typeof clean.background.dataUri === 'string' && clean.background.dataUri) {
+    const png = await normalizeImageUriToPng(clean.background.dataUri, 800);
+    if (png) clean.background = {...clean.background, dataUri: png};
+  }
+  if (Array.isArray(clean.components)) {
+    clean.components = await Promise.all((clean.components as any[]).map(async (component: any) => {
+      const localUri = component?.style?.localUri;
+      if (typeof localUri !== 'string' || !localUri) return component;
+      const png = await normalizeImageUriToPng(localUri, 800);
+      return png && png !== localUri ? {...component, style: {...component.style, localUri: png}} : component;
+    }));
+  }
+  /* FX-2630：extraAssets（简易稿自选图标 / 新图）也要进渲染/烘焙用的 entries，
+     否则 style.iconAssetId 指向 `assets/images/<id>.png` 时 resolveImportSourceAssets 找不到，
+     预览与发布烘焙会退回默认字形（选了官方 PNG 图标不生效）。 */
+  const extraEntries = (options.extraAssets ?? [])
+    .filter((a) => a && a.id && a.bytes?.length)
+    .map((a) => ({path: `assets/images/${String(a.id)}.${String(a.ext || 'png')}`, data: a.bytes}));
+  const cleanProject: FullProject = {
+    ...project,
+    design: clean,
+    ...(extraEntries.length ? {entries: [...(project.entries || []), ...extraEntries]} : null),
+  };
   /* 2026-12-15（对账）：网页端 manifest.srcTemplateId（来自导入稿 design.importMeta.templateId）
    决定两件事：① withFontIds 的 fallbackToCustom（有源模板时不要把所有动态文字改成随包自定义字，
    否则官方模板字模被默认 Archivo 顶掉）；② 编译链的 srcTemplateId（info.json 血统/底稿回退）。
@@ -1338,6 +1549,19 @@ export async function compileFullProject(
            标记 normalized=true，引擎预览直接按原生格子画 —— 否则会对已上色的蒙版帧
            再走一次 maskKey（亮度再乘一层 alpha），预览变暗（official-91f144… 实测）。 */
         previewOfficial[key] = {kind: entry.kind, images: entry.dataUrls, w: entry.w, h: entry.h, normalized: true, baseWidth: 800};
+      }
+      /* FX-2632：预览画布已按系统语言切了日期语言（见 buildRenderPayload → PreviewDateLanguage），
+         但上面 previewPlan 的主键 `component.id` 仍是源包第一语言（英文）归一化帧。
+         这里把主键换成该组件选中语言（如 chinese）的归一化帧，否则编译封面/缩略图又显示英文星期。 */
+      for (const comp of Array.isArray(previewPayload.design?.components) ? previewPayload.design.components : []) {
+        if (!comp || comp.type !== 'date') continue;
+        const lang = String(comp.binding?.language || 'english');
+        if (!lang || lang === 'english') continue;
+        const langEntry = previewPlan.officialFonts?.[`${String(comp.id || '')}:${previewDateRole(comp)}:${lang}`];
+        if (!langEntry?.dataUrls?.length) continue;
+        previewOfficial[String(comp.id || '')] = {
+          kind: langEntry.kind, images: langEntry.dataUrls, w: langEntry.w, h: langEntry.h, normalized: true, baseWidth: 800,
+        };
       }
       if (Object.keys(previewOfficial).length) previewPayload.officialFonts = previewOfficial;
       else delete previewPayload.officialFonts;
@@ -1395,15 +1619,21 @@ export async function compileFullProject(
     for (const entry of cleanProject.entries || []) {
       const path = String(entry?.path || '').replace(/\\/g, '/');
       if (!path.includes(`assets/images/${id}.`)) continue;
-      if (entry.data?.length) return `data:image/png;base64,${encodeBase64(entry.data)}`;
+      if (entry.data?.length) {
+        const mime = mimeOfPath(path) || 'image/png';
+        return `data:${mime};base64,${encodeBase64(entry.data)}`;
+      }
     }
     return undefined;
   };
-  const slotIconFonts = await collectSlotIconFonts(
+  const slotIconCollect = await collectSlotIconFonts(
     packagingDesign.components || [],
     screen,
     imageDataUrlOf,
-  ).catch(() => []);
+    {extraPages: [{page: 'aod', components: packagingDesign.modeOverrides?.aod?.components || packagingDesign.aod?.components || []}]},
+  );
+  const slotIconFonts = slotIconCollect.fonts;
+  const slotIconWarnings = slotIconCollect.issues.map(formatControlIconIssue);
   const fontById = new Map<string, {id: string; frames: {name: string; bytes: Uint8Array}[]}>();
   for (const font of [...officialFonts.fonts, ...slotIconFonts, ...extras.fonts]) {
     const id = String(font?.id || '');
@@ -1463,5 +1693,6 @@ export async function compileFullProject(
     },
     options.publishMeta ?? (clean as Record<string, any>).publishMeta ?? null,
   );
-  return {bytes: result.bytes, sha256: result.sha256, magic: result.magic, warnings: result.warnings, packageZip: packaged.zip};
+  result.warnings = [...(result.warnings || []), ...slotIconWarnings];
+return {bytes: result.bytes, sha256: result.sha256, magic: result.magic, warnings: result.warnings, packageZip: packaged.zip};
 }

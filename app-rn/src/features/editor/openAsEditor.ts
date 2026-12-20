@@ -16,7 +16,8 @@ import RNFS from 'react-native-fs';
 import type {Design, EditorDesign} from '../../domain/types';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {saveDraft} from '../../data/local/drafts';
-import {saveProProject, removeProProject} from '../../data/local/proProject';
+import {removeProProject} from '../../data/local/proProject';
+import {saveSourceSnapshot, sourceSnapshotEntryFileUri} from '../../data/local/sourceSnapshot';
 import {setPendingProProject} from '../../data/local/pendingProProject';
 import {setPendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {materializeDesignAssets} from '../../data/local/materialize';
@@ -25,7 +26,6 @@ import {encodeBase64} from '../../data/local/base64';
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {editorDesignFromPackage, parseDesignPackage} from '../../engine/bridge';
 import {sha256Hex} from '../../engine/sha256';
-import {readZipStored} from '../../engine/zip';
 import {createProject} from '../../editor-core';
 import {decodeUtf8} from '../../editor-core/bytes.mjs';
 import {cloneAsRemix} from '../../../../src/watchfaces/editor/RemixModel.mjs';
@@ -42,7 +42,7 @@ export type MarketRemixPrepared = {
   sourceKey: string;
   manifest: Record<string, any>;
   design: Record<string, any>;
-  entries: {path: string; data: Uint8Array}[];
+  entries: {path: string; data: Uint8Array; method?: number; crc32?: number}[];
   coverUri?: string;
 };
 
@@ -124,19 +124,20 @@ export async function prepareMarketDesignRemix(
   }
 
   onProgress?.(0.8, '正在解析表盘…');
-  let files: {name: string; data: Uint8Array}[] = [];
-  try {
-    files = readZipStored(pkg.bytes);
-  } catch {
-    files = [];
+  /* 05 轮：可靠解压（STORE/DEFLATE + CRC + 路径/重复/上限校验）走引擎 parseDesignPackage；
+     不再用只认 STORE 的 readZipStored 并在异常时吞成空数组，也不只挑图片条目。 */
+  const parsed = await parseDesignPackage(pkg.bytes);
+  if (parsed.kind === 'bin') throw new Error('这是表盘 BIN，不能作为设计源包改编');
+  if (parsed.kind === 'archive') throw new Error('这是官方表盘原包（info.json + watchface_*），请用「官方表盘」入口');
+  if (!parsed.editable || (parsed.kind !== 'design' && parsed.kind !== 'layers')) {
+    throw new Error(`不支持的源包类型：${parsed.kind || 'unknown'}`);
   }
+  const files = (parsed.entries || []).map((entry: any) => ({name: entry.path || entry.name, data: entry.data}));
   const map = new Map(files.map(file => [file.name, file.data]));
-  let manifest = readJsonEntry(map, 'manifest.json');
-  let rawDesign = readJsonEntry(map, 'design.json');
-  if (!Object.keys(manifest).length || !Object.keys(rawDesign).length) {
-    const parsed = await parseDesignPackage(pkg.bytes);
-    manifest = parsed.manifest && typeof parsed.manifest === 'object' ? parsed.manifest : {};
-    rawDesign = parsed.design && typeof parsed.design === 'object' ? parsed.design : {};
+  const manifest: Record<string, any> = parsed.manifest && typeof parsed.manifest === 'object' ? parsed.manifest : {};
+  const rawDesign: Record<string, any> = parsed.design && typeof parsed.design === 'object' ? parsed.design : {};
+  if (!Object.keys(manifest).length && !Object.keys(rawDesign).length) {
+    throw new Error('下载到的设计源包缺少 manifest.json/design.json');
   }
   if (!Array.isArray(rawDesign.components) && !Array.isArray(rawDesign.layers)) {
     throw new Error('下载到的设计源包里没有可编辑的设计数据');
@@ -172,9 +173,13 @@ export async function prepareMarketDesignRemix(
     id,
     name: remixName,
   };
-  const entries = files
-    .filter(file => /\.(png|jpe?g|webp)$/i.test(file.name) && !/^preview\.png$/i.test(file.name))
-    .map(file => ({path: file.name.replace(/^\/+/, ''), data: file.data}));
+  /* 05 轮：保留源包全部条目（含非图片、manifest/design、预览），不按扩展名挑一部分。 */
+  const entries = (parsed.entries || []).map((entry: any) => ({
+    path: String(entry.path || entry.name).replace(/^\/+/, ''),
+    data: entry.data,
+    ...(entry.method !== undefined ? {method: entry.method} : null),
+    ...(entry.crc32 !== undefined ? {crc32: entry.crc32} : null),
+  }));
 
   const coverUri = await persistRemixCover(id, String(design.coverUrl || ''), map.get('preview.png'));
   if (coverUri) remixDesign.coverUri = coverUri;
@@ -192,26 +197,26 @@ export async function prepareMarketDesignRemix(
   /* 先把完整设计落一份到创作中心：即使随后在「用哪个编辑器改编」里点取消，
      这份表盘也已经下载好并能在创作中心看到（之后选简易会覆盖成同一 id 的简易稿）。 */
   onProgress?.(0.92, '正在保存到创作中心…');
-  try {
-    const project = createProject({
-      entries: prepared.entries,
-      design: prepared.design,
-      manifest: prepared.manifest,
-      name: prepared.name,
-    });
-    await saveProProject(prepared.id, project).catch(() => {});
-  } catch {
-    /* 工程落盘失败不拦草稿；选完整时还会再存一次 */
-  }
+  /* 先验证并原子保存共用源包快照（origin=remix）；失败显错，旧草稿/旧快照保持不变。
+     FX-2659（跟 Link 一致）：源包只在磁盘存这一份（快照），不再在改编阶段把 300+ 条目
+     再编码一遍写进完整工程（pyyl-projects）—— 完整编辑器打开时会用内存工程，冷启动
+     回退时用 draft + 这份快照重建工程，效果相同但进入编辑器前不再卡一大段。 */
+  await saveSourceSnapshot(prepared.id, {
+    kind: parsed.kind,
+    manifest: remixManifest,
+    design: remixDesign,
+    entries: prepared.entries,
+  }, {origin: 'remix'});
   await saveDraft({
     id: prepared.id,
     name: prepared.name,
     targetId: resolvedTarget,
+    origin: 'remix',
     updatedAt: now,
     design: prepared.design as unknown as EditorDesign,
     editorMode: 'advanced',
     ...(prepared.coverUri ? {coverUri: prepared.coverUri} : null),
-  } as any).catch(() => {});
+  } as any);
   onProgress?.(1, '改编稿已准备好');
   return prepared;
 }
@@ -232,26 +237,38 @@ export async function openMarketRemixInEditor(
       name: prepared.name,
     });
     setPendingProProject(id, project);
-    await saveProProject(id, project).catch(() => {});
-    await saveDraft({
+    mark(`nav:EditorPro:${id}`);
+    /* FX-2659（跟 Link 一致：编辑器先打开，落盘不在进入前挡路）：
+       内存工程立即可用，源包快照已在改编阶段原子落盘；草稿刷新放后台，失败也不影响本次打开。
+       不再在进入前把全部条目 base64 再写一遍 pyyl-projects（首帧卡顿的来源之一）。 */
+    nav.navigate('EditorPro', {designId: id, targetId: prepared.targetId, fromCreate: true});
+    void saveDraft({
       id,
       name: prepared.name,
       targetId: prepared.targetId,
+      origin: 'remix',
       updatedAt: now,
       design: prepared.design as unknown as EditorDesign,
       editorMode: 'advanced',
       ...(prepared.coverUri ? {coverUri: prepared.coverUri} : null),
     } as any).catch(() => {});
-    mark(`nav:EditorPro:${id}`);
-    nav.navigate('EditorPro', {designId: id, targetId: prepared.targetId, fromCreate: true});
     return;
   }
 
+  /* FX-2659（跟 Link 一致）：简易稿直接引用源包快照里的原始素材文件（entry-<i>.bin），
+     不再把 300+ 张图重新 base64 塞进 design 再逐张写成 pyyl-assets；只有背景图等需要
+     被 RN Image 直接显示的小部分继续物化成 .png（materializeDesignAssets 只处理剩余 data:image）。 */
+  const entryUriByEntry = new Map<object, string>();
+  prepared.entries.forEach((entry, index) => {
+    const name = String((entry as any).path || (entry as any).name || '').replace(/\\/g, '/');
+    if (/\.png$/i.test(name)) entryUriByEntry.set(entry as unknown as object, sourceSnapshotEntryFileUri(id, index));
+  });
   const converted = editorDesignFromPackage(
     prepared.manifest,
     prepared.design,
     prepared.targetId,
     prepared.entries,
+    {entryUri: (entry: unknown) => entryUriByEntry.get(entry as object) || ''},
   );
   if (!converted.layers?.length) {
     throw new Error('这款表盘的元素没法在简易编辑器里还原，请改用完整编辑器');
@@ -262,18 +279,23 @@ export async function openMarketRemixInEditor(
   simple.targetId = prepared.targetId;
   if (prepared.coverUri) simple.coverUri = prepared.coverUri;
   setPendingSimpleDesign(id, simple);
-  await removeProProject(id).catch(() => {});
-  await saveDraft({
-    id,
-    name: prepared.name,
-    targetId: prepared.targetId,
-    updatedAt: now,
-    design: simple,
-    editorMode: 'wizard',
-    wizardStep: 'model',
-  } as any).catch(() => {});
   mark(`nav:Wizard:${id}`);
+  /* 先导航再写草稿/清旧工程：编辑器的第一帧不用等 AsyncStorage；草稿写盘与删旧目录
+     仍在同一轮异步收尾（失败不拦打开，Wizard 的自动保存会补存）。 */
   nav.navigate('Wizard', {designId: id, fromCreate: true, startStep: 'model'});
+  await Promise.allSettled([
+    saveDraft({
+      id,
+      name: prepared.name,
+      targetId: prepared.targetId,
+      origin: 'remix',
+      updatedAt: now,
+      design: simple,
+      editorMode: 'wizard',
+      wizardStep: 'model',
+    } as any),
+    removeProProject(id),
+  ]);
 }
 
 /**

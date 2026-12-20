@@ -89,7 +89,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         </Text>
         <Text variant="caption" color="muted" align="center" style={styles.subtitle}>
           {ready
-            ? '现在把手表连上：之后装表盘都走蓝牙，打开 App 会自动连回这只表。'
+            ? '现在把手表连上：之后装表盘都走蓝牙；以后在设备页或装机页点一下就能直接连回这只表。'
             : '用与手表配对的高驰账号登录；手表认证密钥只保存在本机，下次打开自动恢复，密码不保存。'}
         </Text>
 
@@ -105,7 +105,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
               </Text>
               <Text variant="caption" color="muted" align="center" style={styles.connectHint}>
                 {conn.connected.target?.label || conn.connected.name} 已经连上。
-                以后打开 App 会自动连回这只表，登录也不会掉。
+                以后在设备页或装机页点一下「连接上次的手表」就能连回，登录也不会掉。
               </Text>
               <Button label="进入软件" full onPress={onDone} />
             </View>

@@ -18,6 +18,7 @@ const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 /* FX-2185：透传图标层用网页编辑器那一条实现（唯一坐标规则）。 */
 import { passthroughIconPlans } from "./PassthroughIcons.mjs";
 import { STATE_ICON_DEFS } from "./StateIcons.mjs";
+import { resolveResourceEntry, resolveSourceDir, mimeOfPath, entryDataUrl as sharedEntryDataUrl } from "./ResourceResolver.mjs";
 
 /** 纯 JS base64（RN / Node / 浏览器都能跑，不依赖 Buffer / btoa）。 */
 export function base64Of(bytes) {
@@ -57,25 +58,15 @@ function configOf(design) {
 }
 
 function resolutionDirOf(design, entries) {
-  const meta = String(design?.importMeta?.sourceDir || "").replace(/\/+$/, "");
-  if (meta) return meta;
-  for (const entry of entries) {
-    const head = normPath(entry.path).split("/")[0];
-    if (/^watchface_\d+x\d+$/.test(head)) return head;
-  }
-  return "";
+  return resolveSourceDir({ design, entries });
 }
 
 function mimeOf(path) {
-  if (/\.png$/i.test(path)) return "image/png";
-  if (/\.webp$/i.test(path)) return "image/webp";
-  return "image/jpeg";
+  return mimeOfPath(path);
 }
 
 export function dataUrlOfEntry(entry) {
-  const url = String(entry?.dataUrl || "");
-  if (url.startsWith("data:")) return url;
-  return `data:${mimeOf(entry.path)};base64,${base64Of(entry.data)}`;
+  return sharedEntryDataUrl(entry);
 }
 
 /** PNG 宽高（IHDR 头，字节 16..23）—— 只读真实字节，不猜尺寸。 */
@@ -137,23 +128,19 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
     return record.url;
   };
 
-  /** 设计里的引用（可能是相对路径 / 反斜杠 / 完整路径 / 只有文件名）→ 源包条目。 */
+  /** 设计里的引用（可能是相对路径 / 反斜杠 / 完整路径 / 只有文件名）→ 源包条目。
+      严格 V2 07：与 App 预览/发布/Pro 共用 ResourceResolver 的确定性排序，
+      不再让 byRel 后写覆盖或“唯一文件名”在大小写/多尺寸间猜选。 */
   const lookup = (value) => {
     const raw = String(value == null ? "" : value).trim();
     if (!raw) return null;
-    const slash = normPath(raw);
-    const stripped = resolutionDir && slash.startsWith(`${resolutionDir}/`)
-      ? slash.slice(resolutionDir.length + 1)
-      : "";
-    const candidates = [slash, normPath(`${resolutionDir}/${slash}`), slash.replace(/^\.\//, ""), stripped].filter(Boolean);
-    for (const key of candidates) {
-      const hit = byRel.get(key);
-      if (hit) return hit;
-    }
-    const base = slash.split("/").pop();
-    const bucket = byName.get(base);
-    if (bucket && bucket.length === 1) return bucket[0];
-    return null;
+    const hit = resolveResourceEntry(list, raw, { sourceDir: resolutionDir });
+    if (!hit.ok || !hit.entry) return null;
+    const full = normPath(hit.entry.path || hit.entry.name);
+    const rel = resolutionDir && full.startsWith(`${resolutionDir}/`)
+      ? full.slice(resolutionDir.length + 1)
+      : full;
+    return { entry: hit.entry, full, rel, url: null, hash: hit.hash, reason: hit.reason };
   };
 
   const framesInDir = (dirValue) => {
@@ -347,7 +334,14 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
       const id = String(slot?.id || "");
       const icon = slot?.icon;
       if (!id || !icon || typeof icon !== "object") continue;
-      const record = icon.file ? lookup(icon.file) : null;
+      const iconFile = String(icon.file || "").trim();
+      const record = iconFile ? lookup(iconFile) : null;
+      /* V2-11：源包写了 control_<metric>_icon 但 PNG 不在包里 —— 单独计数为缺图 +
+         编辑器诊断，不生成占位图，也不把键值当已消费。 */
+      if (iconFile && !record) {
+        warnings.push(`CONTROL_SLOT_ICON_MISSING: ${component?.id || ""} ${id}: ${iconFile}（源包里找不到这张图，保留原键透传）`);
+        continue;
+      }
       const size = record ? pngSizeOf(record.entry).width * masterScale : 0;
       const style = {
         ...(next[id] || {}),
@@ -400,53 +394,11 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
     };
   }
 
-  /* 3c) 时间冒号（源包 `colon_icon`）：Link 预览按源图贴在「小时低位右缘 ↔ 分钟高位左缘」
-     的中点（watchfaceStudio.ts drawStudioPreview）。以前 DesignRender 不画源包冒号——
-     官方表盘在编辑器里少一根冒号，或退回自己画的系统字体 `:`；这里按同一算式挂到小时层。 */
-  {
-    const colonRef = String(config.colon_icon || "").trim();
-    const parsePair = (value) => {
-      const m = /^\{\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\}$/.exec(String(value || "").trim());
-      return m ? { x: Number(m[1]), y: Number(m[2]) } : null;
-    };
-    const colonRecord = colonRef ? lookup(colonRef) : null;
-    const hourLowPos = parsePair(config.time_hour_low_pos);
-    const minuteHighPos = parsePair(config.time_minute_high_pos);
-    const hourRecs = framesInDir(config.time_hour_low_font);
-    const minuteRecs = framesInDir(config.time_minute_high_font);
-    const hoursComp = (design?.components || []).find((c) => c && c.type === "time" && String(c.binding?.part || "") === "hours");
-    if (colonRecord && hourLowPos && minuteHighPos && hourRecs.length && minuteRecs.length && hoursComp) {
-      const srcScreen = Number(design?.importMeta?.sourceConfig?.screen) || 0;
-      const k = srcScreen > 0 ? 800 / srcScreen : 1;
-      const hourSize = pngSizeOf(hourRecs[0].entry);
-      const minuteSize = pngSizeOf(minuteRecs[0].entry);
-      const colonSize = pngSizeOf(colonRecord.entry);
-      const hourW = Math.max(1, hourSize.width * k);
-      const hourH = Math.max(1, hourSize.height * k);
-      const minuteH = Math.max(1, minuteSize.height * k);
-      const colonW = Math.max(1, colonSize.width * k);
-      const colonH = Math.max(1, colonSize.height * k);
-      const gapX = (hourLowPos.x * k + hourW + minuteHighPos.x * k) / 2;
-      const gapY = ((hourLowPos.y * k + hourH / 2) + (minuteHighPos.y * k + minuteH / 2)) / 2;
-      const assetId = `colon:${colonRecord.rel}`;
-      addAsset(assetId, urlOf(colonRecord), colonRecord.entry);
-      const sourceColon = {
-        assetId,
-        x: gapX - colonW / 2,
-        y: gapY - colonH / 2,
-        w: colonW,
-        h: colonH,
-      };
-      design = {
-        ...design,
-        components: (design.components || []).map((component) =>
-          component === hoursComp || String(component?.id || "") === String(hoursComp.id || "")
-            ? { ...component, style: { ...(component.style || {}), sourceColon } }
-            : component,
-        ),
-      };
-    }
-  }
+  /* 3c）时间冒号（源包 `colon_icon`）：**不建模、不额外绘制**（FX-2632 站长铁律）。
+     Link / 实测手表对官方源包的「上/下两排」时间不会自己画一个冒号，`colon_icon`
+     只是源包遗留键；以前这里按小时低位/分钟高位中点把源图挂成小时层样式，
+     预览就多出一颗手表上没有的冒号。预览只允许出现源稿/固件真的画出来的元素：
+     来源素材仍由透传/源包底稿保留，但 preview 绝不再挂冒号。 */
 
   /* 4) 电量 12 帧（`battery_icon_dir`，与固件同一条目录）。 */
   const batteryFrames = new Map();

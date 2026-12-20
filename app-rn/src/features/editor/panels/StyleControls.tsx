@@ -10,6 +10,7 @@ import {Slider} from '../../../ui/Slider';
 import {Button} from '../../../ui/Button';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {ColorField} from './ColorField';
+import {photoDataUrl} from './photoData';
 
 type Props = {
   layer: Layer | null;
@@ -24,6 +25,8 @@ type Props = {
   onFixLayout?: () => void;
   /** 官方图标按目标机型屏取帧。 */
   screen?: number;
+  /** FX-2658：画布右下角「下一页」切到的指标（只影响面板显示与图标选择，不改设计稿）。 */
+  slotPreviewOverride?: string;
 };
 
 const TEXT_KINDS = new Set<Layer['kind']>([
@@ -139,8 +142,10 @@ export function StyleControls({
   onDelete,
   onFixLayout,
   screen = 466,
+  slotPreviewOverride = '',
 }: Props) {
   const [more, setMore] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const [iconOpen, setIconOpen] = useState(false);
 
   if (!layer) {
@@ -157,6 +162,9 @@ export function StyleControls({
   const isImage = layer.kind === 'image' || layer.kind === 'bgImage';
   const isShape = layer.kind === 'shape';
   const isSlot = layer.kind === 'slot';
+  /* FX-2630：单独添加的步数 / 心率 / 卡路里也能换图标（与控件槽共用同一个三类图标选择器）。 */
+  const metricIconLabel = layer.kind === 'steps' ? '步数' : layer.kind === 'heart' ? '心率' : layer.kind === 'calories' ? '卡路里' : '';
+  const canPickMetricIcon = Boolean(metricIconLabel);
   const shadowOn = (layer.shadowBlur ?? 0) > 0;
   const glowOn = (layer.glow ?? 0) > 0;
   const strokeOn = (layer.strokeWidth ?? 0) > 0;
@@ -167,7 +175,11 @@ export function StyleControls({
   const shapeGrad = layer.shapeGradient ?? {enabled: false, from: layer.fillColor || layer.color, to: '#000000', angle: 0};
 
   const slotMetrics = layer.slotMetrics ?? ['steps', 'heartRate', 'calories'];
-  const slotPreview = layer.slotPreview || slotMetrics[0] || 'steps';
+  const slotPreview = slotPreviewOverride && slotMetrics.includes(slotPreviewOverride)
+    ? slotPreviewOverride
+    : (layer.slotPreview || slotMetrics[0] || 'steps');
+  const slotIconTitle = `换图标（${SLOT_METRICS.find(m => m.id === slotPreview)?.label || slotPreview}）`;
+  const iconSheetTitle = isSlot ? slotIconTitle : `换图标（${metricIconLabel}）`;
 
   const setSlot = (patch: Partial<Layer>) => onCommit(patch);
 
@@ -176,10 +188,12 @@ export function StyleControls({
       {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
       res => {
         const asset = res.assets?.[0];
-        if (!asset?.base64) return;
-        onCommit({
-          imageData: `data:${asset.type || 'image/jpeg'};base64,${asset.base64}`,
-          imageId: `img-${Date.now()}`,
+        void photoDataUrl(asset).then(data => {
+          if (!data) return;
+          onCommit({
+            imageData: data,
+            imageId: `img-${Date.now()}`,
+          });
         });
       },
     );
@@ -252,14 +266,14 @@ export function StyleControls({
         <>
           <Section title="颜色">
             <ColorField label="文字颜色" value={layer.color} onChange={c => onCommit({color: c})} />
-            {isSlot ? (
+            {isSlot || canPickMetricIcon ? (
               <ColorField
                 label="图标颜色"
                 value={layer.iconColor ?? layer.color}
                 onChange={c => onCommit({iconColor: c})}
               />
             ) : null}
-            {isSlot ? (
+            {isSlot || canPickMetricIcon ? (
               <Pressable onPress={() => onCommit({iconColor: undefined})} scaleTo={0.98} style={styles.linkRow}>
                 <Text variant="label" color="accent">
                   图标跟随文字颜色
@@ -373,6 +387,25 @@ export function StyleControls({
             ) : null}
           </Section>
         </>
+      ) : null}
+
+      {canPickMetricIcon ? (
+        <Section title="图标">
+          <Button label={`换图标（${metricIconLabel}）`} onPress={() => setIconOpen(true)} full />
+          {layer.iconGlyph || layer.iconImage ? (
+            <Pressable
+              onPress={() => onCommit({iconGlyph: undefined, iconImage: undefined, iconPaint: undefined})}
+              scaleTo={0.98}
+              style={styles.linkRow}>
+              <Text variant="label" color="accent">
+                恢复默认图标
+              </Text>
+            </Pressable>
+          ) : null}
+          <Text variant="label" color="muted2" style={styles.note}>
+            支持内置图标、开源图标库（Bootstrap / Phosphor…）和高驰官方图标；选中的图标会随表盘一起发布。
+          </Text>
+        </Section>
       ) : null}
 
       <Section title="位置">
@@ -698,30 +731,57 @@ export function StyleControls({
         </>
       ) : null}
 
+      {/* 2026-12-18（站长）：一键修复以前是最后一张「排版」大卡 + 通栏按钮，权重太高。
+          收进最下方默认折叠的低权重「高级工具」，两级点击才找得到；不占主样式区。 */}
       {onFixLayout ? (
-        <Section title="排版">
-          <Text variant="label" color="muted2" style={styles.note}>
-            元素越界、互相重叠或放了多个时间时，可以一次夹回画布并错开。
-          </Text>
-          <Button label="一键修复" variant="secondary" full onPress={onFixLayout} style={styles.fixBtn} />
-        </Section>
+        <View style={styles.tools}>
+          <Pressable
+            onPress={() => setToolsOpen(v => !v)}
+            scaleTo={0.98}
+            accessibilityLabel="高级工具"
+            accessibilityState={{expanded: toolsOpen}}
+            style={styles.toolsToggle}>
+            <Text variant="label" color="muted2">
+              {toolsOpen ? '收起高级工具' : '高级工具'}
+            </Text>
+          </Pressable>
+          {toolsOpen ? (
+            <Pressable
+              onPress={onFixLayout}
+              scaleTo={0.98}
+              accessibilityLabel="一键修复排版"
+              style={styles.toolsItem}>
+              <Text variant="caption" color="muted2">
+                一键修复（越界 / 重叠 / 重复时间）
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       ) : null}
 
       <IconPickerSheet
         visible={iconOpen}
         onClose={() => setIconOpen(false)}
-        title={`换图标（${SLOT_METRICS.find(m => m.id === slotPreview)?.label || slotPreview}）`}
+        title={iconSheetTitle}
         screen={screen}
         onPick={(choice: IconPickChoice) => {
-          if (!isSlot) return;
-          const prev = layer.slotIcons?.[slotPreview] || {};
-          const nextSpec =
-            choice.kind === 'glyph'
-              ? {...prev, icon: choice.id, image: undefined}
-              : {...prev, image: choice.dataUrl, icon: undefined};
-          onCommit({
-            slotIcons: {...(layer.slotIcons || {}), [slotPreview]: nextSpec},
-          });
+          if (isSlot) {
+            const prev = layer.slotIcons?.[slotPreview] || {};
+            const nextSpec =
+              choice.kind === 'glyph'
+                ? {...prev, icon: choice.id, image: undefined, ...(choice.paint ? {paint: choice.paint} : null)}
+                : {...prev, image: choice.dataUrl, icon: undefined, paint: undefined};
+            onCommit({
+              slotIcons: {...(layer.slotIcons || {}), [slotPreview]: nextSpec},
+            });
+            return;
+          }
+          if (!canPickMetricIcon) return;
+          if (choice.kind === 'glyph') {
+            onCommit({iconGlyph: choice.id, ...(choice.paint ? {iconPaint: choice.paint} : null), iconImage: undefined});
+          } else {
+            onCommit({iconImage: choice.dataUrl, iconGlyph: undefined, iconPaint: undefined});
+          }
         }}
       />
     </View>
@@ -785,6 +845,9 @@ const styles = StyleSheet.create({
   },
   slotChipOn: {backgroundColor: colors.accentSoft, borderWidth: 1, borderColor: colors.accent},
   moreBtn: {marginTop: space.l, paddingVertical: space.s},
+  tools: {marginTop: space.l, alignItems: 'center', paddingBottom: space.m},
+  toolsToggle: {paddingVertical: 4, paddingHorizontal: 8},
+  toolsItem: {paddingVertical: 6, paddingHorizontal: 10},
   row: {flexDirection: 'row', alignItems: 'center', marginTop: space.l},
   rowLabel: {width: 44},
   input: {
@@ -807,7 +870,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.accent,
   },
-  fixBtn: {marginTop: space.s},
   deleteBtn: {marginTop: space.l},
   hint: {marginTop: space.s},
   current: {marginTop: space.l},

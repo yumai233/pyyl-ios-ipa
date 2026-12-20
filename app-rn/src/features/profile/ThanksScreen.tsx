@@ -30,7 +30,7 @@ export function ThanksScreen() {
   const title = thanks?.title || '致谢与贡献者';
   const hasContent = Boolean(thanks && thanks.groups.length + thanks.projects.length > 0);
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, {paddingTop: insets.top}]}>
       <PageHeader title={title} onBack={() => nav.goBack()} />
       <ScrollView
         contentContainerStyle={{paddingHorizontal: space.screenPadding, paddingTop: space.s, paddingBottom: insets.bottom + 48}}

@@ -42,6 +42,24 @@ export function normalizeDesignForPublish(design) {
   }
   let orderFixed = 0;
   let orderDropped = 0;
+  /* 2026-12-18（站长截图 MODE_COMPONENT_UNKNOWN_ID）：AOD 覆盖里只写 {id, visible:false}
+     的墓碑如果对应的亮屏组件已经不存在，会在编译校验被拒。这里统一自愈掉孤儿覆盖；
+     带 type+box 的 AOD 专属组件、以及 base 里确实存在的覆盖都保留。 */
+  let aodOverridesDropped = 0;
+  const aod = design.modeOverrides && typeof design.modeOverrides === 'object' ? design.modeOverrides.aod : null;
+  if (aod && typeof aod === "object" && Array.isArray(aod.components)) {
+    const baseIds = idsOf(design.components);
+    const kept = aod.components.filter((item) => {
+      if (!isObj(item)) return true;
+      if (baseIds.has(String(item.id || ""))) return true;
+      return typeof item.type === "string" && isObj(item.box);
+    });
+    if (kept.length !== aod.components.length) {
+      aodOverridesDropped = aod.components.length - kept.length;
+      if (out === design) out = { ...design };
+      out.modeOverrides = { ...(design.modeOverrides || {}), aod: { ...aod, components: kept } };
+    }
+  }
   if (Array.isArray(design.layerOrder)) {
     const bank = {
       component: idsOf(design.components),
@@ -75,5 +93,5 @@ export function normalizeDesignForPublish(design) {
       out.layerOrder = order;
     }
   }
-  return { design: out, dropped, orderFixed, orderDropped };
+  return { design: out, dropped, orderFixed, orderDropped, aodOverridesDropped };
 }

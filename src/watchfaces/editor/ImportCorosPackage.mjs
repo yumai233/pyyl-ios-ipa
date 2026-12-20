@@ -18,6 +18,7 @@ import { PREVIEW_SAMPLES } from "./PreviewSamples.mjs";
 import { scaleDesignCoords } from "./EditorMaster.mjs";
 /* FX-1520n：天气图标集的帧数与 id 规则（与编辑器本机存储同一份契约）。 */
 import { WEATHER_FRAME_COUNT, importedWeatherId } from "./WeatherIconFrames.mjs";
+import { getWeatherCapability } from "./WeatherCapability.mjs";
 /* FX-1520q：判「原包字模是不是白色/灰色蒙版」要真解像素（颜色靠 config 的 `_font_color`）。 */
 import { decodePng } from "../PngCodec.mjs";
 
@@ -307,6 +308,11 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   const used = [] , unknown = [];
   /* FX-1520n：导入侧的提醒（不建模的原因要说清楚，不许静默降级）。 */
   const importWarnings = [];
+  /* V2-11：结构化资源诊断（缺图 / 只读透传 / 未启用 / 已建模分别计数，编辑器与取证共用）。 */
+  const importDiagnostics = [];
+  const diag = (code, resource, category, detail, extra = {}) => {
+    importDiagnostics.push({ code, resource, category, detail, ...extra });
+  };
   const components = [];
   let z = 1;
   const push = (type, extra) => {
@@ -349,12 +355,15 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
     return f;
   };
 
-  /* 背景 */
+  /* 背景（FX-2638）：config 里没有 background_icon 时仍按 C-LINK 构建器同款默认名
+     `${masterDir}/background.png` 取（build.ts 的 hasNativeBackground 就要求它存在）；
+     以前只看 background_icon，空白/裁剪 config 的官方包会误报 BACKGROUND_MISSING。 */
   let background = null;
   const bgIcon = toPath(cfg.background_icon);
-  if (bgIcon && byName.has(`${masterDir}/${bgIcon}`)) {
-    const e = byName.get(`${masterDir}/${bgIcon}`);
-    background = { dataUrl: `data:image/png;base64,${Buffer.from(e.data).toString("base64")}`, ...pngSize(Buffer.from(e.data)) };
+  const bgEntry = (bgIcon && byName.get(`${masterDir}/${bgIcon}`))
+    || byName.get(`${masterDir}/background.png`);
+  if (bgEntry) {
+    background = { dataUrl: `data:image/png;base64,${Buffer.from(bgEntry.data).toString("base64")}`, ...pngSize(Buffer.from(bgEntry.data)) };
   }
   const bgColor = colorOf(cfg.bg_color) || "#000000";
   /* FX-1520u：背景偏移（源包 background_icon_pos，常见 {0,0}，也有 {-3,-3} 这类微调）。 */
@@ -758,56 +767,117 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   const weatherConsumed = [];
   {
     const pos = parsePair(cfg.weather_icon_pos);
+    const tempPairState = (() => {
+      const rect = cfg.weather_temp_rect !== undefined && String(cfg.weather_temp_rect).trim() !== "";
+      const font = cfg.weather_temp_font !== undefined && String(cfg.weather_temp_font).trim() !== "";
+      if (rect === font) return "paired";
+      return rect ? "missing_font" : "missing_rect";
+    })();
+    if (tempPairState !== "paired") {
+      importWarnings.push(`天气温度数字配对层不完整（缺 ${tempPairState === "missing_font" ? "weather_temp_font" : "weather_temp_rect"}）：缺件只给诊断，不生成占位层。`);
+      diag("WEATHER_TEMP_PAIR_MISSING", "weather-temp", "missing-image",
+        `缺 ${tempPairState === "missing_font" ? "weather_temp_font" : "weather_temp_rect"}`, { passthrough: true });
+    }
     const readFrames = (dirValue) => {
       const dir = toPath(dirValue).replace(/^\/+|\/+$/g, "");
       if (!dir) return null;
       const prefix = `${masterDir}/${dir}/`;
-      const files = list
-        .filter((e) => String(e.name).startsWith(prefix) && /\.png$/i.test(String(e.name)))
-        .sort((a, b) => baseName(a.name).localeCompare(baseName(b.name), "en", { numeric: true }));
-      if (files.length !== WEATHER_FRAME_COUNT) return { partial: files.length, frames: null };
+      const files = list.filter((e) => String(e.name).startsWith(prefix) && /\.png$/i.test(String(e.name)));
+      if (!files.length) return { count: 0, partial: 0, valid: 0, frames: null, missing: Array.from({ length: WEATHER_FRAME_COUNT }, (_, i) => i), empty: true };
+      const byIndex = new Map();
+      let invalid = 0;
+      for (const f of files) {
+        const m = /^(\d{2})\.png$/i.exec(baseName(f.name));
+        if (!m) { invalid += 1; continue; }
+        byIndex.set(m[1], f);
+      }
       const frames = [];
+      const missing = [];
       let width = 0;
       let height = 0;
-      for (const f of files) {
+      for (let i = 0; i < WEATHER_FRAME_COUNT; i += 1) {
+        const name = `${String(i).padStart(2, "0")}.png`;
+        const f = byIndex.get(String(i).padStart(2, "0"));
+        if (!f) { missing.push(i); continue; }
         const b = Buffer.from(f.data);
         const size = pngSize(b);
-        if (!size.width || !size.height) return { partial: files.length, frames: null };
+        if (!size.width || !size.height) { invalid += 1; missing.push(i); continue; }
         if (!width) { width = size.width; height = size.height; }
-        frames.push({ name: baseName(f.name), dataUrl: `data:image/png;base64,${b.toString("base64")}`, ...size });
+        frames.push({ name, dataUrl: `data:image/png;base64,${b.toString("base64")}`, ...size });
       }
-      return { partial: 0, frames, width, height };
+      if (frames.length !== WEATHER_FRAME_COUNT || missing.length) {
+        return { count: files.length, partial: files.length, valid: frames.length, frames: null, missing, invalid };
+      }
+      return { count: 41, partial: 0, valid: 41, frames, width, height, missing: [] };
     };
-    if (pos) {
-      const day = readFrames(cfg.weather_icon_dir);
-      const night = readFrames(cfg.weather_dark_icon_dir);
-      const host = components.find((c) => c.type === "number" && c.binding?.metric === "weather_temp")
-        || components.find((c) => c.type === "number" && String(c.binding?.metric || "").startsWith("weather_"));
-      if (day?.partial || night?.partial) {
-        importWarnings.push(`天气图标集不是 ${WEATHER_FRAME_COUNT} 帧（日间 ${day?.partial || 0} / 夜间 ${night?.partial || 0}）`
-          + "：这是源包的部分覆盖，编辑器存不下没给的天气状态，这次按原样透传（画布不画）。");
-      } else if (!day?.frames && !night?.frames) {
-        /* 只有 pos + 空目录：不建模，交给透传。 */
-      } else if (!host) {
-        importWarnings.push("天气图标集有原图，但这份表盘没有天气数字层 ⇒ 这次透传（编辑器画布不画）。");
-      } else {
-        const seed = Date.now();
-        const iconSet = { kind: "weather" };
-        if (day?.frames) {
-          weatherIconArt.day = { id: importedWeatherId("day", seed), frames: day.frames, width: day.width, height: day.height };
-          iconSet.day = { id: weatherIconArt.day.id };
-          weatherConsumed.push("weather_icon_dir");
+    const hasWeatherKey = ["weather_icon_pos", "weather_icon_dir", "weather_dark_icon_dir"].some((k) => cfg[k] !== undefined);
+    if (hasWeatherKey) {
+      /* 完整度/能力诊断：Capability 口径来自 CorosLink `getWeatherCapability`（pos + dir），
+         缺温度数字配对层不影响天气图标能力判定。 */
+      const capability = getWeatherCapability({ width: dirScreen, config: cfg });
+      if (cfg.weather_icon_dir !== undefined && !pos) {
+        diag("WEATHER_CAPABILITY_PAIR_MISSING", "weather", "missing-image", "有 weather_icon_dir 但缺/解析不了 weather_icon_pos", { passthrough: true, capabilityActive: false });
+      }
+      if (pos) {
+        const day = readFrames(cfg.weather_icon_dir);
+        const night = readFrames(cfg.weather_dark_icon_dir);
+        const dayConfigured = Boolean(toPath(cfg.weather_icon_dir));
+        const nightConfigured = Boolean(toPath(cfg.weather_dark_icon_dir));
+        const partial = Boolean(day?.partial || night?.partial);
+        if (dayConfigured && day && !day.frames && !partial) {
+          diag("WEATHER_FRAME_DIR_MISSING", "weather-day", "missing-image", `目录 ${toPath(cfg.weather_icon_dir)} 没有可用的 PNG 帧`, { passthrough: true });
         }
-        if (night?.frames) {
-          weatherIconArt.night = { id: importedWeatherId("night", seed), frames: night.frames, width: night.width, height: night.height };
-          iconSet.night = { id: weatherIconArt.night.id };
-          weatherConsumed.push("weather_dark_icon_dir");
+        if (nightConfigured && night && !night.frames && !partial) {
+          diag("WEATHER_NIGHT_FRAME_DIR_MISSING", "weather-night", "missing-image", `目录 ${toPath(cfg.weather_dark_icon_dir)} 没有可用的 PNG 帧`, { passthrough: true });
         }
-        const size = Math.max(day?.height || 0, night?.height || 0) || 1;
-        host.binding = { ...host.binding, showWeatherIcon: true };
-        host.style = { ...host.style, iconSet, iconAt: { x: pos.x, y: pos.y, size } };
-        weatherConsumed.push("weather_icon_pos");
-        if (!day?.frames) importWarnings.push("只有夜间天气图标、没有日间帧：固件以日间目录为主，发布时只会输出天气数字。");
+        if (partial) {
+          diag("WEATHER_FRAME_COUNT_PARTIAL", "weather", "passthrough-readonly",
+            `日间 ${day?.count || 0}/${WEATHER_FRAME_COUNT} 帧、夜间 ${night?.count || 0}/${WEATHER_FRAME_COUNT} 帧`, {
+              dayCount: day?.count || 0, nightCount: night?.count || 0,
+              dayValidFrames: day?.valid || 0, nightValidFrames: night?.valid || 0,
+              dayMissing: day?.missing || [], nightMissing: night?.missing || [],
+              passthrough: true, capabilityActive: Boolean(capability?.active),
+            });
+        }
+        const host = components.find((c) => c.type === "number" && c.binding?.metric === "weather_temp")
+          || components.find((c) => c.type === "number" && String(c.binding?.metric || "").startsWith("weather_"));
+        if (partial) {
+          importWarnings.push(`天气图标集不是 ${WEATHER_FRAME_COUNT} 帧（日间 ${day?.count || 0} / 夜间 ${night?.count || 0}）`
+            + "：这是源包的部分覆盖，编辑器存不下没给的天气状态，这次按原样透传（画布不画）。");
+        } else if (!day?.frames && !night?.frames) {
+          /* 只有 pos + 空目录：不建模，交给透传（已记缺图诊断）。 */
+        } else if (!host) {
+          diag("WEATHER_PASSTHROUGH_NO_HOST", "weather", "config-only-passthrough",
+            "有天气图标原图与位置，但缺少天气数字层（weather_temp_rect/font 配对）；仅保留源 config 透传", {
+              passthrough: true, capabilityActive: Boolean(capability?.active),
+              tempPairState, dayFrames: day?.frames?.length || 0, nightFrames: night?.frames?.length || 0,
+            });
+          importWarnings.push("天气图标集有原图，但这份表盘没有天气数字层 ⇒ 这次透传（编辑器画布不画）。");
+        } else {
+          const seed = Date.now();
+          const iconSet = { kind: "weather" };
+          if (day?.frames) {
+            weatherIconArt.day = { id: importedWeatherId("day", seed), frames: day.frames, width: day.width, height: day.height };
+            iconSet.day = { id: weatherIconArt.day.id };
+            weatherConsumed.push("weather_icon_dir");
+          }
+          if (night?.frames) {
+            weatherIconArt.night = { id: importedWeatherId("night", seed), frames: night.frames, width: night.width, height: night.height };
+            iconSet.night = { id: weatherIconArt.night.id };
+            weatherConsumed.push("weather_dark_icon_dir");
+          }
+          const size = Math.max(day?.height || 0, night?.height || 0) || 1;
+          host.binding = { ...host.binding, showWeatherIcon: true };
+          host.style = { ...host.style, iconSet, iconAt: { x: pos.x, y: pos.y, size } };
+          weatherConsumed.push("weather_icon_pos");
+          diag(day?.frames ? "WEATHER_MODELED" : "WEATHER_MODELED_NIGHT_ONLY", "weather", "modeled",
+            `日间 ${day?.frames?.length || 0} 帧 / 夜间 ${night?.frames?.length || 0} 帧`, {
+              capabilityActive: Boolean(capability?.active), tempPairState,
+              dayFrames: day?.frames?.length || 0, nightFrames: night?.frames?.length || 0,
+            });
+          if (!day?.frames) importWarnings.push("只有夜间天气图标、没有日间帧：固件以日间目录为主，发布时只会输出天气数字。");
+          else if (!night?.frames) importWarnings.push("只有日间天气图标、没有夜间帧：不补占位帧，夜间沿用日间或由固件处理。");
+        }
       }
     }
   }
@@ -816,6 +886,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
      00 充电 / 01 0% / 02…11 = 10%…100%）。以前只认 `battery_level_rect`（百分比数字），
      纯图标电量整层丢掉 ⇒「电池图标完全对不上」。帧按文件名排序后原样带回，编辑器入库。 */
   const batteryFrames = [];
+  const batteryConsumed = [];
   let batteryIconComponent = null;
   /* FX-1967：电量百分比符号（`battery_level_percent_icon`，一个 PNG，无位置键）——
      固件把它贴在数字右侧；编辑器画布也要画同一张，否则「预览 72、表上 72%」。 */
@@ -859,10 +930,29 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
         }
         batteryIconComponent = comp;
         used.push(comp.id);
+        /* V2-11：只有真的建成电量层才消费非 control_* 电量图标键；缺图/缺帧时保留透传。
+           control_battery_icon_* 与 FX-2627 的源键保留路径兼容：仍留给未编辑透传（同值不冲突）。 */
+        if (!/^control_/.test(batteryIconDirKey) && !/^control_/.test(batteryIconPosKey)) {
+          batteryConsumed.push(batteryIconDirKey, batteryIconPosKey);
+        }
+        if (cfg.battery_icon_color !== undefined) batteryConsumed.push("battery_icon_color");
+        if (files.length !== 12) {
+          const missingFrames = Math.max(0, 12 - files.length);
+          importWarnings.push(`电量图标帧数不是 12 帧（实际 ${files.length} 帧，缺 ${missingFrames} 帧）：只按现有帧建模，不补占位帧。`);
+          diag("BATTERY_FRAME_COUNT_PARTIAL", "battery-icon", "modeled-partial",
+            `${files.length}/12 帧`, { frameCount: files.length, missingFrames, passthrough: false });
+        } else {
+          diag("BATTERY_ICON_MODELED", "battery-icon", "modeled", "12/12 帧", { frameCount: 12, missingFrames: 0 });
+        }
       }
     } else if (cfg[batteryIconDirKey] || cfg[batteryIconPosKey]) {
-      if (!files.length) unknown.push(`${batteryIconDirKey}（目录里没有 PNG 帧，跳过电量图标）`);
-      else if (!pos) unknown.push(`${batteryIconPosKey}（解析不了，跳过电量图标）`);
+      if (!files.length) {
+        unknown.push(`${batteryIconDirKey}（目录里没有 PNG 帧，跳过电量图标）`);
+        diag("BATTERY_FRAMES_MISSING", "battery-icon", "missing-image", `目录 ${dir || "(空)"} 没有 PNG 帧`, { passthrough: true });
+      } else {
+        unknown.push(`${batteryIconPosKey}（解析不了，跳过电量图标）`);
+        diag("BATTERY_POS_MISSING", "battery-icon", "missing-image", `${batteryIconPosKey} 解析不了`, { passthrough: true });
+      }
     }
   }
 
@@ -1100,7 +1190,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
      或者只剩一个默认 140 号字的“秒”。这里建成一个 analog 组件，并把**原包的手部 PNG**带回去
      （编辑器存本机素材，预览与发布都用原图，不拿默认 baton 冒充）。 */
   const handArt = {};
-  for (const [role, key] of [["hour", "time_hour_icon"], ["minute", "time_minute_icon"], ["second", "time_second_icon"], ["cap", "time_center_polygon_icon2"]]) {
+  for (const [role, key] of [["hour", "time_hour_icon"], ["minute", "time_minute_icon"], ["second", "time_second_icon"], ["center1", "time_center_polygon_icon1"], ["cap", "time_center_polygon_icon2"]]) {
     const p = toPath(cfg[key]);
     if (!p) continue;
     const e = byName.get(`${masterDir}/${p}`);
@@ -1129,6 +1219,8 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
       },
       style: {
         color: "#ffffff", secondColor: colorOf(cfg.time_second_icon_color) || "#51e0b5", capColor: "#ffffff",
+        /* V2-12：源包没有 center1/center2 任何一层时不能默认补圆盖；有原图才保留。 */
+        showCenter: Boolean(handArt.center1 || handArt.cap),
         /* 手部引用先写标记；编辑器把 dataUrl 存成本机素材后改写成 assetId。 */
         hands: Object.fromEntries(Object.entries(handArt).map(([role, art]) => [role, { importRole: role, screen: art.screen, width: art.width, height: art.height }])),
       },
@@ -1139,26 +1231,52 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   /* FX-1520m：状态图标（蓝牙 / 勿扰）。官方键 = `*_icon_pos` + `*_icon` / `*_off_icon`，
      两张 PNG 由固件按状态贴；我们存原图与位置（预览画当前状态那一帧）。 */
   const stateIconArt = {};
-  for (const [kind, posKey, onKey, offKey, label] of [
-    ["bluetooth", "bluetooth_icon_pos", "bluetooth_icon", "bluetooth_off_icon", "蓝牙"],
-    ["no_disturb", "no_disturb_icon_pos", "no_disturb_icon", "no_disturb_off_icon", "勿扰"],
+  const stateConsumed = [];
+  for (const [kind, posKey, onKey, offKey, modeKey, label] of [
+    ["bluetooth", "bluetooth_icon_pos", "bluetooth_icon", "bluetooth_off_icon", "airplane_icon", "蓝牙"],
+    ["no_disturb", "no_disturb_icon_pos", "no_disturb_icon", "no_disturb_off_icon", "sleep_mode_icon", "勿扰"],
   ]) {
     const pos = shiftPair(parsePair(cfg[posKey]), originFor(posKey, mainOrigin));
-    if (!pos) continue;
+    const modeSlot = kind === "bluetooth" ? "airplane" : "sleep";
+    if (!pos) {
+      if (cfg[onKey] || cfg[offKey] || cfg[modeKey] || cfg[`${kind}_on_icon`]) {
+        diag("STATE_ICON_POS_MISSING", `state-${kind}`, "missing-image", `${posKey} 缺失/解析不了`, { passthrough: true });
+      }
+      continue;
+    }
     const frames = {};
-    for (const [slot, key] of [["on", onKey], ["off", offKey]]) {
+    const referenced = [["on", onKey], ["off", offKey], [modeSlot, modeKey]];
+    for (const [slot, key] of referenced) {
       const value = toPath(cfg[key]) || (slot === "on" ? toPath(cfg[`${kind}_on_icon`]) : "");
       if (!value) continue;
       const e = byName.get(`${masterDir}/${value}`);
-      if (!e) continue;
+      if (!e) {
+        diag("STATE_ICON_SOURCE_MISSING", `state-${kind}`, "missing-image", `${key}=${value} 在源包里找不到`, { passthrough: true });
+        continue;
+      }
       const b = Buffer.from(e.data);
       const size = pngSize(b);
-      if (!size.width || !size.height) continue;
+      if (!size.width || !size.height) {
+        diag("STATE_ICON_SOURCE_MISSING", `state-${kind}`, "missing-image", `${key}=${value} 不是有效 PNG`, { passthrough: true });
+        continue;
+      }
       frames[slot] = { dataUrl: `data:image/png;base64,${b.toString("base64")}`, width: size.width, height: size.height, screen: dirScreen, assetId: String(e.name) };
     }
-    if (!frames.on && !frames.off) continue;
-    const w = Math.max(frames.on?.width || 0, frames.off?.width || 0) || 40;
-    const h = Math.max(frames.on?.height || 0, frames.off?.height || 0) || 40;
+    const hasPair = Boolean(frames.on || frames.off);
+    if (!hasPair) {
+      if (frames[modeSlot] || cfg[modeKey] || cfg[onKey] || cfg[offKey]) {
+        diag("STATE_ICON_PAIR_MISSING", `state-${kind}`, "missing-image",
+          `只有模式位/缺 on/off 配对（on=${frames.on ? 1 : 0} off=${frames.off ? 1 : 0} ${modeSlot}=${frames[modeSlot] ? 1 : 0}）；不建层、不写占位图，保留源键透传`,
+          { passthrough: true, slots: Object.keys(frames) });
+      }
+      continue;
+    }
+    if (!frames.on || !frames.off) {
+      diag("STATE_ICON_PARTIAL_PAIR", `state-${kind}`, "modeled-partial",
+        `缺 ${frames.on ? "off" : "on"} 帧；只建模现有帧，不写占位图`, { missingSlots: frames.on ? ["off"] : ["on"] });
+    }
+    const w = Math.max(frames.on?.width || 0, frames.off?.width || 0, frames[modeSlot]?.width || 0) || 40;
+    const h = Math.max(frames.on?.height || 0, frames.off?.height || 0, frames[modeSlot]?.height || 0) || 40;
     const comp = push("stateIcon", {
       name: label,
       box: { x: pos.x, y: pos.y, w, h },
@@ -1167,6 +1285,13 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
     });
     stateIconArt[kind] = frames;
     used.push(comp.id);
+    stateConsumed.push(posKey);
+    if (frames.on) { stateConsumed.push(onKey); if (cfg[`${kind}_on_icon`] !== undefined) stateConsumed.push(`${kind}_on_icon`); }
+    if (frames.off) stateConsumed.push(offKey);
+    if (frames[modeSlot]) stateConsumed.push(modeKey);
+    diag("STATE_ICON_MODELED", `state-${kind}`, "modeled",
+      `槽位顺序 on/off${frames[modeSlot] ? `/${modeSlot}` : ""}：${Object.keys(frames).join(",")}`,
+      { slots: Object.keys(frames), order: kind === "bluetooth" ? ["on", "off", "airplane"] : ["on", "off", "sleep"] });
   }
 
   /* 目标进度（FX-1520k）：官方两套写法 ——
@@ -1216,15 +1341,17 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   }
 
   /* FX-1532：日期字模的用途按帧数判（见下方注释）。 */
+  /* V2-09：先数帧再登记字体用途 —— 12 帧月份标签不能先登记成一份永不被引用的 digits（旧实现留下假 digits 字模）。 */
   const dateFontFor = (dirValue, part, label) => {
     if (part === "week") return fontFor(dirValue, "week", label);
-    /* 先用 digits 试（数字月份/日共用同一套 10 帧字模）；真是 12 帧标签才登记成 month。 */
-    const digit = fontFor(dirValue, "digits", label);
-    if (!digit) return null;
-    const count = Array.isArray(digit.frames) ? digit.frames.length : 0;
-    if (part === "month" && count === 12) return fontFor(dirValue, "month", label) || digit;
-    if (part === "month" && count === 7) return fontFor(dirValue, "week", label) || digit;
-    return digit;
+    if (part !== "month") return fontFor(dirValue, "digits", label);
+    let dir = toPath(dirValue);
+    if (!dir) return null;
+    if (/^\d+$/.test(dir) && list.some((e) => String(e.name || "").startsWith(`${masterDir}/fonts/${dir}/`))) dir = `fonts/${dir}`;
+    const count = framesOfGroup(list, masterDir, dir).length;
+    if (count === 12) return fontFor(dirValue, "month", label);
+    if (count === 7) return fontFor(dirValue, "week", label);
+    return fontFor(dirValue, "digits", label);
   };
 
   /* 日期：原包把「月 / 日 / 星期」拆成独立 rect；分别导入，不用 monthDay 假装成一层。
@@ -1653,9 +1780,9 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
       `${p}_hour_rect`, `${p}_minute_rect`,
     ])),
     "battery_level_rect", "battery_level_font", "battery_level_font_color",
-    "battery_icon_pos", "battery_icon_dir", "battery_icon_color",
-    "bluetooth_icon_pos", "bluetooth_icon", "bluetooth_off_icon", "bluetooth_on_icon",
-    "no_disturb_icon_pos", "no_disturb_icon", "no_disturb_off_icon", "no_disturb_on_icon",
+    ...batteryConsumed,
+    /* V2-11：状态图标键只在真的建成层/用到帧时才算消费（缺配对/缺图仍走透传并单独计数）。 */
+    ...stateConsumed,
     /* FX-1965：旧拼写心率建了层就算消费；否则同一组键会同时出现在组件与透传里。 */
     ...(legacyHeartPrefix ? [`${legacyHeartPrefix}_rect`, `${legacyHeartPrefix}_font`, `${legacyHeartPrefix}_font_color`] : []),
     /* FX-1967：久坐建了层才算消费；没建（帧数不够）仍走透传。 */
@@ -1721,6 +1848,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
       templateId: String(info?.o_template_id || ""),
       unknownKeys: [...new Set(unknown)],
       aodKeys: Object.keys(aodCfg).length,
+      importDiagnostics: [...importDiagnostics],
       /* FX-1502：这次读的是哪个目录（证据留档，不猜）。 */
       sourceDir: masterDir,
       sourceScreen: dirScreen,
@@ -1867,6 +1995,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
         ? [`有 ${scaled.importMeta.unknownKeys.length} 个键这次没有映射（列在 importMeta.unknownKeys）`]
         : []),
     ],
+    diagnostics: importDiagnostics,
   };
 }
 

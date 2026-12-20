@@ -64,6 +64,36 @@ export function controlSlotParts(binding, preview, { scale = 1, mode = "bright",
 }
 
 /**
+ * FX-2655：控件槽值冒号的几何（对齐内核 `renderControlColonIcon` / `renderSelectableColonSprite`）。
+ * 冒号整体高度 = 数字字模格高（不是槽盒高，也不是用错坐标系的 fontSize）；
+ * 宽 = 半格数字宽；圆点半径 = min(宽×0.3, 高×0.08)；两圆点在 0.32 / 0.72 高度（相对中心 ±0.18 高）。
+ * @param {number} cellHeight 数字格高（画布 px）
+ * @returns {{radius:number, offset:number, height:number}}
+ */
+export function controlColonMetrics(cellHeight) {
+  const h = Math.max(3, Number(cellHeight) || 0);
+  const w = Math.max(3, h * 0.5);
+  return {
+    height: h,
+    radius: Math.max(1, Math.min(w * 0.3, h * 0.08)),
+    offset: h * 0.18,
+  };
+}
+
+/**
+ * FX-2655：源包里的 `langFonts[*].fontSize` / `controlSlots[*].fontSize` 记的是**源机型 px**
+ * （ImportCorosPackage 取源帧高，没随设计稿放大到 800 母版）。换到目标母版坐标：
+ * 编辑器 466 传 `targetMaster=466`，设计稿 800 传 `targetMaster=800`。
+ */
+export function sourceFontSizeInMaster(fontSize, sourceScreen, targetMaster = 800) {
+  const size = Number(fontSize) || 0;
+  if (!(size > 0)) return 0;
+  const src = Number(sourceScreen) > 0 ? Number(sourceScreen) : 800;
+  const dst = Number(targetMaster) > 0 ? Number(targetMaster) : 800;
+  return Math.round(size * (dst / src) * 100) / 100;
+}
+
+/**
  * 把控件槽的值盒切成时 / 分两段，中间留出冒号的位置。
  * @param {{x:number,y:number,w:number,h:number}} box
  * @param {{gap?:number}} [options] gap = 冒号两侧各自让出的宽度（母版 px）

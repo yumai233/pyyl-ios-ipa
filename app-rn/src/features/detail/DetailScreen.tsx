@@ -50,12 +50,16 @@ import {accountCall} from '../../web/account/client';
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {mark} from '../../app/breadcrumb';
 import {files} from '../../data/local/files';
+import {kv} from '../../data/local/kv';
+import {
+  LEGACY_PACKAGE_TARGET_PREFIX,
+  PACKAGE_META_PREFIX,
+} from '../../../../src/watchfaces/editor/InstallHandoff.mjs';
 import {readLibrary, realPackageName} from '../../data/local/library';
 import {getDraft} from '../../data/local/drafts';
 import {ensureInstallPackage} from '../install/installPackage';
 import {createProgressEmitter} from '../install/progress';
 import {bleSession} from '../../ble/session';
-import {watchConnection} from '../../ble/connection';
 import {auth} from '../../ble/auth';
 import {useCorosLoggedIn} from '../../ble/useCorosAuth';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -262,9 +266,19 @@ export function DetailScreen() {
         autoStart: true,
       });
     };
-    /* 已下载过安装包：直接进安装屏发送；没下载过：先在详情页按钮里把读条跑完再进去。 */
+    /* 已下载过安装包：直接进安装屏发送；没下载过：先在详情页按钮里把读条跑完再进去。
+       第 16 轮：缓存命中还必须核对机型 —— 换了手表/选择了别的目标机型时，旧缓存
+       （package:meta / 旧 package:target）与当前目标不一致就不能复用，必须按当前机型重新准备。 */
     let has = downloaded;
     if (!has) has = await files.hasPackage(design.id).catch(() => false);
+    if (has) {
+      const meta = await kv.get<Record<string, any>>(`${PACKAGE_META_PREFIX}${design.id}`).catch(() => null);
+      const legacyTarget = await kv.get<string>(`${LEGACY_PACKAGE_TARGET_PREFIX}${design.id}`).catch(() => '');
+      const cachedTarget = String(meta?.targetId || legacyTarget || '');
+      if (cachedTarget && cachedTarget !== targetId) {
+        has = false;
+      }
+    }
     if (has) {
       if (mountedRef.current) setDownloaded(true);
       openInstall();
@@ -313,6 +327,10 @@ export function DetailScreen() {
     }
   }, [design, downloaded, installBusy, nav, toast]);
 
+  /* 2026-12-18（站长：点了改编没反应、只看到「已放进创作中心」）：
+     以前选「简易编辑器」时，只要元素映射不出图层就直接抛错 → 只弹一句 toast，用户停在原地
+     「什么都没发生」。现在简易走不通就自动改走完整编辑器（改编稿本来就已经按完整工程存好），
+     只有两条路都失败才报错。 */
   const chooseRemixEditor = useCallback(async (mode: RemixEditorMode) => {
     const prepared = remixPrepared;
     if (!prepared || remixBusy) return;
@@ -321,7 +339,13 @@ export function DetailScreen() {
     setRemixProgress(undefined);
     setRemixStage(mode === 'full' ? '正在打开完整编辑器…' : '正在打开简易编辑器…');
     try {
-      await openMarketRemixInEditor(nav, prepared, mode);
+      try {
+        await openMarketRemixInEditor(nav, prepared, mode);
+      } catch (e) {
+        if (mode !== 'simple') throw e;
+        setRemixStage('正在打开完整编辑器…');
+        await openMarketRemixInEditor(nav, prepared, 'full');
+      }
     } catch (e) {
       toast.show(e instanceof Error ? `改编失败：${e.message}` : '改编失败', 'err');
     } finally {
@@ -505,11 +529,6 @@ export function DetailScreen() {
   useEffect(() => {
     void load();
   }, [load]);
-
-  /* FX-2237i：打开表盘就开始在后台静默连回上次的手表，用户不用再等/手动点连接。 */
-  useEffect(() => {
-    void watchConnection.connectSilently();
-  }, []);
 
   /* FX-2237bs（站长）：「表盘详情页不应该有评论，会大大增加审核压力」——
      评论列表与发表入口、以及它们的状态/请求整个移除（服务端接口保留，网页端如需再开）。 */

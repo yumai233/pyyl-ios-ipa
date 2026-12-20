@@ -16,7 +16,7 @@ import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Skeleton} from '../../ui/Skeleton';
 import {useToast} from '../../ui/Toast';
 import {AccountLoginSheet} from '../../components/AccountLoginSheet';
-import {deleteDraft, listDrafts, renameDraft, saveDraft, type DraftMeta} from '../../data/local/drafts';
+import {deleteDraft, listDrafts, renameDraft, saveDraft, subscribeDrafts, type DraftMeta} from '../../data/local/drafts';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import RNFS from 'react-native-fs';
 import {accountCall, accountGetImageUri} from '../../web/account/client';
@@ -26,6 +26,8 @@ import {saveProProject} from '../../data/local/proProject';
 import {setPendingProProject} from '../../data/local/pendingProProject';
 import {setPendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {editorDesignFromPackage, parseDesignPackage} from '../../engine/bridge';
+import {legacyLayersToEditorDesign} from '../../engine/packageFormat.mjs';
+import {saveSourceSnapshot} from '../../data/local/sourceSnapshot';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
 import {decodeBase64} from '../../data/local/base64';
 import {isFullDesign, openDraftInEditor, openMarketDesignAsDraft} from '../editor/openAsEditor';
@@ -216,6 +218,13 @@ export function CreateTabScreen({
     if (!embedded || !visible) return;
     void listDrafts().then(setDrafts);
   }, [embedded, visible]);
+
+  /* 2026-12-18（站长：装完表盘回创作中心看不到这款）：草稿一落盘就重读索引。
+     编辑器/安装页是压在上面的另一个页面，回来时既不一定重新挂载、也不一定有 focus 事件，
+     只靠上面两条会让列表停在旧快照上。 */
+  React.useEffect(() => subscribeDrafts(() => {
+    void listDrafts().then(setDrafts);
+  }), []);
 
   const list = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -686,19 +695,44 @@ export function CreateTabScreen({
      2026-12-15（站长）：文案写“ZIP 文件 / 地址”，实际只有地址输入 —— 补本机文件选择。 */
   const openImportedZipBytes = useCallback(async (bytes: Uint8Array) => {
     const parsed = await parseDesignPackage(bytes);
+    if (parsed.kind === 'bin') throw new Error('这是表盘 BIN，不能作为设计源包导入');
+    if (parsed.kind === 'archive') throw new Error('这是官方表盘原包（info.json + watchface_*），请用「官方表盘」入口导入');
+    if (!parsed.editable || (parsed.kind !== 'design' && parsed.kind !== 'layers')) {
+      throw new Error(`不支持的源包类型：${parsed.kind || 'unknown'}`);
+    }
     const design = parsed.design as Record<string, any>;
+    const sourceEntries = (parsed.entries || []).map(entry => ({
+      path: entry.path || entry.name,
+      data: entry.data,
+      method: entry.method,
+      crc32: (entry as any).crc32,
+    }));
     /* 2026-12-14：外部 ZIP 是别人的表盘 —— 只允许安装自用，发布权属必须判成 import。 */
     design.origin = 'import';
     design.importMeta = {...(design.importMeta as Record<string, unknown> | undefined), source: 'external-zip'};
-    const name = String(parsed.manifest?.name || '导入的表盘');
-    if (isFullDesign(design)) {
-      const id = `pro-${Date.now().toString(36)}`;
-      const targetId = activeModelId || 'pace-4';
-      await saveProProject(id, createProject({design, name}));
+    const name = String(parsed.manifest?.name || (design as any).name || '导入的表盘');
+    const isFull = isFullDesign(design);
+    const id = `${isFull ? 'pro' : parsed.kind === 'layers' ? 'layers' : 'simple'}-${Date.now().toString(36)}`;
+    const targetId = activeModelId || 'pace-4';
+    /* 先验证再原子保存共用源包快照（两编辑器读同一份条目）；失败显错，旧草稿不动。 */
+    await saveSourceSnapshot(id, {
+      kind: parsed.kind,
+      manifest: parsed.manifest,
+      design,
+      entries: sourceEntries,
+    }, {origin: 'import'});
+    if (isFull) {
+      await saveProProject(id, createProject({
+        entries: sourceEntries,
+        design,
+        manifest: parsed.manifest,
+        name,
+      }));
       await saveDraft({
         id,
         name,
         targetId,
+        origin: 'import',
         updatedAt: new Date().toISOString(),
         design: design as any,
         editorMode: 'advanced',
@@ -707,15 +741,18 @@ export function CreateTabScreen({
       nav.navigate('EditorPro', {designId: id});
       return;
     }
-    const imported = editorDesignFromPackage({}, design, activeModelId);
+    const imported = parsed.kind === 'layers'
+      ? legacyLayersToEditorDesign(design, {id, name, targetId, origin: 'import'})
+      : editorDesignFromPackage(parsed.manifest, design, targetId, sourceEntries);
     if (!imported.layers?.length) throw new Error('包里没有可识别的元素');
-    const id = `simple-${Date.now().toString(36)}`;
     imported.id = id;
     imported.name = name;
+    imported.origin = 'import';
     await saveDraft({
       id,
       name,
       targetId: imported.targetId,
+      origin: 'import',
       updatedAt: new Date().toISOString(),
       design: imported,
       editorMode: 'wizard',

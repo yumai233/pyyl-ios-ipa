@@ -297,9 +297,14 @@ export function compileZipToBin({ zipBytes, targetModel, plan = null } = {}) {
 
   let result;
   try {
+    /* 2026-12-17 严格 V2 第15轮：显式传 C-LINK `.12` 设备发送实际参数
+       （desktop/renderer/parts/StudioSend.tsx:131,151 fullColor:false, smoothEdges:false），
+       不依赖编译器默认值，便于与参考 compileWatchface 逐字节对照。 */
     result = compileWatchface(prepared.files, {
       faceId,
       target: prepared.target,
+      fullColor: false,
+      smoothEdges: false,
     });
   } catch (e) {
     throw new BinCompileError("COMPILE_FAILED", String(e?.message || e));

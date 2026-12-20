@@ -18,7 +18,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
-import {useFocusEffect, useNavigation} from '@react-navigation/native';
+import {useFocusEffect, useIsFocused, useNavigation} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import {dur, easing, motionMs} from '../../design/motion';
@@ -352,11 +352,19 @@ export function HomeScreen() {
      现在每页只铺 24 款，滑到底给「加载更多」按钮，点一下再铺下一批。 */
   const allGridItems = tab === 'featured' ? featured : tab === 'all' ? sorted : [];
   const [gridShown, setGridShown] = useState(24);
+  /* 2026-12-18（站长：全部表盘最下方一大片空白、加载更多点了没反应）：
+     旧代码把 `allGridItems.length` 也放进重置依赖 —— 首页每次在后台刷新（条数变化），
+     或者刚点完「加载更多」还没稳定时 gridShown 都被重置回 24，列表内容突然缩水、
+     滚动位置却停在原处，看到的就是一大片空白（要再往下滑才看到「加载更多」）。
+     现在只在切 tab / 换排序时重置；条数变多不会把已铺开的收起，变少由 slice 自然截断。 */
   useEffect(() => {
     setGridShown(24);
-  }, [tab, sort, allGridItems.length]);
-  const gridItems = allGridItems.slice(0, gridShown);
+  }, [tab, sort]);
+  const gridItems = allGridItems.slice(0, Math.max(24, gridShown));
   const hasMoreGrid = gridItems.length < allGridItems.length;
+  const loadMoreGrid = useCallback(() => {
+    setGridShown(n => Math.min(allGridItems.length, Math.max(24, n) + 24));
+  }, [allGridItems.length]);
 
   /* 2026-12-15（站长）：快速上下滑卡顿/白屏修复 ——
      卡片本身不再挂 Reanimated 动画（DesignCard/Cover 已改纯 View+Image）；
@@ -580,19 +588,26 @@ export function HomeScreen() {
           updateCellsBatchingPeriod={50}
           windowSize={11}
           removeClippedSubviews={false}
+          /* 2026-12-18：滑到接近底部就自动铺下一批（底部按钮仍保留，双通道）。 */
+          onEndReached={hasMoreGrid ? loadMoreGrid : undefined}
+          onEndReachedThreshold={0.5}
           ListFooterComponent={
-            hasMoreGrid ? (
-              <View style={styles.loadMoreWrap}>
+            <View style={styles.loadMoreWrap}>
+              {hasMoreGrid ? (
                 <Pressable
-                  onPress={() => setGridShown(n => Math.min(allGridItems.length, n + 24))}
+                  onPress={loadMoreGrid}
                   accessibilityLabel="加载更多"
                   style={styles.loadMoreBtn}>
                   <Text variant="label" weight="700" color="accent">
                     加载更多
                   </Text>
                 </Pressable>
-              </View>
-            ) : null
+              ) : (tab === 'featured' || tab === 'all') && allGridItems.length > 0 ? (
+                <Text variant="label" color="muted2">
+                  已经到底了
+                </Text>
+              ) : null}
+            </View>
           }
           refreshControl={
             <RefreshControl
@@ -744,8 +759,12 @@ function BannerCarousel({
     scRef.current?.scrollTo({x: slot * pageWidth, animated: false});
   }, [list.length, pageWidth]);
 
+  /* 2026-12-18（站长：去过创作中心回首页很卡）：轮播只在首页真正可见时走 ——
+     首页是常驻挂载的（lazy:false），以前到了别页/进了编辑器它仍每 5 秒滚一次横向 ScrollView，
+     在别的页面上也在触发滚动动画。 */
+  const bannerFocused = useIsFocused();
   useEffect(() => {
-    if (list.length < 2) return;
+    if (list.length < 2 || !bannerFocused) return;
     const timer = setInterval(() => {
       setIndex(prev => {
         const step = nextBannerSlot(prev, list.length);
@@ -754,7 +773,7 @@ function BannerCarousel({
       });
     }, 5000);
     return () => clearInterval(timer);
-  }, [list.length, pageWidth]);
+  }, [list.length, pageWidth, bannerFocused]);
 
   if (!list.length) {
     return waiting ? (

@@ -17,6 +17,7 @@ import { faceFromStyle, fontString, linearGradientFill } from "./DesignRenderTex
 import { cellSizeFromInk, digitInkBox, fillTextSheared } from "./GlyphGeometry.mjs";
 /* FX-1363：图标槽几何（与预览/编译同一份；本模块不再各算一套）。 */
 import { metricIconSlot, clampIconScale } from "./IconSlot.mjs";
+import { controlSlotIconDecision } from "./ControlSlotIcons.mjs";
 
 const DEFAULT_COLOR = "#FFFFFF";
 
@@ -464,23 +465,17 @@ export function complicationIconChosen(component, binding, style) {
   if (metric !== "complication") return false;
   const b = binding || component?.binding || {};
   const st = style || component?.style || {};
-  /* FX-1661：控件槽按**当前预览指标**取图标（style.controlIcons[metric]）。 */
-  const perMetric = st.controlIcons && typeof st.controlIcons === "object"
-    ? st.controlIcons[controlPreviewOf(b)] : null;
-  const chosen = perMetric && typeof perMetric === "object" ? perMetric : st;
-  const explicit = Boolean(String(chosen.iconGlyph || "").trim() || String(chosen.iconAssetId || "").trim());
-  if (explicit) return true;
-  /* FX-1705（站长 2026-11-29）：「每一个控件槽都有图标；勾选显示哪一个，它都默认带一个图标」。
-     没有任何显式选择时，**默认图标**来自开源图标库（`defaultControlIconGlyph`，开源优先再内置）。
-     两道闸，避免给导入稿凭空叠一枚：
-       ① 必须 `showIcon === true`（用户真的打开了图标）；
-       ② 这一项**没有源包图标**（导入稿的 `controlSlots[i].icon` 是源包的图，归透传层画）。 */
-  if (b.showIcon !== true) return false;
   const metricId = controlPreviewOf(b);
-  const slot = (Array.isArray(b.controlSlots) ? b.controlSlots : []).find((item) => item && String(item.id || "") === metricId);
-  const sourceIcon = Boolean(String(slot?.icon?.file || "").trim() || String(slot?.icon?.assetId || "").trim());
-  if (sourceIcon) return false;
-  return Boolean(defaultControlIconGlyph(metricId));
+  /* V2 10：与编译/发布同一份决策（ControlSlotIcons.mjs）。
+     明确关闭 > 显式替换 > 源包原件（透传层画，不自绘）> 手绘默认 > 无。 */
+  const decision = controlSlotIconDecision(
+    { ...(component || {}), binding: b, style: st },
+    metricId,
+    { defaultGlyphOf: defaultControlIconGlyph, page: b.page || "light" },
+  );
+  return decision.decision === "replacement-glyph"
+    || decision.decision === "replacement-image"
+    || decision.decision === "default";
 }
 
 /**

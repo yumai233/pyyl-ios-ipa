@@ -11,14 +11,27 @@
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
 import {assertWatchfaceBin, compilePackage, parseDesignPackage} from '../../engine/bridge';
+import {sha256Hex} from '../../engine/sha256';
+import {binMagicFor, targetById} from '../../ble/models';
 import {files} from '../../data/local/files';
 import {kv} from '../../data/local/kv';
 import {rememberPackage} from '../../data/local/library';
 import {enforceCacheLimit} from '../../data/local/cachePolicy';
-import {saveDraft} from '../../data/local/drafts';
+import {getDraft, listDrafts, saveDraft} from '../../data/local/drafts';
 import {saveProProject} from '../../data/local/proProject';
+import {saveSourceSnapshot} from '../../data/local/sourceSnapshot';
 import {createProject} from '../../editor-core';
 import {trackInstallStep} from '../../app/appStats';
+import {
+  IMPORT_DRAFT_META_KEY,
+  LEGACY_PACKAGE_TARGET_PREFIX,
+  PACKAGE_META_PREFIX,
+  PACKAGE_META_VERSION,
+  designFingerprint,
+  draftIdForSourceKey,
+  forkDraftId,
+  isImportMetaCurrent,
+} from '../../../../src/watchfaces/editor/InstallHandoff.mjs';
 
 export type EnsureInstallPackageInput = {
   designId: string;
@@ -124,22 +137,98 @@ export async function ensureInstallPackage(input: EnsureInstallPackageInput): Pr
     track('artifact_ok', {ok: true, ms: Date.now() - artifactStartedAt});
     report(PREP_COMPILE_END, '正在生成安装包…');
   }
-  assertWatchfaceBin(bin);
+  /* 第 16 轮：缓存前再按目标机型核对一次 BIN 魔数（错型号/拼接输出绝不进本机缓存）。 */
+  const targetWatch = targetById(targetId);
+  assertWatchfaceBin(bin, targetWatch ? binMagicFor(targetWatch) : undefined);
+  const targetIdSha = sha256Hex(bin);
   report(PREP_SAVE_END, '正在保存安装包…');
   await files.savePackage(designId, bin);
-  await kv.set(`package:target:${designId}`, targetId);
-  track('save_ok', {ok: true});
-  await rememberPackage({id: designId, name: input.name, coverUrl: input.coverUrl, targetId}).catch(() => {});
-  void enforceCacheLimit(undefined, {keepId: designId}).catch(() => {});
+  /* 包元数据是缓存交接的真源：机型 + SHA-256 + 字节数 + 来源包 SHA-256 + 版本。
+     写失败不吞：直接显错，避免留下"文件是新的、记录是旧的"的半截缓存。 */
+  const packageMeta = {
+    version: PACKAGE_META_VERSION,
+    id: designId,
+    key,
+    targetId,
+    sha256: targetIdSha,
+    byteLength: bin.length,
+    sourceSha256: sourceZip ? sha256Hex(sourceZip) : '',
+    savedAt: new Date().toISOString(),
+  };
+  await kv.set(`${PACKAGE_META_PREFIX}${designId}`, packageMeta);
+  await kv.set(`${LEGACY_PACKAGE_TARGET_PREFIX}${designId}`, targetId);
+  track('save_ok', {ok: true, message: `target=${targetId};sha256=${targetIdSha};bytes=${bin.length}`});
+  /* 本机缓存目录索引写失败不再静默吞掉：重试一次仍失败就如实报错（安装包与元数据已在盘上，重试入口可复用）。 */
+  let libraryError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await rememberPackage({id: designId, name: input.name, coverUrl: input.coverUrl, targetId});
+      libraryError = null;
+      break;
+    } catch (e) {
+      libraryError = e;
+    }
+  }
+  if (libraryError) {
+    const why = libraryError instanceof Error ? libraryError.message : String(libraryError);
+    track('library_fail', {ok: false, message: why});
+    throw new Error(`安装包已生成，但本机缓存目录写入失败（${why}）；请重试`);
+  }
+  /* 清理旧缓存属于尽力而为的维护动作：失败同样留痕，不假装成功。 */
+  try {
+    await enforceCacheLimit(undefined, {keepId: designId});
+  } catch (e) {
+    track('cache_prune_fail', {ok: false, message: e instanceof Error ? e.message : String(e)});
+  }
 
   /* 2026-12-15（站长）：下载后也要进创作中心草稿（官方/社区作品都落一份可再编辑的稿）。
-     同一个作品重复下载只更新同一份草稿（id 稳定），不产生重复卡。 */
+     第 16 轮修正：
+       · 草稿 id 用全量 key 的稳定哈希，不再做 80 字符截断（同前 80 字符的两稿不再互相覆盖）；
+       · 下载前先核对目标草稿：若已存在且被用户编辑过（设计指纹 ≠ 导入时记录），绝不覆盖它，
+         改用下一个空闲的 `-2` / `-3` 草稿 id 新建，原编辑稿原样保留；
+       · 只有「仍是导入原样」的同一 key 草稿才原地更新（不产生重复卡）。 */
   if (sourceZip) {
     try {
       const parsed = await parseDesignPackage(sourceZip);
       const rawDesign = parsed?.design && typeof parsed.design === 'object' ? parsed.design as Record<string, any> : null;
-      if (rawDesign && (Array.isArray(rawDesign.components) || Array.isArray(rawDesign.layers))) {
-        const draftId = `dl-${String(key).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80)}`;
+      const editableKind = parsed.kind === 'design' || parsed.kind === 'layers';
+      if (rawDesign && editableKind && parsed.editable && (Array.isArray(rawDesign.components) || Array.isArray(rawDesign.layers))) {
+        const baseDraftId = draftIdForSourceKey(key);
+        let metaMap: Record<string, {sourceKey?: string; sourceSha?: string; designFingerprint?: string; savedAt?: string; version?: string}> = {};
+        try {
+          const storedMeta = await kv.get<Record<string, any>>(IMPORT_DRAFT_META_KEY);
+          if (storedMeta && typeof storedMeta === 'object' && !Array.isArray(storedMeta)) metaMap = storedMeta;
+        } catch {
+          metaMap = {};
+        }
+        const draftIndex = await listDrafts().catch(() => []);
+        const occupied = new Set(draftIndex.map(item => item.id));
+        let draftId = baseDraftId;
+        let draftAction: 'create' | 'update' | 'fork' = 'create';
+        let preservedDraftId = '';
+        for (let n = 1; n <= 50; n++) {
+          const candidate = forkDraftId(baseDraftId, n);
+          if (!occupied.has(candidate)) {
+            draftId = candidate;
+            draftAction = n === 1 ? 'create' : 'fork';
+            break;
+          }
+          if (n === 1) preservedDraftId = candidate;
+          const existing = await getDraft(candidate).catch(() => null);
+          if (existing) {
+            const existingFp = designFingerprint(existing.design);
+            if (isImportMetaCurrent(metaMap[candidate], key, existingFp)) {
+              draftId = candidate;
+              draftAction = 'update';
+              preservedDraftId = '';
+              break;
+            }
+          }
+          if (n === 50) throw new Error('同名草稿过多，无法为本次导入分配新的草稿位置');
+        }
+        if (draftAction === 'fork') {
+          track('draft_preserved_edited', {ok: true, message: `preserved=${preservedDraftId};new=${draftId}`});
+        }
         const coverUrl = String(input.coverUrl || '');
         const coverUri = /^(https?:|data:|file:)/i.test(coverUrl)
           ? coverUrl
@@ -151,29 +240,67 @@ export async function ensureInstallPackage(input: EnsureInstallPackageInput): Pr
           ? parsedName
           : input.name;
         if (realName && realName !== input.name) {
-          await rememberPackage({id: designId, name: realName, coverUrl: input.coverUrl, targetId}).catch(() => {});
+          try {
+            await rememberPackage({id: designId, name: realName, coverUrl: input.coverUrl, targetId});
+          } catch (e) {
+            track('library_fail', {ok: false, message: e instanceof Error ? e.message : String(e)});
+          }
         }
-        const savedDesign: Record<string, any> = {...(rawDesign as Record<string, any>), ...(coverUri ? {coverUri} : null), name: realName};
+        const origin = String(rawDesign.origin || 'import');
+        const savedDesign: Record<string, any> = {...(rawDesign as Record<string, any>), origin, ...(coverUri ? {coverUri} : null), name: realName};
         const simple = Array.isArray(savedDesign.layers) && !Array.isArray(savedDesign.components);
+        const sourceEntries = (parsed.entries || []).map((entry: any) => ({
+          path: entry.path || entry.name,
+          data: entry.data,
+          method: entry.method,
+          crc32: entry.crc32,
+        }));
+        const savedAt = new Date().toISOString();
+        /* 先原子保存共用源包快照；写失败显错，旧草稿/旧工程不动。 */
+        await saveSourceSnapshot(draftId, {
+          kind: parsed.kind,
+          manifest: parsed.manifest,
+          design: savedDesign,
+          entries: sourceEntries,
+        }, {origin});
         await saveDraft({
           id: draftId,
           name: realName,
           targetId,
-          updatedAt: new Date().toISOString(),
+          origin: origin as any,
+          updatedAt: savedAt,
           design: savedDesign as any,
           editorMode: simple ? 'wizard' : 'advanced',
           ...(simple ? {wizardStep: 'model'} : null),
-        }).catch(() => {});
+        });
         if (!simple) {
-          await saveProProject(draftId, createProject({design: savedDesign as any, manifest: parsed.manifest as any, name: realName})).catch(() => {});
+          await saveProProject(draftId, createProject({
+            entries: sourceEntries,
+            design: savedDesign as any,
+            manifest: parsed.manifest as any,
+            name: realName,
+          }));
         }
+        /* 记录导入时的设计指纹（用落盘后的形态算，避免素材物化后指纹漂移误判成"被编辑"）。 */
+        const storedDraft = await getDraft(draftId).catch(() => null);
+        const storedFingerprint = designFingerprint(storedDraft?.design ?? savedDesign);
+        metaMap[draftId] = {
+          sourceKey: key,
+          sourceSha: sha256Hex(sourceZip),
+          designFingerprint: storedFingerprint,
+          savedAt,
+          version: PACKAGE_META_VERSION,
+        };
+        await kv.set(IMPORT_DRAFT_META_KEY, metaMap);
+        track('draft_ok', {ok: true, message: `${draftAction};id=${draftId};entries=${sourceEntries.length}`});
       }
-    } catch {
-      /* 解析失败不影响下载/安装；草稿只是附带保存。 */
+    } catch (e) {
+      track('draft_save_fail', {ok: false, message: e instanceof Error ? e.message : String(e)});
+      throw e instanceof Error ? e : new Error(String(e));
     }
   }
   report(1, '安装包已准备好');
-  track('prep_ok', {ok: true, ms: Date.now() - prepStartedAt});
+  track('prep_ok', {ok: true, ms: Date.now() - prepStartedAt, message: `sha256=${targetIdSha};target=${targetId}`});
   return bin;
   } catch (e) {
     track('prep_fail', {ok: false, ms: Date.now() - prepStartedAt, message: e instanceof Error ? e.message : String(e)});

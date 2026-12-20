@@ -53,7 +53,28 @@ export function applyModeOverrides(design, mode) {
       component.opacity = Math.max(0, Math.min(1, Number(override.opacity)));
     }
     if (isObject(override.box)) component.box = { ...(component.box || {}), ...override.box };
-    if (isObject(override.style)) component.style = { ...(component.style || {}), ...override.style };
+    if (isObject(override.binding)) {
+      component.binding = { ...(component.binding || {}), ...override.binding };
+    }
+    if (isObject(override.style)) {
+      const baseStyle = isObject(component.style) ? component.style : {};
+      const nextStyle = { ...baseStyle, ...override.style };
+      /* V2-14：图标映射按 metric 合并，partial override 不能把亮屏其他槽位图标抹掉。 */
+      if (isObject(baseStyle.controlIcons) || isObject(override.style.controlIcons)) {
+        nextStyle.controlIcons = {
+          ...(isObject(baseStyle.controlIcons) ? baseStyle.controlIcons : {}),
+          ...(isObject(override.style.controlIcons) ? override.style.controlIcons : {}),
+        };
+      }
+      /* 官方字模元数据同理保留基线的 sourceDir / mask 等字段。 */
+      if (isObject(baseStyle.officialFont) || isObject(override.style.officialFont)) {
+        nextStyle.officialFont = {
+          ...(isObject(baseStyle.officialFont) ? baseStyle.officialFont : {}),
+          ...(isObject(override.style.officialFont) ? override.style.officialFont : {}),
+        };
+      }
+      component.style = nextStyle;
+    }
     if (Number.isFinite(Number(override.rotation)) && supportsRotation(component?.type)) {
       component.rotation = Number(override.rotation);
     }
@@ -135,10 +156,23 @@ export function aodDiffers(design, id) {
       if (override.box[key] != null && Number(override.box[key]) !== Number(base.box?.[key])) return true;
     }
   }
+  if (isObject(override.binding)) {
+    for (const [key, value] of Object.entries(override.binding)) {
+      if (key === "controlSlots" && Array.isArray(value)) continue;
+      if (JSON.stringify(value) !== JSON.stringify(base.binding?.[key])) return true;
+    }
+  }
   if (isObject(override.style)) {
     for (const [key, value] of Object.entries(override.style)) {
       if (key === "officialFont" && isObject(value)) {
         if (String(value.id || "") !== String(base.style?.officialFont?.id || "")) return true;
+        continue;
+      }
+      if (key === "controlIcons" && isObject(value)) {
+        const baseIcons = isObject(base.style?.controlIcons) ? base.style.controlIcons : {};
+        for (const [metric, spec] of Object.entries(value)) {
+          if (JSON.stringify(spec) !== JSON.stringify(baseIcons[metric])) return true;
+        }
         continue;
       }
       if (JSON.stringify(value) !== JSON.stringify(base.style?.[key])) return true;

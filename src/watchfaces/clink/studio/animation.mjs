@@ -15,12 +15,12 @@ export const ANIMATION_KEYS = Object.freeze({
 export const MAX_ANIMATION_FRAMES = 44;
 export const MIN_ANIMATION_DELAY = 1;
 export const MAX_ANIMATION_DELAY = 65535;
-export const MIP_FRAME_LIST_BYTES = 0x10000;
+export const MIP_FRAME_LIST_BYTES = 0xffff;
 
-/** `100,100,70` 或单个值（应用到每一帧）。 */
+/** `100,100,70`、空格分隔或单个值（应用到每一帧）；空列表不再默认 100，和编译器同口径抛错。 */
 export function parseAnimationDelays(value, frames) {
-  const parts = String(value ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-  if (!parts.length) parts.push("100");
+  const parts = String(value ?? "").trim().split(/[\s,]+/).filter(Boolean);
+  if (!parts.length) throw new Error(`${ANIMATION_KEYS.delays} 必须是整数毫秒列表，如 100,100,100`);
   if (parts.some((p) => !/^\d+$/.test(p))) throw new Error(`${ANIMATION_KEYS.delays} 必须是整数毫秒列表，如 100,100,100`);
   let list = parts.map(Number);
   if (list.length === 1 && frames > 1) list = Array.from({ length: frames }, () => list[0]);
@@ -43,8 +43,10 @@ export function validateAnimationPlan(plan) {
   if (plan?.delays !== undefined) {
     try { parseAnimationDelays(plan.delays, Math.max(1, frames)); } catch (e) { errors.push(e.message); }
   }
-  if (plan?.display === "mip" && Array.isArray(plan.bytesPerFrame) && plan.bytesPerFrame.some((b) => b > MIP_FRAME_LIST_BYTES)) {
-    errors.push(`MIP 单帧超过 ${MIP_FRAME_LIST_BYTES} 字节（64KB）`);
+  if (plan?.display === "mip" && Array.isArray(plan.bytesPerFrame)) {
+    /* 与 compiler 的 planMipAnimation 同口径：u16 帧结束表限制的是列表字节总和（<= 0xffff）。 */
+    const total = plan.bytesPerFrame.reduce((sum, b) => sum + (Number(b) || 0), 0);
+    if (total > MIP_FRAME_LIST_BYTES) errors.push(`MIP 帧列表超过 ${MIP_FRAME_LIST_BYTES} 字节（64KB）`);
   }
   return { ok: errors.length === 0, errors };
 }

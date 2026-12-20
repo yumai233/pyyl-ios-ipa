@@ -158,10 +158,49 @@ export function backgroundCropShape(background) {
 export function circleMaskGeometry(width, height) {
   const w = Math.max(1, Number(width) || 1);
   const h = Math.max(1, Number(height) || 1);
-  return { cx: (w - 1) / 2, cy: (h - 1) / 2, radius: Math.min(w, h) / 2 };
+  /* FX-2638：C-LINK Studio maskCanvasToCircle 圆心就是 w/2、半径 min(w,h)/2
+     （display/watchfaceExportPipeline.ts:82-97 `arc(canvas.width/2, canvas.height/2, min/2)`）。
+     旧口径 (w-1)/2 会让整个圆向左上偏 0.5px，和参考归档逐像素对不上。 */
+  return { cx: w / 2, cy: h / 2, radius: Math.min(w, h) / 2 };
 }
 
-/** 圆外 alpha 归零、圆周 1px 羽化。`rgba` 就地修改并返回。 */
+function circleIntegral(u, r) {
+  if (u <= -r) return -Math.PI * r * r / 4;
+  if (u >= r) return Math.PI * r * r / 4;
+  const s = Math.sqrt(Math.max(0, r * r - u * u));
+  return 0.5 * (u * s + r * r * Math.asin(u / r));
+}
+
+/** 圆与像素正方形的精确相交面积（像素中心为 (x+0.5,y+0.5)）。 */
+function circlePixelArea(x, y, cx, cy, r) {
+  const ax = Math.max(x - cx, -r);
+  const bx = Math.min(x + 1 - cx, r);
+  if (ax >= bx) return 0;
+  const strip = 2 * (circleIntegral(bx, r) - circleIntegral(ax, r));
+  const above = (Y) => {
+    if (Y >= r) return 0;
+    if (Y <= -r) return strip;
+    const hw = Math.sqrt(Math.max(0, r * r - Y * Y));
+    const l = Math.max(ax, -hw);
+    const h = Math.min(bx, hw);
+    const len = h - l;
+    if (Y >= 0) {
+      if (len <= 0) return 0;
+      return (circleIntegral(h, r) - circleIntegral(l, r)) - Y * len;
+    }
+    if (len <= 0) return strip;
+    /* Y<0：先算圆带 v>=Y 的整条（两侧），再扣掉 |u|<hw 里低于 Y 的那一小条。 */
+    const below = Math.max(0, Y * len + (circleIntegral(h, r) - circleIntegral(l, r)));
+    return strip - below;
+  };
+  const top = y - cy;
+  const bottom = y + 1 - cy;
+  return Math.max(0, above(top) - above(bottom));
+}
+
+/** 圆外 alpha 归零；边缘按**精确面积覆盖**取 8-bit alpha，并做浏览器 canvas 的
+    premultiply → unpremultiply 往返量化（与 Chromium canvas destination-in 同口径）。
+    `rgba` 就地修改并返回。 */
 export function circleMaskAlpha(rgba, width, height) {
   const pixels = rgba;
   if (!pixels || !pixels.length) return pixels;
@@ -170,20 +209,25 @@ export function circleMaskAlpha(rgba, width, height) {
   const { cx, cy, radius } = circleMaskGeometry(w, h);
   for (let y = 0; y < h; y += 1) {
     for (let x = 0; x < w; x += 1) {
-      const distance = Math.hypot(x - cx, y - cy);
-      if (distance <= radius - 1) continue;
-      const alpha = Math.max(0, Math.min(1, radius - distance));
-      const index = (y * w + x) * 4 + 3;
-      if (index < pixels.length) {
-        const next = Math.round(pixels[index] * alpha);
-        pixels[index] = next;
-        /* FX-2007：完全透明时 RGB 也归 0 —— 否则「预览 PNG 四角是底色 RGB、画布合成后是 0」
-           逐像素对账会在透明角上假报 2 万多个 diff（视觉完全一样）。 */
-        if (next === 0 && index >= 3) {
-          pixels[index - 3] = 0;
-          pixels[index - 2] = 0;
-          pixels[index - 1] = 0;
-        }
+      const i = (y * w + x) * 4 + 3;
+      if (i >= pixels.length) continue;
+      const area = circlePixelArea(x, y, cx, cy, radius);
+      if (area >= 1) continue;
+      const cov = Math.max(0, Math.min(1, area));
+      const oldA = pixels[i];
+      const next = Math.round(oldA * cov);
+      pixels[i] = next;
+      if (next <= 0) {
+        pixels[i - 3] = 0;
+        pixels[i - 2] = 0;
+        pixels[i - 1] = 0;
+        continue;
+      }
+      if (next >= 255) continue;
+      /* Chromium 8-bit canvas 存的是 premultiplied；toDataURL 时再 unpremultiply。 */
+      for (let c = 1; c <= 3; c += 1) {
+        const prem = Math.round(pixels[i - c] * next / 255);
+        pixels[i - c] = Math.min(255, Math.round(prem * 255 / next));
       }
     }
   }
@@ -253,4 +297,5 @@ export function backgroundCropOrigin({ iw, ih, size, zoom = 1, offsetX = 0, offs
   const oy = Math.max(0, Math.min(spanY, Math.round(spanY / 2 - (Number(offsetY) || 0) * k)));
   return { ox, oy, sw, sh, scale };
 }
+
 

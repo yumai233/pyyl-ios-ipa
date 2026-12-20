@@ -11,6 +11,7 @@
  *   · 失败也要 `endDownloadProgress()`，不许把浮层留在屏幕上。
  */
 import {useEffect, useState} from 'react';
+import {progressDuration} from '../../design/progressMotion';
 
 export type DownloadProgressState = {
   active: boolean;
@@ -52,13 +53,17 @@ export function updateDownloadProgress(ratio: number | null, label?: string) {
 
 export function endDownloadProgress(delayMs = 320) {
   clearHideTimer();
+  const prev = typeof current.ratio === 'number' ? current.ratio : 1;
   current = {...current, active: true, ratio: 1};
   emit();
+  /* 2026-12-18：补间时长随跨度走（0→100% 约 780ms）；收起定时器至少等到补间走完再留一点余量，
+     不然浮层会在 40% 左右就突然关掉。 */
+  const wait = prev < 1 ? Math.max(delayMs, progressDuration(prev, 1) + 120) : delayMs;
   hideTimer = setTimeout(() => {
     current = {active: false, label: '', ratio: 0};
     emit();
     hideTimer = null;
-  }, delayMs);
+  }, wait);
 }
 
 /** 失败/中断：立刻收起，不留下一个永远 100% 的假进度。 */

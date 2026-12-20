@@ -12,7 +12,7 @@ type Props = {
   style?: StyleProp<ViewStyle>;
   /** 详情头图用更细的刻度。 */
   detail?: boolean;
-  /** 画布缩略：只画用户 design 的图层（由 WatchCanvas 负责），这里画底纹。 */
+  /** 通用作品占位底纹；真实表盘内容始终由引擎封面提供。 */
   dim?: boolean;
   rounded?: boolean;
 };

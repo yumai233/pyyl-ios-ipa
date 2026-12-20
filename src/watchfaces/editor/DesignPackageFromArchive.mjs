@@ -25,6 +25,7 @@ import { importCorosPackage } from "./ImportCorosPackage.mjs";
 import { designAssetRefs } from "./DesignValidate.mjs";
 import { buildDesignPackage } from "./DesignPackage.mjs";
 import { resizePngBytes, pngSizeOf } from "../ServerImageScale.mjs";
+import { buildProjectionBaseline, isBuiltinFontRef } from "./SourceResourceState.mjs";
 
 const MASTER = 800;
 
@@ -128,6 +129,7 @@ export function buildDesignPackageFromArchive({ archiveBytes, name = "", firmwar
     if (fontId && dir && !fontDirs.has(fontId)) fontDirs.set(fontId, dir);
   }
   const fonts = [];
+  const missingFontDirs = [];
   let frameCount = 0;
   const scaleWarnings = [];
   for (const [fontId, dir] of fontDirs) {
@@ -144,10 +146,21 @@ export function buildDesignPackageFromArchive({ archiveBytes, name = "", firmwar
       }
       frames.push({ name: String(e.name).split("/").pop(), bytes: data });
     }
-    if (frames.length) { fonts.push({ id: fontId, frames }); frameCount += frames.length; }
+    if (!frames.length) { missingFontDirs.push(dir); continue; }
+    fonts.push({ id: fontId, frames });
+    frameCount += frames.length;
   }
-  if (!staticOnly && !fonts.length) return { ok: false, code: "FONTS_MISSING", message: "归档里的字模目录没找到（config 指向的目录不在主分辨率下）。" };
-  if (staticOnly) scaleWarnings.push("源归档没有动态控件：生成的是静态表盘（时间/日期不会变化）");
+  /* 17B：只有「明确建模为外置字模目录、却一帧都取不到」才是真缺失。
+     官方最小包（r17-333 / r17-450 / r17-152）全部使用固件内置字模号
+     （01/02/03/01A）与内置语言字库（english_week 等），包内没有字模目录，
+     这是合法档案，不再整单 FONTS_MISSING；导入后按内置字模正常编译/原样直出。 */
+  if (!staticOnly && !fonts.length && missingFontDirs.length) {
+    return { ok: false, code: "FONTS_MISSING", message: `归档里的字模目录没找到（config 指向的目录不在主分辨率下）：${missingFontDirs.slice(0, 4).join("、")}` };
+  }
+  if (!staticOnly && !fontDirs.size) {
+    scaleWarnings.push("源归档只使用固件内置字模（01/02/03/语言字库），按内置字模保留");
+  }
+  if (staticOnly) scaleWarnings.push("源归档没有动态控件：生成的是静态表盘（时间/日期不会变）");
 
   const extraFiles = [];
   for (const f of parsed.sourceFiles || []) {
@@ -174,6 +187,18 @@ export function buildDesignPackageFromArchive({ archiveBytes, name = "", firmwar
     thumbnail: "preview.png",
     stats: { componentCount: design.components.length, assetCount },
     srcTemplateId: templateId || null,
+  };
+
+  /* 17B：记录源包快照与投影基线（模型/资产/预览/字模内容哈希），供编译期判定
+     「未修改 / 明确修改 / 用户清除 / 未建模透传」，不再靠调用方一个布尔开关猜。 */
+  design.importMeta = {
+    ...(design.importMeta || {}),
+    importFontMode: fonts.length ? "custom" : (staticOnly ? "none" : "builtin"),
+    builtinFontRefs: (parsed.diagnostics || []).filter((d) => d && d.code === "BUILTIN_FONT").length,
+  };
+  design.importMeta = {
+    ...design.importMeta,
+    sourceProjection: buildProjectionBaseline({ design, sourceBytes: bytes, previewPng, assets, fonts }),
   };
 
   const pkg = buildDesignPackage({ manifest, design, previewPng, assets, fonts, refs, extraFiles });

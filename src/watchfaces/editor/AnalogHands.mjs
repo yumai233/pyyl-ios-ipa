@@ -179,6 +179,8 @@ export function analogHandPlan(component, mode = "normal") {
     const file = `hands/${safeId}-${role}${aodSource ? "-aod" : ""}.png`;
     return { role, file, source, fallback: !source };
   };
+  const center1Source = !isAod && official && official.center1 ? official.center1 : null;
+  const capSource = (official && official.cap) || null;
   return {
     id: safeId,
     mode: isAod ? "aod" : "normal",
@@ -187,8 +189,15 @@ export function analogHandPlan(component, mode = "normal") {
     hour: showHour ? handOf("hour") : null,
     minute: showMinute ? handOf("minute") : null,
     second: showSecond ? handOf("second") : null,
-    /* 中心盖片：导入稿可能带原图（`style.hands.cap`）；没有就由发布侧画默认圆盖。 */
-    cap: showCenter ? { role: "cap", file: `hands/${safeId}-cap.png`, source: (official && official.cap) || null, fallback: !(official && official.cap) } : null,
+    /* V2-12：固件叠放顺序 hour → minute → center1 → second → center2。
+       center1 只在源稿真的带原图时保留，绝不生成占位图；亮屏处理，息屏 icon1 另有前景语义。 */
+    center1: center1Source && showCenter
+      ? { role: "center1", file: `hands/${safeId}-center1.png`, source: center1Source, fallback: false }
+      : null,
+    /* 中心盖片：源稿有 center1 但没有 center2 时不再凭空补默认圆盖；两者都没有才用默认盖片。 */
+    cap: showCenter && !(center1Source && !capSource)
+      ? { role: "cap", file: `hands/${safeId}-cap.png`, source: (official && official.cap) || null, fallback: !capSource }
+      : null,
   };
 }
 

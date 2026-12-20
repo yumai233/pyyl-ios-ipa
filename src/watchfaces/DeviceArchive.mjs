@@ -202,7 +202,7 @@ export function describeAodPreservation(bytes) {
  * @returns {{ok:boolean, required:string|null, present:string[], problems:string[],
  *            warnings:string[], missingAssets:string[], orphanAssets:string[], aod: object[]}}
  */
-export function auditDeviceArchive(bytes, firmwareType) {
+export function auditDeviceArchive(bytes, firmwareType, options = {}) {
   const entries = readZipEntries(bytes);
   const byName = new Map(entries.map((e) => [e.name, e]));
   const present = [...new Set(entries.map((e) => String(e.name.match(/^(watchface_\d+x\d+)\//)?.[1] || "")).filter(Boolean))].sort();
@@ -224,7 +224,7 @@ export function auditDeviceArchive(bytes, firmwareType) {
     const cfg = byName.get(`${targetDir}/config.txt`);
     if (!cfg) problems.push(`${targetDir}/ 缺少 config.txt（手表无法渲染表盘）`);
     const cfgText = cfg ? Buffer.from(cfg.data).toString("latin1") : "";
-    if (cfg && cfgText.trim().length === 0) problems.push(`${targetDir}/config.txt 内容为空`);
+    if (cfg && cfgText.trim().length === 0 && options.allowEmptyConfig !== true) problems.push(`${targetDir}/config.txt 内容为空`);
 
     // C. 引用资源必须存在于目标分辨率目录内。只比较 basename 会把其他分辨率或
     // 子目录里的同名文件误认作当前目录资源，导致不完整包通过发布审计。
@@ -259,3 +259,4 @@ export function auditDeviceArchive(bytes, firmwareType) {
 
   return { ok: problems.length === 0, required: compat?.required ?? null, present, problems, warnings, missingAssets, orphanAssets, aod };
 }
+

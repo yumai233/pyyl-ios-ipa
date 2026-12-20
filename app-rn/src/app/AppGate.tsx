@@ -125,32 +125,28 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
       .catch(() => setOnboarded(true));
   }, []);
 
-  /* FX-2171（站长 2026-12-11）：「打开软件默认自动连接上次连接过的手表」。
-     FX-2198：先把固化的高驰登录恢复回来，再连表（SystemBind 认证要用账号密钥）。 */
+  /* 对齐 Link（C-Link / CorosLink）：打开软件只恢复已固化的高驰登录与本机记住的设备列表，
+     **不自动扫描、不自动连表、不申请蓝牙权限**。真正连表只由用户在连接面板/设备页/装机页发起
+     （Link 桌面端 `useCorosWatchLink` 启动同样只轮询状态，连接由用户点 Connect 触发）。 */
   useEffect(() => {
     if (onboarded !== true || state !== 'ok') return;
     let alive = true;
     (async () => {
       await auth.restore().catch(() => false);
-      if (alive) void watchConnection.bootstrap();
+      if (alive) void watchConnection.refreshKnown().catch(() => []);
     })();
     return () => {
       alive = false;
     };
   }, [onboarded, state]);
 
-  /* FX-2237j：闪退/切后台再回来时，如果会话还没恢复（引擎冷启动/网络慢），回前台自动再试一次。 */
+  /* 回前台同样只恢复登录态，不发起任何 BLE 操作（对齐 Link：轮询/恢复不重连）。 */
   useEffect(() => {
     if (onboarded !== true || state !== 'ok') return;
     const sub = AppState.addEventListener('change', next => {
       if (next !== 'active') return;
       if (!auth.isLoggedIn()) {
-        void auth.restore().catch(() => false).finally(() => {
-          void watchConnection.connectSilently();
-        });
-      } else {
-        /* 2026-12-15：回前台如果还没连上就静默连回上次那只表（不等用户进设备页/点按钮）。 */
-        void watchConnection.connectSilently();
+        void auth.restore().catch(() => false);
       }
     });
     return () => sub.remove();

@@ -67,13 +67,18 @@ export function batteryStateOf(percent, charging = false) {
  */
 export function stateIndexOf(metric, value) {
   const reading = Number(value);
+  /* V2 10：缺测/负值规则按 nativeData.ts:822-828 的绘制前判据补齐
+     （参考在 invalid/negative 时落到 0=无数据；有效值同样夹到最后一帧）。 */
   switch (metric) {
-    case "stamina": return Math.floor(reading / 10);
-    case "weather_uv": return reading < 3 ? 1 : reading < 6 ? 2 : reading < 8 ? 3 : reading < 11 ? 4 : 5;
-    case "stress": return reading <= 25 ? 1 : reading <= 50 ? 2 : reading <= 75 ? 3 : 4;
-    case "weather_aqi": return reading <= 50 ? 1 : reading <= 100 ? 2 : reading <= 150 ? 3 : reading <= 200 ? 4 : reading <= 300 ? 5 : 6;
+    case "stamina": {
+      const state = Math.floor(reading / 10);
+      return Number.isNaN(state) ? 0 : Math.max(0, Math.min(10, state));
+    }
+    case "weather_uv": return !Number.isFinite(reading) || reading < 0 ? 0 : reading < 3 ? 1 : reading < 6 ? 2 : reading < 8 ? 3 : reading < 11 ? 4 : 5;
+    case "stress": return !Number.isFinite(reading) || reading < 0 ? 0 : reading <= 25 ? 1 : reading <= 50 ? 2 : reading <= 75 ? 3 : 4;
+    case "weather_aqi": return !Number.isFinite(reading) || reading < 0 ? 0 : reading <= 50 ? 1 : reading <= 100 ? 2 : reading <= 150 ? 3 : reading <= 200 ? 4 : reading <= 300 ? 5 : 6;
     case "week_tl": return !Number.isFinite(reading) || reading < 1 ? 0 : Math.min(6, 1 + Math.floor(reading / 150));
-    default: return Math.trunc(reading);
+    default: return Number.isFinite(reading) ? Math.trunc(reading) : 0;
   }
 }
 

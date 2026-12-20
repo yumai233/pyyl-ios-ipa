@@ -12,10 +12,17 @@
  * · 存草稿也只剩路径（配合 FX-2237ay 的「一份一个 key」）。
  *
  * 只处理 image data URI；其它字段原样。写失败就保留原来的 data URI（不影响主流程）。
+ *
+ * FX-2659（跟 Link 一致：进入编辑器不在 JS 线程逐个文件等 I/O）：
+ * 先按 data URI 去重，再用有界并发落盘；同样内容只算一次 hash、只写一次。
+ * 文件路径是内容寻址的（hash + 长度），重复写入相同字节是幂等的，省掉每个文件一次
+ * RNFS.exists 桥调用。
  */
 import RNFS from 'react-native-fs';
+import {stableHash, extOfUri} from '../../../../src/watchfaces/editor/ResourceResolver.mjs';
 
 const THRESHOLD = 24 * 1024; // 24KB 以上才落文件（小图标留着更省事）
+const MATERIALIZE_CONCURRENCY = 8;
 const DIR = `${RNFS.DocumentDirectoryPath}/pyyl-assets`;
 
 let dirReady = false;
@@ -31,12 +38,9 @@ async function ensureDir(): Promise<boolean> {
   }
 }
 
-/** 便宜的确定性哈希（djb2 + 长度）；同一个 data URI 永远落到同一个文件。 */
+/** 全量确定性指纹（不再隔字符抽样；同长度不同图不会撞到同一文件）。 */
 function hashOf(text: string): string {
-  let h = 5381;
-  const step = Math.max(1, Math.floor(text.length / 4096));
-  for (let i = 0; i < text.length; i += step) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
-  return `${(h >>> 0).toString(36)}${text.length.toString(36)}`;
+  return `${stableHash(text)}${text.length.toString(36)}`;
 }
 
 /** data:image/png;base64,xxxx → file:///.../pyyl-assets/<hash>.png */
@@ -46,38 +50,66 @@ async function toFile(uri: string): Promise<string> {
   if (!m) return uri;
   const ok = await ensureDir();
   if (!ok) return uri;
-  const ext = m[1].toLowerCase().replace('jpeg', 'jpg');
+  const ext = extOfUri(uri, 'png');
   const path = `${DIR}/${hashOf(uri)}.${ext}`;
   try {
-    if (!(await RNFS.exists(path))) {
-      /* 保留原始 base64（`decodeBase64` 只接受纯 base64，去掉头部即可）。 */
-      await RNFS.writeFile(path, m[2], 'base64');
-    }
+    /* 保留原始 base64（`decodeBase64` 只接受纯 base64，去掉头部即可）。 */
+    await RNFS.writeFile(path, m[2], 'base64');
     return `file://${path}`;
   } catch {
     return uri;
   }
 }
 
-async function walk(value: unknown, depth = 0): Promise<unknown> {
-  if (depth > 12 || value == null) return value;
+/** 只读收集需要落盘的大图 data URI（去重，不改原对象）。 */
+function collectDataImages(value: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 12 || value == null) return;
   if (typeof value === 'string') {
-    return value.startsWith('data:image/') ? await toFile(value) : value;
+    if (value.length >= THRESHOLD && value.charCodeAt(0) === 100 && value.startsWith('data:image/')) {
+      out.add(value);
+    }
+    return;
   }
   if (Array.isArray(value)) {
-    const out: unknown[] = [];
-    for (const item of value) out.push(await walk(item, depth + 1));
-    return out;
+    for (const item of value) collectDataImages(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return;
+    for (const item of Object.values(value as Record<string, unknown>)) collectDataImages(item, out, depth + 1);
+  }
+}
+
+/** 返回新对象：把已落盘的 data URI 替换成 file:// 路径（不改原对象）。 */
+function rewriteWithFiles<T>(value: T, resolved: Map<string, string>, depth = 0): T {
+  if (depth > 12 || value == null) return value;
+  if (typeof value === 'string') {
+    const hit = resolved.get(value);
+    return (hit !== undefined ? hit : value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map(item => {
+      const repl = rewriteWithFiles(item, resolved, depth + 1);
+      if (repl !== item) changed = true;
+      return repl;
+    });
+    return (changed ? next : value) as unknown as T;
   }
   if (typeof value === 'object') {
     /* 只处理普通对象；Uint8Array / 类实例原样保留。 */
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return value;
+    const input = value as Record<string, unknown>;
+    let changed = false;
     const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = await walk(item, depth + 1);
+    for (const [key, item] of Object.entries(input)) {
+      const repl = rewriteWithFiles(item, resolved, depth + 1);
+      if (repl !== item) changed = true;
+      out[key] = repl;
     }
-    return out;
+    return (changed ? out : value) as unknown as T;
   }
   return value;
 }
@@ -87,11 +119,26 @@ async function walk(value: unknown, depth = 0): Promise<unknown> {
  *
  * FX-2237bh：先做一次「有没有 data:image」的只读探测 —— 没有就直接返回原对象。
  * 编辑器每 900ms 自动存一次草稿，轻稿（只有 file:// 路径）不该每次都被整棵复制一遍。
+ * FX-2659：大图去重后并发落盘（最多 8 个并发），避免 99 张图串行等 RNFS 桥。
  */
 export async function materializeDesignAssets<T>(design: T): Promise<T> {
   try {
     if (!hasDataImage(design)) return design;
-    return (await walk(design)) as T;
+    const uris = new Set<string>();
+    collectDataImages(design, uris);
+    if (!uris.size) return design;
+    const list = [...uris];
+    const resolved = new Map<string, string>();
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < list.length) {
+        const uri = list[cursor];
+        cursor += 1;
+        resolved.set(uri, await toFile(uri));
+      }
+    };
+    await Promise.all(Array.from({length: Math.min(MATERIALIZE_CONCURRENCY, list.length)}, worker));
+    return rewriteWithFiles(design, resolved);
   } catch {
     return design;
   }

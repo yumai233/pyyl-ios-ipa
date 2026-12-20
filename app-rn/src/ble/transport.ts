@@ -23,18 +23,28 @@ import {
   CHAR_MODEL_NUMBER,
   FILE_INDEX,
   MessageDecoder,
+  frameMessage,
   OPCODE_AUTH,
+  OPCODE_SETTINGS_GET,
+  OPCODE_SYNC_TIME,
   OPCODE_WATCHFACE_INVENTORY,
   SERVICE_AUX,
   SERVICE_BULK,
   SERVICE_CONTROL,
-  decodeInventory,
-  encodeBlockHeader,
-  encodeWatchfaceFile,
-  findEmptySlot,
-  frameMessage,
+  encodeSyncTime,
+  hour12FromSwitchWord,
+  localeUses12HourClock,
+  settingsSwitchWord,
   sum8,
 } from './protocol';
+import {
+  EMPTY_SLOT,
+  INSTALL_VERIFICATION,
+  assertWatchfaceForInstall,
+  buildInstallPlan,
+  chooseInstallSlot,
+  decodeSlotsForModel,
+} from '../../../src/watchfaces/editor/InstallHandoff.mjs';
 import {assertWatchfaceBin} from '../engine/bridge';
 import {friendlyScanError, isCorosDevice} from './scanMatch';
 import {resolveWatchModel} from './models';
@@ -91,18 +101,21 @@ const BLE_STATE_MESSAGE: Record<string, string> = {
   Resetting: '蓝牙正在重启，请两秒后再点一次扫描',
 };
 
-/* FX-2323（站长：完全按 Link 的安装逻辑，不要多推几次/卡住重推）：
-   取证 `study/coroslink-src/CorosLink-0.1.76/.../corosNativeBleService.ts#syncWatchface`
-   + `native/corebluetooth/main.swift` 的 watchfaceBlock：
-     · 4096 字节分块，每块 header → ready ACK（15s）→ 数据帧（帧长上限 240，含 3B 头）→ complete ACK（20s）；
-     · 单块失败/超时**立即结束并关闭链路**（半截文件不能继续写），不做 3 秒静默重发、不做整单补发；
-     · 传完后立即读槽位核对，最多 8 次、每次间隔 500ms；仍不对就报错并关闭链路；
-     · 成功路径只传一趟、只核对到第一次匹配为止。 */
+/* 第 16 轮（对齐 C-LINK v0.2.0-clink.12 `faces.ts` installFace / `watchSlots.ts`）：
+     · 只接受当前手表机型对应的 BIN 魔数（认不出机型/错型号在写任何数据前拒绝）；
+     · 每块 4096 字节：header → ready ACK（15s）→ 数据帧 → complete ACK（20s）；
+     · 单块失败：最多补发 3 次（先静默 3s 等迟到回包；补发 6s 无应答即断链），成功过补发后继续；
+     · 传完核对槽位 8 次 × 500ms；仍不对则整单补发一趟（refill）后再核对 8 次；
+     · 任何失败/取消（已开始写块）都会关闭链路；再次安装重新读槽位。
+     · 槽位只有 PACE Pro 允许 5→10 补齐，其他手表只用它实际报告的槽位。 */
 const BLOCK = 4096;
 const VERIFY_ATTEMPTS = 8;
 const VERIFY_INTERVAL = 500;
 const READY_TIMEOUT = 15000;
 const BLOCK_DONE_TIMEOUT = 20000;
+const RESEND_QUIET = 3000;
+const RESEND_CAP = 6000;
+const MAX_RESENDS = 3;
 /** Link `min(data[4], maximumWriteValueLength, 240) - 3` 的 240 字节帧上限（3B 帧头）。 */
 const MAX_FRAME_BYTES = 240;
 /** 单帧写入的兜底超时：原生 BLE 回调偶发丢失时也不能让整次安装永远卡住。 */
@@ -110,6 +123,40 @@ const WRITE_TIMEOUT_MS = 4000;
 const WRITE_ATTEMPTS = 2;
 
 export type InstallPhase = 'auth' | 'encode' | 'slot' | 'transfer' | 'verify';
+
+export type InstallTiming = {
+  readyTimeoutMs: number;
+  blockDoneTimeoutMs: number;
+  verifyAttempts: number;
+  verifyPauseMs: number;
+  resendQuietMs: number;
+  resendCapMs: number;
+  maxResends: number;
+};
+
+export const DEFAULT_INSTALL_TIMING: InstallTiming = {
+  readyTimeoutMs: READY_TIMEOUT,
+  blockDoneTimeoutMs: BLOCK_DONE_TIMEOUT,
+  verifyAttempts: VERIFY_ATTEMPTS,
+  verifyPauseMs: VERIFY_INTERVAL,
+  resendQuietMs: RESEND_QUIET,
+  resendCapMs: RESEND_CAP,
+  maxResends: MAX_RESENDS,
+};
+
+export type SyncWatchfaceResult = {
+  slot: number;
+  faceId: number;
+  magic: string;
+  /** inventory-id = 槽位清单已看到新 faceId；transfer-acknowledged = 重装同 faceId，只有传输回执。两者都不是「屏幕显示正确」的证明。 */
+  verification: string;
+  displayVerified: false;
+  netPayloadBytes: number;
+  fileBytes: number;
+  blockCount: number;
+  resends: number;
+  refilledBlocks: number[];
+};
 
 export class BleTransportError extends Error {
   code: string;
@@ -136,13 +183,15 @@ export class BleTransport {
   private extraSubs: Subscription[] = [];
   private goneSub: Subscription | null = null;
   private queue: Uint8Array[] = [];
-  private waiters: {accept?: (v: Uint8Array) => boolean; resolve: (v: Uint8Array | null) => void; timer: ReturnType<typeof setTimeout>}[] = [];
+  private waiters: {accept?: (v: Uint8Array) => boolean; resolve: (v: Uint8Array | null) => void; reject?: (e: Error) => void; timer: ReturnType<typeof setTimeout>}[] = [];
   /** FX-2237w：SystemBind 只在真正需要时做一次；连接本身不写任何设置。 */
   private authHandler: (() => Promise<void>) | null = null;
   private authenticated = false;
   /** 同一时刻只允许一次认证 / 一次手表操作（Link `exclusively` + 去重任务同口径）。 */
   private authPromise: Promise<void> | null = null;
   private opChain: Promise<unknown> = Promise.resolve();
+  /** 2026-12-18：最近一次申请「高连接优先级」的结果（high / failed / unknown），埋点用。 */
+  private linkPriority: 'high' | 'failed' | 'unknown' = 'unknown';
   /** 链路被主动关闭/断开时通知会话层把 connected 状态清掉。 */
   onLost?: () => void;
   info: WatchInfo | null = null;
@@ -331,6 +380,11 @@ export class BleTransport {
     return this.scanning;
   }
 
+  /** 埋点用：链路参数现在是「高优先级已生效 / 申请失败 / 没试过」。 */
+  get connectionProfile(): {priority: 'high' | 'failed' | 'unknown'} {
+    return {priority: this.linkPriority};
+  }
+
   async connect(id: string): Promise<WatchInfo> {
     this.stopScan();
     const device = await this.mgr().connectToDevice(id, {timeout: 15000});
@@ -343,7 +397,13 @@ export class BleTransport {
     this.authPromise = null;
     /* FX-2210：装表盘时提高 Android 连接优先级（更短的连接间隔 ⇒ 传得更快）；失败忽略。 */
     if (Platform.OS === 'android') {
-      await device.requestConnectionPriority(ConnectionPriority.High).catch(() => null);
+      await device.requestConnectionPriority(ConnectionPriority.High)
+        .then(() => {
+          this.linkPriority = 'high';
+        })
+        .catch(() => {
+          this.linkPriority = 'failed';
+        });
     }
 
     this.notifySub?.remove();
@@ -364,6 +424,8 @@ export class BleTransport {
       this.queue = [];
       this.authenticated = false;
       this.authPromise = null;
+      /* 第 16 轮：断线时立刻叫醒正在等 ACK / 槽位响应的请求，让上层区分「断线」而不是干等 15~20s 超时。 */
+      this.failPending(new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。'));
       try {
         this.onLost?.();
       } catch {
@@ -436,6 +498,7 @@ export class BleTransport {
     this.notifySub = null;
     this.goneSub = null;
     this.queue = [];
+    this.failPending(new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。'));
     this.info = null;
     this.authenticated = false;
     this.authPromise = null;
@@ -490,6 +553,18 @@ export class BleTransport {
     }
   }
 
+  private failPending(error: Error): void {
+    const pending = this.waiters.splice(0);
+    for (const waiter of pending) {
+      clearTimeout(waiter.timer);
+      try {
+        waiter.reject?.(error);
+      } catch {
+        /* 单个等待者失败不影响其他等待者 */
+      }
+    }
+  }
+
   private take(timeoutMs: number, accept?: (v: Uint8Array) => boolean): Promise<Uint8Array | null> {
     for (let i = 0; i < this.queue.length; i++) {
       const v = this.queue[i];
@@ -497,10 +572,11 @@ export class BleTransport {
       this.queue.splice(i, 1);
       return Promise.resolve(v);
     }
-    return new Promise(resolve => {
+    return new Promise((resolve, reject) => {
       const waiter = {
         accept,
         resolve,
+        reject,
         timer: setTimeout(() => {
           const k = this.waiters.indexOf(waiter);
           if (k >= 0) this.waiters.splice(k, 1);
@@ -602,9 +678,11 @@ export class BleTransport {
     if (!this.device) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。');
     const frames = frameMessage(opcode, payload, maximum);
     this.queue = [];
+    /* 2026-12-18（提速，对齐 C-LINK native/ble/src/worker.rs:620 `write()`）：
+       参考实现是一次 for 循环连续写完全部控制帧、**帧间没有任何 sleep**；我们原来每帧 sleep(30ms)。
+       装一块 4KB 要发一次块头（20 字节模式下 1 帧），298 块累计就是 9 秒左右纯等待。 */
     for (const frame of frames) {
       await this.write(CHAR_CONTROL_WRITE, SERVICE_CONTROL, frame);
-      await sleep(30);
     }
     const decoder = new MessageDecoder(opcode, timeoutMs);
     const deadline = Date.now() + timeoutMs;
@@ -618,6 +696,20 @@ export class BleTransport {
     return null;
   }
 
+  /** 2026-12-18（提速）：连接优先级在认证/读槽位这些 GATT 往返里会被部分机型打回默认（Balanced）。
+     云端埋点实测单帧 ≈15.1ms（1.22MB 装 81s ≈ 15KB/s），正好是「一个 15ms 连接间隔只发出一个 237B 包」的
+     形状 —— 说明连上时申请过的 HIGH 到真正灌数据时已经不生效了。对齐 Link「每趟操作自己把链路调好」的口径：
+     真正开始写数据前再申请一次 HIGH，并把结果记下来给埋点，别再静默吞掉。 */
+  private async ensureFastLink(): Promise<void> {
+    if (Platform.OS !== 'android' || !this.device) return;
+    try {
+      await this.device.requestConnectionPriority(ConnectionPriority.High);
+      this.linkPriority = 'high';
+    } catch {
+      this.linkPriority = 'failed';
+    }
+  }
+
   /** SystemBind（0xA5）：challenge → 外部签名 → 响应校验（严格 17 字节，Link 同口径）。 */
   async authenticate(sign: (base: Uint8Array, challenge: Uint8Array) => Promise<Uint8Array>, profile: Uint8Array): Promise<void> {
     const first = initialPayload(profile);
@@ -629,6 +721,36 @@ export class BleTransport {
     const resp = await this.controlExchange(signed, OPCODE_AUTH, 240, 15000);
     if (!resp || resp.length !== 17 || (resp[0] & 7) !== 1) {
       throw new BleTransportError('BLE_AUTH_FAILED', '手表拒绝了账号认证：请确认登录的是绑定这只手表的 COROS 账号；必要时先用高驰 App 连接一次这只表再重试。');
+    }
+  }
+
+  /**
+   * 对齐 Link/C-Link：认证通过后把手机当前时间/时区写进手表（0x8C SYNC_TIME）。
+   * - 先读系统开关（0xA7，类型 0 + 31），保留手表自己的 12/24 小时制；
+   * - 在已核对过 12/24 制式支持的机型上读不到开关 ⇒ 不对时（与 C-Link `setClock` 同口径，绝不猜）；
+   * - 其它机型按系统区域决定 12/24 制；
+   * - 失败只返回 false，不把已建立的连接弄断（Link 同样是 best effort）。
+   */
+  async syncClock(): Promise<boolean> {
+    if (!this.device) return false;
+    const modelId = this.info ? resolveWatchModel(this.info.deviceName, this.info.modelNumber)?.target?.id : '';
+    const checkedFormat = ['pace-4', 'pace-4-pro', 'pace-pro', 'apex-4', 'pace-3'].includes(String(modelId || ''));
+    let hour12 = localeUses12HourClock();
+    if (checkedFormat) {
+      try {
+        const reply = await this.exclusive(() => this.controlExchange(new Uint8Array([0, 31]), OPCODE_SETTINGS_GET, 20, 8000));
+        const parsed = hour12FromSwitchWord(settingsSwitchWord(reply));
+        if (parsed === null) return false;
+        hour12 = parsed;
+      } catch {
+        return false;
+      }
+    }
+    try {
+      const ack = await this.exclusive(() => this.controlExchange(encodeSyncTime(new Date(), hour12), OPCODE_SYNC_TIME, 20, 8000));
+      return Boolean(ack && ack.length >= 1 && (ack[0] & 0xff) === 1);
+    } catch {
+      return false;
     }
   }
 
@@ -657,10 +779,13 @@ export class BleTransport {
     /* FX-2193：10 秒没回应就明确报错。 */
     const res = await this.controlExchange(new Uint8Array([0]), OPCODE_WATCHFACE_INVENTORY, 20, 10000);
     if (!res) throw new BleTransportError('BLE_SLOTS_FAILED', '手表没有回应槽位查询：请确认手表在表盘页、蓝牙已连接后重试。');
+    /* 第 16 轮（对齐 C-LINK watchSlots.ts parseFaceList）：只有 PACE Pro 允许 5→10 补齐；
+       其他手表只用它实际报告的槽位，绝不把 5 槽硬凑成 10 槽导致往不存在的槽写。 */
+    const modelId = this.info ? resolveWatchModel(this.info.deviceName, this.info.modelNumber)?.target?.id : '';
     try {
-      return normalizeSlots(decodeInventory(res));
+      return decodeSlotsForModel(res, modelId).map(id => Number(id) >>> 0);
     } catch {
-      return normalizeSlots(decodeInventory(res.subarray(1)));
+      return decodeSlotsForModel(res.subarray(1), modelId).map(id => Number(id) >>> 0);
     }
   }
 
@@ -668,11 +793,65 @@ export class BleTransport {
     return this.take(timeoutMs, v => (v[0] & 0xff) === 0x78);
   }
 
-  /** 单块一次发送：header → ready ACK → 数据帧 → complete ACK；任何失败立即抛出（Link 失败即断链，不重发）。 */
-  private async sendBlockOnce(header: Uint8Array, block: Uint8Array, fileIndex = FILE_INDEX): Promise<void> {
+  /** 取消/超时都按 C-LINK 的 Cancelled 语义处理：取消失败归类为 cancelled，不等同于传输失败。 */
+  private checkCancel(shouldCancel?: () => boolean): void {
+    if (shouldCancel?.()) throw new BleTransportError('BLE_CANCELLED', '已取消发送。');
+  }
+
+  private async waitCancelable<T>(work: Promise<T>, shouldCancel?: () => boolean, pollMs = 25): Promise<T> {
+    this.checkCancel(shouldCancel);
+    if (!shouldCancel) return work;
+    return new Promise<T>((resolve, reject) => {
+      let done = false;
+      const timer = setInterval(() => {
+        if (done || !shouldCancel()) return;
+        done = true;
+        clearInterval(timer);
+        reject(new BleTransportError('BLE_CANCELLED', '已取消发送。'));
+      }, pollMs);
+      work.then(
+        value => {
+          if (done) return;
+          done = true;
+          clearInterval(timer);
+          resolve(value);
+        },
+        error => {
+          if (done) return;
+          done = true;
+          clearInterval(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  private async pause(ms: number, shouldCancel?: () => boolean): Promise<void> {
+    if (ms <= 0) {
+      this.checkCancel(shouldCancel);
+      return;
+    }
+    const end = Date.now() + ms;
+    for (;;) {
+      this.checkCancel(shouldCancel);
+      const left = end - Date.now();
+      if (left <= 0) return;
+      await sleep(Math.min(left, 25));
+    }
+  }
+
+  /** 单块一次发送：header → ready ACK → 数据帧 → complete ACK。 */
+  private async sendBlockOnce(
+    header: Uint8Array,
+    block: Uint8Array,
+    fileIndex = FILE_INDEX,
+    shouldCancel?: () => boolean,
+    timing: InstallTiming = DEFAULT_INSTALL_TIMING,
+  ): Promise<void> {
     this.queue = [];
-    await this.write(CHAR_CONTROL_WRITE, SERVICE_CONTROL, header);
-    const ready = await this.waitAck(READY_TIMEOUT);
+    this.checkCancel(shouldCancel);
+    await this.waitCancelable(this.write(CHAR_CONTROL_WRITE, SERVICE_CONTROL, header), shouldCancel);
+    const ready = await this.waitCancelable(this.waitAck(timing.readyTimeoutMs), shouldCancel);
     if (!ready) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表没有应答（等待 ready）。');
     const readyRefusal = refusalStatus(ready);
     if (readyRefusal !== null) throw new BleTransportError('BLE_BLOCK_REJECTED', `手表拒绝了这一块（状态 0x${readyRefusal.toString(16).padStart(2, '0')}）。`);
@@ -701,9 +880,10 @@ export class BleTransport {
       frame.set(block.subarray(from, to), 3);
       frames.push(frame);
     }
-    await this.writeFrames(CHAR_BULK_WRITE, SERVICE_BULK, frames);
+    this.checkCancel(shouldCancel);
+    await this.waitCancelable(this.writeFrames(CHAR_BULK_WRITE, SERVICE_BULK, frames), shouldCancel);
 
-    const done = await this.waitAck(BLOCK_DONE_TIMEOUT);
+    const done = await this.waitCancelable(this.waitAck(timing.blockDoneTimeoutMs), shouldCancel);
     if (!done) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表没有确认这一块。');
     const doneRefusal = refusalStatus(done);
     if (doneRefusal !== null) throw new BleTransportError('BLE_BLOCK_REJECTED', `手表拒绝了这一块（状态 0x${doneRefusal.toString(16).padStart(2, '0')}）。`);
@@ -712,7 +892,45 @@ export class BleTransport {
     if (!blocksDone(done, fileIndex)) throw new BleTransportError('BLE_BLOCK_REJECTED', '手表拒绝了这一块数据。');
   }
 
-  /** 完整安装（Link syncWatchface 同口径）：认证 → 机型/槽位校验 → 4096 分块一趟 → 8×500ms 核对；失败即断链。 */
+  /**
+   * 对齐 C-LINK `resendAfterFailure`：先静默等 3s（让迟到的 ACK 落干净，避免后续应答错位），
+   * 再补发同一块；6s 没有接受就断链。返回手表是否接受了补发。
+   */
+  private async resendAfterFailure(
+    header: Uint8Array,
+    block: Uint8Array,
+    shouldCancel: (() => boolean) | undefined,
+    timing: InstallTiming,
+  ): Promise<boolean> {
+    await this.pause(timing.resendQuietMs, shouldCancel);
+    if (!this.isConnected) return false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    const cap = new Promise<boolean>(resolve => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        void this.closeAfterFailedTransfer();
+        resolve(false);
+      }, timing.resendCapMs);
+    });
+    const sent = this.sendBlockOnce(header, block, FILE_INDEX, shouldCancel, timing).then(
+      () => true,
+      error => {
+        if (error instanceof BleTransportError && error.code === 'BLE_CANCELLED') throw error;
+        return false;
+      },
+    );
+    let ok = false;
+    try {
+      ok = await Promise.race([sent, cap]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (timedOut) return false;
+    return ok;
+  }
+
+  /** 完整安装（对齐 C-LINK .12 faces.ts installFace）：校验机型/BIN → 认证 → 槽位 → 分块+失败补发 → 8×核对/整单补发。 */
   async syncWatchface(
     binData: Uint8Array,
     cbs: {
@@ -722,8 +940,12 @@ export class BleTransport {
       replaceSlot?: number | null;
       expectedFaceId?: number | null;
       replaceExisting?: boolean;
+      /** 调用方刚读过的槽位：给了就不再自己读一遍（省一次 0x96 往返，装表开始更快）。 */
+      knownSlots?: number[];
+      shouldCancel?: () => boolean;
+      timing?: Partial<InstallTiming>;
     } = {},
-  ): Promise<{slot: number; faceId: number; magic: string}> {
+  ): Promise<SyncWatchfaceResult> {
     return this.exclusive(() => this.syncWatchfaceNow(binData, cbs));
   }
 
@@ -736,12 +958,31 @@ export class BleTransport {
       replaceSlot?: number | null;
       expectedFaceId?: number | null;
       replaceExisting?: boolean;
+      /** 调用方刚读过的槽位：给了就不再自己读一遍（省一次 0x96 往返，装表开始更快）。 */
+      knownSlots?: number[];
+      shouldCancel?: () => boolean;
+      timing?: Partial<InstallTiming>;
     },
-  ): Promise<{slot: number; faceId: number; magic: string}> {
+  ): Promise<SyncWatchfaceResult> {
     const onPhase = cbs.onPhase ?? (() => {});
     const onStage = cbs.onStage ?? (() => {});
     const onProgress = cbs.onProgress ?? (() => {});
+    const shouldCancel = cbs.shouldCancel;
+    const timing: InstallTiming = {...DEFAULT_INSTALL_TIMING, ...(cbs.timing || {})};
     if (!this.device) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。');
+    this.checkCancel(shouldCancel);
+
+    onStage('encode');
+    onPhase('正在校验表盘文件…');
+    /* 对齐 Link `requireInstallable`：先认机型，再核对 BIN 魔数/体积/CRC/布局头；
+       认不出机型或错型号在认证/写任何数据之前拒绝（绝不"通用放行"）。 */
+    const resolvedWatch = this.info ? resolveWatchModel(this.info.deviceName, this.info.modelNumber) : null;
+    try {
+      assertWatchfaceForInstall(binData, resolvedWatch?.target);
+    } catch (e) {
+      const code = String((e as {code?: string})?.code || 'BLE_BIN_INVALID');
+      throw e instanceof BleTransportError ? e : new BleTransportError(code, e instanceof Error ? e.message : String(e));
+    }
 
     /* FX-2237w：只有真要装表盘时才做 SystemBind（它会把手表时间/时区/单位一起带过去）。
        连接后什么都不写，避免「只是连一下，表盘设置就被改了」。 */
@@ -763,92 +1004,136 @@ export class BleTransport {
           : (/^手表/.test(msg) ? msg : `手表认证失败：${msg}`),
       );
     }
-
-    onStage('encode');
-    onPhase('正在校验表盘文件…');
-    /* 对齐 Link `requireWatchfaceFits`：BIN 必须是为当前连接手表机型编译的（防止把别款表盘写进去
-       变成乱码/莫名其妙的老表盘）；认不出机型时只做通用 BIN 校验。 */
-    const resolvedWatch = this.info ? resolveWatchModel(this.info.deviceName, this.info.modelNumber) : null;
-    assertWatchfaceBin(binData, resolvedWatch?.magic);
-    const encoded = encodeWatchfaceFile(binData);
-    const file = encoded.file;
+    this.checkCancel(shouldCancel);
 
     onStage('slot');
     onPhase('正在读取手表槽位…');
-    const slots = await this.readSlotsNow();
-    let slot: number;
-    if (Number.isInteger(cbs.replaceSlot) && (cbs.replaceSlot ?? -1) >= 0) {
-      const replace = cbs.replaceSlot as number;
-      if (replace >= slots.length) {
-        throw new BleTransportError('BLE_NO_SLOT', `槽位 ${replace + 1} 不存在（手表只报告了 ${slots.length} 个槽位）。`);
-      }
-      const current = slots[replace] >>> 0;
-      const expected = cbs.expectedFaceId === undefined
-        ? current
-        : (cbs.expectedFaceId === null ? 0xffffffff : (cbs.expectedFaceId >>> 0));
-      if (current !== expected) {
-        throw new BleTransportError('BLE_SLOT_CHANGED', `槽位 ${replace + 1} 的表盘在安装前变了，请刷新槽位后重新选择。`);
-      }
-      if (current !== 0xffffffff && cbs.replaceExisting !== true) {
-        throw new BleTransportError('BLE_REPLACE_REQUIRED', `槽位 ${replace + 1} 已有表盘，请先确认覆盖再安装。`);
-      }
-      slot = replace;
-    } else {
-      slot = findEmptySlot(slots);
+    /* 2026-12-18：安装页在打开时已经读过槽位。这里再读一遍只是多一次 0x96 往返（带认证就是几百毫秒），
+       调用方主动给了槽位就直接用；没给仍按原样读（其它入口行为不变）。 */
+    const slots = cbs.knownSlots?.length ? cbs.knownSlots : await this.readSlotsNow();
+    let chosen;
+    try {
+      chosen = chooseInstallSlot(slots, {
+        replaceSlot: cbs.replaceSlot,
+        expectedFaceId: cbs.expectedFaceId,
+        replaceExisting: cbs.replaceExisting,
+      });
+    } catch (e) {
+      const code = String((e as {code?: string})?.code || 'BLE_NO_SLOT');
+      throw new BleTransportError(code, e instanceof Error ? e.message : String(e));
+    }
+    const slot = chosen.slot;
+
+    let plan;
+    try {
+      plan = buildInstallPlan(binData, resolvedWatch?.target, slot);
+    } catch (e) {
+      const code = String((e as {code?: string})?.code || 'BLE_BIN_INVALID');
+      throw new BleTransportError(code, e instanceof Error ? e.message : String(e));
     }
 
     let started = false;
     try {
       started = true;
-      await this.transferPass(file, slot, encoded, onPhase, onStage, onProgress);
-      return {slot, faceId: encoded.faceId, magic: encoded.magic};
+      /* 真正开始灌数据之前把链路参数再压一次（见 ensureFastLink 注释：连上时申请的 HIGH 常被后续往返打回默认）。 */
+      await this.ensureFastLink();
+      const transferred = await this.transferPass(plan, plan.faceId, chosen.expectedFaceId, onPhase, onStage, onProgress, shouldCancel, timing);
+      return {
+        slot,
+        faceId: plan.faceId,
+        magic: plan.magic,
+        verification: transferred.verification,
+        displayVerified: false,
+        netPayloadBytes: plan.netBytes,
+        fileBytes: plan.fileBytes,
+        blockCount: plan.blockCount,
+        resends: transferred.resends,
+        refilledBlocks: transferred.refilledBlocks,
+      };
     } catch (error) {
-      /* Link 在装表开始后任何失败都会关闭链路：半截块留在手表上会显示成旧表盘/花屏。 */
+      /* Link 在装表开始后任何失败/取消都会关闭链路：半截块留在手表上会显示成旧表盘/花屏。 */
       if (started) await this.closeAfterFailedTransfer();
       throw error;
     }
   }
 
-  /** 传输 + 核对（与 Link 完全一致：单趟传输，任何块失败立即失败；传完 8×500ms 核对，不补发）。 */
+  /** 传输 + 核对（对齐 C-LINK .12：单块失败补发≤3 次；8×500ms 核对；不对则整单补发一趟再核对 8 次）。 */
   private async transferPass(
-    file: Uint8Array,
-    slot: number,
-    encoded: {faceId: number; magic: string},
+    plan: ReturnType<typeof buildInstallPlan>,
+    faceId: number,
+    expectedFaceId: number,
     onPhase: (s: string) => void,
     onStage: (stage: InstallPhase) => void,
     onProgress: (sent: number, total: number) => void,
-  ): Promise<void> {
-    onStage('transfer');
-    onPhase('正在传输表盘数据…');
+    shouldCancel: (() => boolean) | undefined,
+    timing: InstallTiming,
+  ): Promise<{verification: string; resends: number; refilledBlocks: number[]}> {
+    const file = plan.file;
+    const slot = plan.slot;
+    const recovered: number[] = [];
+    const refilledBlocks: number[] = [];
+    let refilling = false;
     let offset = 0;
-    while (offset < file.length) {
-      const to = Math.min(offset + BLOCK, file.length);
-      const block = file.subarray(offset, to);
-      const header = encodeBlockHeader(block, offset, file.length, slot);
-      await this.sendBlockOnce(header, block, FILE_INDEX);
-      offset = to;
-      onProgress(offset, file.length);
-    }
-
-    onStage('verify');
-    onPhase('正在验证安装结果…');
-    for (let i = 0; i < VERIFY_ATTEMPTS; i++) {
-      if (i > 0) await sleep(VERIFY_INTERVAL);
-      const ids = await this.readSlotsNow();
-      if ((ids[slot] >>> 0) === (encoded.faceId >>> 0)) {
-        return;
+    for (;;) {
+      while (offset < file.length) {
+        this.checkCancel(shouldCancel);
+        if (!this.isConnected) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开，请重新连接后再安装。');
+        onStage('transfer');
+        onPhase('正在传输表盘数据…');
+        const blockIndex = Math.floor(offset / BLOCK);
+        const piece = plan.blocks[blockIndex];
+        if (!piece || piece.offset !== offset) throw new BleTransportError('BLE_WRITE_FAILED', '传输计划分块不一致，已停止。');
+        try {
+          await this.sendBlockOnce(piece.header, piece.block, FILE_INDEX, shouldCancel, timing);
+        } catch (error) {
+          if (
+            error instanceof BleTransportError &&
+            error.code === 'BLE_CANCELLED'
+          ) {
+            throw error;
+          }
+          if (recovered.length >= timing.maxResends || !(await this.resendAfterFailure(piece.header, piece.block, shouldCancel, timing))) {
+            throw error;
+          }
+          recovered.push(blockIndex + 1);
+        }
+        if (refilling) refilledBlocks.push(blockIndex + 1);
+        offset += piece.length;
+        onProgress(offset, file.length);
       }
+
+      onStage('verify');
+      onPhase('正在验证安装结果…');
+      for (let check = 0; check < timing.verifyAttempts; check++) {
+        this.checkCancel(shouldCancel);
+        const ids = await this.waitCancelable(this.readSlotsNow(), shouldCancel);
+        if ((ids[slot] >>> 0) === (faceId >>> 0)) {
+          return {
+            verification: expectedFaceId === faceId ? INSTALL_VERIFICATION.TRANSFER_ONLY : INSTALL_VERIFICATION.INVENTORY,
+            resends: recovered.length,
+            refilledBlocks,
+          };
+        }
+        await this.pause(timing.verifyPauseMs, shouldCancel);
+      }
+      if (refilling || !this.isConnected) {
+        throw new BleTransportError(
+          'BLE_NOT_CONFIRMED',
+          `手表没有确认这个表盘装好了（${timing.verifyAttempts} 次核对没对上）。请确认手表停在表盘页后重试。`,
+        );
+      }
+      /* 手表要收齐全部块才会在槽位清单里出现：整单再发一趟（手表只收缺的块），再核对 8 次。 */
+      refilling = true;
+      offset = 0;
+      onStage('transfer');
+      onPhase('正在补发表盘数据…');
     }
-    throw new BleTransportError(
-      'BLE_NOT_CONFIRMED',
-      `手表没有确认这个表盘装好了（${VERIFY_ATTEMPTS} 次核对没对上）。请确认手表停在表盘页后重试。`,
-    );
   }
 }
 
-export function normalizeSlots(ids: number[]): number[] {
+export function normalizeSlots(ids: number[], modelId = 'pace-pro'): number[] {
   const list = ids.map(id => Number(id) >>> 0);
-  if (list.length === 5) return [...list, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff];
+  if (modelId === 'pace-pro' && list.length === 5) return [...list, EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT];
   return list;
 }
 

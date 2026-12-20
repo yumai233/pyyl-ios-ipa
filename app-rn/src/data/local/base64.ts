@@ -4,6 +4,11 @@
  */
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
+/* FX-2659：解码表替代 ALPHABET.indexOf（原实现每个字符 O(64)，解析 3MB 设计包的
+   332 个条目时在 Hermes 上会明显卡住）。表大小 128，ASCII 之外的字符按非法跳过。 */
+const DECODE = new Int16Array(128).fill(-1);
+for (let i = 0; i < ALPHABET.length; i += 1) DECODE[ALPHABET.charCodeAt(i)] = i;
+
 export function encodeBase64(bytes: Uint8Array): string {
   let out = '';
   let i = 0;
@@ -23,18 +28,38 @@ export function encodeBase64(bytes: Uint8Array): string {
 }
 
 export function decodeBase64(text: string): Uint8Array {
-  const clean = text.replace(/[^A-Za-z0-9+/]/g, '');
-  const len = Math.floor((clean.length * 3) / 4);
-  const out = new Uint8Array(len);
+  const source = String(text ?? '');
+  let valid = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    const code = source.charCodeAt(i);
+    if (code < 128 && DECODE[code] >= 0) valid += 1;
+  }
+  const out = new Uint8Array(Math.floor((valid * 3) / 4));
   let p = 0;
-  for (let i = 0; i < clean.length; i += 4) {
-    const c0 = ALPHABET.indexOf(clean[i]);
-    const c1 = ALPHABET.indexOf(clean[i + 1]);
-    const c2 = ALPHABET.indexOf(clean[i + 2]);
-    const c3 = ALPHABET.indexOf(clean[i + 3]);
-    if (p < len) out[p++] = (c0 << 2) | (c1 >> 4);
-    if (p < len && c2 >= 0) out[p++] = ((c1 & 15) << 4) | (c2 >> 2);
-    if (p < len && c3 >= 0) out[p++] = ((c2 & 3) << 6) | c3;
+  let quad = 0;
+  let c0 = 0;
+  let c1 = 0;
+  let c2 = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    const code = source.charCodeAt(i);
+    const v = code < 128 ? DECODE[code] : -1;
+    if (v < 0) continue;
+    if (quad === 0) c0 = v;
+    else if (quad === 1) c1 = v;
+    else if (quad === 2) c2 = v;
+    else {
+      if (p < out.length) out[p++] = (c0 << 2) | (c1 >> 4);
+      if (p < out.length) out[p++] = ((c1 & 15) << 4) | (c2 >> 2);
+      if (p < out.length) out[p++] = ((c2 & 3) << 6) | v;
+      quad = -1;
+    }
+    quad += 1;
+  }
+  if (quad === 2) {
+    if (p < out.length) out[p++] = (c0 << 2) | (c1 >> 4);
+  } else if (quad === 3) {
+    if (p < out.length) out[p++] = (c0 << 2) | (c1 >> 4);
+    if (p < out.length) out[p++] = ((c1 & 15) << 4) | (c2 >> 2);
   }
   return out;
 }

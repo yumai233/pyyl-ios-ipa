@@ -862,6 +862,8 @@ export function fitMipAnimation(images, delays, smoothEdges = false) {
 }
 /** Frame data past 64 KB, whose u16 ends COROS truncates, so the watch would misread the block. */
 export function mipBlockOverflows(block) {
+    if (hasMipRotationTable(block, 0) !== false)
+        return false;
     return block.length - 10 - (block[6] + 1) * 2 > 0xffff;
 }
 /* ============================================================
@@ -1023,4 +1025,31 @@ export function encodeMipHandBlock(source, smoothEdges = false) {
     }
     table.writeUInt32LE(offset, MIP_HAND_STEPS * MIP_HAND_RECORD + 4);
     return Buffer.concat([header, base, table, ...copies]);
+}
+/**
+ * V2-12（逐条对齐 CorosLink 0.2.0 `compiler/bitmap.ts:902-920`）：
+ * 返回单帧 MIP 块后预旋转表与副本的结束偏移；没有合法表返回 false。
+ * 指针块的预旋转表用 u32 偏移寻址，不能按整个块长度套 u16 溢出判据。
+ */
+export function hasMipRotationTable(buffer, at) {
+    if (at + 14 > buffer.length || buffer[at + 5] !== MIP_EXPORTER_FLAG || buffer[at + 6] !== 1 || buffer[at + 7] !== 0)
+        return false;
+    const table = at + 14 + buffer.readUInt16LE(at + 12);
+    const size = (MIP_HAND_STEPS + 1) * MIP_HAND_RECORD;
+    if (table + size > buffer.length)
+        return false;
+    let previous = size;
+    for (let step = 0; step < MIP_HAND_STEPS; step++) {
+        const record = table + step * MIP_HAND_RECORD;
+        const start = buffer.readUInt32LE(record + 4);
+        if (start !== previous || buffer.readUInt16LE(record + 8) > buffer.readUInt16LE(record + 2))
+            return false;
+        previous = buffer.readUInt32LE(record + MIP_HAND_RECORD + 4);
+        if (previous < start)
+            return false;
+    }
+    const last = table + MIP_HAND_STEPS * MIP_HAND_RECORD;
+    if (buffer.readUInt16LE(last) || buffer.readUInt16LE(last + 2) || buffer.readUInt16LE(last + 8) || table + previous > buffer.length)
+        return false;
+    return table + previous;
 }

@@ -110,6 +110,8 @@ export type LayerKind =
 export type Layer = {
   id: string;
   kind: LayerKind;
+  /** FX-2631：简易编辑器 makeLayer 新建（区别于官方导入图层）——新层默认出随包自定义字库而非源模板内置小字模。 */
+  added?: boolean;
   name: string;
   x: number;
   y: number;
@@ -182,6 +184,14 @@ export type Layer = {
   iconScale?: number;
   iconOffsetX?: number;
   iconOffsetY?: number;
+  /** FX-2630：独立数据元素（步数 / 心率 / 卡路里）自选图标 —— 内置/开源字形 id 或官方 PNG dataURL。 */
+  iconGlyph?: string;
+  iconImage?: string;
+  /** FX-2631：自选字形绘制数据（远程开源图标/非内置字形发布时要栅格成 PNG；旧稿没有就按内置字形）。 */
+  iconPaint?: {viewBox?: string; paths: Array<Record<string, any>>};
+  /** FX-2630：电量层显示口径（从官方源稿 binding 读回；旧稿缺省 = 图标 + 数字都显示）。 */
+  batteryShowPercent?: boolean;
+  batteryShowIcon?: boolean;
   /** 文字 / 图标 / 形状渐变（网页 style.gradient / style.iconGradient / binding.gradient）。 */
   textGradient?: {enabled: boolean; from: string; to: string; angle: number};
   iconGradient?: {enabled: boolean; from: string; to: string; angle: number};
@@ -194,7 +204,7 @@ export type Layer = {
   slotMetrics?: string[];
   slotPreview?: string;
   slotShowIcon?: boolean;
-  slotIcons?: Record<string, {icon?: string; color?: string; image?: string; size?: number; x?: number; y?: number}>;
+  slotIcons?: Record<string, {icon?: string; color?: string; image?: string; paint?: {viewBox?: string; paths: Array<Record<string, any>>}; size?: number; x?: number; y?: number}>;
   /** 导入稿的控件槽原值（逐项 rect / icon / 颜色）——原样发布时按 Link 的键写回。 */
   slotSource?: {slots?: unknown[]; showIcon?: boolean; box?: {x: number; y: number; w: number; h: number}};
   /** 时间 / 日期格式（网页 binding.timeFormat / dateFormat / showWeekday）。 */
@@ -255,6 +265,13 @@ export type EditorDesign = {
     mode: 'follow' | 'custom';
     backgroundColor: string;
     layers: Layer[];
+    /** FX-2657：用户确认烧屏风险后自选的息屏壁纸（data URL）；默认不设 = 纯黑。 */
+    backgroundImage?: string;
+    /** FX-2658：息屏壁纸在画布上拖动/双指缩放（与亮屏壁纸同一套背景几何）。 */
+    backgroundZoom?: number;
+    backgroundX?: number;
+    backgroundY?: number;
+    backgroundOverscan?: boolean;
   };
   updatedAt: string;
   /** FX-2237g：这张稿的真实封面（官方导入时保存官方预览；file:// 或 data:）。草稿瀑布流优先用它。 */
@@ -289,6 +306,8 @@ export type Draft = {
   editorMode?: 'wizard' | 'simple' | 'advanced';
   /** 简易模式停在哪一步（与网页 wizardStep 同名）。 */
   wizardStep?: string;
+  /** 05 轮：草稿来源（import/remix/made/gallery），保存/重开保留。 */
+  origin?: 'made' | 'import' | 'remix' | 'gallery';
 };
 
 export type OutboxItem = {

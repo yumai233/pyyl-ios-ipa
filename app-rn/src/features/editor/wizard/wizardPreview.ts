@@ -10,12 +10,21 @@
  * 失败一律返回 null（调用方回退到现在的自绘画布），绝不让画布变空。
  */
 import RNFS from 'react-native-fs';
-import {designJsonFromEditor, buildHybridDesignFromSource} from '../../../editor-core/designFromEditor.mjs';
+import {designJsonFromEditor, buildHybridDesignFromSource, metricIconAssetId, AOD_BG_IMAGE_ID} from '../../../editor-core/designFromEditor.mjs';
 import {previewValues} from '../../../../../src/watchfaces/editor/PreviewSamples.mjs';
+import {
+  applyControlSlotPageToComponents,
+  controlSlotPagesOf,
+  defaultControlPageId,
+  isControlSlotComponent,
+} from '../../../../../src/watchfaces/editor/ControlSlotPages.mjs';
 import {resolveImportSourceAssets} from '../../../../../src/watchfaces/editor/ImportSourceAssets.mjs';
+import {currentPreviewLanguage, localizePreviewDateDesign} from '../../../../../src/watchfaces/editor/PreviewDateLanguage.mjs';
 import {aodPreviewDesign} from '../../../../../src/watchfaces/editor/AodPreview.mjs';
 import type {EditorDesign} from '../../../domain/types';
 import type {RenderDesignPayload} from '../../../engine/bridge';
+import {materializePaintedGlyphLayers} from './paintedGlyphs';
+import {slotIconKey, mimeOfPath, filePathOfUri, extOfUri} from '../../../../../src/watchfaces/editor/ResourceResolver.mjs';
 
 const MIME: Record<string, string> = {
   png: 'image/png',
@@ -25,29 +34,118 @@ const MIME: Record<string, string> = {
   gif: 'image/gif',
 };
 
-/** `file://…` → `data:image/…;base64,…`（按路径缓存；WebView 读不了 file://）。 */
+/** `file://…` → `data:image/…;base64,…`（按路径 + 文件 mtime/size 缓存；换图/冷启动不返回旧字节）。 */
 const fileCache = new Map<string, string>();
+const FILE_CACHE_MAX = 2048;
 
 async function toDataUrl(uri: string): Promise<string> {
   const text = String(uri || '').trim();
   if (!text) return '';
   if (text.startsWith('data:')) return text;
-  const cached = fileCache.get(text);
-  if (cached !== undefined) return cached;
-  const path = text.replace(/^file:\/\//, '');
-  const ext = (path.split('.').pop() || '').toLowerCase();
-  const mime = MIME[ext];
-  if (!mime) return '';
+  const path = filePathOfUri(text);
+  const ext = extOfUri(path, 'png');
+  const mime = ext ? (MIME[ext] || mimeOfPath(path)) : mimeOfPath(path);
+  if (!mime || mime === 'application/octet-stream') return '';
+  /* FX-2659：materialize 写出的 pyyl-assets 文件是内容寻址（hash 文件名），内容永不变化；
+     不必每次预览都 RNFS.stat 一次（340 个条目在 JS 线程串行 stat 也是“卡一下”的来源）。
+     其它路径（用户换的草稿封面等）仍带 mtime/size 校验。 */
+  if (/[\\/]pyyl-assets[\\/][^\\/]+$/i.test(path)) {
+    const immutableKey = `${text}|${mime}`;
+    const hit = fileCache.get(immutableKey);
+    if (hit !== undefined) return hit;
+    try {
+      const b64 = await RNFS.readFile(path, 'base64');
+      if (!b64) return '';
+      const url = `data:${mime};base64,${b64}`;
+      if (fileCache.size > FILE_CACHE_MAX) {
+        const oldest = fileCache.keys().next().value;
+        if (oldest != null) fileCache.delete(oldest);
+      }
+      fileCache.set(immutableKey, url);
+      return url;
+    } catch {
+      return '';
+    }
+  }
+  let cacheKey = `${text}|${mime}`;
   try {
-    if (!(await RNFS.exists(path))) return '';
+    const stat = await RNFS.stat(path);
+    cacheKey = `${cacheKey}|${Number(stat?.mtime) || 0}|${Number(stat?.size) || 0}`;
+  } catch {
+    cacheKey = `${cacheKey}|nostat`;
+  }
+  const cached = fileCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  try {
     const b64 = await RNFS.readFile(path, 'base64');
+    if (!b64) return '';
     const url = `data:${mime};base64,${b64}`;
-    if (fileCache.size > 120) fileCache.clear();
-    fileCache.set(text, url);
+    if (fileCache.size > FILE_CACHE_MAX) {
+      const oldest = fileCache.keys().next().value;
+      if (oldest != null) fileCache.delete(oldest);
+    }
+    fileCache.set(cacheKey, url);
     return url;
   } catch {
     return '';
   }
+}
+
+/* FX-2659（Link 口径：素材按需读、缓存住、别每个条目串行打 RNFS 桥）：
+   sourceEntries 里的源包素材文件在一次编辑生命周期内不会被改写；按数组身份缓存每条的
+   data URL Promise，首次并发预取（最多 8 个并发），后续步骤/编辑都直接命中。
+   旧实现每次预览都顺序 await 332 个文件（stat+exists+readFile 约 996 次桥调用），
+   且 fileCache 上限 120 < 332，缓存反复被清空 → 进编辑器要卡、后续每次改也卡。 */
+const SOURCE_ENTRY_CONCURRENCY = 8;
+const sourceEntryCache = new WeakMap<object, Map<string, Promise<string>>>();
+
+function sourceEntryCacheOf(files: object): Map<string, Promise<string>> {
+  let cache = sourceEntryCache.get(files);
+  if (!cache) {
+    cache = new Map();
+    sourceEntryCache.set(files, cache);
+  }
+  return cache;
+}
+
+function readSourceEntryDataUrl(file: {name?: string; path?: string; dataUrl?: string; mime?: string}): Promise<string> {
+  const uri = String(file?.dataUrl || '').trim();
+  if (!uri) return Promise.resolve('');
+  if (uri.startsWith('data:')) return Promise.resolve(uri);
+  const path = filePathOfUri(uri);
+  const declared = String(file?.mime || '').trim().toLowerCase();
+  const ext = extOfUri(path, 'png');
+  const mime = (declared && declared !== 'application/octet-stream' ? declared : '')
+    || (ext ? (MIME[ext] || mimeOfPath(path)) : mimeOfPath(path));
+  if (!mime || mime === 'application/octet-stream') return Promise.resolve('');
+  return RNFS.readFile(path, 'base64')
+    .then(b64 => (b64 ? `data:${mime};base64,${b64}` : ''))
+    .catch(() => '');
+}
+
+async function sourceEntryDataUrl(cache: Map<string, Promise<string>>, file: {name?: string; path?: string; dataUrl?: string; mime?: string}): Promise<string> {
+  const uri = String(file?.dataUrl || '').trim();
+  if (!uri) return '';
+  const key = `${String(file?.name || file?.path || '')}|${uri}|${String(file?.mime || '')}`;
+  let pending = cache.get(key);
+  if (!pending) {
+    pending = readSourceEntryDataUrl(file);
+    cache.set(key, pending);
+  }
+  return pending;
+}
+
+async function preloadSourceEntryUrls(files: {name?: string; path?: string; dataUrl?: string; mime?: string}[], cache: Map<string, Promise<string>>): Promise<void> {
+  if (!files.length) return;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < files.length) {
+      const file = files[cursor];
+      cursor += 1;
+      await sourceEntryDataUrl(cache, file);
+    }
+  };
+  await Promise.all(Array.from({length: Math.min(SOURCE_ENTRY_CONCURRENCY, files.length)}, worker));
 }
 
 export type WizardPreviewPayload = {
@@ -63,9 +161,47 @@ type SourceWizardOptions = {
   at?: string;
   values?: Record<string, number>;
   aodWallpaperOnly?: boolean;
+  dropAodBackground?: boolean;
   backgroundOnly?: boolean;
   transparentBackground?: boolean;
+  /** 只渲染这一个组件（拖动时出真实切片用）；背景同时透明。 */
+  onlyLayerId?: string | null;
+  /** 控件槽当前预览页（`slot:<metric>` / `group:<key>`）；一次只画这一页，不叠别的页。 */
+  controlPage?: string;
 };
+
+/** 只保留指定 id 的组件（含 AOD 投影后的扁平组件列表），背景/模式覆盖字段交给调用方处理。 */
+function isolateDesignLayer(designObj: Record<string, any>, layerId: string): Record<string, any> {
+  const id = String(layerId || '').trim();
+  if (!id) return designObj;
+  const safe = id.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80);
+  /* 日期图层在 designFromEditor 里会拆成 <id>-month / -day / -weekday / -litN 多个组件，
+     只按精确 id 过滤会让日期图层拖动切片整张空白；这里把同一图层的派生组件一并保留。 */
+  const keep = (item: any) => {
+    if (!item) return false;
+    const cid = String(item.id ?? '');
+    if (cid === id || cid === safe) return true;
+    if (!safe || !cid.startsWith(safe)) return false;
+    return /^-(month|day|weekday|lit\d+)$/.test(cid.slice(safe.length));
+  };
+  const out: Record<string, any> = {
+    ...designObj,
+    components: (Array.isArray(designObj.components) ? designObj.components : []).filter(keep),
+  };
+  if (designObj.modeOverrides && typeof designObj.modeOverrides === 'object') {
+    const mo: Record<string, any> = {...designObj.modeOverrides};
+    if (mo.aod && typeof mo.aod === 'object') {
+      mo.aod = {...mo.aod, components: (Array.isArray(mo.aod.components) ? mo.aod.components : []).filter(keep)};
+    }
+    out.modeOverrides = mo;
+  }
+  for (const key of ['sprites', 'backgroundElements', 'nativeData']) {
+    if (Array.isArray(designObj[key])) out[key] = designObj[key].filter(keep);
+  }
+  return out;
+}
+
+const TRANSPARENT_BG = {color: '#00000000', opacity: 0, imageId: null, gradient: null};
 
 /** 官方导入稿（带 sourceDesign/sourceEntries）：预览必须走与编译同一份混合稿 + 源素材，
  *  否则简化图层会把背景里已有的图标再画一套、电量/天气/槽位图标错位（Link 不会）。 */
@@ -83,14 +219,53 @@ async function buildSourceBackedWizardPayload(
   const d = design as Record<string, any>;
   const bgDataUrl = d.backgroundImage ? await toDataUrl(String(d.backgroundImage)) : '';
   const aodBgDataUrl = d.sourceAodBackgroundDataUrl ? await toDataUrl(String(d.sourceAodBackgroundDataUrl)) : '';
+  /* FX-2657：用户确认烧屏风险后自选的息屏壁纸（aod.backgroundImage）随 hybrid 背景带进去。 */
+  const aodWallpaperDataUrl = d.aod?.backgroundImage ? await toDataUrl(String(d.aod.backgroundImage)) : '';
   const hybrid = buildHybridDesignFromSource({
     ...d,
     ...(bgDataUrl ? {backgroundImage: bgDataUrl} : null),
+    ...(aodWallpaperDataUrl ? {aod: {...(d.aod || {}), backgroundImage: aodWallpaperDataUrl}} : null),
     ...(aodBgDataUrl ? {sourceAodBackgroundDataUrl: aodBgDataUrl} : null),
   } as any) as Record<string, any> | null;
   if (!hybrid) {
     warnings.push('HYBRID_SOURCE_MISSING');
     return null;
+  }
+  /* FX-2658：息屏壁纸步骤由 RN 叠加照片手势层（与第 2 步亮屏壁纸同一交互），
+     引擎底只出黑底，否则静止/拖动时会叠出两张壁纸。 */
+  if (options.dropAodBackground && hybrid.modeOverrides?.aod) {
+    hybrid.modeOverrides = {
+      ...hybrid.modeOverrides,
+      aod: {
+        ...hybrid.modeOverrides.aod,
+        background: {color: '#000000', opacity: 1, imageId: null},
+      },
+    };
+  }
+  /* FX-2656：控件槽一次只画一页。`complication` 与同族 `keyFamily:"control"` 组件
+     （控件槽日期/电量等）都是同一个槽的可选项 —— 以前整族一起画，数值/图标/日期
+     全叠在一块儿。现在按 `controlPage`（默认当前 controlPreview）只留这一页，
+     并按该指标自己的 rect/fontSize/align/color 定位。 */
+  const sourceScreen = Number(d.importMeta?.sourceConfig?.screen) || Number(d.importMeta?.sourceScreen) || 466;
+  /* FX-2658：记下源稿默认 style —— 控件槽分页预览只在用户没改过该字段时套源默认值。 */
+  const sourceBaseStyles: Record<string, any> = {};
+  const srcComps = Array.isArray(d.sourceDesign?.components) ? d.sourceDesign.components : [];
+  const srcAodOverrides = Array.isArray(d.sourceDesign?.modeOverrides?.aod?.components) ? d.sourceDesign.modeOverrides.aod.components : [];
+  for (const comp of srcComps) {
+    const id = String(comp?.id || '');
+    if (!id) continue;
+    const ov = srcAodOverrides.find((item: any) => String(item?.id || '') === id);
+    sourceBaseStyles[id] = {...(comp?.style || {}), ...(ov?.style || {})};
+  }
+  const controlOptions = {masterWidth: 800, sourceScreen, baseStyles: sourceBaseStyles};
+  const pageInfo = controlSlotPagesOf(hybrid.components || []);
+  const complicationForPage = (Array.isArray(hybrid.components) ? hybrid.components : []).find((c: any) => isControlSlotComponent(c)) || null;
+  const activeControlPage = pageInfo.pages.find((p: any) => p.id === options.controlPage)
+    || pageInfo.pages.find((p: any) => p.id === defaultControlPageId(pageInfo.pages, complicationForPage))
+    || pageInfo.pages[0]
+    || null;
+  if (pageInfo.pages.length) {
+    hybrid.components = applyControlSlotPageToComponents(hybrid.components || [], options.controlPage, controlOptions);
   }
   /* 背景步骤：引擎只出底（不含照片），照片由 RN 层单独拖动显示（与简化稿同一交互）。 */
   if (options.dropBackground) {
@@ -117,12 +292,20 @@ async function buildSourceBackedWizardPayload(
     }
   }
   const dir = String(d.importMeta?.sourceDir || d.importMeta?.sourceConfig?.dir || 'watchface_800x800').replace(/\/+$/, '');
-  const entries: {path: string; dataUrl: string; width: number; height: number}[] = [];
-  for (const file of Array.isArray(d.sourceEntries) ? d.sourceEntries : []) {
+  const entries: {path: string; dataUrl: string; width: number; height: number; mime?: string}[] = [];
+  const seenPaths = new Set<string>();
+  const sourceFiles = Array.isArray(d.sourceEntries) ? d.sourceEntries : [];
+  const entryUrlCache = sourceEntryCacheOf(sourceFiles);
+  await preloadSourceEntryUrls(sourceFiles, entryUrlCache);
+  for (const file of sourceFiles) {
     const name = String(file?.name || '').replace(/^\/+/, '');
-    const dataUrl = await toDataUrl(String(file?.dataUrl || ''));
+    const dataUrl = await sourceEntryDataUrl(entryUrlCache, file);
     if (!name || !dataUrl) continue;
-    entries.push({path: `${dir}/${name}`, dataUrl, width: Number(file?.width) || 0, height: Number(file?.height) || 0});
+    /* 严格 V2 07：源路径已带分辨率目录时保持原样（两尺寸同名异图不覆盖）；旧稿不带则补 dir。 */
+    const path = /^watchface_\d+x\d+\//.test(name) ? name : `${dir}/${name}`;
+    if (seenPaths.has(path)) continue;
+    seenPaths.add(path);
+    entries.push({path, dataUrl, width: Number(file?.width) || 0, height: Number(file?.height) || 0, mime: String(file?.mime || '') || mimeOfPath(path)});
   }
   if (bgDataUrl && !entries.some((e) => e.path === `${dir}/background.png`)) {
     entries.push({path: `${dir}/background.png`, dataUrl: bgDataUrl, width: 0, height: 0});
@@ -136,10 +319,29 @@ async function buildSourceBackedWizardPayload(
     }
   }
   const resolved = resolveImportSourceAssets({design: hybrid, entries}) as Record<string, any>;
-  const resolvedDesign = resolved.design || hybrid;
-  const view = options.transparentBackground
-    ? resolvedDesign
-    : (options.aod ? aodPreviewDesign(resolvedDesign) : resolvedDesign);
+  /* 同族组页（电量 / 日期）不显示控件槽的源包图标透传；槽指标页只保留当前指标（上方已隐藏其它组件）。 */
+  if (activeControlPage && activeControlPage.kind === 'group' && Array.isArray(resolved.passthrough)) {
+    resolved.passthrough = resolved.passthrough.filter((plan: any) => !/^control_/.test(String(plan?.configKey || '')));
+  }
+  /* FX-2632：预览日期语言跟系统语言（中文表看中文星期字库），只动预览副本；编译仍写源包全部语言。 */
+  const localizedPreview = localizePreviewDateDesign(resolved.design || hybrid, resolved.officialFonts, currentPreviewLanguage()) as {
+    design: Record<string, any>;
+    officialFonts?: Record<string, {kind: string; images: string[]; w?: number; h?: number}>;
+  };
+  const resolvedDesign = localizedPreview.design;
+  const previewOfficialFonts = localizedPreview.officialFonts || resolved.officialFonts;
+  /* 2026-12-19：AOD 拖动切片也必须走 AOD 视图；transparent 只在 AOD 投影之后再清底/模式覆盖。 */
+  let view: Record<string, any> = options.aod ? aodPreviewDesign(resolvedDesign) : resolvedDesign;
+  if (options.transparentBackground) {
+    view = {...view, background: {...TRANSPARENT_BG}, modeOverrides: undefined};
+  }
+  /* AOD 投影/本地化可能把隐藏项再展开一次 —— 这里再套一次同页过滤（幂等）。 */
+  if (pageInfo.pages.length && Array.isArray(view.components)) {
+    view = {...view, components: applyControlSlotPageToComponents(view.components, options.controlPage, controlOptions)};
+  }
+  if (options.onlyLayerId) view = isolateDesignLayer(view, String(options.onlyLayerId));
+  const onlyId = options.onlyLayerId ? String(options.onlyLayerId) : '';
+  const pickLayer = (layer: any) => !onlyId || String(layer?.id ?? '') === onlyId;
   const designObj = view as Record<string, any>;
   const designText = JSON.stringify(designObj);
   const allAssets: Record<string, string[]> = {};
@@ -153,10 +355,52 @@ async function buildSourceBackedWizardPayload(
   }
   const batteryFrames: Record<string, string[]> = {};
   for (const [key, value] of resolved.batteryFrames || []) batteryFrames[String(key)] = value;
+  /* FX-2630：独立数据层自选官方 PNG 图标 —— 按 designFromEditor 的同一素材 id 带给引擎。 */
+  for (let i = 0; i < (Array.isArray(d.layers) ? d.layers.length : 0); i += 1) {
+    const layer: any = d.layers[i];
+    if (!pickLayer(layer)) continue;
+    const url = String(layer?.iconImage || '');
+    if (!url) continue;
+    const assetId = metricIconAssetId(layer, i, layer.kind);
+    const dataUrl = await toDataUrl(url);
+    if (dataUrl) assets[assetId] = [dataUrl];
+  }
+  for (let i = 0; i < (Array.isArray(d.aod?.layers) ? d.aod.layers.length : 0); i += 1) {
+    const layer: any = d.aod.layers[i];
+    if (!pickLayer(layer)) continue;
+    const url = String(layer?.iconImage || '');
+    if (!url) continue;
+    const assetId = metricIconAssetId(layer, i, layer.kind);
+    const dataUrl = await toDataUrl(url);
+    if (dataUrl) assets[assetId] = [dataUrl];
+  }
+  /* 严格 V2 07：源稿预览补齐新增图片层与控件槽图标（旧路径只补了 iconImage，漏槽图/前景）。 */
+  for (const layer of [...(Array.isArray(d.layers) ? d.layers : []), ...(Array.isArray(d.aod?.layers) ? d.aod.layers : [])].filter(pickLayer)) {
+    if (!layer) continue;
+    const imageId = String(layer.imageId || '');
+    const imageData = String(layer.imageData || '');
+    if (imageId && imageData) {
+      const url = await toDataUrl(imageData);
+      if (url) assets[imageId] = [url];
+    }
+    if (layer.kind === 'slot' && layer.slotIcons && typeof layer.slotIcons === 'object') {
+      for (const [metric, spec] of Object.entries(layer.slotIcons as Record<string, any>)) {
+        const img = String(spec?.image || '');
+        if (!img) continue;
+        const url = await toDataUrl(img);
+        if (url) assets[slotIconKey(layer, metric, img)] = [url];
+      }
+    }
+  }
   /* 开源 / 上传字体：与简化稿同一条读取规则（官方稿换了字体时也生效）。 */
   const fonts: Record<string, {dataUrl: string}> = {};
   if (!options.backgroundOnly) {
-    for (const layer of Array.isArray(d.layers) ? d.layers : []) {
+    /* 亮屏 + 息屏层的开源/上传字体都带进 payload（否则 AOD/第 8 步会退回系统字体，出现两套字形）。 */
+    const fontLayers = [
+      ...(Array.isArray(d.layers) ? d.layers : []),
+      ...(Array.isArray(d.aod?.layers) ? d.aod.layers : []),
+    ].filter(pickLayer);
+    for (const layer of fontLayers) {
       const family = String(layer?.fontFamily || '').trim();
       const file = String(layer?.fontFile || '').trim();
       if (!family || !file || fonts[family] || layer?.officialFont) continue;
@@ -185,10 +429,11 @@ async function buildSourceBackedWizardPayload(
     sourceScreen: Number(d.importMeta?.sourceConfig?.screen) || Number(d.importMeta?.sourceScreen) || 466,
     master: {width: 800, height: 800},
     ...(Object.keys(assets).length ? {assets} : null),
-    ...(Object.keys(resolved.officialFonts || {}).length ? {officialFonts: resolved.officialFonts} : null),
+    ...(Object.keys(previewOfficialFonts || {}).length ? {officialFonts: previewOfficialFonts} : null),
     ...(Object.keys(batteryFrames).length ? {batteryFrames} : null),
     ...(Object.keys(resolved.iconFrames || {}).length ? {iconFrames: resolved.iconFrames} : null),
-    ...(Array.isArray(resolved.passthrough) && resolved.passthrough.length ? {passthrough: resolved.passthrough} : null),
+    /* 透传图标属于未建模的源层，不属于被选中的拖动切片；带进切片会让每个拖动元素都拖着一堆图标。 */
+    ...(!onlyId && Array.isArray(resolved.passthrough) && resolved.passthrough.length ? {passthrough: resolved.passthrough} : null),
     ...(Object.keys(fonts).length ? {fonts} : null),
     ...(options.at ? {at: options.at} : null),
     values: options.values ? {...previewValues(), ...options.values} : previewValues(),
@@ -213,6 +458,8 @@ export async function buildWizardPayload(
     values?: Record<string, number>;
     /** 只预览息屏壁纸（第 5 步）：不要任何亮屏 / 息屏元素。 */
     aodWallpaperOnly?: boolean;
+    /** FX-2658：息屏壁纸步骤由 RN 照片层拖动，引擎底去掉 AOD 壁纸（避免叠两层）。 */
+    dropAodBackground?: boolean;
     /**
      * 2026-12-15（站长）：编辑元素 / 样式时，引擎只出**背景**，所有元素交给矢量叠加层画。
      * 否则未选中的元素只能以引擎图里的像素存在（看起来「被烘焙」、点不到、跟选中的矢量层分辨率不一致）。
@@ -220,8 +467,14 @@ export async function buildWizardPayload(
     backgroundOnly?: boolean;
     /** 透明底（只烘焙前景图层用）：背景不画像素，产出一张透明背景 PNG。 */
     transparentBackground?: boolean;
+    /** 只渲染这一个组件 id（拖动切片）；背景同时透明。 */
+    onlyLayerId?: string | null;
+    /** FX-2656：控件槽当前预览页（`slot:<metric>` / `group:<key>`）；一次只画这一页。 */
+    controlPage?: string;
   } = {},
 ): Promise<WizardPreviewPayload | null> {
+  /* FX-2631：远程开源图标（不在引擎内置字表）先栅格成 PNG，预览/烘焙才与编辑器所选一致。 */
+  design = await materializePaintedGlyphLayers(design, screen);
   if (isSourceBackedDesign(design)) return buildSourceBackedWizardPayload(design, screen, options);
   const warnings: string[] = [];
   const backgroundOnly = options.backgroundOnly === true;
@@ -239,11 +492,14 @@ export async function buildWizardPayload(
    *   · 息屏没有的亮屏 id → visible:false；
    *   · 第 5 步（aodWallpaperOnly）→ 全部隐藏，只剩息屏底色。
    */
+  const customAod = design.aod?.mode === 'custom';
   const aodPreviewLayers =
-    !backgroundOnly && !options.aodWallpaperOnly && design.aod?.mode === 'custom' ? design.aod.layers ?? [] : [];
+    !backgroundOnly && !options.aodWallpaperOnly && customAod ? design.aod?.layers ?? [] : [];
   const visibleAod = aodPreviewLayers.filter(layer => layer && layer.id !== options.excludeLayerId);
   const aodIds = new Set(visibleAod.map(layer => layer.id));
-  const hiddenBase = options.aod && !backgroundOnly
+  /* V2-14：只有 mode==='custom' 才是「独立息屏布局」；mode==='follow'（继承亮屏）不能把
+     全部亮屏层标成 visible:false 当成自定义稿，否则「继承」预览变成空黑屏，和编译（无覆盖=继承）分叉。 */
+  const hiddenBase = options.aod && !backgroundOnly && customAod
     ? (design.layers ?? [])
         .filter(layer => layer && !aodIds.has(layer.id))
         .map(layer => ({...layer, visible: false}))
@@ -251,7 +507,9 @@ export async function buildWizardPayload(
   const aodSource = backgroundOnly
     ? {...design.aod, mode: 'custom' as const, layers: []}
     : options.aod
-      ? {...design.aod, mode: 'custom' as const, layers: [...visibleAod, ...hiddenBase]}
+      ? (customAod
+          ? {...design.aod, mode: 'custom' as const, layers: [...visibleAod, ...hiddenBase]}
+          : design.aod)
       : design.aod;
   const source = {
     ...design,
@@ -261,7 +519,8 @@ export async function buildWizardPayload(
   };
   const built = designJsonFromEditor(source as Record<string, any>, {
     targetId: design.targetId,
-    allowEmptyComponents: backgroundOnly,
+    /* 空白稿 / 只有息屏元素的稿也要能出预览帧（默认黑底），否则会永远卡在加载转圈。 */
+    allowEmptyComponents: true,
   }) as {
     ok?: boolean;
     design?: Record<string, any>;
@@ -274,17 +533,31 @@ export async function buildWizardPayload(
   const aodLayers = options.aodWallpaperOnly || backgroundOnly ? [] : aodPreviewLayers;
   /* 2026-12-15：亮屏预览不要混入 AOD 字模帧（同 id 的 AOD 层会把亮屏官方字模覆盖成息屏那套）；
      只有确实在预览息屏（options.aod）或烘焙透明前景时才带 AOD 层素材。 */
-  const assetLayers = backgroundOnly
+  const onlyId = options.onlyLayerId ? String(options.onlyLayerId) : '';
+  const assetLayersAll = backgroundOnly
     ? []
     : options.aod
       ? [...layers, ...aodLayers]
       : [...layers];
+  /* 拖动切片只带选中图层的图片/图标/字体素材，避免每次选中都把整只表盘的资产塞进 WebView。 */
+  const assetLayers = onlyId
+    ? assetLayersAll.filter(layer => layer && String((layer as {id?: string}).id ?? '') === onlyId)
+    : assetLayersAll;
 
   const assets: Record<string, string[]> = {};
   if (source.backgroundImage) {
     const url = await toDataUrl(String(source.backgroundImage));
     if (url) assets.bgphoto = [url];
     else warnings.push('BG_MISSING');
+  }
+  /* FX-2657：息屏壁纸（默认没有 = 纯黑）素材随 payload 交给引擎。 */
+  const aodWallpaperUri = (options.aod || options.aodWallpaperOnly) && !options.dropAodBackground
+    ? String((source.aod as {backgroundImage?: string} | undefined)?.backgroundImage || '')
+    : '';
+  if (aodWallpaperUri) {
+    const url = await toDataUrl(aodWallpaperUri);
+    if (url) assets[AOD_BG_IMAGE_ID] = [url];
+    else warnings.push('AOD_BG_MISSING');
   }
   for (const layer of assetLayers) {
     if (!layer) continue;
@@ -295,12 +568,19 @@ export async function buildWizardPayload(
       if (url) assets[imageId] = [url];
       else warnings.push(`IMG_MISSING:${imageId}`);
     }
-    /* 控件槽官方图标（id 与 `designFromEditor` 的约定一致）。 */
+    /* 控件槽官方图标（key 形如 sloticons:…，与 designFromEditor 的共享 slotIconKey 一致）。 */
     const icons = (layer as {slotIcons?: Record<string, {image?: string}>}).slotIcons ?? {};
     for (const [metric, spec] of Object.entries(icons)) {
       if (!spec?.image) continue;
       const url = await toDataUrl(String(spec.image));
-      if (url) assets[`sloticons:${String((layer as {id?: string}).id || '')}:${metric}`] = [url];
+      if (url) assets[slotIconKey(layer, metric, String(spec.image))] = [url];
+    }
+    /* FX-2630：独立数据层自选官方 PNG 图标（步数/心率/卡路里）。 */
+    const ownIconImage = String((layer as {iconImage?: string}).iconImage || '');
+    if (ownIconImage) {
+      const url = await toDataUrl(ownIconImage);
+      const idx = assetLayers.indexOf(layer as typeof assetLayers[number]);
+      if (url) assets[metricIconAssetId(layer, Math.max(0, idx), (layer as {kind?: string}).kind)] = [url];
     }
   }
 
@@ -365,13 +645,38 @@ export async function buildWizardPayload(
     };
   }
 
-  const renderDesign = options.transparentBackground
-    ? {
-        ...built.design,
-        background: {color: '#00000000', opacity: 0, imageId: null, gradient: null},
-        modeOverrides: undefined,
-      }
-    : built.design;
+  /* FX-2633：自建稿的息屏预览也必须真正切到 AOD 视图（以前只交了带 modeOverrides 的亮屏
+     design，引擎不会替我们 applyModeOverrides ⇒ 点息屏预览画面完全不变/仍显示亮屏元素）。
+     2026-12-19：透明切片（transparentBackground）也要先做 AOD 投影再清底，且只保留选中层，
+     这样拖动的真实切片与整帧用同一份设计/时间/读数。 */
+  let builtDesignForView = built.design as Record<string, any>;
+  if (options.dropAodBackground) {
+    const aodPrev = builtDesignForView.modeOverrides?.aod;
+    builtDesignForView = {
+      ...builtDesignForView,
+      modeOverrides: {
+        ...(builtDesignForView.modeOverrides || {}),
+        aod: {
+          ...(aodPrev || {}),
+          background: {color: '#000000', opacity: 1, imageId: null},
+        },
+      },
+    };
+  }
+  const viewDesign: Record<string, any> = options.aod
+    ? aodPreviewDesign(builtDesignForView) as Record<string, any>
+    : builtDesignForView;
+  let renderDesign: Record<string, any> = options.transparentBackground
+    ? {...viewDesign, background: {...TRANSPARENT_BG}, modeOverrides: undefined}
+    : viewDesign;
+  /* FX-2656：自建稿的控件槽同样一次只画当前页（隐藏同族叠层；按槽位几何覆盖）。 */
+  if (Array.isArray(renderDesign.components) && renderDesign.components.some((c: any) => isControlSlotComponent(c))) {
+    renderDesign = {
+      ...renderDesign,
+      components: applyControlSlotPageToComponents(renderDesign.components, options.controlPage, {masterWidth: 800, sourceScreen: 466}),
+    };
+  }
+  if (options.onlyLayerId) renderDesign = isolateDesignLayer(renderDesign, String(options.onlyLayerId));
   /* 2026-12-15（站长：导入 SLENDER 进简易编辑器时间/日期完全错位铺开）：
      officialFonts 的帧尺寸是按源稿母版（importMeta.sourceConfig.screen，官方模板通常是 800）
      来的；以前这里写死 466，引擎把每帧又乘 800/466≈1.716 倍，字模大一圈互相压住。

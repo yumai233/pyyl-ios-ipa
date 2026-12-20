@@ -82,6 +82,16 @@ class BleSession {
   }
 
   async connect(id: string, fallbackName: string): Promise<ConnectedWatch> {
+    /* 对齐 Link `engine.ts:196-197`：每次连接前先断开旧会话（同一时刻只保留一条连接）。 */
+    if (this.info || this.transport.isConnected) {
+      try {
+        await this.transport.disconnect();
+      } catch {
+        /* 旧链已经断了 */
+      }
+      this.info = null;
+      this.emit();
+    }
     const watchInfo = await withTimeout(this.transport.connect(id), CONNECT_TIMEOUT_MS, () => {
       void this.transport.disconnect().catch(() => {});
     });
@@ -96,6 +106,8 @@ class BleSession {
       if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
       if (!auth.isLoggedIn()) throw new Error('COROS_LOGIN_REQUIRED');
       await authenticateWatch(tr, watchInfo.deviceName, () => {}, watchInfo.modelNumber);
+      /* 对齐 Link：SystemBind 通过后立即对时（保留手表自己的 12/24 小时制）；对时失败不断链。 */
+      await tr.syncClock().catch(() => false);
     });
     /* 2026-12-15（对齐 Link：传输失败后 Link 会断开链路）：装表失败/被手表断开时，
        同步层也要立刻把连接状态清掉，避免界面还显示已连接、用户接着往半截包上重试。 */
@@ -120,6 +132,11 @@ class BleSession {
     };
     this.emit();
     return this.info;
+  }
+
+  /** 连接后立即认证（Link 连接流程：身份校验通过 → SystemBind → 对时 → 保持会话）。 */
+  async authenticateNow(): Promise<void> {
+    await this.transport.ensureAuthenticated();
   }
 
   setBattery(battery: number | null): void {

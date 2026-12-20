@@ -60,8 +60,13 @@ export function openTemplateFromEntries({ entries } = {}) {
   const derived = layersFromConfig(primary.config);
 
   const design = createDesignState({
-    timeStyles: Object.fromEntries(derived.time.map((part) => [part, { scale: 1 }])),
-    dateStyles: Object.fromEntries(derived.date.map((part) => [part, { scale: 1 }])),
+    sourceLayouts: layouts.map(({dir,screen,config}) => ({
+      dir,screen,config,aod:parseConfig(textOf(entries, dir + '/AODconfig.txt'))
+    })),
+    /* C-LINK 初次打开模板时样式表为空：有图层 ≠ 用户已经改过样式。
+       否则 before/after 会把未编辑字模也重写，首次改色还会丢掉应有坐标差量。 */
+    timeStyles: {},
+    dateStyles: {},
     controlComplicationEnabled: Object.fromEntries(derived.control.map((type) => [type, true])),
     modeDesigns: { aod: { components: aodText ? [] : [] } },
   });

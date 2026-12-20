@@ -2,6 +2,7 @@ import RNFS from 'react-native-fs';
 import {kv} from './kv';
 import {materializeDesignAssets} from './materialize';
 import {mark} from '../../app/breadcrumb';
+import {atomicWriteText} from './atomicFile.mjs';
 import type {Draft} from '../../domain/types';
 
 /**
@@ -38,10 +39,40 @@ const DRAFT_DIR = `${RNFS.DocumentDirectoryPath}/pyyl-drafts`;
 const DRAFT_MAX_CHARS = 16_000_000;
 const DRAFT_FILE_MAX_CHARS = 16_000_000;
 
+/**
+ * 2026-12-18（站长：装完表盘回到创作中心，找不到刚做的这款）：
+ * 创作中心原来只在「页面获得焦点 / 浮层 visible 变化」时重读索引。创作中心浮层是常驻挂载的
+ * （CreateOverlay 只切 display），而编辑器是压在上面的另一个页面 —— 回来时既没有重新挂载、
+ * 也不一定有 focus 事件，列表就停在打开前的旧快照上。
+ *
+ * 这里给草稿加一个最轻的变更广播：任何 saveDraft / deleteDraft / renameDraft 成功后通知订阅者，
+ * 列表页收到就重读一次索引。不再依赖「页面是否刚好重新聚焦」这种偶然条件。
+ */
+const draftListeners = new Set<(id: string) => void>();
+
+export function subscribeDrafts(listener: (id: string) => void): () => void {
+  draftListeners.add(listener);
+  return () => {
+    draftListeners.delete(listener);
+  };
+}
+
+function notifyDrafts(id: string): void {
+  for (const listener of [...draftListeners]) {
+    try {
+      listener(id);
+    } catch {
+      /* 单个订阅者失败不影响保存结果 */
+    }
+  }
+}
+
 /** 上一轮 getDraft 是不是因为「太大」被拒（编辑器用来说人话，而不是开成空白）。 */
 let tooBigId = '';
 
 type DraftMeta = Pick<Draft, 'id' | 'name' | 'targetId' | 'updatedAt' | 'editorMode' | 'wizardStep'> & {
+  /** 05 轮：来源（import/remix/made/gallery）随草稿保留，不被重开改写。 */
+  origin?: string;
   /** 元素数量（列表直接显示，不必读整份设计）。 */
   elements?: number;
   /** 封面（官方导入时保存的本地文件 / 小图）。 */
@@ -68,6 +99,9 @@ function metaOf(draft: Draft): DraftMeta {
     updatedAt: draft.updatedAt,
     editorMode: draft.editorMode,
     wizardStep: draft.wizardStep,
+    ...(draft.origin || (design as any)?.origin
+      ? {origin: String(draft.origin || (design as any)?.origin)}
+      : null),
     elements,
     ...(typeof design?.coverUri === 'string' ? {coverUri: design.coverUri} : null),
   };
@@ -87,18 +121,23 @@ async function ensureDraftDir(): Promise<boolean> {
   }
 }
 
-/** 把整份草稿写到本机文件（KV 单条写失败时的兜底）。 */
+/** 把整份草稿写到本机文件（KV 单条写失败时的兜底）。
+    05 轮：先验证再写临时文件、回读一致后换名；写满/失败抛错，旧草稿文件保持不变。 */
 async function writeDraftFile(draft: Draft): Promise<boolean> {
-  if (!draft?.id || typeof RNFS?.writeFile !== 'function') return false;
-  try {
-    if (!(await ensureDraftDir())) return false;
-    const raw = JSON.stringify(draft);
-    if (!raw || raw.length > DRAFT_FILE_MAX_CHARS) return false;
-    await RNFS.writeFile(draftFile(draft.id), raw, 'utf8');
-    return true;
-  } catch {
-    return false;
-  }
+  if (!draft?.id) throw Object.assign(new Error('草稿缺 id，无法写入'), {code: 'WRITE_INVALID'});
+  if (typeof RNFS?.writeFile !== 'function') throw Object.assign(new Error('本机存储不可用，无法写入草稿'), {code: 'WRITE_UNAVAILABLE'});
+  if (!(await ensureDraftDir())) throw Object.assign(new Error('无法创建草稿目录，原存档未改动'), {code: 'WRITE_FAILED'});
+  const raw = JSON.stringify(draft);
+  if (!raw) throw Object.assign(new Error('草稿内容为空，原存档未改动'), {code: 'WRITE_INVALID'});
+  const io = {
+    exists: (p: string) => RNFS.exists(p),
+    writeFile: (p: string, text: string, encoding?: string) => RNFS.writeFile(p, text, encoding as any),
+    readFile: (p: string, encoding?: string) => RNFS.readFile(p, encoding as any),
+    moveFile: (from: string, to: string) => RNFS.moveFile(from, to),
+    unlink: (p: string) => RNFS.unlink(p),
+  };
+  await atomicWriteText(draftFile(draft.id), raw, io, {maxChars: DRAFT_FILE_MAX_CHARS});
+  return true;
 }
 
 async function readDraftFile(id: string): Promise<Draft | null> {
@@ -211,14 +250,22 @@ export async function saveDraft(draft: Draft): Promise<Draft[]> {
   } catch {
     light = draft;
   }
-  const ok = await kv.setBounded(draftKey(light.id), light, DRAFT_MAX_CHARS);
+  let ok = false;
+  try {
+    ok = await kv.setBounded(draftKey(light.id), light, DRAFT_MAX_CHARS);
+  } catch {
+    ok = false;
+  }
+  /* 05 轮：写失败不再静默标 tooBig 返回成功 —— 本机文件原子写失败直接抛错，
+     旧 KV/旧文件/旧索引保持原样，调用方显错。 */
   const fileBackup = ok ? false : await writeDraftFile(light);
   const index = (await readIndex()).filter(item => item.id !== light.id);
   index.unshift({
     ...metaOf(light),
-    ...(ok ? null : fileBackup ? {fileBackup: true} : {tooBig: true}),
+    ...(ok ? null : {fileBackup: true}),
   });
   await writeIndex(index.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)));
+  notifyDrafts(light.id);
   return [];
 }
 
@@ -232,6 +279,7 @@ export async function deleteDraft(id: string): Promise<Draft[]> {
     /* 忽略 */
   }
   await removeDraftFile(id);
+  notifyDrafts(id);
   return [];
 }
 

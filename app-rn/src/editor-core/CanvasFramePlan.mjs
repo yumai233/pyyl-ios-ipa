@@ -1,0 +1,438 @@
+/**
+ * CanvasFramePlan.mjs — 第 13 轮「统一真实画布」的唯一判定源。
+ *
+ * 目标：
+ *   1. 所有引擎画布的缓存键都包含：修订 / 模式 / 尺寸 / 两页 / 场景 / 资源摘要；
+ *   2. 文本/资源摘要按内容算（同长度不同字节也必须不同），并对对象身份做缓存；
+ *   3. 画面选择是可测的纯函数：exact 当前帧 > 同页上一帧（标记 waiting）> 明确等待；
+ *      不同页 / 不同模式 / 不同尺寸 / 资源变化时绝不回退到旧页旧模式；
+ *   4. 代次门闸：异步结果晚到时只接受当前代次，旧结果直接丢弃；
+ *   5. 绘制者清单：内容（engine / vector / waiting）与选框/命中（selection-only）分开记账。
+ *
+ * 本文件是 .mjs 纯模块，React Native 与 Node 取证脚本共用同一份实现。
+ */
+
+const FNV_OFFSET = 0x811c9dc5;
+const FNV_PRIME = 0x01000193;
+
+export function hashText(text) {
+  const value = String(text ?? '');
+  let h = FNV_OFFSET;
+  for (let i = 0; i < value.length; i += 1) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, FNV_PRIME);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+const STRING_HASH_CACHE = new Map();
+export function cachedHashText(text) {
+  const value = String(text ?? '');
+  if (value.length < 4096) return hashText(value);
+  const hit = STRING_HASH_CACHE.get(value);
+  if (hit) return hit;
+  const out = hashText(value);
+  if (STRING_HASH_CACHE.size > 160) STRING_HASH_CACHE.clear();
+  STRING_HASH_CACHE.set(value, out);
+  return out;
+}
+
+const BYTES_HASH_CACHE = new WeakMap();
+function hashBytes(bytes) {
+  if (!bytes || typeof bytes.length !== 'number') return '';
+  if (typeof bytes === 'object') {
+    const cached = BYTES_HASH_CACHE.get(bytes);
+    if (cached) return cached;
+  }
+  let h = FNV_OFFSET;
+  for (let i = 0; i < bytes.length; i += 1) {
+    h ^= bytes[i] & 0xff;
+    h = Math.imul(h, FNV_PRIME);
+  }
+  const out = (h >>> 0).toString(16).padStart(8, '0');
+  if (typeof bytes === 'object') BYTES_HASH_CACHE.set(bytes, out);
+  return out;
+}
+
+const VALUE_DIGEST_CACHE = new WeakMap();
+const RESOURCE_DIGEST_CACHE = new WeakMap();
+
+function stableValue(value, depth = 0, seen = new Set()) {
+  if (value == null) return '';
+  if (typeof value === 'string') return `${value.length}:${cachedHashText(value)}`;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (typeof value !== 'object') return '';
+  if (depth > 10 || seen.has(value)) return '[cycle]';
+  seen.add(value);
+  let out;
+  if (Array.isArray(value) || (typeof Uint8Array !== 'undefined' && value instanceof Uint8Array)) {
+    const list = Array.isArray(value) ? value : Array.from(value);
+    out = `[${list.slice(0, 4096).map((item) => stableValue(item, depth + 1, seen)).join(',')}]`;
+  } else {
+    const keys = Object.keys(value).sort();
+    out = `{${keys.map((key) => `${key}:${stableValue(value[key], depth + 1, seen)}`).join(',')}}`;
+  }
+  seen.delete(value);
+  return out;
+}
+
+export function digestValue(value) {
+  if (value && typeof value === 'object') {
+    const cached = VALUE_DIGEST_CACHE.get(value);
+    if (cached) return cached;
+    const out = hashText(stableValue(value));
+    VALUE_DIGEST_CACHE.set(value, out);
+    return out;
+  }
+  return hashText(stableValue(value));
+}
+
+export function digestSample(sample) {
+  if (!sample) return '';
+  if (typeof sample === 'string') return `${sample.length}:${cachedHashText(sample)}`;
+  return digestValue(sample);
+}
+
+const RESOURCE_KEYS = /^(backgroundImage|sourceAodBackgroundDataUrl|image|imageData|imageUri|iconImage|iconPaint|iconUri|dataUri|uri|dataUrl|frames|fontFile|sourceEntries|entries)$/;
+
+function collectResourceParts(value, path, out, depth, seen) {
+  if (value == null || depth > 9) return;
+  if (typeof value === 'string') {
+    if (RESOURCE_KEYS.test(path) || value.startsWith('data:')) {
+      out.push(`${path}=${value.length}:${cachedHashText(value)}`);
+    }
+    return;
+  }
+  if (typeof value !== 'object') return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (typeof Uint8Array !== 'undefined' && value instanceof Uint8Array) {
+    out.push(`${path}=bytes:${value.length}:${hashBytes(value)}`);
+    seen.delete(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    const limit = Math.min(value.length, 2048);
+    for (let i = 0; i < limit; i += 1) {
+      const item = value[i];
+      const childPath = path;
+      if (item && typeof item === 'object' && (path === 'sourceEntries' || path === 'entries')) {
+        const name = String(item.name || item.path || '');
+        const data = item.dataUrl ?? item.data ?? item.bytes ?? '';
+        if (typeof data === 'string') {
+          out.push(`entry:${name}:s:${data.length}:${cachedHashText(data)}`);
+        } else if (data && typeof data === 'object' && typeof data.length === 'number') {
+          out.push(`entry:${name}:b:${data.length}:${hashBytes(data)}`);
+        } else {
+          out.push(`entry:${name}:${digestValue(data)}`);
+        }
+      } else {
+        collectResourceParts(item, childPath, out, depth + 1, seen);
+      }
+    }
+    seen.delete(value);
+    return;
+  }
+  for (const key of Object.keys(value).sort()) {
+    const child = value[key];
+    if (key === 'sourceDesign' && child && typeof child === 'object') {
+      /* sourceDesign 只摘资源相关字段，避免把整份设计文本再塞一次。 */
+      for (const k of ['background', 'backgroundImage', 'aod', 'components', 'modeOverrides', 'sourceAodBackgroundDataUrl']) {
+        if (child[k] !== undefined) collectResourceParts(child[k], k, out, depth + 1, seen);
+      }
+      continue;
+    }
+    if (RESOURCE_KEYS.test(key) || key === 'background' || key === 'layers' || key === 'aod' || key === 'components') {
+      if (typeof child === 'string' || typeof child === 'number' || typeof child === 'boolean') {
+        if (RESOURCE_KEYS.test(key)) out.push(`${key}=${String(child).length}:${cachedHashText(String(child))}`);
+      } else if (RESOURCE_KEYS.test(key) && key !== 'entries' && key !== 'sourceEntries' && key !== 'frames') {
+        /* iconPaint / image / background 等资源对象：整对象摘要必须覆盖 paths/viewBox/imageId 等字段。 */
+        out.push(`${key}=${digestValue(child)}`);
+      } else {
+        collectResourceParts(child, key, out, depth + 1, seen);
+      }
+    } else if (child && typeof child === 'object') {
+      /* 只沿可能含资源的容器继续下钻：style / image / officialFont / modeOverrides / project。 */
+      if (['style', 'image', 'officialFont', 'modeOverrides', 'project', 'design', 'assets', 'fonts', 'officialFonts', 'iconFrames', 'batteryFrames'].includes(key)) {
+        collectResourceParts(child, key, out, depth + 1, seen);
+      }
+    }
+  }
+  seen.delete(value);
+}
+
+/**
+ * 资源摘要：覆盖背景 dataURI、图层图/图标 paint、sourceEntries、project.entries、font frames。
+ * 相同长度但不同像素/路径/viewBox 会得到不同摘要。
+ */
+export function resourceDigestOf(design, extra = {}) {
+  if (design && typeof design === 'object' && (!extra || !Object.keys(extra).length)) {
+    const cached = RESOURCE_DIGEST_CACHE.get(design);
+    if (cached) return cached;
+  }
+  const parts = [];
+  collectResourceParts(design, 'design', parts, 0, new Set());
+  if (extra && typeof extra === 'object') collectResourceParts(extra, 'extra', parts, 0, new Set());
+  const out = hashText(parts.join('|'));
+  if (design && typeof design === 'object' && (!extra || !Object.keys(extra).length)) {
+    RESOURCE_DIGEST_CACHE.set(design, out);
+  }
+  return out;
+}
+
+function canonicalScene(scene) {
+  if (scene == null) return '';
+  if (typeof scene === 'number' || typeof scene === 'string') return String(scene);
+  return digestValue(scene);
+}
+
+export function wizardScopeKeyOf({designId, mode, size, page, resourceDigest, controlPage}) {
+  /* FX-2658：控件槽「下一页」属于同一张表盘的预览切页，不是换页/换模式；
+     scopeKey 不因控制槽页变化而作废上一帧，避免点下键时先闪加载态
+     （控件槽各页整帧另按 previewKey 缓存/预取，画面不会显示错页）。 */
+  void controlPage;
+  return ['wiz-scope', designId || '', mode || 'bright', size ?? '', page || '', resourceDigest || ''].join('|');
+}
+
+/**
+ * 简易编辑器统一键：修订、模式、尺寸、两页（亮屏/AOD 页 + 当前步骤页）、场景、资源摘要。
+ * `revision` 可由调用方传入（背景步骤可用背景修订键）；默认取 design.updatedAt。
+ */
+export function wizardFrameKeyOf(input) {
+  const {
+    design,
+    revision,
+    stepId,
+    stageAod = false,
+    previewOverride = false,
+    canvasSize = 0,
+    previewMinutes = 0,
+    sceneValues,
+    dayOffset = 0,
+    resourceDigest,
+  } = input || {};
+  const rev = revision != null ? String(revision) : String(design?.updatedAt ?? '');
+  /* 编辑对共用同一 edit 页：大步骤 3↔4、6↔7 不重烘；亮/息屏由 mode 区分。 */
+  const page = ['elements', 'style', 'aodElements', 'aodStyle'].includes(String(stepId || ''))
+    ? 'edit'
+    : String(stepId || '');
+  const mode = stageAod ? 'aod' : 'bright';
+  const digest = resourceDigest || resourceDigestOf(design);
+  return [
+    'wiz-v3',
+    design ? 'd' : 'null',
+    String(design?.id ?? ''),
+    `rev=${rev}`,
+    `mode=${mode}${previewOverride ? '/override' : ''}`,
+    `size=${canvasSize}`,
+    `page=${page}`,
+    `pages=${page}/${mode}`,
+    `counts=${design?.layers?.length ?? 0}/${design?.aod?.layers?.length ?? 0}`,
+    `scene=${previewMinutes}:${dayOffset}:${canonicalScene(sceneValues)}`,
+    `res=${digest}`,
+  ].join('|');
+}
+
+export function proScopeKeyOf({target, mode, size, chartPage, controlPage, resourceDigest}) {
+  return [
+    'pro-scope',
+    target ?? '',
+    mode || 'bright',
+    size ?? '',
+    `chart=${chartPage || ''}`,
+    `control=${controlPage || ''}`,
+    `res=${resourceDigest || ''}`,
+  ].join('|');
+}
+
+/**
+ * 完整编辑器统一键：修订（version）、模式、尺寸（显示尺寸 + 目标机型）、两页（图表页 + 控件页）、
+ * 场景（sample）、资源摘要。
+ */
+export function proFrameKeyOf(input) {
+  const {
+    target,
+    mode = 'bright',
+    size = 0,
+    version = 0,
+    chartPage = '',
+    controlPage = '',
+    sample,
+    resourceDigest = '',
+  } = input || {};
+  return [
+    'pro-v2',
+    `target=${target ?? ''}`,
+    `mode=${mode}`,
+    `size=${size}`,
+    `rev=${version}`,
+    `pages=${chartPage || ''}/${controlPage || ''}`,
+    `scene=${digestSample(sample)}`,
+    `res=${resourceDigest}`,
+  ].join('|');
+}
+
+export function dragCacheKeyOf(input) {
+  return [
+    proFrameKeyOf(input),
+    'drag',
+  ].join('|');
+}
+
+/** 代次门闸：开始新代次后，旧代次的晚到结果一律 isCurrent=false。 */
+export function createGenerationGate() {
+  let generation = 0;
+  let activeKey = '';
+  return {
+    begin(key = '') {
+      activeKey = String(key ?? '');
+      generation += 1;
+      return generation;
+    },
+    invalidate() {
+      activeKey = '';
+      generation += 1;
+      return generation;
+    },
+    currentKey() {
+      return activeKey;
+    },
+    currentGeneration() {
+      return generation;
+    },
+    isCurrent(gen, key) {
+      if (gen !== generation) return false;
+      if (key !== undefined && String(key ?? '') !== activeKey) return false;
+      return true;
+    },
+  };
+}
+
+/**
+ * 决定当前应显示的帧。
+ * - exactUri 是严格等于当前 key 的帧；
+ * - lastFrame 只有 scopeKey 完全相同（同页/同模式/同尺寸/同资源）才可复用，并标记 waiting；
+ * - engineRequired 时没有可用帧 -> provider='waiting'（绝不回退矢量自绘或旧页）。
+ */
+export function resolveFrameDecision({key, scopeKey, exactUri, lastFrame, engineRequired = true}) {
+  if (exactUri) {
+    return {key, scopeKey, uri: exactUri, provider: 'engine-current', waiting: false};
+  }
+  if (lastFrame && lastFrame.uri && lastFrame.scopeKey === scopeKey) {
+    return {key, scopeKey, uri: lastFrame.uri, provider: 'engine-last-same-page', waiting: true};
+  }
+  if (engineRequired) {
+    return {key, scopeKey, uri: null, provider: 'waiting', waiting: true};
+  }
+  return {key, scopeKey, uri: null, provider: 'vector-frame', waiting: false};
+}
+
+/** 把画面提供者与矢量叠加/选框分离记账。 */
+export function resolveDrawPlan({
+  key,
+  scopeKey,
+  exactUri,
+  lastFrame,
+  engineRequired = true,
+  allowVector = false,
+  vectorContentOverlay = false,
+}) {
+  const decision = resolveFrameDecision({
+    key,
+    scopeKey,
+    exactUri,
+    lastFrame,
+    engineRequired: engineRequired || !allowVector,
+  });
+  const useVector = !decision.uri && allowVector;
+  const contentProvider = decision.uri
+    ? decision.provider
+    : useVector
+      ? 'vector-frame'
+      : 'waiting';
+  const overlayProvider = vectorContentOverlay && !useVector && decision.uri
+    ? 'vector-content-overlay'
+    : useVector && vectorContentOverlay
+      ? 'vector-content+selection'
+      : 'selection-only';
+  return {
+    frame: decision,
+    uri: decision.uri,
+    /* decision.waiting：同页上一帧兜底时也为 true（提示正在更新）；exact/vector 为 false。 */
+    waiting: decision.waiting,
+    useVector,
+    contentProvider,
+    overlayProvider,
+    frameProvider: decision.provider,
+    layers: [
+      {role: 'content', provider: contentProvider},
+      {role: 'selection-hitbox', provider: 'selection-only'},
+    ],
+    contentAndHitboxSeparated: true,
+  };
+}
+
+/**
+ * 拖动阶段画面选择：
+ * - base 与 sprite 都属于当前 key 时才切到 engine-drag-base + engine-drag-slice（真实切片）；
+ * - sprite 未就绪 -> 保留完整当前帧（上一帧正确画面），选框单独移动，并给出 waiting；
+ * - 绝不用矢量 layerNode/layerIcon 自绘替代。
+ */
+export function resolveDragPlan({
+  active,
+  currentFrameUri,
+  currentKey,
+  baseKey,
+  baseUri,
+  spriteKey,
+  spriteUri,
+}) {
+  if (!active) {
+    return {
+      uri: currentFrameUri || null,
+      surface: currentFrameUri ? 'engine-current' : 'waiting',
+      sprite: null,
+      waiting: false,
+      provider: currentFrameUri ? 'engine-current' : 'waiting',
+    };
+  }
+  const baseReady = Boolean(baseUri && baseKey === currentKey);
+  const spriteReady = Boolean(spriteUri && spriteKey === currentKey);
+  if (baseReady && spriteReady) {
+    return {
+      uri: baseUri,
+      surface: 'engine-drag-base',
+      sprite: spriteUri,
+      waiting: false,
+      provider: 'engine-drag-slice',
+    };
+  }
+  /* 底图比切片慢（官方源稿整张底图要重烘）：切片先到时先叠在当前整帧上跟着选框走，
+     底图回来后再换成「无选中层底图 + 切片」，避免底图没回来前只剩选框在动。 */
+  if (spriteReady) {
+    return {
+      uri: currentFrameUri || null,
+      surface: currentFrameUri ? 'engine-current' : 'waiting',
+      sprite: spriteUri,
+      waiting: true,
+      provider: 'waiting-drag-slice',
+    };
+  }
+  return {
+    uri: currentFrameUri || null,
+    surface: currentFrameUri ? 'engine-current' : 'waiting',
+    sprite: null,
+    waiting: true,
+    provider: 'waiting-drag-slice',
+  };
+}
+
+export function putFrameCache(cache, key, value, limit = 24) {
+  if (!cache || typeof cache.set !== 'function') return;
+  cache.set(key, value);
+  while (cache.size > limit) {
+    const first = cache.keys().next();
+    if (first.done) break;
+    cache.delete(first.value);
+  }
+}

@@ -211,11 +211,7 @@ export async function renderDesignToCanvas(ctx, design, options = {}) {
       const pctId = String(c?.style?.percentIconAssetId || "").trim();
       if (pctId) wantedIds.add(pctId);
     }
-    /* 2026-12-16：源包时间冒号图标（ImportSourceAssets 注入到小时层 style.sourceColon）。 */
-    {
-      const colonId = String(c?.style?.sourceColon?.assetId || "").trim();
-      if (colonId) wantedIds.add(colonId);
-    }
+    /* FX-2632：不再加载源包 colon_icon 冒号图（预览绝不自造 Link/手表没有的冒号）。 */
     /* FX-1983：控件槽的自定义图片（任意尺寸，按图标格 cover）。 */
     {
       const slotImageId = String(c?.style?.slotImage?.imageId || "").trim();

@@ -211,10 +211,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         void loadSlots();
         return;
       }
-      /* 2026-12-15：进设备页先读记住的手表并静默连一次（不用再点扫描）。 */
-      void watchConnection.refreshKnown().then(known => {
-        if (known[0] && !bleSession.connected) void watchConnection.connectSilently();
-      });
+      /* 对齐 Link：进设备页只读本机记住的手表，不自动连表；用户点「连接上次的手表」才连。 */
+      void watchConnection.refreshKnown();
     }, [loadSlots]),
   );
 

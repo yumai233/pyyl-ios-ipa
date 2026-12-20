@@ -46,15 +46,20 @@ const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 export function base64Encode(bytes) {
   const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes ?? []);
+  const len = data.length;
   let out = "";
-  for (let i = 0; i < data.length; i += 3) {
-    const a = data[i];
-    const b = i + 1 < data.length ? data[i + 1] : 0;
-    const c = i + 2 < data.length ? data[i + 2] : 0;
-    const triple = (a << 16) | (b << 8) | c;
-    out += B64[(triple >> 18) & 63] + B64[(triple >> 12) & 63];
-    out += i + 1 < data.length ? B64[(triple >> 6) & 63] : "=";
-    out += i + 2 < data.length ? B64[triple & 63] : "=";
+  let i = 0;
+  for (; i + 2 < len; i += 3) {
+    const triple = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+    out += B64[(triple >> 18) & 63] + B64[(triple >> 12) & 63] + B64[(triple >> 6) & 63] + B64[triple & 63];
+  }
+  const rest = len - i;
+  if (rest === 1) {
+    const triple = data[i] << 16;
+    out += B64[(triple >> 18) & 63] + B64[(triple >> 12) & 63] + "==";
+  } else if (rest === 2) {
+    const triple = (data[i] << 16) | (data[i + 1] << 8);
+    out += B64[(triple >> 18) & 63] + B64[(triple >> 12) & 63] + B64[(triple >> 6) & 63] + "=";
   }
   return out;
 }

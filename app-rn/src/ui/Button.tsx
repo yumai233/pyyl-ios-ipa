@@ -1,9 +1,10 @@
 import React, {useEffect, useRef} from 'react';
-import {ActivityIndicator, Animated, StyleSheet, View, type TextStyle, type ViewStyle} from 'react-native';
+import {ActivityIndicator, StyleSheet, View, type TextStyle, type ViewStyle} from 'react-native';
+import Animated, {useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
 import {colors, radius, space} from '../design/tokens';
-import {dur, easing} from '../design/motion';
 import {Pressable} from './Pressable';
 import {Text} from './Text';
+import {animateProgress, isProgressReset} from './progressMotion';
 
 type Variant = 'primary' | 'secondary' | 'ghost' | 'danger';
 
@@ -41,22 +42,26 @@ export function Button({
   const showProgress = progress !== undefined;
   const percent = progress == null ? null : Math.round(progress * 100);
   /* FX-2318：进度条只给「真正读取/发送到」的那一段上色，没到的地方保持透明不着色；
-     宽度用补间滑过去（不跳格），进度比例只来自真实回调，不拿假定时器补。 */
-  const fill = useRef(new Animated.Value(0)).current;
+     2026-12-18（站长）：跨度再大也要丝滑补过去 —— Reanimated 在 UI 线程按跨度补间（见 progressMotion）。 */
+  const fill = useSharedValue(0);
+  const fillTarget = useRef(0);
   const ratio = progress == null ? 0 : Math.max(0, Math.min(1, progress));
   useEffect(() => {
     if (!showProgress) {
-      fill.setValue(0);
+      fill.value = 0;
+      fillTarget.current = 0;
       return;
     }
-    Animated.timing(fill, {
-      toValue: ratio,
-      duration: dur.accent,
-      easing: easing.decel,
-      useNativeDriver: false,
-    }).start();
+    const from = fillTarget.current;
+    fillTarget.current = ratio;
+    if (isProgressReset(from, ratio)) {
+      fill.value = ratio;
+      return;
+    }
+    if (Math.abs(ratio - from) < 0.0005) return;
+    animateProgress(fill, from, ratio);
   }, [showProgress, ratio, fill]);
-  const fillWidth = fill.interpolate({inputRange: [0, 1], outputRange: ['0%', '100%']});
+  const fillStyle = useAnimatedStyle(() => ({width: `${Math.max(0, Math.min(1, fill.value)) * 100}%`}));
 
   return (
     <Pressable
@@ -77,7 +82,7 @@ export function Button({
         <>
           <Animated.View
             pointerEvents="none"
-            style={[styles.progressFill, {width: fillWidth}]}
+            style={[styles.progressFill, fillStyle]}
           />
           <View style={styles.content}>
             <Text

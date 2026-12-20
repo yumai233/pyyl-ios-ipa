@@ -38,7 +38,7 @@ export type PublishActionsProps = {
   onInstall: (model: PublishModel) => void;
   onPublish: (model: PublishModel, meta: PublishMeta) => void;
   onShare?: (url: string) => void;
-  /** 可选：默认名字（通常是 design.name）。 */
+  /** 可选：默认名字。**2026-12-18 起不再预填**（站长：永远让用户自己填表盘名）。 */
   defaultName?: string;
   defaultAuthor?: string;
   defaultDescription?: string;
@@ -49,12 +49,14 @@ export type PublishActionsProps = {
   /** FX-2237ch：发布高级设置（design.publishMeta）。 */
   publishMeta?: Record<string, any>;
   onPublishMetaChange?: (patch: Record<string, any>) => void;
-  /** 表盘昵称变更（同步回草稿，避免草稿一直叫「未命名表盘」）。 */
+  /** 表盘名变更（同步回草稿，避免草稿一直叫「未命名表盘」）。 */
   onNameChange?: (name: string) => void;
   /** FX-2237ck：整屏发布页 —— 内容滚动、底部动作条固定在屏幕底部。 */
   fill?: boolean;
   /** 当前已连接手表对应的编译目标（内部自动沿用，界面不再选/显示机型）。 */
   connectedModel?: PublishModel | null;
+  /** FX-2658：未连接蓝牙时打开统一的 WatchConnectSheet；必须连接后才能安装。 */
+  onConnect?: () => void;
   /** 取消（整屏发布页底部动作条）。 */
   onClose?: () => void;
   /** 安装完成后「去我的表盘」（可选）。 */
@@ -81,7 +83,6 @@ export function PublishActions({
   onInstall,
   onPublish,
   onShare,
-  defaultName = '',
   defaultAuthor = '',
   defaultDescription = '',
   publishLabel = '上传到社区',
@@ -91,6 +92,7 @@ export function PublishActions({
   onNameChange,
   fill = false,
   connectedModel = null,
+  onConnect,
   onClose,
   onOpenMyFaces,
   compileProgress = null,
@@ -101,13 +103,21 @@ export function PublishActions({
   /* 2026-12-15（站长）：恢复机型切换 —— 默认已连接手表/默认机型，可手动切到任意机型（按所选分辨率编译）。 */
   const [model, setModel] = useState<PublishModel>(initialModel ?? connectedModel ?? DEFAULT_PUBLISH_MODEL);
   const [modelOpen, setModelOpen] = useState(false);
+  /* 2026-12-18（站长）：安装机型跟着「当前连上的那只表」走 —— 用户没手动改过机型时，
+     连上的手表一变，这里就自动换成它，不用用户自己选。手动选过就尊重用户的选择。 */
+  const manualModelRef = useRef(false);
+  useEffect(() => {
+    if (!connectedModel || manualModelRef.current) return;
+    setModel(connectedModel);
+  }, [connectedModel]);
   const [step, setStep] = useState<1 | 2>(1);
   const [cover, setCover] = useState(coverUri);
   /* 抓封面是异步的：打开安装页后才拿到，到了就换上去（用户不需要手动选图）。 */
   useEffect(() => { if (coverUri) setCover(coverUri); }, [coverUri]);
   const [moreOpen, setMoreOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [name, setName] = useState(defaultName);
+  /* 2026-12-18（站长）：名字框永远空的 —— 不预填「未命名表盘」，也不预填模板名。 */
+  const [name, setName] = useState('');
   const [author, setAuthor] = useState(defaultAuthor);
   const [description, setDescription] = useState(defaultDescription);
   const meta = useMemo<PublishMeta>(() => ({name: name.trim(), description: description.trim(), author: author.trim(), coverDataUrl: cover}), [name, description, author, cover]);
@@ -199,33 +209,59 @@ export function PublishActions({
       {step === 1 ? (
         <>
           <View style={styles.card}>
-            <Text variant="caption" weight="700" color="muted" align="center">表盘昵称（必填）</Text>
+            {/* 2026-12-18（站长）：标签就叫「表盘名」，后面不加任何标记；而且永远不预填内容 ——
+                不管是「未命名表盘」还是带模板名的稿子，名字一律用户自己填。 */}
+            <Text variant="caption" weight="700" color="muted" align="center">表盘名</Text>
             <TextInput
               value={name}
               onChangeText={next => {
                 setName(next);
                 onNameChange?.(next);
               }}
-              placeholder="输入表盘昵称"
+              placeholder="输入表盘名"
               placeholderTextColor={colors.muted2}
               style={styles.input}
             />
           </View>
-          {/* 2026-12-15（站长）：重新允许调整机型（官方模板/表盘、简易/完整编辑器共用这一处）。 */}
+          {/* 2026-12-18（站长：手机端别让用户在一堆机型里挑）：
+              这里只认「当前已连接的手表」，一颗按钮直接选它；没连手表才退到手动选机型。 */}
           <View style={styles.card}>
-            <Text variant="caption" weight="700" color="muted" align="center">安装机型</Text>
-            <Pressable
-              onPress={() => setModelOpen(v => !v)}
-              scaleTo={0.98}
-              accessibilityRole="button"
-              accessibilityLabel={`切换安装机型，当前 ${model.label}`}
-              style={styles.modelCurrent}>
+            <Text variant="caption" weight="700" color="muted" align="center">安装到</Text>
+            <View style={styles.modelCurrent}>
               <Text variant="secondary" weight="700" color="text">{model.label}</Text>
               <Text variant="label" color="muted2">
                 {model.family} · {model.resolution}px
               </Text>
-              <Text variant="label" weight="700" color="accent">
-                {modelOpen ? '收起机型列表' : '切换机型'}
+              {connectedModel ? (
+                <Text variant="label" color={connectedModel.targetId === model.targetId ? 'ok' : 'warn'} align="center">
+                  {connectedModel.targetId === model.targetId
+                    ? '当前已连接的手表'
+                    : `已连接的是 ${connectedModel.label}`}
+                </Text>
+              ) : (
+                <Text variant="label" color="muted2">还没有连接手表</Text>
+              )}
+            </View>
+            {connectedModel ? (
+              <Button
+                label={connectedModel.targetId === model.targetId ? '已选中已连接设备' : `选择已连接设备（${connectedModel.label}）`}
+                variant={connectedModel.targetId === model.targetId ? 'ghost' : 'secondary'}
+                full
+                onPress={() => {
+                  manualModelRef.current = false;
+                  setModel(connectedModel);
+                  setModelOpen(false);
+                }}
+              />
+            ) : null}
+            <Pressable
+              onPress={() => setModelOpen(v => !v)}
+              scaleTo={0.98}
+              accessibilityRole="button"
+              accessibilityLabel={modelOpen ? '收起机型列表' : '手动选择机型'}
+              style={styles.manualModel}>
+              <Text variant="label" weight="700" color="muted2">
+                {modelOpen ? '收起机型列表' : connectedModel ? '不是这只表？手动选机型' : '手动选机型'}
               </Text>
             </Pressable>
             {modelOpen ? (
@@ -243,6 +279,7 @@ export function PublishActions({
                             <Pressable
                               key={`${item.family}-${item.label}`}
                               onPress={() => {
+                                manualModelRef.current = true;
                                 setModel(item);
                                 setModelOpen(false);
                               }}
@@ -268,7 +305,7 @@ export function PublishActions({
             ) : null}
             {connectedModel && connectedModel.targetId !== model.targetId ? (
               <Text variant="label" color="warn" align="center">
-                当前连接的是 {connectedModel.label}；将按 {model.label} 编译，装到不匹配的手表可能显示异常。
+                会按 {model.label} 编译，装到不匹配的手表可能显示异常。
               </Text>
             ) : null}
           </View>
@@ -280,8 +317,23 @@ export function PublishActions({
           <Text variant="caption" color="muted" align="center" style={styles.cardTitle}>
             安装
           </Text>
+          {/* FX-2658：第一步先连蓝牙（复用全局连接面板）；没连上不允许安装。 */}
+          {!connectedModel ? (
+            <View style={styles.connectFirstBox}>
+              <Text variant="label" weight="700" color="warn" align="center">
+                还没有连接手表，请先连接蓝牙再安装
+              </Text>
+              <Button label="连接手表" full onPress={() => onConnect?.()} />
+            </View>
+          ) : null}
           <Pressable
-            onPress={() => onInstall(model)}
+            onPress={() => {
+              if (!connectedModel) {
+                onConnect?.();
+                return;
+              }
+              onInstall(model);
+            }}
             disabled={!name.trim() || compiling || installing || publishing}
             accessibilityRole="button"
             accessibilityLabel="点击手表开始安装"
@@ -338,13 +390,21 @@ export function PublishActions({
                 ? '正在编译…'
                 : installing
                   ? '正在安装…'
-                  : installed
-                    ? '重新安装到手表'
-                    : '安装到手表'
+                  : !connectedModel
+                    ? '先连接手表'
+                    : installed
+                      ? '重新安装到手表'
+                      : '安装到手表'
             }
             full
             disabled={!name.trim() || compiling || installing || publishing}
-            onPress={() => onInstall(model)}
+            onPress={() => {
+              if (!connectedModel) {
+                onConnect?.();
+                return;
+              }
+              onInstall(model);
+            }}
           />
           {errors.length ? (
             <Text variant="caption" color="err" align="center">
@@ -369,11 +429,7 @@ export function PublishActions({
                 <Button label="去我的表盘" variant="ghost" full onPress={onOpenMyFaces} />
               ) : null}
             </>
-          ) : (
-            <Text variant="label" color="muted2" align="center">
-              安装完成后自动保存到「我的表盘」，不会自动公开。
-            </Text>
-          )}
+          ) : null}
           {publishedUrl ? (
             <Button
               label="分享表盘"
@@ -418,6 +474,8 @@ const styles = StyleSheet.create({
   rootFill: {flex: 1, paddingTop: space.s},
   fillScroll: {flex: 1},
   fillContent: {paddingBottom: 12},
+  /* FX-2658：安装第一步的「先连接手表」提示 + 按钮（同一张卡里等宽对齐）。 */
+  connectFirstBox: {width: '100%', gap: space.s, paddingVertical: space.xs},
   /* 每一步一张卡：内容居中、同一圆角/描边/内边距（安装页三张卡共用）。 */
   card: {
     width: '100%',
@@ -518,13 +576,14 @@ const styles = StyleSheet.create({
   modelCurrent: {
     width: '100%',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 2,
+    paddingVertical: space.s,
     paddingHorizontal: space.m,
-    paddingVertical: 14,
-    borderRadius: radius.md,
+    borderRadius: radius.lg,
     backgroundColor: colors.panel2,
-    marginVertical: 6,
   },
+  /* 「不是这只表？手动选机型」—— 弱化的次级入口，不抢「选择已连接设备」的主路径。 */
+  manualModel: {paddingVertical: 6, paddingHorizontal: space.s},
   modelList: {paddingVertical: 4},
   modelGroup: {paddingTop: 6},
   modelFamily: {paddingBottom: 4},

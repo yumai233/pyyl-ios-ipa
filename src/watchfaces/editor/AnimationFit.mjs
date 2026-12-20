@@ -59,6 +59,43 @@ export function cbzCompressBytes(input) {
  * 把一组 2222 帧适配进一个 MIP 帧列表。
  * @returns {{x:number,y:number,width:number,height:number,kept:number[],delays:number[],capped:boolean,frames:Uint8Array[],bytes:number}|undefined}
  */
+/** V2-12：预览动画拷贝上限（对齐 CorosLink 0.2.0 watchfacePreviewAnimation.ts）。 */
+export const MAX_PREVIEW_ANIMATION_BYTES = 16 * 1024 * 1024;
+
+/** 2222 索引色还原成 RGBA（预览显示 MIP 裁切帧用；和编译器共享同一份分档）。 */
+export function mip2222ToRgba(frame) {
+  const out = new Uint8ClampedArray(frame.length * 4);
+  for (let index = 0; index < frame.length; index++) {
+    const value = frame[index], at = index * 4, alpha = 3 - (value >> 6);
+    if (alpha === 0) continue;
+    out[at] = ((value >> 4) & 3) * 85;
+    out[at + 1] = ((value >> 2) & 3) * 85;
+    out[at + 2] = (value & 3) * 85;
+    out[at + 3] = alpha * 85;
+  }
+  return out;
+}
+
+/**
+ * V2-12：把 MIP 适配结果换算成**预览专用**坐标（母版单位）。
+ * 对齐 watchfacePreviewAnimation.ts：`toCanvas = 1 / scale`，
+ * x = (round(anim.x * scale) + plan.x) / scale；不写回设计稿/原生 config。
+ */
+export function planMipPreview(encoded, width, height, delays, { x = 0, y = 0, scale = 1 } = {}) {
+  const plan = planMipAnimation(encoded, width, height, delays);
+  const safeScale = Number(scale) > 0 ? Number(scale) : 1;
+  if (!plan) return { kind: "tooLarge", scale: safeScale };
+  return {
+    kind: "fitted",
+    ...plan,
+    x: (Math.round((Number(x) || 0) * safeScale) + plan.x) / safeScale,
+    y: (Math.round((Number(y) || 0) * safeScale) + plan.y) / safeScale,
+    width: plan.width / safeScale,
+    height: plan.height / safeScale,
+    scale: safeScale,
+  };
+}
+
 export function planMipAnimation(encoded, width, height, delays) {
   if (!Array.isArray(encoded) || !encoded.length) return undefined;
   let x0 = width, y0 = height, x1 = -1, y1 = -1;

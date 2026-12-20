@@ -17,6 +17,10 @@ export const MIN_BODY_BYTES = 0x340;
 export const OPCODE_AUTH = 0xa5;
 export const OPCODE_WATCHFACE_INVENTORY = 0x96;
 export const OPCODE_WATCHFACE_BLOCK = 0x78;
+/** Link/C-Link 连接后对时：读系统开关（0xA7）保持手表自己的 12/24 小时制，再写 SYNC_TIME（0x8C）。 */
+export const OPCODE_SETTINGS_GET = 0xa7;
+export const OPCODE_SYNC_TIME = 0x8c;
+export const COROS_EPOCH = 1388534400;
 
 export const SERVICE_CONTROL = '6e400001-b5a3-f393-e0a9-77656c6f6f70';
 export const SERVICE_BULK = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
@@ -139,6 +143,59 @@ export function decodeInventory(payload: Uint8Array, padsToTen = true): number[]
   return ids;
 }
 
+/** C-Link `localeUses12HourClock()`：系统区域是否使用 12 小时制。 */
+export function localeUses12HourClock(): boolean {
+  try {
+    const opts = new Intl.DateTimeFormat(undefined, {hour: 'numeric'} as Intl.DateTimeFormatOptions).resolvedOptions() as Intl.ResolvedDateTimeFormatOptions & {hour12?: boolean; hourCycle?: string};
+    if (typeof opts.hour12 === 'boolean') return opts.hour12;
+    return opts.hourCycle === 'h11' || opts.hourCycle === 'h12';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 解析 C-Link `decodeSettings()` 的 A7 回复（type, length, value 序列），返回 setting 0 的 32 位开关字。
+ * 读不到/被截断返回 null（调用方按 Link 口径不猜、不对时）。
+ */
+export function settingsSwitchWord(reply: Uint8Array | null): number | null {
+  if (!reply || reply.length < 2) return null;
+  let offset = 0;
+  let word: number | null = null;
+  while (offset + 2 <= reply.length) {
+    const type = reply[offset] & 0xff;
+    const length = reply[offset + 1] & 0xff;
+    if (offset + 2 + length > reply.length) return null;
+    if (type === 0 && length >= 4) {
+      word = readU32LE(reply, offset + 2);
+      break;
+    }
+    offset += 2 + length;
+  }
+  return word;
+}
+
+/** setting 0 bit 13 = 手表自己的 12 小时制开关（C-Link `WatchSwitches.hour12`）。 */
+export function hour12FromSwitchWord(word: number | null): boolean | null {
+  if (word == null || !Number.isFinite(word)) return null;
+  return (((word >>> 13) & 1) === 1);
+}
+
+/**
+ * C-Link `syncTime()`：u32 2014 起的秒数、时区（30 分钟单位 / 15 分钟单位）、12 小时制、毫秒（u16 LE）。
+ * 偏移按 C-Link 同口径用 trunc（不是 floor），手表端才认。
+ */
+export function encodeSyncTime(now: Date, hour12: boolean, offsetMinutes = -now.getTimezoneOffset()): Uint8Array {
+  const ms = now.getTime();
+  const payload = new Uint8Array(9);
+  writeU32LE(payload, 0, (Math.floor(ms / 1000) - COROS_EPOCH) >>> 0);
+  payload[4] = Math.trunc(offsetMinutes / 30) & 0xff;
+  payload[5] = Math.trunc(offsetMinutes / 15) & 0xff;
+  payload[6] = hour12 ? 1 : 0;
+  writeU16LE(payload, 7, Math.floor(ms) % 1000);
+  return payload;
+}
+
 export function findEmptySlot(ids: number[]): number {
   for (let i = 0; i < ids.length; i++) if (ids[i] === 0xffffffff) return i;
   throw new Error('手表上没有空槽位，请先删掉一个表盘');
@@ -253,6 +310,12 @@ export function writeU32LE(b: Uint8Array, o: number, v: number): void {
 export function writeU16LE(b: Uint8Array, o: number, v: number): void {
   b[o] = v & 0xff;
   b[o + 1] = (v >>> 8) & 0xff;
+}
+
+/** 供 BLE 连接后对时/认证 UI 复用：把错误翻成是否只是「还没登录高驰」。 */
+export function isCorosLoginRequiredError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  return /COROS_LOGIN|AUTH_REQUIRED|还没有登录|未登录|需要先登录/i.test(raw);
 }
 
 export function bytesToHex(b: Uint8Array, limit = 64): string {

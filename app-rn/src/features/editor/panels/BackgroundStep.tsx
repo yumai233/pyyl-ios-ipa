@@ -37,7 +37,7 @@ export function BackgroundStep({
   };
 
   const pickPhoto = () => {
-    void launchImageLibrary({mediaType: 'photo', includeBase64: true, maxWidth: 1600, maxHeight: 1600}, res => {
+    void launchImageLibrary({mediaType: 'photo', includeBase64: true, maxWidth: 800, maxHeight: 800, quality: 0.9}, res => {
       const asset = res.assets?.[0];
       void photoDataUrl(asset).then(data => {
         if (!data) return;

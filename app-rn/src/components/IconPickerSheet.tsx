@@ -35,7 +35,7 @@ import {
 import {encodeBase64} from '../data/local/base64';
 
 export type IconPickChoice =
-  | {kind: 'glyph'; id: string; label: string}
+  | {kind: 'glyph'; id: string; label: string; paint?: {viewBox?: string; paths: Array<Record<string, any>>}}
   | {kind: 'image'; dataUrl: string; label: string};
 
 type Props = {
@@ -163,7 +163,9 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
 
   const pickGlyph = (id: string, label: string, paint?: any) => {
     if (paint) registerIconPaint(id, paint);
-    onPick({kind: 'glyph', id, label});
+    /* FX-2631：把绘制数据一起交给图层保存 —— 远程开源图标不在引擎内置字表里，
+       发布时用这份 paint 栅格成 PNG，否则选了图标装到表上会丢失/退回默认。 */
+    onPick({kind: 'glyph', id, label, ...(paint ? {paint} : null)});
     onClose();
   };
 
@@ -199,9 +201,10 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
               key={id}
               onPress={() => setTab(id)}
               scaleTo={0.97}
+              containerStyle={styles.tabWrap}
               accessibilityState={{selected: tab === id}}
               style={[styles.tab, tab === id && styles.tabOn]}>
-              <Text variant="label" weight="700" color={tab === id ? 'accent' : 'muted'}>{label}</Text>
+              <Text variant="label" weight="700" color={tab === id ? 'accent' : 'muted'} numberOfLines={1}>{label}</Text>
             </Pressable>
           ))}
         </View>
@@ -218,20 +221,20 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
 
         {tab === 'builtin' ? (
           <>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll} contentContainerStyle={styles.chips}>
               {['', ...groups.map(g => g.label)].map(label => (
                 <Pressable
                   key={label || 'all'}
                   onPress={() => setBuiltinGroup(label)}
                   scaleTo={0.96}
                   style={[styles.chip, builtinGroup === label && styles.chipOn]}>
-                  <Text variant="label" weight="600" color={builtinGroup === label ? 'accent' : 'muted'}>
+                  <Text variant="label" weight={builtinGroup === label ? '700' : '600'} color={builtinGroup === label ? 'accent' : 'muted'} numberOfLines={1}>
                     {label || '全部'}
                   </Text>
                 </Pressable>
               ))}
             </ScrollView>
-            <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+            <ScrollView style={styles.gridScroll} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
               {builtinShown.map(item => {
                 const paint = (item as any).paint || getIconPaint(item.id);
                 if (!paint) return null;
@@ -240,6 +243,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                     key={item.id}
                     onPress={() => pickGlyph(item.id, item.zh || item.label || item.name || item.id, paint)}
                     scaleTo={0.92}
+                    containerStyle={styles.cellWrap}
                     style={styles.cell}>
                     <IconGlyph paint={paint} size={26} color={colors.text} />
                     <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
@@ -255,14 +259,14 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
 
         {tab === 'open' ? (
           <>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll} contentContainerStyle={styles.chips}>
               {[{id: '', label: '全部', count: 0}, ...sources].map(src => (
                 <Pressable
                   key={src.id || 'all'}
                   onPress={() => setSourceId(src.id)}
                   scaleTo={0.96}
                   style={[styles.chip, sourceId === src.id && styles.chipOn]}>
-                  <Text variant="label" weight="600" color={sourceId === src.id ? 'accent' : 'muted'}>
+                  <Text variant="label" weight={sourceId === src.id ? '700' : '600'} color={sourceId === src.id ? 'accent' : 'muted'} numberOfLines={1}>
                     {src.label}{src.count ? ` ${src.count}` : ''}
                   </Text>
                 </Pressable>
@@ -274,7 +278,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                 <Text variant="label" color="muted2">正在加载开源图标库…</Text>
               </View>
             ) : openIcons.length ? (
-              <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+              <ScrollView style={styles.gridScroll} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
                 {openIcons.map(icon => {
                   const paint = icon.paint || getIconPaint(icon.id);
                   if (!paint) return null;
@@ -283,6 +287,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                       key={icon.id}
                       onPress={() => pickGlyph(icon.id, icon.zh || icon.label || icon.name || icon.id, paint)}
                       scaleTo={0.92}
+                      containerStyle={styles.cellWrap}
                       style={styles.cell}>
                       <IconGlyph paint={paint} size={26} color={colors.text} />
                       <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
@@ -296,6 +301,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                     onPress={() => void loadOpenPage(openIcons.length, true)}
                     scaleTo={0.97}
                     disabled={openLoading}
+                    containerStyle={styles.moreWrap}
                     style={styles.moreBtn}>
                     <Text variant="label" weight="700" color="accent">
                       {openLoading ? '加载中…' : `加载更多（已显示 ${openIcons.length} / ${openTotal || '…'}）`}
@@ -304,12 +310,13 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                 ) : null}
               </ScrollView>
             ) : openFallback.length ? (
-              <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+              <ScrollView style={styles.gridScroll} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
                 {openFallback.map(icon => (
                   <Pressable
                     key={icon.id}
                     onPress={() => pickGlyph(icon.id, icon.label || icon.zh || icon.name || icon.id, icon.paint)}
                     scaleTo={0.92}
+                    containerStyle={styles.cellWrap}
                     style={styles.cell}>
                     <IconGlyph paint={icon.paint} size={26} color={colors.text} />
                     <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
@@ -340,7 +347,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
               <Text variant="label" color="muted2">正在加载高驰官方图标…</Text>
             </View>
           ) : officialIcons.length ? (
-            <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+            <ScrollView style={styles.gridScroll} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
               {officialIcons
                 .filter(asset => {
                   const q = query.trim().toLowerCase();
@@ -352,6 +359,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                     key={asset.id}
                     onPress={() => void pickOfficial(asset)}
                     scaleTo={0.92}
+                    containerStyle={styles.cellWrap}
                     style={styles.cell}>
                     <Image
                       source={{uri: officialIconUrl(asset)}}
@@ -386,7 +394,11 @@ export async function ensureSlotIconPaints(design: {layers?: any[]; aod?: {layer
   const missing = new Set<string>();
   const scan = (layers: any[] | undefined) => {
     for (const layer of layers || []) {
-      if (!layer || layer.kind !== 'slot' || !layer.slotIcons) continue;
+      if (!layer) continue;
+      /* FX-2630：独立步数 / 心率 / 卡路里也能换图标（layer.iconGlyph），冷启动同样要预取 paint。 */
+      const ownGlyph = String(layer.iconGlyph || '').trim();
+      if (ownGlyph && !getIconPaint(ownGlyph)) missing.add(ownGlyph);
+      if (layer.kind !== 'slot' || !layer.slotIcons) continue;
       for (const spec of Object.values(layer.slotIcons as Record<string, any>)) {
         const id = String(spec?.icon || '').trim();
         if (id && !getIconPaint(id)) missing.add(id);
@@ -411,11 +423,13 @@ export async function ensureSlotIconPaints(design: {layers?: any[]; aod?: {layer
 const styles = StyleSheet.create({
   body: {flex: 1, paddingHorizontal: space.l, paddingBottom: space.l},
   tabs: {flexDirection: 'row', gap: space.s, marginTop: space.s, marginBottom: space.s},
+  /* FX-2630：布局样式落在外层 containerStyle；style 在内层，flex:1 写内层会缩成小圆点。 */
+  tabWrap: {flex: 1, minWidth: 0},
   tab: {
-    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     minHeight: 38,
+    paddingHorizontal: 6,
     borderRadius: radius.pill,
     backgroundColor: colors.panel,
     borderWidth: 1,
@@ -431,7 +445,9 @@ const styles = StyleSheet.create({
     fontSize: 14,
     marginBottom: 8,
   },
-  chips: {gap: 6, paddingBottom: 8, paddingRight: 8},
+  /* 横向 chips 不参与纵向剩余高度分配；否则会被下面的列表挤成一条细缝。 */
+  chipsScroll: {flexGrow: 0, flexShrink: 0},
+  chips: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingBottom: 8, paddingRight: 8},
   chip: {
     paddingHorizontal: 10,
     paddingVertical: 6,
@@ -441,9 +457,11 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   chipOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
-  grid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingBottom: 24},
+  gridScroll: {flex: 1},
+  grid: {flexDirection: 'row', flexWrap: 'wrap', alignContent: 'flex-start', gap: 8, paddingBottom: 24},
+  /* FX-2630：4 列宽度要在外层；内层 width:'22.5%' 会按未定宽的外层塌成竖条。 */
+  cellWrap: {width: '22.5%'},
   cell: {
-    width: '22.5%',
     minHeight: 78,
     alignItems: 'center',
     justifyContent: 'center',
@@ -459,8 +477,8 @@ const styles = StyleSheet.create({
   officialImg: {width: 32, height: 32},
   loadingRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 18},
   emptyBox: {alignItems: 'center', paddingVertical: 22, gap: 10},
+  moreWrap: {width: '100%'},
   moreBtn: {
-    width: '100%',
     alignItems: 'center',
     paddingVertical: 12,
     borderRadius: radius.pill,

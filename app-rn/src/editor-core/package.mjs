@@ -9,6 +9,7 @@
 import { buildDesignPackage } from "../../../src/watchfaces/editor/DesignPackage.mjs";
 import { designAssetRefs, dropMissingFontRefs } from "../../../src/watchfaces/editor/DesignValidate.mjs";
 import { normalizeDesignForPublish } from "../../../src/watchfaces/editor/DesignRepair.mjs";
+import { resolveResourceEntry, resolveSourceDir, stableHash } from "../../../src/watchfaces/editor/ResourceResolver.mjs";
 
 /** 1×1 透明 PNG（preview.png 必须有，编译链只校验存在）。 */
 export const PLACEHOLDER_PREVIEW_PNG = Uint8Array.from([
@@ -19,15 +20,32 @@ export const PLACEHOLDER_PREVIEW_PNG = Uint8Array.from([
 
 const IMAGE_ENTRY = /(?:^|\/)assets\/images\/([A-Za-z0-9_-]{1,64})\.([A-Za-z0-9]+)$/;
 
-/** 从工程条目里抽出 `assets/images/<id>.<ext>`（App 导入的官方素材就是这种路径）。 */
-export function imageAssetsFromEntries(entries = []) {
-  const out = new Map();
+/** 从工程条目里抽出 `assets/images/<id>.<ext>`（App 导入的官方素材就是这种路径）。
+    严格 V2 07：保留真实扩展名；同 id 多候选按源分辨率目录 → 路径字典序稳定选择，
+    不再依赖 entries 遍历顺序，也不把非 PNG 强制成 png。 */
+export function imageAssetsFromEntries(entries = [], resolutionDir = "") {
+  const buckets = new Map();
   for (const entry of entries) {
-    const match = IMAGE_ENTRY.exec(String(entry?.path || "").replace(/\\/g, "/"));
+    const path = String(entry?.path || "").replace(/\\/g, "/").replace(/^\/+/, "");
+    const match = IMAGE_ENTRY.exec(path);
     if (!match) continue;
     const id = match[1];
-    if (out.has(id)) continue;
-    out.set(id, { id, ext: match[2].toLowerCase(), bytes: entry.data });
+    const ext = match[2].toLowerCase();
+    const bytes = entry.data;
+    const hash = bytes instanceof Uint8Array ? stableHash(bytes) : stableHash(String(entry?.dataUrl || ""));
+    if (!buckets.has(id)) buckets.set(id, []);
+    const under = resolutionDir && path.startsWith(`${resolutionDir}/`);
+    buckets.get(id).push({ id, ext, bytes, hash, path, under });
+  }
+  const out = new Map();
+  for (const [id, list] of buckets) {
+    const sorted = [...list].sort((a, b) => {
+      if (a.under !== b.under) return a.under ? -1 : 1;
+      if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+      return a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0;
+    });
+    const chosen = sorted[0];
+    out.set(id, { id, ext: chosen.ext, bytes: chosen.bytes });
   }
   return out;
 }
@@ -57,22 +75,30 @@ export function buildProjectPackage(project, options = {}) {
      App 草稿信封会把页面用的 targetId / coverUri 塞在 design 上，它们不是 R01 设计稿键。
      打包前统一走网页发布同一个 normalizeDesignForPublish（顺手修 layerOrder 裸 id）。 */
   design = normalizeDesignForPublish(design).design;
-  const assets = imageAssetsFromEntries(project.entries ?? []);
+  const assets = imageAssetsFromEntries(project.entries ?? [], resolveSourceDir({ design, entries: project.entries ?? [] }));
 
   /* 官方字模帧只在编辑器内存里（服务端按需返回），包里没有 assets/fonts/<id>/。
      不清掉引用的话编译会报 FONT_ASSET_MISSING 整单失败；清掉后退回模板字体，
      与网页 `dropMissingFontRefs` 同一策略，并把 dropped 交回 UI。 */
   const fontIds = new Set();
+  const FONT_FRAME_RE = /^[A-Za-z0-9._-]{1,40}\.png$/i;
   for (const entry of project.entries ?? []) {
-    const match = /(?:^|\/)assets\/fonts\/([A-Za-z0-9_-]{1,64})\//.exec(String(entry?.path || "").replace(/\\/g, "/"));
-    if (match) fontIds.add(match[1]);
+    const rel = String(entry?.path || "").replace(/\\/g, "/");
+    const match = /(?:^|\/)assets\/fonts\/([A-Za-z0-9_-]{1,64})\/([^/]+)$/.exec(rel);
+    if (match && FONT_FRAME_RE.test(match[2]) && entry?.data?.length) fontIds.add(match[1]);
   }
   /* FX-2222：官方字模是通过 options.fonts 进包的（assets/fonts/<id>/），
      不是 project.entries —— 不把它们算进来，dropMissingFontRefs 会把引用清掉，
-     结果「带了字模却仍退回模板字体」。 */
+     结果「带了字模却仍退回模板字体」。
+     但 id 在 ≠ 帧真的进了包：buildDesignPackage 只收合法名字 + 非空字节的 PNG 帧。
+     以前这里只看 id，一旦某套字模帧没解出来/全不合法，fontId 仍留着 ⇒
+     编译报 FONT_ASSET_MISSING / FONT_ASSET_EMPTY。按同一过滤口径只算真有帧的 id。 */
   for (const font of options.fonts ?? []) {
     const id = String(font?.id || "").trim();
-    if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) fontIds.add(id);
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) continue;
+    const frames = Array.isArray(font?.frames) ? font.frames : [];
+    const landed = frames.some((frame) => FONT_FRAME_RE.test(String(frame?.name || "")) && frame?.bytes?.length > 0);
+    if (landed) fontIds.add(id);
   }
   const droppedFonts = dropMissingFontRefs(design, fontIds);
   design = droppedFonts.design;
@@ -110,20 +136,10 @@ export function buildProjectPackage(project, options = {}) {
      （导入官方模板的 image 组件、透传图标常常引用源包里的 recovered/... / icons/...）。
      找不到的才返回 missing 让 UI 说出来。 */
   const entryList = Array.isArray(project.entries) ? project.entries : [];
+  const sourceDir = resolveSourceDir({ design, entries: entryList });
   const findEntryForAsset = (assetId) => {
-    const rel = String(assetId || "").replace(/\\/g, "/").replace(/^\/+/, "");
-    if (!rel) return null;
-    const base = rel.split("/").pop() || "";
-    let hit = entryList.find((entry) => {
-      const p = String(entry?.path || "").replace(/\\/g, "/").replace(/^\/+/, "");
-      return p === rel || p.endsWith(`/${rel}`);
-    });
-    if (hit) return hit;
-    if (!base) return null;
-    return entryList.find((entry) => {
-      const p = String(entry?.path || "").replace(/\\/g, "/").replace(/^\/+/, "");
-      return (p === base || p.endsWith(`/${base}`)) && /\.(png|jpe?g|webp)$/i.test(p);
-    }) || null;
+    const hit = resolveResourceEntry(entryList, assetId, { sourceDir });
+    return hit.ok ? hit.entry : null;
   };
   const aodBg = design?.modeOverrides?.aod?.background;
   if (aodBg && typeof aodBg === "object" && aodBg.imageId && !assets.has(String(aodBg.imageId))) {

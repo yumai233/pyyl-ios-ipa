@@ -257,11 +257,24 @@ export function validateDesignPackage(pkg) {
   /* ---- 5. 资源引用 ⇄ entries 双向核对 ---- */
   const uniqueAssetIds = new Set();
   for (const ref of referencedAssets) if (!ref.bad) uniqueAssetIds.add(`${ref.kind}:${ref.id}`);
+  /* 严格 V2 07：图片按真实 MIME 保留扩展名（jpeg/webp/gif 不硬写成 png）。
+     引用是否落地按「同一 imageId + 受支持图片扩展名」核对，不能只认 .png，
+     否则 App 相册选的 jpg 照片打出来是 bgphoto.jpg 却被判 IMAGE_ASSET_MISSING。 */
+  const imageAssetPathsOf = (id) => {
+    const prefix = `${DESIGN_ASSET_DIRS.images}/${id}.`;
+    return [...entries].filter((p) => p.startsWith(prefix) && /^(?:png|jpe?g|webp|gif)$/i.test(p.slice(prefix.length)));
+  };
+  const referencedImagePaths = new Set();
+  for (const ref of referencedAssets) {
+    if (!ref.bad && ref.kind === "images") for (const p of imageAssetPathsOf(ref.id)) referencedImagePaths.add(p);
+  }
   if (hasEntries) {
     for (const ref of referencedAssets) {
       if (ref.bad) { err("ASSET_ID_INVALID", ref.where, `资源 id "${ref.id}" 字符集不合法（[A-Za-z0-9_-]{1,64}）`); continue; }
       if (ref.kind === "images") {
-        if (!entries.has(ref.path)) err("IMAGE_ASSET_MISSING", ref.where, `引用了 ${ref.id}，但包里找不到 ${ref.path}`);
+        if (!entries.has(ref.path) && !imageAssetPathsOf(ref.id).length) {
+          err("IMAGE_ASSET_MISSING", ref.where, `引用了 ${ref.id}，但包里找不到 ${ref.path}（或同 id 的 jpg/webp/gif）`);
+        }
         continue;
       }
       /* 字库：目录里有字形才算。缺目录与"有目录没字形"是两回事，报两个码，
@@ -272,7 +285,8 @@ export function validateDesignPackage(pkg) {
       else err("FONT_ASSET_MISSING", ref.where, `引用了字库 ${ref.id}，但包里找不到 ${ref.path}/`);
     }
     for (const p of entries) {
-      if (p.startsWith(`${DESIGN_ASSET_DIRS.images}/`) && !referencedAssets.some((r) => r.path === p)) {
+      if (p.startsWith(`${DESIGN_ASSET_DIRS.images}/`) && !referencedImagePaths.has(p)
+        && !referencedAssets.some((r) => r.path === p)) {
         warn("ASSET_UNREFERENCED", `entries/${p}`, "包里有图但没组件引用（发布前值得清一下）");
       }
     }

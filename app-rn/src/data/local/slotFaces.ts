@@ -29,8 +29,18 @@ const DIR = `${RNFS.DocumentDirectoryPath}/slot-covers`;
 
 const safe = (text: string) => String(text || '').replace(/[^a-zA-Z0-9._-]/g, '_');
 
-function coverPathFor(deviceId: string, slot: number): string {
-  return `${DIR}/${safe(deviceId)}-${slot}.png`;
+/** FX-2632：每次覆盖安装换一个新文件名（含安装时间+随机位），旧封面文件删掉。
+    RN `Image` 按 URI 缓存位图 —— 以前反复写同一个 `<deviceId>-<slot>.png`，覆盖安装后
+    URI 没变，槽位永远显示上一次的旧封面（站长实测：槽位 6 一直是旧表盘封面）。 */
+export function slotCoverName(deviceId: string, slot: number, stamp: string | number = Date.now()): string {
+  return `${safe(deviceId)}-${slot}-${String(stamp).replace(/[^a-zA-Z0-9_-]/g, '')}.png`;
+}
+
+function coverPathFor(deviceId: string, slot: number, stamp?: string | number): string {
+  const tail = stamp === undefined
+    ? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    : stamp;
+  return `${DIR}/${slotCoverName(deviceId, slot, tail)}`;
 }
 
 async function readAll(): Promise<Record<string, SlotFace[]>> {
@@ -71,14 +81,12 @@ async function writeCover(deviceId: string, slot: number, coverUrl?: string): Pr
         await RNFS.unlink(tmp).catch(() => {});
         return '';
       }
-      await RNFS.unlink(path).catch(() => {});
       await RNFS.moveFile(tmp, path);
       return path;
     }
     if (text.startsWith('file://') || text.startsWith('/')) {
       const from = text.replace(/^file:\/\//, '');
       if (!(await RNFS.exists(from))) return '';
-      await RNFS.unlink(path).catch(() => {});
       await RNFS.copyFile(from, path);
       return path;
     }
@@ -95,6 +103,8 @@ export async function rememberSlotFace(
   face: {designId: string; name?: string; coverUrl?: string; faceId?: number},
 ): Promise<SlotFace | null> {
   if (!deviceId || !Number.isFinite(slot)) return null;
+  const all = await readAll();
+  const previous = (Array.isArray(all[deviceId]) ? all[deviceId] : []).find(item => Number(item?.slot) === slot);
   const coverPath = await writeCover(deviceId, slot, face.coverUrl);
   const entry: SlotFace = {
     slot,
@@ -104,10 +114,13 @@ export async function rememberSlotFace(
     coverPath,
     installedAt: new Date().toISOString(),
   };
-  const all = await readAll();
   const list = Array.isArray(all[deviceId]) ? all[deviceId].filter(item => Number(item?.slot) !== slot) : [];
   all[deviceId] = [entry, ...list].slice(0, 10);
   await kv.set(KEY, all);
+  /* 新封面已落盘后再删旧文件：避免写失败时把唯一一张可用封面删掉。 */
+  if (previous?.coverPath && previous.coverPath !== coverPath) {
+    await RNFS.unlink(previous.coverPath).catch(() => {});
+  }
   return entry;
 }
 

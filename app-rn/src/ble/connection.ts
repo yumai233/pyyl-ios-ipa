@@ -11,7 +11,11 @@
  *   · 只有这一份扫描状态与 12 秒计时；
  *   · 扫描前不再 **等待** 断连（旧实现里 `await bleSession.disconnect()` 一旦不回，
  *     扫描永远不会开始，界面就「卡住」）——断连放后台，扫描立刻开始；
- *   · 连接成功统一 `rememberDevice`，启动时 `bootstrap()` 直接连最近那只。
+ *   · 连接成功统一 `rememberDevice`；
+ *   · 对齐 Link（C-Link/CorosLink）：**打开软件只恢复登录与已记住设备信息，不碰蓝牙、不自动连表**；
+ *     只有用户点「连接 / 连接上次的手表 / 查找手表」时才发起连接。
+ *   · 连接时先断旧链 → 身份校验（通过前绝不签名）→ SystemBind 认证 → 对时 → 保持一条会话；
+ *     操作排队执行；传输失败由传输层关闭链路。
  *
  * UI 用 `WatchConnectSheet`（同一张面板：引导页 / 设备页 / 编辑器装机都能用）。
  */
@@ -21,6 +25,7 @@ import {hasBlePermissions, requestBlePermissions} from './permissions';
 import {listKnownDevices, rememberDevice, type KnownDevice} from './knownDevices';
 import {listBondedDevices, isCorosLike} from './bonded';
 import {decideIdentity, rotatedSerialMatches} from './watchIdentity';
+import {isCorosLoginRequiredError} from './protocol';
 
 /**
  * 2026-12-15（站长：「只显示英文超时，不说发生了什么、该怎么做」）：
@@ -79,7 +84,6 @@ type Listener = () => void;
 
 const SCAN_WINDOW_MS = 12_000;
 const DISCONNECT_CAP_MS = 4_000;
-const AUTO_CONNECT_MS = 20_000;
 
 function timeout<T>(task: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -128,7 +132,6 @@ class WatchConnection {
   private pendingScanDevices: ScannedDevice[] = [];
   private scanFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastScanTap = 0;
-  private autoTried = false;
 
   constructor() {
     bleSession.subscribe(() => this.patch({connected: bleSession.connected}));
@@ -150,56 +153,11 @@ class WatchConnection {
     });
   }
 
-  /** 启动时调用一次：不弹权限，安静地连回最近连过的那只表（只认记住的蓝牙身份）。 */
-  async bootstrap(): Promise<void> {
-    if (this.autoTried || this.snapshot.connected) return;
-    this.autoTried = true;
-    let ok = false;
-    let last: KnownDevice | undefined;
-    try {
-      if (!(await hasBlePermissions())) return;
-      await this.refreshKnown();
-      last = this.snapshot.known[0];
-      if (!last) return;
-      this.patch({autoConnecting: true, error: ''});
-      const info = await timeout(this.connect(last, {mode: 'background'}), AUTO_CONNECT_MS);
-      ok = Boolean(info);
-    } catch (error) {
-      /* 静默只是不弹 toast；错误要留给设备页，解释清楚发生了什么。 */
-      this.patch({error: friendlyConnectError(error, last?.name || '')});
-    } finally {
-      /* 2026-12-15：没权限 / 那次不在范围不是永久失败 —— 之前 autoTried 卡在 true，
-         回前台或进设备页永远不会再自动连上次那只表。失败后允许下一次再试。 */
-      if (!ok) this.autoTried = false;
-      this.patch({autoConnecting: false});
-    }
-  }
-
+  /** 只读本机记住过的手表（纯本地存储，不触发扫描、不申请权限、不碰蓝牙）。 */
   async refreshKnown(): Promise<KnownDevice[]> {
     const known = await listKnownDevices().catch(() => [] as KnownDevice[]);
     this.patch({known});
     return known;
-  }
-
-  /**
-   * FX-2237i：用户点开表盘时在后台静默连回上次那只表（不弹扫描、不阻塞 UI）。
-   * 没有已知设备 / 没权限 / 不在附近都安静失败，用户仍可手动连。
-   */
-  async connectSilently(): Promise<void> {
-    if (this.snapshot.connected || this.snapshot.connectingId || this.snapshot.autoConnecting || this.snapshot.scanning) return;
-    if (!(await hasBlePermissions())) return;
-    const known = await this.refreshKnown().catch(() => [] as KnownDevice[]);
-    const last = known[0];
-    if (!last) return;
-    this.patch({autoConnecting: true, error: ''});
-    try {
-      await timeout(this.connect(last, {mode: 'background'}), AUTO_CONNECT_MS);
-    } catch (error) {
-      /* 静默连接失败不弹窗，但设备页/装机页要能解释原因。 */
-      this.patch({error: friendlyConnectError(error, last.name)});
-    } finally {
-      this.patch({autoConnecting: false});
-    }
   }
 
   /** 开始扫描。返回 false = 没有蓝牙权限。 */
@@ -383,6 +341,24 @@ class WatchConnection {
         });
         await this.refreshKnown();
       }
+      /* 对齐 Link：身份校验通过后立即做 SystemBind + 对时，再保持这条已认证会话。
+         没登录高驰账号时保持物理连接（界面会引导登录，登录后同一连接可继续认证）；
+         认证被表拒绝（密钥/账号不对）则立即断链，不留半认证状态。 */
+      try {
+        await bleSession.authenticateNow();
+      } catch (authError) {
+        const needLogin = isCorosLoginRequiredError(authError);
+        if (!needLogin) {
+          await bleSession.disconnect().catch(() => {});
+          this.patch({
+            connectingId: null,
+            connected: null,
+            identityMismatch: null,
+            error: friendlyConnectError(authError, info.name || ('name' in device ? device.name : '')),
+          });
+          return null;
+        }
+      }
       this.patch({connectingId: null, connected: info, identityMismatch: null, error: ''});
       return info;
     } catch (e) {
@@ -415,10 +391,6 @@ class WatchConnection {
     }
   }
 
-  /** 开发者重走引导：允许下一次 bootstrap 再自动连。 */
-  resetAutoConnect(): void {
-    this.autoTried = false;
-  }
 }
 
 export const watchConnection = new WatchConnection();

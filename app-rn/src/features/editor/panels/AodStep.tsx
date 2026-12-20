@@ -28,12 +28,22 @@ type Props = {
   mip: boolean;
 };
 
+/* 2026-12-18（站长：息屏能添加的东西太少）：以前只有 8 种、且一种只能加一个。
+   现在跟亮屏对齐 —— 编译端 `componentsOfLayer` 对 time/hours/minutes/seconds/date/weekday/
+   steps/calories/heart/battery/progress/slot/text/shape 全部支持，所以这里一个不少地列出来；
+   同一种也可以加多个（点一下加一个，加过的会显示已加几个）。 */
 const KINDS: {kind: LayerKind; label: string; icon: 'clock' | 'dial' | 'heart' | 'battery' | 'text' | 'shape' | 'sliders'}[] = [
   {kind: 'time', label: '时间', icon: 'clock'},
+  {kind: 'hours', label: '小时', icon: 'clock'},
+  {kind: 'minutes', label: '分钟', icon: 'clock'},
+  {kind: 'seconds', label: '秒', icon: 'clock'},
   {kind: 'date', label: '日期', icon: 'dial'},
+  {kind: 'weekday', label: '星期', icon: 'dial'},
   {kind: 'steps', label: '步数', icon: 'dial'},
+  {kind: 'calories', label: '卡路里', icon: 'dial'},
   {kind: 'heart', label: '心率', icon: 'heart'},
   {kind: 'battery', label: '电量', icon: 'battery'},
+  {kind: 'progress', label: '目标进度', icon: 'dial'},
   {kind: 'slot', label: '控件槽', icon: 'sliders'},
   {kind: 'text', label: '文字', icon: 'text'},
   {kind: 'shape', label: '形状', icon: 'shape'},
@@ -69,25 +79,29 @@ export function AodStep({design, selectedId, onAddAodLayer, onSelect, onFollowLi
 
       <View style={styles.grid}>
         {KINDS.map(k => {
-          const existing = design.aod.layers.find(l => l.kind === k.kind);
-          const on = Boolean(existing);
+          const count = design.aod.layers.filter(l => l.kind === k.kind).length;
           return (
             <Pressable
               key={k.kind}
-              onPress={() => {
+              onPress={() => onAddAodLayer(k.kind)}
+              onLongPress={() => {
+                /* 长按 = 选中已有的那一个（跟亮屏一样：点加新的，长按改旧的）。 */
+                const existing = design.aod.layers.find(l => l.kind === k.kind);
                 if (existing && onSelect) onSelect(existing.id);
-                else onAddAodLayer(k.kind);
               }}
               scaleTo={0.97}
-              accessibilityLabel={on ? `${k.label}，已添加` : `添加息屏${k.label}`}
-              style={[styles.chip, {width: chipWidth}, on && styles.chipOn]}>
+              accessibilityLabel={count ? `${k.label}，已加 ${count} 个，点击再加一个` : `添加息屏${k.label}`}
+              style={[styles.chip, {width: chipWidth}, count > 0 && styles.chipOn]}>
               <View style={styles.chipMain}>
-                <View style={[styles.chipIcon, on && styles.chipIconOn]}>
-                  <Icon name={k.icon} size={14} color={on ? 'onAccent' : 'accent'} />
+                <View style={[styles.chipIcon, count > 0 && styles.chipIconOn]}>
+                  <Icon name={k.icon} size={14} color={count > 0 ? 'onAccent' : 'accent'} />
                 </View>
-                <Text variant="caption" weight="600" numberOfLines={1} style={[styles.chipLabel, on && styles.chipLabelOn]}>
+                <Text variant="caption" weight="600" numberOfLines={1} style={[styles.chipLabel, count > 0 && styles.chipLabelOn]}>
                   {k.label}
                 </Text>
+                {count > 1 ? (
+                  <Text variant="label" weight="700" color="accent">×{count}</Text>
+                ) : null}
               </View>
             </Pressable>
           );

@@ -9,15 +9,13 @@ import {CreateTabScreen} from './CreateTabScreen';
  * 创作中心浮层（点底栏加号打开）。
  *
  * 2026-12-14（站长：「点加号打开创作中心很卡顿，没有动画；点右上角关闭也卡」）：
- *   旧实现每次打开都**重新挂载整棵创作页**（关闭时 `setMounted(false)` 直接卸载），
- *   一屏草稿卡 + 多个抽屉在按下那一帧全部挂载/拆除 —— 用户看到的就是卡一下才出来，
- *   关闭时同样卡一下，中间的淡入动画也被挂载开销吃掉。
- *
- * 现在：
- *   · 首次挂载后**常驻**，关闭只做淡出（不再卸载整棵树）⇒ 第二次以后零挂载开销；
- *   · 启动后空闲 2.4s 预热挂载（把首次挂载的开销挪到用户还在看首页的时候）；
  *   · 打开/关闭只动 `opacity + translateY`（合成层，不触发布局）⇒ 有动画且不掉帧；
  *   · 隐藏时 `pointerEvents="none"`，不影响底下的 Tab 页。
+ *
+ * 2026-12-18（站长：去过创作中心再回首页整体都卡）：
+ *   去掉「启动 2.4 秒后预热挂载 + 永久常驻」——以前关掉浮层后整棵创作中心（草稿列表、
+ *   模板库分页与预览图、各个抽屉的状态）一直挂在树里；从编辑器返回到创作中心 tab
+ *   还会再多挂一份。现在只在打开时挂载，关闭淡出走完就整棵卸载（内存 / 订阅一起释放）。
  *
  * 单独一个文件：RootNavigator 保持零 reanimated（FX-2237bf 的纪律）。
  */
@@ -26,15 +24,15 @@ export function CreateOverlay({visible, onClose}: {visible: boolean; onClose: ()
   const p = useSharedValue(0);
 
   React.useEffect(() => {
-    if (visible) setMounted(true);
-  }, [visible]);
-
-  /* 预热：启动后空闲时先挂好，第一次点加号也是立即出现。 */
-  React.useEffect(() => {
-    if (mounted) return;
-    const timer = setTimeout(() => setMounted(true), 2400);
+    if (visible) {
+      setMounted(true);
+      return;
+    }
+    if (!mounted) return;
+    /* 关闭：等淡出走完再整棵卸载（不再常驻）。 */
+    const timer = setTimeout(() => setMounted(false), motionEnabled() ? motionMs(dur.normal) + 80 : 0);
     return () => clearTimeout(timer);
-  }, [mounted]);
+  }, [visible, mounted]);
 
   React.useEffect(() => {
     if (!motionEnabled()) {

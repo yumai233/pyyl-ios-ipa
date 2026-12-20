@@ -15,6 +15,9 @@ import {subscribeEngineHost} from './mount';
 export function EngineHost() {
   const ref = useRef<WebView | null>(null);
   const [on, setOn] = useState(false);
+  /* 2026-12-19：Android WebView 渲染进程崩溃/被系统回收后（大素材编译/预览时可能发生），
+     旧实例已经死掉；必须换 key 重新挂载，否则后续编译/安装一直等不到 ready。 */
+  const [epoch, setEpoch] = useState(0);
 
   useEffect(() => subscribeEngineHost(() => setOn(true)), []);
 
@@ -33,6 +36,7 @@ export function EngineHost() {
     <View style={styles.host} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
       {on ? (
         <WebView
+          key={`engine-host-${epoch}`}
           ref={ref}
           source={source}
           /* FX-2236：隐藏引擎舱不参与滚动/回弹，走硬件层，少一层合成开销。 */
@@ -57,6 +61,25 @@ export function EngineHost() {
           }}
           onError={() => {
             markEngineReady(false);
+          }}
+          /* Android WebView 进程崩溃（渲染进程 gone）同按掉线处理：挂起请求立即驳回，
+             不留在 pending 里等超时。 */
+          onRenderProcessGone={() => {
+            markEngineReady(false);
+            registerEngineInject(null);
+            setEpoch(v => v + 1);
+            try {
+              // eslint-disable-next-line @typescript-eslint/no-var-requires
+              const {recordCrash} = require('../../app/crashLog') as typeof import('../../app/crashLog');
+              recordCrash('error', new Error('引擎 WebView 渲染进程崩溃/被系统回收'));
+            } catch {
+              /* 诊断失败不影响恢复 */
+            }
+          }}
+          onContentProcessDidTerminate={() => {
+            markEngineReady(false);
+            registerEngineInject(null);
+            setEpoch(v => v + 1);
           }}
           style={styles.web}
         />

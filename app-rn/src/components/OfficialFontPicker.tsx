@@ -5,7 +5,7 @@
  * 数字 / 星期 / 月份 + 收藏，别的内部视图开关不再露给用户。数据仍来自网页同一套接口：
  * `GET /api/editor/official-fonts`（kind / q / offset / limit / ids）。
  */
-import React, {useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActivityIndicator, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {Sheet} from '../ui/Sheet';
 import {Text} from '../ui/Text';
@@ -47,6 +47,21 @@ function screenLabelOf(screen: number): string {
   return names.length > 1 ? `${names[0]} 等 · ${sc}` : `${names[0]} · ${sc}`;
 }
 
+/* 2026-12-17（FX-2630）：机型条要列出全部目标机型，不再只显示服务端恰好有字模桶的那一档
+   （之前官方字体包只有 390，界面就只剩「PACE 4」）。服务端没有专属桶的机型由「全部」字模
+   按目标字号缩放，同样可用。 */
+const MODEL_OPTIONS: {screen: number; label: string}[] = (() => {
+  const seen = new Set<number>();
+  const out: {screen: number; label: string}[] = [];
+  for (const item of WATCH_TARGETS) {
+    const sc = Number(item.screen) || Number(item.width) || 0;
+    if (!sc || sc === 800 || seen.has(sc)) continue;
+    seen.add(sc);
+    out.push({screen: sc, label: screenLabelOf(sc)});
+  }
+  return out;
+})();
+
 export function OfficialFontPicker({
   visible,
   onClose,
@@ -74,6 +89,10 @@ export function OfficialFontPicker({
   const [picking, setPicking] = useState('');
   /* FX-2209：收藏（本机记住，和网页一样「收藏的排最前」）。 */
   const [favs, setFavs] = useState<string[]>([]);
+  /* 服务端 screens 桶到达前先请求「全部」；之后只有确实存在该机型的专属桶才传 screen 过滤。 */
+  const screensRef = useRef<{screen: number; count: number}[]>([]);
+  const modelOptions = MODEL_OPTIONS;
+  const hasOwnBucket = screen === 0 || screens.some(item => item.screen === screen);
 
   useEffect(() => {
     void kv.get<string[]>('official-fonts:fav').then(v => setFavs(Array.isArray(v) ? v : []));
@@ -85,41 +104,54 @@ export function OfficialFontPicker({
     await kv.set('official-fonts:fav', next).catch(() => {});
   };
 
-  const load = useCallback(
-    async (nextOffset: number, reset: boolean) => {
-      setLoading(true);
-      setError('');
-      setNeedLogin(false);
-      const result = await listOfficialFonts({
+  const load = useCallback(async (nextOffset: number, reset: boolean): Promise<void> => {
+    setLoading(true);
+    setError('');
+    setNeedLogin(false);
+    let queryScreen = screen > 0 && screensRef.current.some(item => item.screen === screen) ? screen : 0;
+    const request = (screenArg: number) =>
+      listOfficialFonts({
         kind,
         role,
-        screen,
+        screen: screenArg,
         view,
         q: query.trim(),
         offset: nextOffset,
         limit: PAGE,
         ids: favOnly ? favs : undefined,
       });
-      if (!result.ok) {
-        if (reset) {
-          setItems([]);
-          setTotal(0);
-          setHasMore(false);
-        }
-        setError(result.message);
-        setNeedLogin(result.needLogin);
-        setLoading(false);
-        return;
+    let result = await request(queryScreen);
+    /* 首次打开时还不知道服务端有哪些机型桶：先按「全部」探测；若当前设计机型确有专属桶，
+       再补一次带 screen 的请求（避免 Pace 4 这类有 390 桶的机型打开时变成全部混排）。 */
+    if (result.ok && reset && queryScreen === 0 && screen > 0) {
+      const buckets = result.screens || [];
+      screensRef.current = buckets;
+      setScreens(buckets);
+      if (buckets.some(item => item.screen === screen)) {
+        queryScreen = screen;
+        result = await request(queryScreen);
       }
-      setScreens(result.screens || []);
-      setItems(prev => (reset ? result.items : [...prev, ...result.items]));
-      setTotal(result.total);
-      setHasMore(result.hasMore);
-      setRoles(result.roles);
+    }
+    if (!result.ok) {
+      if (reset) {
+        setItems([]);
+        setTotal(0);
+        setHasMore(false);
+      }
+      setError(result.message);
+      setNeedLogin(result.needLogin);
       setLoading(false);
-    },
-    [favOnly, favs, kind, query, role, screen, view],
-  );
+      return;
+    }
+    const loaded = result;
+    screensRef.current = loaded.screens || [];
+    setScreens(loaded.screens || []);
+    setItems(prev => (reset ? loaded.items : [...prev, ...loaded.items]));
+    setTotal(loaded.total);
+    setHasMore(loaded.hasMore);
+    setRoles(loaded.roles);
+    setLoading(false);
+  }, [favOnly, favs, kind, query, role, screen, view]);
 
   /* 打开 / 切机型：默认回到当前设计的机型桶（与网页一致）。 */
   useEffect(() => {
@@ -166,29 +198,36 @@ export function OfficialFontPicker({
       <View style={styles.body}>
         <Text variant="headline" weight="800">官方字模</Text>
 
-        {/* FX-2622：与网页官方字库同口径——按目标机型（屏幕宽度）切换桶，不把 390/466 的字模混排。 */}
-        {screens.some(item => item.screen !== 800) ? (
-          <View style={styles.modelRow}>
-            <Text variant="label" weight="700" color="muted" style={styles.modelLabel}>机型</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.modelChips}>
-              {[{screen: 0, count: 0}, ...screens.filter(item => item.screen !== 800)].map(item => {
-                const on = item.screen === screen;
-                return (
-                  <Pressable
-                    key={`model-${item.screen}`}
-                    onPress={() => setScreen(item.screen)}
-                    style={[styles.chip, on && styles.chipOn]}
-                    accessibilityRole="button"
-                    accessibilityState={{selected: on}}>
-                    <Text variant="caption" weight={on ? '800' : '600'} color={on ? 'onAccent' : 'text'}>
-                      {item.screen ? screenLabelOf(item.screen) : '全部'}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </View>
-        ) : null}
+        {/* FX-2630：机型条列出全部目标机型；有专属字模桶的按屏过滤，没有的回落全部（仍按目标字号缩放）。 */}
+        <View style={styles.modelRow}>
+          <Text variant="label" weight="700" color="muted" style={styles.modelLabel}>机型</Text>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={styles.modelScroll}
+            contentContainerStyle={styles.modelChips}>
+            {[{screen: 0, label: '全部'}, ...modelOptions].map(item => {
+              const on = item.screen === screen;
+              return (
+                <Pressable
+                  key={`model-${item.screen}`}
+                  onPress={() => setScreen(item.screen)}
+                  style={[styles.chip, on && styles.chipOn]}
+                  accessibilityRole="button"
+                  accessibilityState={{selected: on}}>
+                  <Text variant="caption" weight={on ? '800' : '600'} color={on ? 'onAccent' : 'text'}>
+                    {item.screen ? screenLabelOf(item.screen) : '全部'}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+          {screen > 0 && screens.length > 0 && !hasOwnBucket ? (
+            <Text variant="label" color="muted2" style={styles.modelHint}>
+              这个机型暂时没有专属字模，已显示全部（会按当前机型字号缩放）。
+            </Text>
+          ) : null}
+        </View>
 
         <TextInput
           value={query}
@@ -251,12 +290,13 @@ export function OfficialFontPicker({
         ) : error ? (
           <Text variant="label" color="warn">{error}</Text>
         ) : items.length ? (
-          <ScrollView contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+          <ScrollView style={styles.list} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
             {fontRows.map((row, rowIndex) => (
               <View key={rowIndex} style={styles.fontRow}>
                 {row.map(font => (
                 <Pressable
                   key={font.id}
+                  containerStyle={styles.cardWrap}
                   onPress={async () => {
                     if (picking) return;
                     setPicking(font.id);
@@ -342,7 +382,9 @@ const styles = StyleSheet.create({
   chips: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginBottom: space.s},
   modelRow: {marginBottom: 6},
   modelLabel: {marginBottom: 4},
-  modelChips: {flexDirection: 'row', gap: 6, paddingRight: 4},
+  modelScroll: {flexGrow: 0, flexShrink: 0},
+  modelChips: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingRight: 4},
+  modelHint: {marginTop: 4, lineHeight: 16},
   chipsWrap: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 6},
   viewRow: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 6},
   sum: {paddingBottom: 6},
@@ -363,12 +405,15 @@ const styles = StyleSheet.create({
   },
   chipSmallOn: {backgroundColor: colors.accentPill, borderColor: colors.accent},
   loginBox: {gap: 8, paddingVertical: 8},
+  list: {flex: 1},
   grid: {flexDirection: 'column', gap: 10, paddingBottom: 24},
-  fontRow: {flexDirection: 'row', justifyContent: 'space-between', width: '100%'},
+  fontRow: {flexDirection: 'row', gap: 8, width: '100%'},
   loadingRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 18},
   pickingRow: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 2},
+  /* FX-2630：百分比宽度/布局必须落在外层 containerStyle；ui/Pressable 的 style 在内层，
+     写在内层会按外层未定的宽度算出两条竖条卡片。 */
+  cardWrap: {width: '48.5%'},
   card: {
-    width: '48.5%',
     padding: 8,
     borderRadius: radius.md,
     backgroundColor: colors.panel,

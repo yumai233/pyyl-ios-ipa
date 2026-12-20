@@ -43,6 +43,7 @@ import {PublishActions} from '../../publish/PublishActions';
 import {ShareSheet} from '../../../components/ShareSheet';
 import {compileFullProject} from '../../publish/compilePipeline';
 import {renderDesignPreview} from '../../../engine/bridge';
+import {sha256Hex} from '../../../engine/sha256';
 import {buildRenderPayload} from '../renderPayload';
 
 /** 导出文件到 App 沙盒（工程 ZIP / BIN）：路径回传给界面显示，失败如实抛出。 */
@@ -276,13 +277,24 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
       const designId = String((editor as any).draftId || (editor.project as any)?.design?.id || (editor.project as any)?.id || `pro-${Date.now()}`);
       const coverUrl = await ensureCover();
       await files.savePackage(designId, bin.bytes);
+      await kv.set(`package:meta:${designId}`, {
+        version: 'r16-v1',
+        id: designId,
+        key: designId,
+        targetId: bin.targetId,
+        sha256: sha256Hex(bin.bytes),
+        byteLength: bin.bytes.length,
+        sourceSha256: '',
+        savedAt: new Date().toISOString(),
+      });
       try { await kv.set(`package:target:${designId}`, bin.targetId); } catch { /* 目标机型缓存失败不拦安装 */ }
       /* 2026-12-14：记下名字（离线中心会显示，而不是一串 id）。 */
       await rememberPackage({id: designId, name: editor.project?.name, targetId: bin.targetId, coverUrl}).catch(() => {});
       void enforceCacheLimit(undefined, {keepId: designId}).catch(() => {});
       /* FX-2237ck：先关掉整屏发布页，再去装机页（否则 Modal 会盖在装机页上面）。 */
       onClose?.();
-      nav.navigate('Install', {designId, name: editor.project.name, coverUrl, allowRename: true});
+      /* 2026-12-18（站长）：导入/改编的别人的表盘不显示改名框，直接用原名。 */
+      nav.navigate('Install', {designId, name: editor.project.name, coverUrl, allowRename: rights.ok !== false});
     } catch (error) {
       setMessage(`准备安装包失败：${String((error as Error).message ?? error)}`);
     } finally {

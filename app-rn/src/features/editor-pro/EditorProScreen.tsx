@@ -21,7 +21,8 @@ import {Chip} from '../../ui/Chip';
 import {Pressable} from '../../ui/Pressable';
 import {BackButton} from '../../ui/BackButton';
 import {renderDesignPreview} from '../../engine/bridge';
-import {buildRenderPayload, payloadKb} from './renderPayload';
+import {sourceFontSizeInMaster} from '../../../../src/watchfaces/editor/ControlValue.mjs';
+import {buildRenderPayload, hydrateProjectFileUris, payloadKb} from './renderPayload';
 import {Text} from '../../ui/Text';
 import {Sheet} from '../../ui/Sheet';
 import {Button} from '../../ui/Button';
@@ -35,6 +36,16 @@ import {FeedbackSheet} from './panels/FeedbackSheet';
 import {InstallPublishPanel, ImportPanel, AutomationPanel} from './panels/ExtrasPanels';
 import {AiPanel} from './panels/AiPanel';
 import {buildScene} from '../../editor-core';
+import {
+  createGenerationGate,
+  dragCacheKeyOf,
+  proFrameKeyOf,
+  proScopeKeyOf,
+  putFrameCache,
+  resolveDragPlan,
+  resolveDrawPlan,
+  resourceDigestOf,
+} from '../../editor-core/CanvasFramePlan.mjs';
 
 type SheetId = 'more' | 'import' | 'install' | 'automation' | 'guides' | 'preview' | 'face' | 'ai';
 
@@ -228,23 +239,32 @@ export function EditorProScreen() {
     if (chartPreview && chartPages.some((c: any) => String(c.binding?.chartPage) === chartPreview)) return chartPreview;
     return String(chartPages[0]?.binding?.chartPage ?? '');
   }, [chartPages, chartPreview]);
-  const pageTarget = useMemo(
-    () => (editor.aodMode ? null
-      : chartPages.length > 1 ? {kind: 'chart' as const}
-        : controlPages.length > 1 ? {kind: 'control' as const}
-          : null),
-    [editor.aodMode, chartPages.length, controlPages.length],
-  );
-  const previewDesign = useMemo(() => {
+  const pageTarget = useMemo(() => {
+    if (editor.aodMode) return null;
+    if (chartPages.length > 1) {
+      const chartAt = Math.max(0, chartPages.findIndex(
+        (c: any) => String(c.binding?.chartPage ?? '') === currentChartPage,
+      ));
+      const inControl = controlPages.length > 1 && controlPage !== null
+        && controlPages.some(page => page.id === controlPage);
+      /* V2-12：图表页全部翻完后进入控件页，控件页翻完回到图表首页；
+         否则图表与控件同时多页时控件槽永远不可达。 */
+      if (!(inControl && chartAt >= chartPages.length - 1)) return {kind: 'chart' as const};
+    }
+    return controlPages.length > 1 ? {kind: 'control' as const} : null;
+  }, [editor.aodMode, chartPages, controlPages, currentChartPage, controlPage]);
+  /* 2026-12-18：按「哪一页」生成预览用的设计（只改 view、不改设计稿）。
+     以前写死只算当前页，没法提前把别的页渲染出来（见下面「切页预渲染」）。 */
+  const buildPreviewDesign = useCallback((chartId: string, controlId: string) => {
     const base = editor.project.design as Record<string, any>;
     let components = Array.isArray(base.components) ? base.components : [];
     if (chartPages.length > 1) {
       components = components.filter(
-        (c: any) => !chartPages.includes(c) || String(c?.binding?.chartPage ?? '') === currentChartPage,
+        (c: any) => !chartPages.includes(c) || String(c?.binding?.chartPage ?? '') === chartId,
       );
     }
     if (controlPages.length > 1) {
-      const page = controlPages.find(item => item.id === currentControlPage);
+      const page = controlPages.find(item => item.id === controlId);
       if (page?.kind === 'slot') {
         components = components.filter(
           (c: any) => c === controlGroups.complication || c?.binding?.keyFamily !== 'control',
@@ -254,12 +274,23 @@ export function EditorProScreen() {
           const metric = String(page.metric ?? '');
           const slots = Array.isArray(c.binding?.controlSlots) ? c.binding.controlSlots : [];
           const slot = slots.find((s: Record<string, any>) => String(s?.id ?? '') === metric);
+          /* FX-2655：slot.fontSize 记的是源机型 px；Pro 设计稿是 800 母版。 */
+          const sourceScreen = Number((editor.project.design as any)?.importMeta?.sourceConfig?.screen) || 0;
+          const slotFont = sourceFontSizeInMaster(slot?.fontSize, sourceScreen, 800);
+          /* FX-2656：每个指标有自己的 rect（800 母版坐标）；只换 fontSize 不换盒子，
+             非首指标的图标/数值会被画进首指标的窄盒里和别的页叠在一起。 */
+          const rect = slot?.rect;
+          const slotBox = rect && Number.isFinite(Number(rect.x)) && Number.isFinite(Number(rect.y))
+            && Number(rect.w) > 0 && Number(rect.h) > 0
+            ? {x: Number(rect.x), y: Number(rect.y), w: Number(rect.w), h: Number(rect.h)}
+            : null;
           return {
             ...c,
+            ...(slotBox ? {box: {...(c.box ?? {}), ...slotBox}} : null),
             binding: {...(c.binding ?? {}), controlPreview: metric},
             style: {
               ...(c.style ?? {}),
-              ...(slot?.fontSize ? {fontSize: slot.fontSize} : {}),
+              ...(slotFont > 0 ? {fontSize: slotFont} : {}),
               ...(slot?.align ?? {}),
               ...(slot?.color ? {color: slot.color} : {}),
               ...(slot?.font ? {officialFont: slot.font, fontSource: 'custom', fontId: `f_${c.id}`} : {}),
@@ -274,14 +305,18 @@ export function EditorProScreen() {
       }
     }
     return {...base, components};
-  }, [editor.project.design, chartPages, currentChartPage, controlPages, currentControlPage, controlGroups.complication]);
-  const previewProject = useMemo(
+  }, [editor.project.design, chartPages, controlPages, controlGroups.complication]);
+  const previewDesign = useMemo(
+    () => buildPreviewDesign(currentChartPage, currentControlPage),
+    [buildPreviewDesign, currentChartPage, currentControlPage],
+  );
+  const previewProjectRaw = useMemo(
     () => ({...editor.project, design: previewDesign}),
     [editor.project, previewDesign],
   );
   const previewScene = useMemo(() => {
     try {
-      return buildScene(previewProject, {
+      return buildScene(previewProjectRaw, {
         target: editor.target,
         mode: editor.aodMode ? 'aod' : 'bright',
         sample: editor.sample,
@@ -294,7 +329,7 @@ export function EditorProScreen() {
       return editor.scene;
     }
   }, [
-    previewProject,
+    previewProjectRaw,
     editor.target,
     editor.aodMode,
     editor.sample,
@@ -303,12 +338,45 @@ export function EditorProScreen() {
     editor.officialFontFrames,
     editor.scene,
   ]);
+  const resourceDigest = useMemo(
+    () => resourceDigestOf(previewDesign, {entries: editor.project.entries}),
+    [previewDesign, editor.project.entries],
+  );
+  const renderMode = editor.aodMode ? 'aod' : 'bright';
+  const renderKey = proFrameKeyOf({
+    target: editor.target,
+    mode: renderMode,
+    size: previewSize,
+    version: editor.version,
+    chartPage: currentChartPage,
+    controlPage: currentControlPage,
+    sample: editor.sample,
+    resourceDigest,
+  });
+  const renderScopeKey = proScopeKeyOf({
+    target: editor.target,
+    mode: renderMode,
+    size: previewSize,
+    chartPage: currentChartPage,
+    controlPage: currentControlPage,
+    resourceDigest,
+  });
   const [renderUri, setRenderUri] = useState<string | null>(null);
+  const [renderUriKey, setRenderUriKey] = useState('');
+  const [renderFailed, setRenderFailed] = useState(false);
+  const [renderAttempt, setRenderAttempt] = useState(0);
+  const renderCache = useRef(new Map<string, string>()).current;
+  const lastFrameRef = useRef<{key: string; scopeKey: string; uri: string}>({key: '', scopeKey: '', uri: ''});
+  const renderGate = useRef(createGenerationGate()).current;
   /* FX-2237o：拖动跟手——选中层先从静态图里拿掉，由 ProCanvas 按手指位移实时画。 */
   const [dragging, setDragging] = useState(false);
   const [dragBaseUri, setDragBaseUri] = useState<string | null>(null);
   /* FX-2237ca：拖动时用「上一张整图」裁出选中层来跟手（与松手后的像素一致）。 */
   const [dragSpriteUri, setDragSpriteUri] = useState<string | null>(null);
+  /* 当前完整整帧真正 onLoad 上屏的 URI：松手后要等新整帧解码完成才撤底图+切片，绝不闪空帧。 */
+  const [paintedFrameUri, setPaintedFrameUri] = useState<string | null>(null);
+  const selectionRef = useRef<string | null>(null);
+  selectionRef.current = editor.selection;
   /* 2026-12-14（站长）：拖动只该带着**元素本身**走。以前裁的是整张渲染图的一块矩形，
      连背景/邻居一起被拖走（看起来就是「框住的那块也在动」）。这里额外渲一张
      「只有这个元素、背景透明」的图，拖动时只裁它。 */
@@ -316,32 +384,77 @@ export function EditorProScreen() {
   const [settleDrag, setSettleDrag] = useState<{dx: number; dy: number} | null>(null);
   const dragIdRef = useRef('');
   const dragSeq = useRef(0);
+  const dragGate = useRef(createGenerationGate()).current;
+  const dragUriKeys = useRef<{base: string; sprite: string}>({base: '', sprite: ''});
   const dragCache = useRef<{id: string; key: string; uri: string} | null>(null);
   const leavingRef = useRef(false);
   const settleRef = useRef(false);
-  /* FX-2237ay：拖动底图的 key 也不再序列化整份设计（导入稿几十 MB，会卡死）。 */
+  const settleFromKeyRef = useRef('');
+  /* 第 13 轮：拖动缓存键含目标/模式/尺寸/版本/两页/场景/资源摘要（修掉切页后拖到旧页切片）。 */
   const dragBaseKey = useMemo(
-    () => [editor.target, editor.aodMode ? 'aod' : 'bright', editor.version].join('|'),
-    [editor.target, editor.aodMode, editor.version],
-  );  const renderDragBase = useCallback(async (id: string) => {
-    /* FX-2237az：引擎渲染整体关闭时，拖动底图也直接跳过（ProCanvas 自绘即可）。 */
+    () => dragCacheKeyOf({
+      target: editor.target,
+      mode: renderMode,
+      size: previewSize,
+      version: editor.version,
+      chartPage: currentChartPage,
+      controlPage: currentControlPage,
+      sample: editor.sample,
+      resourceDigest,
+    }),
+    [editor.target, renderMode, previewSize, editor.version, currentChartPage, currentControlPage, editor.sample, resourceDigest],
+  );
+  const exactRenderUri = renderUriKey === renderKey
+    ? (renderUri || renderCache.get(renderKey) || null)
+    : (renderCache.get(renderKey) || null);
+  const frameDecision = resolveDrawPlan({
+    key: renderKey,
+    scopeKey: renderScopeKey,
+    exactUri: exactRenderUri,
+    lastFrame: lastFrameRef.current,
+    engineRequired: true,
+    allowVector: false,
+  });
+  const currentRenderUri = frameDecision.uri;
+  const frameWaiting = frameDecision.waiting || renderFailed;
+  /* 第 13 轮：切页/切模式/切尺寸/资源变化立即作废进行中的拖动代次与旧切片。 */
+  useEffect(() => {
+    dragGate.invalidate();
+    dragCache.current = null;
+    dragLayerCache.current = null;
+    dragIdRef.current = '';
+    dragUriKeys.current = {base: '', sprite: ''};
+    settleRef.current = false;
+    setDragging(false);
+    setSettleDrag(null);
+    setDragBaseUri(null);
+    setDragSpriteUri(null);
+  }, [renderScopeKey, dragGate]);
+  const renderDragBase = useCallback(async (id: string, generation?: number) => {
+    /* 第 13 轮：任何异步结果都必须属于当前代次/当前键，否则丢弃，绝不写入缓存。 */
     if (!ENGINE_PREVIEW) return null;
+    const keyAtStart = dragBaseKey;
+    const gen = generation ?? dragGate.begin(keyAtStart);
     const baseDesign = {
       ...(previewDesign as Record<string, any>),
       components: ((previewDesign as Record<string, any>).components ?? []).filter(
         (c: any) => String(c?.id ?? '') !== id,
       ),
     };
-    const baseProject = {...previewProject, design: baseDesign};
+    const baseProject = await hydrateProjectFileUris({...previewProjectRaw, design: baseDesign});
+    if (!dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKey) return null;
     const result = await renderDesignPreview(
-      buildRenderPayload(baseProject, editor.target * 2, editor.aodMode ? 'aod' : 'bright', editor.sample),
+      buildRenderPayload(baseProject, editor.target * 2, renderMode, editor.sample),
     );
-    dragCache.current = {id, key: dragBaseKey, uri: result.dataUrl};
+    if (!dragGate.isCurrent(gen, keyAtStart)) return null;
+    dragCache.current = {id, key: keyAtStart, uri: result.dataUrl};
     return result.dataUrl;
-  }, [previewDesign, previewProject, editor.target, editor.aodMode, dragBaseKey]);
+  }, [previewDesign, previewProjectRaw, editor.target, renderMode, editor.sample, dragBaseKey, dragGate]);
   /* 2026-12-14：只渲染选中元素自己（透明背景）——拖动时跟手的是它，不会把框里那块背景一起拖走。 */
-  const renderDragLayer = useCallback(async (id: string) => {
+  const renderDragLayer = useCallback(async (id: string, generation?: number) => {
     if (!ENGINE_PREVIEW) return null;
+    const keyAtStart = dragBaseKey;
+    const gen = generation ?? dragGate.begin(keyAtStart);
     const layerDesign = {
       ...(previewDesign as Record<string, any>),
       /* 引擎只认 6 位 hex；这个非法值会让它明确「不画背景」并留 warning，正好得到透明像素。 */
@@ -350,80 +463,165 @@ export function EditorProScreen() {
         (c: any) => String(c?.id ?? '') === id,
       ),
     };
-    const project = {...previewProject, design: layerDesign};
+    const project = await hydrateProjectFileUris({...previewProjectRaw, design: layerDesign});
+    if (!dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKey) return null;
+    /* 2026-12-18：贴图只在拖动那一瞬显示（松手就换成整帧），按 1× 渲染足够，像素少 4 倍、回包快得多。 */
     const result = await renderDesignPreview(
-      buildRenderPayload(project, editor.target * 2, editor.aodMode ? 'aod' : 'bright', editor.sample),
+      buildRenderPayload(project, editor.target, renderMode, editor.sample),
     );
-    dragLayerCache.current = {id, key: dragBaseKey, uri: result.dataUrl};
+    if (!dragGate.isCurrent(gen, keyAtStart)) return null;
+    dragLayerCache.current = {id, key: keyAtStart, uri: result.dataUrl};
     return result.dataUrl;
-  }, [previewDesign, previewProject, editor.target, editor.aodMode, dragBaseKey]);
-  /* 选中后静置 320ms 先备两张图：①没有选中层的底图；②只有选中层、透明底的贴图。
-     真正拖起来就不用等引擎。 */
+  }, [previewDesign, previewProjectRaw, editor.target, renderMode, editor.sample, dragBaseKey, dragGate]);
+  /* 选中后静置 60ms 先备两张图：①没有选中层的底图；②只有选中层、透明底的贴图。
+     真正拖起来就不用等引擎。2026-12-18（站长：一拖就冒「正在准备拖动切片」）：原来的 320ms 太长，
+     手快点选完立刻拖根本来不及；改成 60ms（只够合并一次连点）+ 拖动时优先复用同一元素的旧贴图。 */
   useEffect(() => {
-    if (!editor.selection || dragging) return;
+    if (!editor.selection || dragging || settleDrag) return;
     const id = String(editor.selection);
     const baseReady = dragCache.current?.id === id && dragCache.current.key === dragBaseKey;
     const layerReady = dragLayerCache.current?.id === id && dragLayerCache.current.key === dragBaseKey;
     if (baseReady && layerReady) return;
     const timer = setTimeout(() => {
-      if (!baseReady) void renderDragBase(id).catch(() => {});
-      if (!layerReady) void renderDragLayer(id).catch(() => {});
-    }, 320);
+      const gen = dragGate.begin(dragBaseKey);
+      /* 预渲染完成就写进 state：隐藏 Image 提前解码，起手拖动不再换 URI 才加载而闪一下。 */
+      if (!baseReady) {
+        void renderDragBase(id, gen)
+          .then(uri => {
+            if (uri && !settleRef.current && selectionRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+              setDragBaseUri(uri);
+            }
+          })
+          .catch(() => {});
+      }
+      if (!layerReady) {
+        void renderDragLayer(id, gen)
+          .then(uri => {
+            if (uri && !settleRef.current && selectionRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+              setDragSpriteUri(uri);
+            }
+          })
+          .catch(() => {});
+      }
+    }, 60);
     return () => clearTimeout(timer);
-  }, [editor.selection, dragging, dragBaseKey, renderDragBase, renderDragLayer]);
+  }, [editor.selection, dragging, settleDrag, dragBaseKey, renderDragBase, renderDragLayer, dragGate]);
   const startDrag = useCallback((id: string) => {
     setDragging(true);
     settleRef.current = false;
     setSettleDrag(null);
     dragIdRef.current = id;
-    /* 拖动过程只带着**这个元素**（透明底贴图），不再搬整张图的一块矩形。 */
+    const gem = dragGate;
+    const gen = gem.begin(dragBaseKey);
+    dragSeq.current = gen;
+    /* 只复用当前设计键的透明贴图。改文字、图标或资源后，旧贴图不能伪装成新内容。 */
     const layer = dragLayerCache.current;
-    setDragSpriteUri(layer && layer.id === id && layer.key === dragBaseKey ? layer.uri : null);
+    const spriteFresh = Boolean(layer && layer.id === id && layer.key === dragBaseKey);
+    const spriteUsable = spriteFresh;
+    setDragSpriteUri(spriteUsable ? (layer as {uri: string}).uri : null);
+    dragUriKeys.current = {
+      base: '',
+      sprite: spriteUsable ? dragBaseKey : '',
+    };
     const cached = dragCache.current;
-    const seq = ++dragSeq.current;
-    if (cached && cached.id === id && cached.key === dragBaseKey) {
-      setDragBaseUri(cached.uri);
+    const baseFresh = Boolean(cached && cached.id === id && cached.key === dragBaseKey);
+    const baseUsable = baseFresh;
+    if (baseUsable) {
+      setDragBaseUri((cached as {uri: string}).uri);
+      dragUriKeys.current.base = dragBaseKey;
     } else {
       setDragBaseUri(null);
-      void renderDragBase(id)
+    }
+    if (!baseFresh) {
+      void renderDragBase(id, gen)
         .then(uri => {
-          if (seq === dragSeq.current && dragIdRef.current === id) setDragBaseUri(uri);
+          if (uri && gem.isCurrent(gen, dragBaseKey) && dragIdRef.current === id) {
+            dragUriKeys.current.base = dragBaseKey;
+            setDragBaseUri(uri);
+          }
         })
         .catch(() => {});
     }
-    /* 透明底贴图没备好就现渲一张；没回来之前 ProCanvas 用矢量画，不会出现「整块矩形」。 */
-    if (!(layer && layer.id === id && layer.key === dragBaseKey)) {
-      void renderDragLayer(id)
+    /* 透明底贴图没备好就现渲一张；回来之前保留完整上一帧（不矢量自绘、不重复内容）。 */
+    if (!spriteFresh) {
+      void renderDragLayer(id, gen)
         .then(uri => {
-          if (seq === dragSeq.current && dragIdRef.current === id && uri) setDragSpriteUri(uri);
+          if (uri && gem.isCurrent(gen, dragBaseKey) && dragIdRef.current === id) {
+            dragUriKeys.current.sprite = dragBaseKey;
+            setDragSpriteUri(uri);
+          }
         })
         .catch(() => {});
     }
-  }, [dragBaseKey, renderDragBase, renderDragLayer]);
+  }, [dragBaseKey, dragGate, renderDragBase, renderDragLayer]);
   const cancelDrag = useCallback(() => {
+    dragGate.invalidate();
     dragIdRef.current = '';
     settleRef.current = false;
+    dragUriKeys.current = {base: '', sprite: ''};
     setDragging(false);
     setDragBaseUri(null);
     setSettleDrag(null);
     setDragSpriteUri(null);
-  }, []);
+  }, [dragGate]);
   const endDrag = useCallback((dx: number, dy: number) => {
+    settleFromKeyRef.current = dragBaseKey;
     editor.moveSelectedBy(dx, dy, '拖动');
     settleRef.current = true;
     setSettleDrag({dx, dy});
     setDragging(false);
     /* 底图先留着：等整张新图回来再撤，避免松手瞬间跳回旧位置。 */
-  }, [editor.moveSelectedBy]);
+  }, [editor.moveSelectedBy, dragBaseKey]);
+  /* 第 13 轮：拖动期画面服务 = 底图 + 透明切片；缺切片保留完整上一帧并明确等待，绝不矢量重画。 */
+  const dragActive = Boolean((dragging || settleDrag) && editor.selection);
+  const dragPlan = resolveDragPlan({
+    active: dragActive,
+    currentFrameUri: currentRenderUri,
+    /* 2026-12-18：松手后（settle）模型已经改位置、dragBaseKey 里带 version 也跟着变，
+       若拿新 key 去比，底图/贴图立刻判定「不匹配」→ 画面退回旧整帧、选框冻住但内容没了，
+       看起来就是松手先跳到旧位置、再跳回来。settle 期间沿用**按下时那套 key 的底图和贴图**，
+       画布那边同时把框冻在松手位置，等新整帧回来才整体换掉。 */
+    currentKey: dragging || !settleDrag ? dragBaseKey : (dragUriKeys.current.base || dragBaseKey),
+    baseKey: dragUriKeys.current.base,
+    baseUri: dragBaseUri,
+    spriteKey: dragUriKeys.current.sprite,
+    spriteUri: dragSpriteUri,
+  });
+  const canvasRenderUri = dragActive ? dragPlan.uri : currentRenderUri;
+  const canvasFrameWaiting = dragActive ? dragPlan.waiting : frameWaiting;
+  const canvasFrameProvider = dragActive ? dragPlan.provider : frameDecision.frameProvider;
+  const canvasSpriteUri = dragActive ? (dragPlan.sprite ?? dragSpriteUri) : dragSpriteUri;
+  useEffect(() => {
+    if (dragging || !settleDrag || !exactRenderUri) return;
+    /* 只认新整帧真正解码上屏（paintedFrameUri）之后才撤底图+切片。 */
+    if (paintedFrameUri !== exactRenderUri) return;
+    if (!settleFromKeyRef.current || dragBaseKey === settleFromKeyRef.current) return;
+    settleRef.current = false;
+    settleFromKeyRef.current = '';
+    dragIdRef.current = '';
+    dragUriKeys.current = {base: '', sprite: ''};
+    setSettleDrag(null);
+    setDragBaseUri(null);
+    setDragSpriteUri(null);
+  }, [dragging, settleDrag, exactRenderUri, paintedFrameUri, renderKey, dragBaseKey]);
   const stepPage = () => {
     if (!pageTarget) return;
     if (pageTarget.kind === 'chart') {
       const at = chartPages.findIndex((c: any) => String(c.binding?.chartPage ?? '') === currentChartPage);
+      if (at >= chartPages.length - 1 && controlPages.length > 1) {
+        setControlPage(controlPages[0]?.id ?? null);
+        return;
+      }
       const next = chartPages[(at + 1) % chartPages.length];
       setChartPreview(String(next?.binding?.chartPage ?? ''));
       return;
     }
     const at = Math.max(0, controlPages.findIndex(page => page.id === currentControlPage));
+    if (at >= controlPages.length - 1 && chartPages.length > 1) {
+      setControlPage(null);
+      setChartPreview(String(chartPages[0]?.binding?.chartPage ?? ''));
+      return;
+    }
     const next = controlPages[(at + 1) % controlPages.length];
     setControlPage(next?.id ?? null);
   };
@@ -436,37 +634,33 @@ export function EditorProScreen() {
     if (page && page.id !== currentControlPage) setControlPage(page.id);
   }, [editor.selection, editor.project.design.components, controlPages, currentControlPage]);
 
-  const renderSeq = useRef(0);
   const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /* FX-2237bi（站长：「要跟 clink 一致的手感和体验」）：
      画布改回**引擎渲染** —— 隐藏 WebView 里跑网页同源 DesignRender，出一张 PNG 给 RN 显示。
      这样每次改动只是一次「换图片」，而不是在 RN 侧重建几百个 SVG 节点；像素也跟网页/CLINK 一致。
-     失败/超时会自动退回 ProCanvas 自绘（下面的 catch 分支），不会出现空画布。 */
+     第 13 轮：未出图/失败时明确等待或保留同页上一帧，绝不再退回矢量自绘（避免闪默认图/旧页）。 */
   const ENGINE_PREVIEW = true;
-  /* FX-2236：同一份设计（含目标机型 / 亮屏息屏）不重复渲染 —— 撤销栈变化、
-     面板开关这类「version 变了但画面没变」的情况直接复用上一张图。 */
-  const lastRenderKey = useRef('');
   useEffect(() => {
     if (!ENGINE_PREVIEW) return () => {};
     let alive = true;
-    const seq = ++renderSeq.current;
-    /* FX-2237ay：以前这里是 `JSON.stringify(previewDesign)` —— 导入稿的背景/字体帧有几十 MB，
-       每渲染一次就同步序列化一遍，直接卡死十几秒。改成用「版本 + 目标 + 模式 + 翻页」当键，
-       `editor.version` 每次改动都会变，效果一样但不再序列化整份设计。 */
-    const renderKey = [
-      editor.target,
-      editor.aodMode ? 'aod' : 'bright',
-      editor.version,
-      currentControlPage,
-      currentChartPage,
-    ].join('|');
-    if (renderKey === lastRenderKey.current) return () => { alive = false; };
+    /* 第 13 轮：统一键（修订/模式/尺寸/两页/场景/资源摘要）+ 代次门闸，旧请求最后返回也丢弃。 */
+    if (renderCache.get(renderKey)) {
+      const cached = renderCache.get(renderKey) as string;
+      lastFrameRef.current = {key: renderKey, scopeKey: renderScopeKey, uri: cached};
+      setRenderUri(cached);
+      setRenderUriKey(renderKey);
+      setRenderFailed(false);
+      return () => { alive = false; };
+    }
+    const seq = renderGate.begin(renderKey);
+    setRenderFailed(false);
     /* 120ms 防抖：拖动/连续改属性时只在停手后出一次图。 */
     const timer = setTimeout(() => {
-      /* 引擎舱（隐藏 WebView）启动比 RN 慢一拍：前几次可能还没就绪 —— 失败就退避重试几次，
-         期间画布继续用 ProCanvas 自绘，不出现空白。 */
-      const attempt = (n: number) => {
+      /* 引擎舱（隐藏 WebView）启动比 RN 慢一拍：前几次可能还没就绪 —— 失败就退避重试几次。 */
+      const attempt = async (n: number) => {
         try {
+          const previewProject = await hydrateProjectFileUris(previewProjectRaw);
+          if (!alive || !renderGate.isCurrent(seq, renderKey)) return;
           const payload = buildRenderPayload(previewProject, editor.target * 2, editor.aodMode ? 'aod' : 'bright', editor.sample);
           /* FX-2237bo：把「这次要发多大素材」和「渲染成没成」记进面包屑 ——
              导入的官方模板画布空白时，一眼能看出是 payload 过大还是渲染本身失败。 */
@@ -474,53 +668,66 @@ export function EditorProScreen() {
           if (payload.warnings?.length) {
             mark(`pro:warn:${payload.warnings.slice(0, 3).join(' | ').slice(0, 160)}`);
           }
-          /* FX-2237bo：导入稿的字模帧没解析出来时，引擎只能画出背景与系统字（看起来像「整块空白」），
-             这时候宁可**不换底图**，继续用自绘画布（自绘会按样例文本把数字画出来）。 */
+          /* FX-2237bo：导入稿的字模帧没解析出来时，引擎只能画出背景与系统字；
+             第 13 轮：这里不再退矢量自绘，保持上一帧或明确等待。 */
           const needsOfficialFonts = (previewDesign.components ?? []).some(
             (c: any) => c?.style?.officialFont && (c.style.officialFont.sourceDir || c.style.officialFont.id),
           );
           const hasOfficialFonts = Boolean(payload.officialFonts && Object.keys(payload.officialFonts).length);
           if (needsOfficialFonts && !hasOfficialFonts) {
             mark('pro:render:skip-no-fonts');
-            setRenderUri(null);
+            if (alive && renderGate.isCurrent(seq, renderKey)) {
+              setRenderFailed(true);
+              setRenderUri(null);
+            }
             return;
           }
           void renderDesignPreview(payload)
             .then(result => {
-              if (alive && seq === renderSeq.current) {
-                lastRenderKey.current = renderKey;
+              if (alive && renderGate.isCurrent(seq, renderKey)) {
+                putFrameCache(renderCache, renderKey, result.dataUrl);
+                lastFrameRef.current = {key: renderKey, scopeKey: renderScopeKey, uri: result.dataUrl};
                 setRenderUri(result.dataUrl);
+                setRenderUriKey(renderKey);
+                setRenderFailed(false);
                 mark('pro:render:ok');
                 if (settleRef.current) {
                   settleRef.current = false;
                   dragIdRef.current = '';
+                  dragUriKeys.current = {base: '', sprite: ''};
                   setSettleDrag(null);
                   setDragBaseUri(null);
+                  setDragSpriteUri(null);
                 }
               }
             })
             .catch(error => {
-              if (!alive || seq !== renderSeq.current) return;
+              if (!alive || !renderGate.isCurrent(seq, renderKey)) return;
               mark(`pro:render:fail:${String((error as Error)?.message ?? error).slice(0, 80)}`);
               if (n < 4) {
-                retryTimer.current = setTimeout(() => attempt(n + 1), 500 * (n + 1));
+                retryTimer.current = setTimeout(() => void attempt(n + 1), 500 * (n + 1));
                 return;
               }
-              /* 重试仍失败：退回 ProCanvas 自绘（不把画布变空白）。 */
+              /* 重试仍失败：保留同页上一帧或明确等待，不再退回矢量自绘。 */
+              setRenderFailed(true);
               setRenderUri(null);
               if (settleRef.current) {
                 settleRef.current = false;
                 dragIdRef.current = '';
+                dragUriKeys.current = {base: '', sprite: ''};
                 setSettleDrag(null);
                 setDragBaseUri(null);
                 setDragSpriteUri(null);
               }
             });
         } catch {
-          if (alive && seq === renderSeq.current) setRenderUri(null);
+          if (alive && renderGate.isCurrent(seq, renderKey)) {
+            setRenderFailed(true);
+            setRenderUri(null);
+          }
         }
       };
-      attempt(0);
+      void attempt(0);
     }, 120);
     return () => {
       alive = false;
@@ -530,7 +737,97 @@ export function EditorProScreen() {
         retryTimer.current = null;
       }
     };
-  }, [editor.version, editor.target, previewProject, previewDesign, editor.aodMode]);
+  }, [renderKey, renderScopeKey, previewProjectRaw, previewDesign, editor.target, renderMode, editor.sample, renderGate, renderCache, editor.aodMode, renderAttempt]);
+
+  /* 2026-12-18（站长：完整编辑器右下角切换键一点就冒「正在生成预览」，C-LINK 点了不会）：
+     切换键改的只是「预览哪一页」（chartPage / controlPage），但页变了 renderKey 就变了，
+     引擎要重新出图，出图前画布只能显示等待。这里在主帧出来之后，空闲把**其余每一页**
+     预渲染进同一张 renderCache —— 点切换键时 exactRenderUri 直接命中缓存，画面瞬间换页、不再等待。
+     · 基准摘要用「整份工程」的摘要（不含当前页），切页不会让 effect 重跑/打断正在进行的预渲染；
+     · 当前正在看的页动态跳过（它由主渲染负责），每轮最多预渲染 6 页，避免把引擎占满。 */
+  const baseDigest = useMemo(() => {
+    try {
+      return resourceDigestOf(editor.project.design as any, {entries: editor.project.entries});
+    } catch {
+      return '';
+    }
+  }, [editor.project.design, editor.project.entries]);
+  const prefetchBasis = useMemo(
+    () =>
+      baseDigest
+        ? proFrameKeyOf({
+            target: editor.target,
+            mode: renderMode,
+            size: previewSize,
+            version: editor.version,
+            chartPage: '',
+            controlPage: '',
+            sample: editor.sample,
+            resourceDigest: baseDigest,
+          })
+        : '',
+    [baseDigest, editor.target, renderMode, previewSize, editor.version, editor.sample],
+  );
+  const currentPagesRef = useRef({chart: currentChartPage, control: currentControlPage});
+  currentPagesRef.current = {chart: currentChartPage, control: currentControlPage};
+  useEffect(() => {
+    if (!ENGINE_PREVIEW || editor.loading || !prefetchBasis) return;
+    const chartIds = chartPages.length > 1
+      ? chartPages.map((c: any) => String(c.binding?.chartPage ?? ''))
+      : [''];
+    const controlIds = controlPages.length > 1 ? controlPages.map(page => page.id) : [''];
+    if (chartIds.length * controlIds.length <= 1) return;
+    const pairs: Array<{chart: string; control: string}> = [];
+    for (const chart of chartIds) {
+      for (const control of controlIds) {
+        pairs.push({chart, control});
+      }
+    }
+    let cancelled = false;
+    /* 主帧先出（120ms 防抖 + 渲染），再留 400ms 空隙开始预渲染，不和首帧抢引擎。 */
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          let done = 0;
+          for (const {chart, control} of pairs) {
+            if (cancelled) return;
+            if (done >= 6) return;
+            const cur = currentPagesRef.current;
+            if (chart === cur.chart && control === cur.control) continue;
+            const pageDesign = buildPreviewDesign(chart, control);
+            const pageDigest = resourceDigestOf(pageDesign, {entries: editor.project.entries});
+            const key = proFrameKeyOf({
+              target: editor.target,
+              mode: renderMode,
+              size: previewSize,
+              version: editor.version,
+              chartPage: chart,
+              controlPage: control,
+              sample: editor.sample,
+              resourceDigest: pageDigest,
+            });
+            if (renderCache.get(key)) continue;
+            const project = await hydrateProjectFileUris({...editor.project, design: pageDesign});
+            if (cancelled) return;
+            const payload = buildRenderPayload(project, editor.target * 2, renderMode, editor.sample);
+            const result = await renderDesignPreview(payload);
+            if (cancelled) return;
+            if (result?.dataUrl) {
+              putFrameCache(renderCache, key, result.dataUrl);
+              done += 1;
+            }
+          }
+        } catch {
+          /* 预渲染失败不打断编辑；点切换键时仍会按原逻辑现渲。 */
+        }
+      })();
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefetchBasis, editor.loading]);
 
   const sheetTitle = useMemo(() => {
     if (!sheet) return '';
@@ -789,8 +1086,16 @@ export function EditorProScreen() {
                 onLongPress={id => editor.toggleLock(id)}
                 onGroup={(a, b) => editor.groupWith(a, b)}
                 previewFrameUri={previewFrameUri}
-                renderUri={dragBaseUri && (dragging || settleDrag) ? dragBaseUri : renderUri}
-                dragSpriteUri={dragSpriteUri}
+                renderUri={canvasRenderUri}
+                frameUri={currentRenderUri}
+                dragBaseUri={dragBaseUri}
+                dragVisualKeysReady={Boolean(dragActive && dragPlan.surface === 'engine-drag-base' && dragPlan.uri && dragPlan.sprite)}
+                onFrameShown={setPaintedFrameUri}
+                frameProvider={canvasFrameProvider}
+                frameWaiting={canvasFrameWaiting}
+                frameError={!dragActive && renderFailed}
+                onRetryFrame={() => setRenderAttempt(value => value + 1)}
+                dragSpriteUri={canvasSpriteUri}
               />
               </CanvasStage>
               {pageTarget ? (
@@ -1207,7 +1512,9 @@ export function EditorProScreen() {
                     onDragEnd={() => {}}
                     onZoom={() => {}}
                     previewFrameUri={previewFrameUri}
-                    renderUri={renderUri}
+                    renderUri={currentRenderUri}
+                    frameProvider={frameDecision.frameProvider}
+                    frameWaiting={frameWaiting}
                   />
                 </CanvasStage>
               );

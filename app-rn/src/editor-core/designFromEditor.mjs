@@ -11,9 +11,14 @@
      · 未建模的字段一律**不写**（design.json 未知键会直接报错）。
    ============================================================ */
 
+import { metricIconBase, metricIconIdOf, slotIconKey } from '../../../src/watchfaces/editor/ResourceResolver.mjs';
+import {SOURCE_EDIT_MODEL_VERSION, sourceRefKey, sourceRefKeyOf} from './SourceEditModel.mjs';
+
 const MASTER = 800;
 const EDITOR_CANVAS = 466;
 const K = MASTER / EDITOR_CANVAS; // 1.716
+/** FX-2657：用户确认烧屏风险后自选的息屏壁纸素材 id（design.modeOverrides.aod.background.imageId）。 */
+export const AOD_BG_IMAGE_ID = 'aod_bg_photo';
 /* FX-2322：简易编辑器照片在 100% 时也保留 15% 余量用于拖动（WizardScreen.PHOTO_OVERSCAN）。
    以前只有第 2 步预览按 1.15 倍画，引擎/表盘/打包仍按 1.0 ⇒ 选完壁纸到第 3 步位置与大小突然变，
    看起来像壁纸错位。现在预览、表盘、打包共用同一个倍率。 */
@@ -33,6 +38,20 @@ export function simpleBackgroundZoom(design) {
   return Math.round(base * simpleBackgroundOverscan(design) * 1000) / 1000;
 }
 
+/** FX-2658：息屏壁纸的拖动余量（用户自选的息屏壁纸与亮屏同一套 15% 余量；旧稿/源稿无则 1×）。 */
+export function simpleAodBackgroundOverscan(design) {
+  const aod = design?.aod || {};
+  const userPicked = aod.backgroundOverscan === true || (!design?.importMeta && Boolean(aod.backgroundImage));
+  return userPicked ? SIMPLE_BACKGROUND_OVERSCAN : 1;
+}
+
+/** FX-2658：息屏壁纸最终缩放（用户手感缩放 × 余量），与引擎/发布的 AOD 背景 zoom 同口径。 */
+export function simpleAodBackgroundZoom(design) {
+  const n = Number(design?.aod?.backgroundZoom);
+  const base = Number.isFinite(n) && n > 0 ? n : 1;
+  return Math.round(base * simpleAodBackgroundOverscan(design) * 1000) / 1000;
+}
+
 const clamp01 = (v, fallback = 0.5) => {
   const n = Number(v);
   return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : fallback;
@@ -42,6 +61,92 @@ const px = (v) => Math.round(Number(v) * K * 100) / 100;
 
 const TIME_PARTS = {hours: 'hours', minutes: 'minutes'};
 const NUMBER_METRICS = {steps: 'steps', calories: 'calories'};
+
+/** FX-2630：独立数据层（步数 / 心率 / 卡路里）自选图片图标的稳定素材名（ZIP 内 assets/images/<base>.png）。 */
+export function metricIconAssetBase(layer, index, kind) {
+  return metricIconBase(layer, index, kind);
+}
+/** 设计稿 style.iconAssetId 用的引用路径（与 ImportSourceAssets 的 fileRefs 查找口径一致）。 */
+export function metricIconAssetId(layer, index, kind) {
+  return metricIconIdOf(layer, index, kind);
+}
+
+/** FX-2631：简易编辑器新建图层（区别于官方导入图层；旧草稿按 makeLayer 的时间戳 id 识别）。 */
+export function isSimpleAddedLayer(layer) {
+  if (!layer || typeof layer !== 'object') return false;
+  if (layer.added === true) return true;
+  return /^[A-Za-z][A-Za-z0-9]*-\d{13}-\d+$/.test(String(layer.id || ''));
+}
+
+const DATE_CONFLICT_LABEL = {month: '月', day: '日', week: '星期'};
+
+/** FX-2634（拍案 4-A）：前景图组件（亮屏 image / foreground）不属于 AOD，跟随亮屏时跳过。 */
+export function isForegroundImageLayer(layer) {
+  if (!layer || typeof layer !== 'object') return false;
+  const kind = String(layer.kind || '');
+  if (kind === 'image') return String(layer.imageLayer || 'foreground') === 'foreground';
+  if (kind === 'bgImage') return String(layer.imageLayer || 'background') === 'foreground';
+  return false;
+}
+
+/** FX-2634：跟随亮屏 → 复制进 AOD 的图层（排除前景图组件）。 */
+export function aodFollowLightLayers(layers) {
+  return (Array.isArray(layers) ? layers : []).filter(layer => layer && !isForegroundImageLayer(layer));
+}
+
+/** FX-2634（拍案 8-A）：官方源模板已占用的全局日期键（month / day / week）。
+ *  源稿亮屏组件 + 源稿 AOD 覆盖组件都算（AOD 会继承亮屏可见层）。 */
+export function sourceGlobalDateParts(design) {
+  const parts = new Set();
+  const src = design && typeof design === 'object' ? design.sourceDesign : null;
+  /* V2-09：V2 源快照里已显式删除的源组件不再占用全局日期键；
+     否则删掉原日期层后想再加一个新日期层会被旧快照永远拦住（编译时源组件已被墓碑跳过）。 */
+  const deleted = new Set(
+    design && design.sourceEditModel && Array.isArray(design.sourceEditModel.deleted)
+      ? design.sourceEditModel.deleted.map(String) : [],
+  );
+  const lists = [
+    { mode: 'light', list: src && Array.isArray(src.components) ? src.components : [] },
+    { mode: 'aod', list: src && src.modeOverrides && src.modeOverrides.aod && Array.isArray(src.modeOverrides.aod.components) ? src.modeOverrides.aod.components : [] },
+    { mode: '', list: design && Array.isArray(design.rawComponents) ? design.rawComponents : [] },
+  ];
+  for (const { mode, list } of lists) {
+    for (let index = 0; index < list.length; index += 1) {
+      const c = list[index];
+      if (!c || c.type !== 'date') continue;
+      if (mode && deleted.has(sourceRefKey(mode, c.id, index))) continue;
+      const b = c.binding && typeof c.binding === 'object' ? c.binding : {};
+      const part = String(b.showWeekday ? 'weekday' : (b.part || ''));
+      if (part === 'weekday') parts.add('week');
+      else if (part === 'month' || part === 'monthDay' || part === '') {
+        parts.add('month');
+        if (part !== 'month') parts.add('day');
+      } else if (part === 'day') parts.add('day');
+    }
+  }
+  return parts;
+}
+
+/**
+ * FX-2634：在官方源稿上再添加日期层是否会与源稿的全局日期键冲突。
+ * 返回冲突的日期部件中文（如「日」「星期」）；无冲突/普通自建稿返回空串。
+ */
+export function sourceDateAddConflict(design, kind, extra = {}) {
+  if (!design || !design.sourceDesign) return '';
+  if (kind !== 'date' && kind !== 'weekday') return '';
+  const existing = sourceGlobalDateParts(design);
+  if (!existing.size) return '';
+  const fmt = String(extra && extra.dateFormat || '').trim();
+  const wants = new Set();
+  if (kind === 'weekday' || fmt === 'weekday') wants.add('week');
+  else {
+    wants.add('month');
+    wants.add('day');
+    if (extra && extra.showWeekday === true) wants.add('week');
+  }
+  return ['month', 'day', 'week'].filter((p) => wants.has(p) && existing.has(p))
+    .map((p) => DATE_CONFLICT_LABEL[p]).join('/');
+}
 
 export function componentOfLayer(layer, index) {
   const kind = String(layer?.kind || '');
@@ -98,10 +203,35 @@ export function componentOfLayer(layer, index) {
   if (Number(layer.iconScale) && Number(layer.iconScale) !== 1) style.iconScale = Number(layer.iconScale);
   if (Number(layer.iconOffsetX)) style.iconOffsetX = px(layer.iconOffsetX);
   if (Number(layer.iconOffsetY)) style.iconOffsetY = px(layer.iconOffsetY);
+  /* FX-2630：独立数据层自选图标 —— 写进网页/引擎/编译同一套字段 style.iconGlyph / iconAssetId。
+     没选图标时不写这两个键（保留源稿原有图标；新建稿缺省走引擎默认字形）。
+     互斥口径：原图（iconImage）优先；显式选了图就不再写字形引用，反之亦然。
+     两个引用绝不并存 —— 与 applyExplicitPatch 的替换互斥、StyleControls 的提交语义一致，
+     重开持久，不会出现「既挂库字形又挂素材图」的二义性。 */
+  if (kind === 'steps' || kind === 'heart' || kind === 'calories') {
+    const metricGlyph = String(layer.iconGlyph || '').trim();
+    const metricHasImage = Boolean(layer.iconImage);
+    if (metricHasImage) {
+      style.iconAssetId = metricIconAssetId(layer, index, kind);
+      style.iconStyle = 'asset';
+    } else if (metricGlyph) {
+      style.iconGlyph = metricGlyph;
+      style.iconStyle = 'library';
+    }
+  }
   if (Number(layer.skewX)) style.skewX = Number(layer.skewX);
   if (Number(layer.skewY)) style.skewY = Number(layer.skewY);
   if (Number(layer.italicAngle)) style.italicAngle = Number(layer.italicAngle);
-  if (layer.fontSource) style.fontSource = String(layer.fontSource);
+  const rawFontSource = String(layer.fontSource || '');
+  if (rawFontSource) style.fontSource = rawFontSource;
+  /* FX-2631：简易编辑器新加的动态文字/数据层默认出随包自定义字库（Archivo），
+     不再在官方源稿底包里退到内置 df_03 的 15×21 小字模（实测表上步数/心率/控件槽数字成噪点）。
+     官方导入图层没有 added 标记，保持源模板字库口径不变。 */
+  if (isSimpleAddedLayer(layer) && !layer.officialFont && !style.fontFamily
+    && ['time', 'hours', 'minutes', 'seconds', 'date', 'weekday', 'steps', 'calories', 'heart', 'battery', 'slot', 'progress'].includes(kind)
+    && (!rawFontSource || rawFontSource === 'open' || rawFontSource === 'template')) {
+    style.fontSource = 'custom';
+  }
   /* FX-2237：字体链路 —— 以前只写 fontId（位图字库），把 fontFamily / fontFile 丢了，
      结果 App 发布出去的稿子在服务端按默认字体重新编译（用户选了字体、装到表上却是别的字形）。
      网页 design.json 本来就认这两个字段（EditorFontStyles / DesignRenderText 都读它们）。 */
@@ -130,6 +260,19 @@ export function componentOfLayer(layer, index) {
   if (layer.textGradient?.enabled) style.gradient = {from: layer.textGradient.from, to: layer.textGradient.to, angle: layer.textGradient.angle};
 
   if (type === 'text') binding.content = String(layer.text || '');
+  if (type === 'battery') {
+    /* FX-2632：源稿电池口径（showIcon/showPercent）只在图层**显式**带字段时写回，
+       不再用 `!== false` 把缺失字段默认成 true 覆盖源稿（旧导入稿缺 batteryShowIcon 会让
+       source 的 showIcon:false 被改回 true，预览凭空多出一个自绘电池图标）。
+       简易新建层（makeLayer 带 added）仍按默认两项都显示；桥来的导入层带 batteryShow* 字段。 */
+    if (layer.batteryShowPercent !== undefined) binding.showPercent = layer.batteryShowPercent !== false;
+    else if (isSimpleAddedLayer(layer)) binding.showPercent = true;
+    if (layer.batteryShowIcon !== undefined) binding.showIcon = layer.batteryShowIcon !== false;
+    else if (isSimpleAddedLayer(layer)) binding.showIcon = true;
+  }
+  if ((kind === 'steps' || kind === 'heart' || kind === 'calories') && (layer.iconGlyph || layer.iconImage)) {
+    binding.showIcon = true;
+  }
   if (type === 'image' && layer.imageId) binding.imageId = String(layer.imageId);
   if (type === 'image' && (layer.imageLayer || kind === 'bgImage')) {
     binding.layer = kind === 'bgImage' ? 'background' : layer.imageLayer;
@@ -152,17 +295,24 @@ export function componentOfLayer(layer, index) {
     binding.timeFormat = layer.timeFormat === '12' ? '12' : '24';
   }
   if (type === 'date') {
+    /* FX-2631：简易编辑器「12月16日 周三」组合日期走 componentsOfLayer 拆成月/日/星期 + 字面文字；
+       这里把原层当作 monthDay（组合时不再把 showWeekday 当「只显示星期」）。 */
+    const combinedInline = layer.kind !== 'weekday' && !layer.datePart && layer.showWeekday === true
+      && layer.dateFormat && layer.dateFormat !== 'weekday';
     const part = layer.kind === 'weekday'
       ? 'weekday'
       : (layer.datePart
-        || (layer.showWeekday || layer.dateFormat === 'weekday'
-          ? 'weekday'
-          : (layer.dateFormat ? '' : 'monthDay')));
+        || (combinedInline
+          ? 'monthDay'
+          : (layer.showWeekday || layer.dateFormat === 'weekday'
+            ? 'weekday'
+            : (layer.dateFormat ? '' : 'monthDay'))));
     if (part) binding.part = String(part);
     if (layer.monthFormat) binding.monthFormat = String(layer.monthFormat);
     if (layer.dateLanguage) binding.language = String(layer.dateLanguage);
+    else if (isSimpleAddedLayer(layer)) binding.language = 'chinese';
     if (layer.dateFormat) binding.dateFormat = String(layer.dateFormat);
-    if (layer.showWeekday) binding.showWeekday = true;
+    if (layer.showWeekday && !combinedInline) binding.showWeekday = true;
   }
   if (type === 'number' && kind === 'slot') {
     binding.controlMetrics = Array.isArray(layer.slotMetrics) ? layer.slotMetrics.map(String) : ['steps', 'heartRate', 'calories'];
@@ -174,14 +324,19 @@ export function componentOfLayer(layer, index) {
       const icons = {};
       for (const [metric, spec] of Object.entries(layer.slotIcons)) {
         if (!spec || typeof spec !== 'object') continue;
+        /* 互斥口径同独立数据层：素材图（spec.image）优先；显式选图就不再挂库字形，
+           两者不并存（重开持久，二义性消除）。 */
+        const slotImage = typeof spec.image === 'string' && spec.image ? spec.image : '';
+        const slotGlyph = typeof spec.icon === 'string' && spec.icon && !slotImage ? spec.icon : '';
         const entry = {
-          ...(typeof spec.icon === 'string' && spec.icon ? {iconGlyph: spec.icon} : null),
+          ...(slotGlyph ? {iconGlyph: slotGlyph} : null),
           ...(typeof spec.color === 'string' && spec.color ? {color: spec.color} : null),
-          ...(typeof spec.image === 'string' && spec.image
-            ? {iconAssetId: `sloticons:${String(layer.id || index)}:${metric}`}
-            : null),
+          ...(slotImage ? {iconAssetId: slotIconKey(layer, metric, slotImage, index)} : null),
+          /* FX-2656：layer.slotIcons 是简易画布 466 坐标（bridge 乘过 geomScale=466/800），
+             而 `style.controlIcons[].iconAt` 是 800 母版坐标（DesignRender 按 master 绘制）。
+             以前直接抄 ⇒ 槽图标缩到 0.58 倍、位置左移盖在数字上。这里乘回 K=800/466。 */
           ...(Number.isFinite(Number(spec.x)) && Number.isFinite(Number(spec.y)) && Number(spec.size) > 0
-            ? {iconAt: {x: Number(spec.x), y: Number(spec.y), size: Number(spec.size)}}
+            ? {iconAt: {x: Math.round(Number(spec.x) * K * 100) / 100, y: Math.round(Number(spec.y) * K * 100) / 100, size: Math.round(Number(spec.size) * K * 100) / 100}}
             : null),
         };
         if (Object.keys(entry).length) icons[metric] = entry;
@@ -200,7 +355,13 @@ export function componentOfLayer(layer, index) {
         Math.abs(cy - (Number(src.box.y || 0) + Number(src.box.h || 0) / 2)) <= tol;
       if (sameBox) {
         binding.controlSlots = JSON.parse(JSON.stringify(src.slots));
-        binding.showIcon = src.showIcon !== false;
+      } else {
+        /* V2 10：挪动控件槽盒子只作废逐槽旧矩形（让编译按新 box 算 rect），
+           槽位身份/图标原件（slot.icon）仍是源元数据，不能因一次移动被删掉或误判成替换图。 */
+        binding.controlSlots = JSON.parse(JSON.stringify(src.slots)).map((slot) => {
+          if (slot && typeof slot === 'object') delete slot.rect;
+          return slot;
+        });
       }
     }
   }
@@ -226,6 +387,83 @@ export function componentOfLayer(layer, index) {
 }
 
 /**
+ * FX-2631：一个简易图层 → 引擎组件（通常 1 个；简易编辑器带格式的日期会拆成
+ * 月/日/星期 + 「月 / 日 / /」静态字面层，因为固件日期只有 month / day / week 三组键，
+ * 不能在一个 date 组件里同时输出「12月16日 周三」）。
+ */
+export function componentsOfLayer(layer, index) {
+  if (!layer) return [];
+  const kind = String(layer.kind || '');
+  if (kind !== 'date' || layer.datePart || !isSimpleAddedLayer(layer)) {
+    const one = componentOfLayer(layer, index);
+    return one ? [one] : [];
+  }
+  const fmt = String(layer.dateFormat || '').trim() || 'MM月DD日';
+  if (fmt === 'weekday') {
+    const one = componentOfLayer(layer, index);
+    return one ? [one] : [];
+  }
+  const units = [];
+  const isCjk = (ch) => /[\u2e80-\u9fff\uf900-\ufaff]/.test(ch);
+  for (let i = 0; i < fmt.length;) {
+    if (fmt.startsWith('YYYY', i)) { units.push({type: 'year', em: 2.4}); i += 4; continue; }
+    if (fmt.startsWith('MM', i)) { units.push({type: 'month', em: 1.32}); i += 2; continue; }
+    if (fmt.startsWith('DD', i)) { units.push({type: 'day', em: 1.32}); i += 2; continue; }
+    const ch = fmt[i];
+    if (ch === ' ') { units.push({type: 'gap', em: 0.35}); i += 1; continue; }
+    units.push({type: 'text', text: ch, em: isCjk(ch) ? 1.0 : (ch === '/' || ch === '-' || ch === '.' ? 0.42 : 0.58)});
+    i += 1;
+  }
+  if (!units.some((u) => u.type === 'month' || u.type === 'day')) {
+    units.length = 0;
+    units.push({type: 'month', em: 1.32}, {type: 'text', text: '月', em: 1.0}, {type: 'day', em: 1.32}, {type: 'text', text: '日', em: 1.0});
+  }
+  if (layer.showWeekday) units.push({type: 'gap', em: 0.35}, {type: 'weekday', em: 2.15});
+
+  const fsMaster = px(layer.fontSize ?? 24);
+  const totalW = units.reduce((sum, u) => sum + u.em * fsMaster, 0);
+  const hNorm = clamp01(layer.h, 0.12);
+  const cx = clamp01(layer.x, 0.5) * MASTER;
+  const cy = clamp01(layer.y, 0.5) * MASTER;
+  let cursor = cx - totalW / 2;
+  const baseId = String(layer.id || `date${index}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60);
+  const language = String(layer.dateLanguage || 'chinese');
+  const out = [];
+  let textSlot = 0;
+  for (const u of units) {
+    const uw = u.em * fsMaster;
+    const centerX = cursor + uw / 2;
+    const x = centerX / MASTER;
+    const w = Math.max(0.01, uw / MASTER);
+    const h = hNorm;
+    if (u.type === 'month' || u.type === 'day') {
+      const built = componentOfLayer({
+        ...layer, id: `${baseId}-${u.type}`, kind: 'date', x, y: cy / MASTER, w, h,
+        datePart: u.type, dateFormat: undefined, showWeekday: false, dateLanguage: language,
+      }, index);
+      if (built) out.push(built);
+    } else if (u.type === 'weekday') {
+      const built = componentOfLayer({
+        ...layer, id: `${baseId}-weekday`, kind: 'weekday', x, y: cy / MASTER, w, h,
+        datePart: 'weekday', dateFormat: undefined, showWeekday: true, dateLanguage: language,
+      }, index);
+      if (built) out.push(built);
+    } else if (u.type === 'text') {
+      const built = componentOfLayer({
+        ...layer, id: `${baseId}-lit${textSlot++}`, kind: 'text', text: u.text,
+        x, y: cy / MASTER, w, h, datePart: undefined, dateFormat: undefined, showWeekday: false,
+      }, index);
+      if (built) out.push(built);
+    }
+    /* gap / year：只推进游标；简易日期选项不用年份（需要时由年月日多层表达）。 */
+    cursor += uw;
+  }
+  if (out.length) return out;
+  const one = componentOfLayer(layer, index);
+  return one ? [one] : [];
+}
+
+/**
  * @param {object} design App 的 EditorDesign
  * @param {{name?:string, author?:string, targetId?:string, allowEmptyComponents?:boolean}} options
  * @returns {{ok:boolean, design?:object, backgroundAsset?:boolean, imageIds:string[], message?:string}}
@@ -237,10 +475,11 @@ export function designJsonFromEditor(design, options = {}) {
   const imageIds = [];
   design.layers.forEach((layer, index) => {
     if (!layer || layer.visible === false) return;
-    const built = componentOfLayer(layer, index);
-    if (!built) return;
-    if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
-    components.push(built);
+    for (const built of componentsOfLayer(layer, index)) {
+      if (!built) continue;
+      if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
+      components.push(built);
+    }
   });
   /* 编辑器要「只渲染背景、元素交给矢量叠加层画」时会传 allowEmptyComponents：
      这时没有任何组件也是合法的（否则拿不到背景图，画布会退回整张矢量）。 */
@@ -288,25 +527,221 @@ export function designJsonFromEditor(design, options = {}) {
          以前亮屏已有的 id 只写 `{id}` —— 那等于「完全跟随」，**在息屏里改的字号/颜色/位置全部丢失**；
          而 AOD 专属 id 又是完整对象 ⇒ 引擎在亮屏组件之上再叠一套，出现双层字/字体变大。
          现在一律写完整覆盖（同 id = 覆盖原组件；新 id = 息屏专属组件），两种形状都对。 */
-      const built = componentOfLayer(layer, index);
-      if (built) {
-        if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
-        aodComponents.push(built);
+      const builtList = componentsOfLayer(layer, index);
+      if (builtList.length) {
+        for (const built of builtList) {
+          if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
+          aodComponents.push(built);
+        }
       } else if (isKnown) {
         aodComponents.push({id});
       }
     });
+    /* V2-14：自建稿的息屏是独立一套布局（与参考 C-LINK 的 AOD mode state 一致）：
+       亮屏已有、但息屏里没出现的组件必须在覆盖里显式隐藏。
+       否则「息屏清空 / 只留部分元素」会从 applyModeOverrides 漏回全部亮屏层，
+       预览（buildWizardPayload 的 hiddenBase）和编译（designJsonFromEditor）口径不一致。 */
+    if (Array.isArray(out.components)) {
+      const covered = new Set(aodComponents.map((item) => String(item?.id || '')));
+      for (const comp of out.components) {
+        const id = String(comp?.id || '');
+        if (id && !covered.has(id)) {
+          covered.add(id);
+          aodComponents.push({id, visible: false});
+        }
+      }
+    }
+    /* FX-2657：息屏默认纯黑；只有用户看过烧屏强提醒并确认后才会写 `aod.backgroundImage`。
+       有图时显式用专属 imageId（不继承亮屏背景）；没图时仍然写 imageId:null（FX-2322）。 */
+    const aodBgImage = design.aod && typeof design.aod === 'object' && typeof design.aod.backgroundImage === 'string'
+      ? String(design.aod.backgroundImage).trim()
+      : '';
     out.modeOverrides = {
       aod: {
         /* FX-2322：简易编辑器的息屏只有纯色底 —— 必须显式 imageId:null，否则
            applyModeOverrides 会把亮屏壁纸照片合并进息屏，看起来像壁纸位置/内容全乱了。 */
-        background: {color: String(design.aod.backgroundColor || '#000000'), opacity: 1, imageId: null},
+        background: aodBgImage
+          ? {
+              color: '#000000',
+              opacity: 1,
+              imageId: AOD_BG_IMAGE_ID,
+              zoom: simpleAodBackgroundZoom(design),
+              offsetX: Math.round((Number(design.aod.backgroundX) || 0) * MASTER),
+              offsetY: Math.round((Number(design.aod.backgroundY) || 0) * MASTER),
+            }
+          : {color: String(design.aod.backgroundColor || '#000000'), opacity: 1, imageId: null},
         components: aodComponents,
       },
     };
   }
 
   return {ok: true, design: out, backgroundAsset, imageIds};
+}
+
+const DELETE_FIELD = Symbol('delete-field');
+
+function sameJsonValue(a, b) {
+  if (a === b) return true;
+  if (typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameJsonValue(a[i], b[i])) return false;
+    return true;
+  }
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (const key of ak) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!sameJsonValue(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function copyJsonValue(value) {
+  if (value === undefined) return undefined;
+  return JSON.parse(JSON.stringify(value));
+}
+
+function diffExplicitPatch(base, current) {
+  const patch = {};
+  if (!base || !current) return patch;
+  for (const key of ['name', 'rotation', 'opacity', 'visible']) {
+    if (current[key] !== undefined && !sameJsonValue(base[key], current[key])) patch[key] = copyJsonValue(current[key]);
+  }
+  const box = {};
+  if (current.box && typeof current.box === 'object') {
+    for (const key of ['x', 'y', 'w', 'h']) {
+      if (current.box[key] !== undefined && !sameJsonValue(base.box?.[key], current.box[key])) box[key] = current.box[key];
+    }
+  }
+  if (Object.keys(box).length) patch.box = box;
+  const diffSection = (baseObj, curObj) => {
+    const out = {};
+    const b = baseObj && typeof baseObj === 'object' ? baseObj : {};
+    const c = curObj && typeof curObj === 'object' ? curObj : {};
+    for (const key of new Set([...Object.keys(b), ...Object.keys(c)])) {
+      if (sameJsonValue(b[key], c[key])) continue;
+      if (Object.prototype.hasOwnProperty.call(c, key)) out[key] = copyJsonValue(c[key]);
+      else out[key] = DELETE_FIELD;
+    }
+    return out;
+  };
+  const style = diffSection(base.style, current.style);
+  if (Object.keys(style).length) patch.style = style;
+  const binding = diffSection(base.binding, current.binding);
+  if (Object.keys(binding).length) patch.binding = binding;
+  return patch;
+}
+
+function applyExplicitPatch(comp, patch) {
+  if (!patch || !Object.keys(patch).length) return comp;
+  const merged = {...comp};
+  for (const key of ['name', 'rotation', 'opacity', 'visible']) {
+    if (Object.prototype.hasOwnProperty.call(patch, key)) merged[key] = patch[key];
+  }
+  if (patch.box) merged.box = {...(comp.box || {}), ...patch.box};
+  if (patch.style) {
+    merged.style = {...(comp.style || {})};
+    // A missing source image may have been absent from the projected baseline.
+    // Only an explicit replacement should invalidate its original binding.
+    if (typeof patch.style.iconGlyph === 'string' && patch.style.iconGlyph &&
+        patch.style.iconGlyph !== DELETE_FIELD) delete merged.style.iconAssetId;
+    if (typeof patch.style.iconAssetId === 'string' && patch.style.iconAssetId &&
+        patch.style.iconAssetId !== DELETE_FIELD) delete merged.style.iconGlyph;
+    for (const [key, value] of Object.entries(patch.style)) {
+      if (value === DELETE_FIELD) { delete merged.style[key]; continue; }
+      if (key === 'officialFont') {
+        merged.style.officialFont = {...(comp.style?.officialFont || {}), ...(value || {})};
+        if (comp.style?.officialFont?.sourceDir && String(comp.style?.officialFont?.id || '') === String(value?.id || '')) {
+          merged.style.officialFont.sourceDir = comp.style.officialFont.sourceDir;
+        }
+      } else if (key === 'controlIcons') {
+        merged.style.controlIcons = {
+          ...(comp.style?.controlIcons && typeof comp.style.controlIcons === 'object' ? comp.style.controlIcons : {}),
+          ...(value || {}),
+        };
+      } else {
+        merged.style[key] = value;
+      }
+    }
+  }
+  if (patch.binding) {
+    merged.binding = {...(comp.binding || {})};
+    for (const [key, value] of Object.entries(patch.binding)) {
+      if (value === DELETE_FIELD) delete merged.binding[key];
+      else merged.binding[key] = value;
+    }
+    if (Array.isArray(merged.binding.controlSlots) && patch.style?.controlIcons) {
+      const chosenIcons = merged.style?.controlIcons && typeof merged.style.controlIcons === 'object'
+        ? merged.style.controlIcons : {};
+      for (const slot of merged.binding.controlSlots) {
+        const chosen = slot && chosenIcons[String(slot.id || '')];
+        if (chosen && (chosen.iconGlyph || chosen.iconAssetId)) delete slot.icon;
+      }
+    }
+  }
+  return merged;
+}
+
+/* 亮屏 / 息屏共用的 legacy（V1 简化模型）合并：把图层改动叠加回源组件。
+   抽出这一份之前，AOD 分支内联复制了同一套 box/style/binding/controlIcons 合并，
+   两处各写一遍就是指令里说的「重复转换」；现在只有这一个实现，两边复用。 */
+function mergeLegacyInto(comp, layer, index, styleKeys) {
+  const simp = componentOfLayer(layer, index) || {};
+  const merged = {...comp};
+  if (simp.box) merged.box = {...(comp.box || {}), ...simp.box};
+  merged.style = {...(comp.style || {})};
+  if (simp.style && typeof simp.style === 'object') {
+    for (const key of styleKeys) if (key in simp.style) merged.style[key] = simp.style[key];
+    if (simp.style.officialFont) {
+      merged.style.officialFont = {...(comp.style?.officialFont || {}), ...simp.style.officialFont};
+      /* 源稿字模的 sourceDir 原样保留（旧 AOD 合并不按 id 匹配也留底），
+         避免合并后编译链拿不到源帧目录、退回默认字模。 */
+      if (comp.style?.officialFont?.sourceDir) {
+        merged.style.officialFont.sourceDir = comp.style.officialFont.sourceDir;
+      }
+      /* AOD 源覆盖自己的息屏字模（aodFont/aodFontId）原样保留，不被亮屏字模合并覆盖。 */
+      if (comp.style?.aodFont) merged.style.aodFont = comp.style.aodFont;
+      if (comp.style?.aodFontId) merged.style.aodFontId = comp.style.aodFontId;
+    }
+    if (simp.style.controlIcons && typeof simp.style.controlIcons === 'object') {
+      merged.style.controlIcons = {
+        ...(comp.style?.controlIcons && typeof comp.style.controlIcons === 'object' ? comp.style.controlIcons : {}),
+        ...simp.style.controlIcons,
+      };
+    }
+  }
+  if (layer.kind === 'steps' || layer.kind === 'heart' || layer.kind === 'calories') {
+    if (simp.style?.iconGlyph) merged.style.iconGlyph = simp.style.iconGlyph; else delete merged.style.iconGlyph;
+    if (simp.style?.iconAssetId) merged.style.iconAssetId = simp.style.iconAssetId; else delete merged.style.iconAssetId;
+    if (simp.style?.iconStyle) merged.style.iconStyle = simp.style.iconStyle; else delete merged.style.iconStyle;
+  }
+  if (simp.binding && typeof simp.binding === 'object') {
+    merged.binding = {...(comp.binding || {})};
+    for (const key of ['showSeconds', 'timeFormat', 'dateFormat', 'showWeekday', 'showPercent', 'showIcon', 'controlMetrics', 'controlPreview', 'controlIcons', 'part', 'monthFormat', 'language']) {
+      if (!(key in simp.binding)) continue;
+      merged.binding[key] = simp.binding[key];
+    }
+    if (Array.isArray(merged.binding?.controlSlots)) {
+      const chosenIcons = merged.style?.controlIcons && typeof merged.style.controlIcons === 'object'
+        ? merged.style.controlIcons : {};
+      for (const slot of merged.binding.controlSlots) {
+        const chosen = slot && chosenIcons[String(slot.id || '')];
+        if (chosen && (chosen.iconGlyph || chosen.iconAssetId)) delete slot.icon;
+      }
+    }
+  }
+  merged.visible = comp.visible !== false && layer.visible !== false;
+  if (layer.opacity !== undefined) merged.opacity = layer.opacity;
+  if (layer.rotation !== undefined) merged.rotation = layer.rotation;
+  return merged;
+}
+
+function mergeLegacyComponent(comp, layer, index, styleKeys) {
+  return mergeLegacyInto(comp, layer, index, styleKeys);
 }
 
 /**
@@ -318,10 +753,20 @@ export function buildHybridDesignFromSource(design) {
   const src = design && typeof design === 'object' ? design.sourceDesign : null;
   if (!src || typeof src !== 'object' || !Array.isArray(src.components)) return null;
   const hybrid = JSON.parse(JSON.stringify(src));
+  const modelVersion = Number(design?.sourceEditModel?.version || 0);
+  const hasV2 = modelVersion >= SOURCE_EDIT_MODEL_VERSION;
+  const deleted = new Set((Array.isArray(design?.sourceEditModel?.deleted) ? design.sourceEditModel.deleted : []).map(String));
+  const hiddenAod = new Set((Array.isArray(design?.sourceEditModel?.hiddenAod) ? design.sourceEditModel.hiddenAod : []).map(String));
   const modeled = new Set((Array.isArray(design.sourceModeledIds) ? design.sourceModeledIds : []).map(String));
   const layers = Array.isArray(design.layers) ? design.layers : [];
+  const layerBySourceKey = new Map();
   const layerById = new Map();
-  for (const layer of layers) if (layer && layer.id && layer.visible !== false) layerById.set(String(layer.id), layer);
+  for (const layer of layers) {
+    if (!layer || !layer.id) continue;
+    const refKey = sourceRefKeyOf(layer.sourceRef);
+    if (refKey && !layerBySourceKey.has(refKey)) layerBySourceKey.set(refKey, layer);
+    layerById.set(String(layer.id), layer);
+  }
   const raw = Array.isArray(design.rawComponents) ? design.rawComponents : [];
   const rawIds = new Set(raw.map((c) => String(c?.id || '')));
   const sourceIds = new Set((hybrid.components || []).map((c) => String(c?.id || '')));
@@ -329,97 +774,109 @@ export function buildHybridDesignFromSource(design) {
     'color', 'fontSize', 'align', 'alignV', 'fontWeight', 'fontFamily', 'fontFile', 'letterSpacing',
     'strokeWidth', 'strokeColor', 'shadowBlur', 'shadowAlpha', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY',
     'glow', 'glowAlpha', 'glowColor', 'italicAngle', 'skewX', 'skewY', 'iconColor', 'iconScale',
-    'iconOffsetX', 'iconOffsetY', 'gradient', 'iconGradient', 'fontSource', 'fontId',
+    'iconOffsetX', 'iconOffsetY', 'iconGlyph', 'iconAssetId', 'iconStyle', 'gradient', 'iconGradient',
+    'fontSource', 'fontId',
   ];
   const out = [];
-  for (const comp of hybrid.components) {
+  for (let ci = 0; ci < hybrid.components.length; ci++) {
+    const comp = hybrid.components[ci];
     const id = String(comp?.id ?? '');
-    const layer = layerById.get(id);
+    const refKey = sourceRefKey('light', comp?.id, ci);
+    if (deleted.has(refKey)) continue;
+    const layer = layerBySourceKey.get(refKey) || (!hasV2 ? layerById.get(id) : null);
     if (layer) {
-      const simp = componentOfLayer(layer, out.length) || {};
-      const merged = {...comp};
-      if (simp.box) merged.box = {...(comp.box || {}), ...simp.box};
-      if (simp.style && typeof simp.style === 'object') {
-        merged.style = {...(comp.style || {})};
-        for (const key of styleKeys) if (key in simp.style) merged.style[key] = simp.style[key];
-        if (simp.style.officialFont) {
-          merged.style.officialFont = {...(comp.style?.officialFont || {}), ...simp.style.officialFont};
-          if (comp.style?.officialFont?.sourceDir && String(comp.style?.officialFont?.id || '') === String(simp.style.officialFont.id || '')) {
-            merged.style.officialFont.sourceDir = comp.style.officialFont.sourceDir;
-          }
-        }
-        /* 简易编辑器换的控件槽图标（style.controlIcons）也要叠加回源稿；
-           否则导入稿的源包图标会继续盖住用户刚选的图标。 */
-        if (simp.style.controlIcons && typeof simp.style.controlIcons === 'object') {
-          merged.style.controlIcons = {
-            ...(comp.style?.controlIcons && typeof comp.style.controlIcons === 'object' ? comp.style.controlIcons : {}),
-            ...simp.style.controlIcons,
-          };
-        }
+      const explicit = hasV2 && Boolean(layer.sourceRef) && Boolean(layer.sourceBaseline);
+      if (explicit) {
+        const current = componentOfLayer(layer, out.length) || {};
+        const patch = diffExplicitPatch(layer.sourceBaseline, current);
+        out.push(applyExplicitPatch(comp, patch));
+      } else {
+        out.push(mergeLegacyComponent(comp, layer, out.length, styleKeys));
       }
-      if (simp.binding && typeof simp.binding === 'object') {
-        merged.binding = {...(comp.binding || {})};
-        for (const key of ['showSeconds', 'timeFormat', 'dateFormat', 'showWeekday', 'showIcon', 'controlMetrics', 'controlPreview', 'controlIcons', 'part', 'monthFormat', 'language']) {
-          if (!(key in simp.binding)) continue;
-          merged.binding[key] = simp.binding[key];
-        }
-        /* 用户显式换过图标的指标：去掉源包 control_*_icon，改走我们生成的 ctl_<prefix> 帧。 */
-        if (Array.isArray(merged.binding?.controlSlots)) {
-          const chosenIcons = merged.style?.controlIcons && typeof merged.style.controlIcons === 'object'
-            ? merged.style.controlIcons : {};
-          for (const slot of merged.binding.controlSlots) {
-            const chosen = slot && chosenIcons[String(slot.id || '')];
-            if (chosen && (chosen.iconGlyph || chosen.iconAssetId)) delete slot.icon;
-          }
-        }
-      }
-      merged.visible = comp.visible !== false && layer.visible !== false;
-      if (layer.opacity !== undefined) merged.opacity = layer.opacity;
-      if (layer.rotation !== undefined) merged.rotation = layer.rotation;
-      out.push(merged);
+    } else if (hasV2) {
+      /* V2：没有图层也没有删除墓碑 ⇒ 只读保留源组件（隐藏层另有 layer.visible=false 标记路径）。 */
+      out.push(comp);
     } else if (!modeled.has(id) || rawIds.has(id)) {
       out.push(comp);
     }
   }
   for (const layer of layers) {
     const id = String(layer?.id || '');
-    if (!id || sourceIds.has(id) || layer.visible === false) continue;
-    const built = componentOfLayer(layer, out.length);
-    if (built) out.push(built);
+    if (!id || sourceIds.has(id) || layer?.sourceRef?.mode === 'light' || layer.visible === false) continue;
+    for (const built of componentsOfLayer(layer, out.length)) {
+      if (built) out.push(built);
+    }
   }
   hybrid.components = out;
   /* 息屏：保留源包 AOD 覆盖（官方 AOD 字模/字段），把简易编辑器对 AOD 层的改动叠回去。 */
   const srcAodEarly = hybrid.modeOverrides?.aod || {};
+  /* V2-14：bridge.ts 把原始间屏底色存在 sourceEditModel.aodBackgroundColor（旧字段
+     backgroundBaseline.aodColor 从未写入）。两处都认，否则 aodBgChanged 恒为 true，
+     且只改息屏底色的混合稿更新会不稳定。 */
+  const aodBgBase = design?.sourceEditModel?.backgroundBaseline?.aodColor
+    ?? design?.sourceEditModel?.aodBackgroundColor;
+  const aodBgNow = String(design.aod?.backgroundColor || '');
+  const aodBgChanged = !hasV2 || aodBgBase == null || aodBgNow.toLowerCase() !== String(aodBgBase).toLowerCase();
+  const aodBgEdited = Boolean(design.aod)
+    && design.aod.mode === 'custom'
+    && aodBgChanged
+    && Boolean(aodBgNow.trim())
+    && !/^#?0{6}$/i.test(aodBgNow.trim());
+  const aodBgImage = design.aod && typeof design.aod === 'object' && typeof design.aod.backgroundImage === 'string'
+    ? String(design.aod.backgroundImage).trim()
+    : '';
   if (design.aod && Array.isArray(design.aod.layers)
     && (design.aod.layers.length > 0
       || (Array.isArray(srcAodEarly.components) && srcAodEarly.components.length > 0)
-      || srcAodEarly.background)) {
+      || srcAodEarly.background
+      || aodBgEdited
+      || Boolean(aodBgImage))) {
     const srcAod = srcAodEarly;
     const srcAodComps = Array.isArray(srcAod.components) ? srcAod.components : [];
-    const aodById = new Map(srcAodComps.map((c) => [String(c?.id || ''), c]));
+    const aodSourceIds = new Set(srcAodComps.map((c) => String(c?.id || '')));
+    const aodLayerByKey = new Map();
     const aodLayerById = new Map();
     for (const layer of design.aod.layers) {
-      if (layer && layer.id && layer.visible !== false) aodLayerById.set(String(layer.id), layer);
+      if (!layer || !layer.id) continue;
+      const refKey = sourceRefKeyOf(layer.sourceRef);
+      if (refKey && !aodLayerByKey.has(refKey)) aodLayerByKey.set(refKey, layer);
+      aodLayerById.set(String(layer.id), layer);
     }
     const initialAod = new Set((Array.isArray(design.sourceAodIds) ? design.sourceAodIds : []).map(String));
     const nextAod = [];
-    for (const [id, ov] of aodById) {
-      const layer = aodLayerById.get(id);
-      if (layer) {
-        const simp = componentOfLayer(layer, nextAod.length) || {};
-        const merged = {...ov};
-        merged.box = {...(ov.box || {}), ...(simp.box || {})};
-        merged.style = {...(ov.style || {})};
-        for (const key of styleKeys) if (simp.style && key in simp.style) merged.style[key] = simp.style[key];
-        if (simp.style?.officialFont) {
-          merged.style.officialFont = {...(ov.style?.officialFont || {}), ...simp.style.officialFont};
-          if (ov.style?.aodFont) merged.style.aodFont = ov.style.aodFont;
-          if (ov.style?.aodFontId) merged.style.aodFontId = ov.style.aodFontId;
-          if (ov.style?.officialFont?.sourceDir) merged.style.officialFont.sourceDir = ov.style.officialFont.sourceDir;
+    for (let oi = 0; oi < srcAodComps.length; oi++) {
+      const ov = srcAodComps[oi];
+      if (!ov || typeof ov !== 'object') continue;
+      const id = String(ov?.id ?? '');
+      const refKey = sourceRefKey('aod', ov?.id, oi);
+      if (deleted.has(refKey)) continue;
+      let layer = aodLayerByKey.get(refKey) || (!hasV2 ? aodLayerById.get(id) : null);
+      let copiedLightLayer = false;
+      /* 「跟随亮屏」把亮屏层复制进 AOD：它保留 light sourceRef，不是源 AOD 绑定层；
+         旧行为是同 id 覆盖源 AOD 覆盖组件，这里继续按 legacy 合并。 */
+      if (!layer && hasV2) {
+        const candidate = aodLayerById.get(id);
+        if (candidate && candidate.sourceRef?.mode === 'light') {
+          layer = candidate;
+          copiedLightLayer = true;
         }
-        merged.visible = layer.visible !== false;
-        if (layer.opacity !== undefined) merged.opacity = layer.opacity;
-        nextAod.push(merged);
+      }
+      if (layer) {
+        const explicit = hasV2 && !copiedLightLayer && Boolean(layer.sourceRef) && Boolean(layer.sourceBaseline);
+        if (explicit) {
+          const current = componentOfLayer(layer, nextAod.length) || {};
+          const patch = diffExplicitPatch(layer.sourceBaseline, current);
+          nextAod.push(applyExplicitPatch(ov, patch));
+        } else {
+          /* V2-14：混合稿 AOD 的 legacy 合并与亮屏共用 mergeLegacyInto（消除重复转换）；
+             息屏可见性只跟随图层，不与源覆盖的 visible 做 AND（跟随亮屏复制层口径）。 */
+          const merged = mergeLegacyInto(ov, layer, nextAod.length, styleKeys);
+          merged.visible = layer.visible !== false;
+          nextAod.push(merged);
+        }
+      } else if (hasV2) {
+        if (hiddenAod.has(refKey)) nextAod.push({...ov, visible: false});
+        else nextAod.push(ov);
       } else if (initialAod.has(id)) {
         nextAod.push({...ov, visible: false});
       } else {
@@ -428,28 +885,87 @@ export function buildHybridDesignFromSource(design) {
     }
     for (const layer of design.aod.layers) {
       const id = String(layer?.id || '');
-      if (!id || aodById.has(id) || layer.visible === false) continue;
-      const built = componentOfLayer(layer, nextAod.length);
-      if (built) nextAod.push(built);
+      if (!id || aodSourceIds.has(id) || layer?.sourceRef?.mode === 'aod' || layer.visible === false) continue;
+      for (const built of componentsOfLayer(layer, nextAod.length)) {
+        if (built) nextAod.push(built);
+      }
     }
+    /* V2-14：「清空息屏元素」= 源 AOD 覆盖被用户全部删除墓碑。
+       此时不能把 nextAod=[] 理解成「全部跟随亮屏」—— 那会让被清掉的息屏又冒出一整套亮屏层。
+       显式把亮屏组件全部隐藏，预览（aodPreviewDesign）与编译（buildCorosConfig）同为空白息屏。 */
+    if (!nextAod.length && (srcAodComps.length > 0 || initialAod.size > 0)) {
+      const hiddenIds = new Set();
+      for (const comp of out) {
+        const id = String(comp?.id || '');
+        if (!id || hiddenIds.has(id)) continue;
+        hiddenIds.add(id);
+        nextAod.push({id, visible: false, opacity: 0});
+      }
+    }
+    /* 2026-12-18（站长截图 MODE_COMPONENT_UNKNOWN_ID）：简易稿导出的 AOD 里会给
+       「亮屏有、息屏没有」的组件写 `{id, visible:false}` 墓碑。再次导入/改编后若该亮屏
+       组件被删掉，这条墓碑仍在 AOD 覆盖里 ⇒ 覆盖了不存在的组件。
+       保留：base 里存在的 id（普通覆盖）、带 type+box 的 AOD 专属组件；其余孤儿墓碑丢掉。 */
+    const baseAodIds = new Set(out.map((comp) => String(comp?.id || '')).filter(Boolean));
+    const prunedAod = nextAod.filter((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const id = String(item.id || '');
+      if (baseAodIds.has(id)) return true;
+      return typeof item.type === 'string' && item.box && typeof item.box === 'object';
+    });
     hybrid.modeOverrides = {
       ...(hybrid.modeOverrides || {}),
       aod: {
         ...srcAod,
-        ...(srcAod.background
-          ? {background: {
-              ...srcAod.background,
-              color: String(design.aod.backgroundColor || srcAod.background?.color || '#000000'),
-              ...(srcAod.background?.imageId ? null : {imageId: null}),
-            }}
-          : (design.aod?.layers?.length
-              ? {background: {color: String(design.aod.backgroundColor || '#000000'), opacity: 1, imageId: null}}
-              : null)),
-        components: nextAod,
+        ...(aodBgImage
+          ? {
+              background: {
+                color: '#000000',
+                opacity: 1,
+                imageId: AOD_BG_IMAGE_ID,
+                dataUri: aodBgImage,
+                zoom: simpleAodBackgroundZoom(design),
+                offsetX: Math.round((Number(design.aod.backgroundX) || 0) * MASTER),
+                offsetY: Math.round((Number(design.aod.backgroundY) || 0) * MASTER),
+              },
+            }
+          : (srcAod.background
+              ? (aodBgChanged
+                  ? {background: {
+                      ...srcAod.background,
+                      color: String(design.aod.backgroundColor || srcAod.background?.color || '#000000'),
+                      ...(srcAod.background?.imageId ? null : {imageId: null}),
+                    }}
+                  : null)
+              : (aodBgChanged && String(design.aod?.backgroundColor || '').trim()
+                  ? {background: {color: String(design.aod.backgroundColor || '#000000'), opacity: 1, imageId: null}}
+                  : null))),
+        components: prunedAod,
       },
     };
   }
-  if (design.backgroundImage) {
+  if (!hybrid.modeOverrides?.aod?.background
+    && design.aod && typeof design.aod === 'object'
+    && aodBgChanged
+    && String(design.aod.backgroundColor || '').trim()
+    && !/^#?0{6}$/i.test(String(design.aod.backgroundColor).trim())) {
+    hybrid.modeOverrides = {
+      ...(hybrid.modeOverrides || {}),
+      aod: {
+        ...(hybrid.modeOverrides?.aod || {}),
+        background: {color: String(design.aod.backgroundColor).trim(), opacity: 1, imageId: null},
+      },
+    };
+  }
+  const bgBase = design?.sourceEditModel?.backgroundBaseline;
+  const bgChanged = !hasV2 || !bgBase || (
+    Boolean(design.backgroundImage) !== Boolean(bgBase.present)
+    || (design.backgroundOverscan === true) !== Boolean(bgBase.overscan)
+    || (Number.isFinite(Number(design.backgroundZoom)) ? Number(design.backgroundZoom) : 1) !== Number(bgBase.zoom ?? 1)
+    || (Number(design.backgroundX) || 0) !== Number(bgBase.x ?? 0)
+    || (Number(design.backgroundY) || 0) !== Number(bgBase.y ?? 0)
+  );
+  if (bgChanged && design.backgroundImage) {
     hybrid.background = {
       ...(hybrid.background || {}),
       dataUri: String(design.backgroundImage),
@@ -458,7 +974,7 @@ export function buildHybridDesignFromSource(design) {
       offsetX: Math.round((Number(design.backgroundX) || 0) * 800),
       offsetY: Math.round((Number(design.backgroundY) || 0) * 800),
     };
-  } else if (design.backgroundOverscan === false) {
+  } else if (bgChanged && design.backgroundOverscan === false) {
     hybrid.background = {
       ...(hybrid.background || {}),
       imageId: null,
@@ -469,10 +985,16 @@ export function buildHybridDesignFromSource(design) {
     };
   }
   if (hybrid.importMeta && typeof hybrid.importMeta === 'object') {
-    hybrid.importMeta = {
-      ...hybrid.importMeta,
-      verbatimConfig: design.importMeta?.verbatimConfig === true,
-    };
+    const nextFlag = design.importMeta?.verbatimConfig === true;
+    const srcHas = Boolean(src.importMeta && Object.prototype.hasOwnProperty.call(src.importMeta, 'verbatimConfig'));
+    const srcFlag = srcHas ? src.importMeta.verbatimConfig === true : false;
+    const designHas = Boolean(design.importMeta && Object.prototype.hasOwnProperty.call(design.importMeta, 'verbatimConfig'));
+    if (!hasV2 || (designHas && ((nextFlag && !srcFlag) || (!nextFlag && srcFlag)))) {
+      hybrid.importMeta = {
+        ...hybrid.importMeta,
+        verbatimConfig: nextFlag,
+      };
+    }
   }
   return hybrid;
 }
