@@ -9,7 +9,7 @@
  *   · 导入：分享链接走 `/api/editor/import-share`（带账号 Bearer），本机 ZIP 需要引擎 build_package（BLOCKED）；
  *   · 装机：`ble/writeWatchface`（与设备页同一条协议）。
  */
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {useNavigation} from '@react-navigation/native';
 import {ScrollView, StyleSheet, View} from 'react-native';
 import {colors, radius, space} from '../../../design/tokens';
@@ -133,6 +133,18 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
   const nav = useNavigation<any>();
   const [busy, setBusy] = useState<'' | 'compile' | 'install' | 'publish'>('');
   const [message, setMessage] = useState('');
+  /* FX-2660：关闭安装整屏/卸载面板时作废本轮编译安装 —— 旧任务不写回状态、不偷偷跳安装页。 */
+  const runRef = useRef(0);
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  useEffect(() => {
+    busyRef.current = Boolean(busy);
+  }, [busy]);
+  useEffect(() => () => {
+    mountedRef.current = false;
+    runRef.current += 1;
+    if (busyRef.current) hideDownloadProgress();
+  }, []);
   /** FX-2237v/2026-12-15：默认已连接手表/最高分辨率；发布/安装页里可以切机型。 */
   const connectedModel = useMemo(() => {
     const connected = bleSession.connected?.target?.id;
@@ -177,8 +189,10 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
   }, [editor.project, editor.version]);
 
   const compile = async (model: PublishModel) => {
+    const runId = ++runRef.current;
+    const alive = () => runId === runRef.current && mountedRef.current;
     setBusy('compile');
-    setMessage('');
+    setMessage('正在准备…');
     try {
       const targetId = model.targetId;
       /* 字体库：编译前把用到的字体下载并注册进引擎（与网页 prepareDesignFonts 同一条）。 */
@@ -189,10 +203,11 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
           fontWeight: Number(component.style?.fontWeight) || 400,
         })),
       });
+      if (!alive()) return null;
       const officialFrames = (editor as unknown as {officialFontFrames?: {dataUrl: string; w: number; h: number}[]}).officialFontFrames;
       const officialId = (editor as unknown as {officialFontId?: string}).officialFontId;
       const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string}[] = [];
-      beginDownloadProgress('正在打包表盘…', null);
+      beginDownloadProgress('正在编译表盘…', null);
       /* 2026-12-15（站长：导入官方表盘/模板后表上布局全是乱的）：
          统一走 compileFullProject —— 与网页 getPublishPayload 同口径：
          ① 静态层用同一个 DesignRender 烘焙成目标屏/800 背景；
@@ -202,12 +217,17 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
       const result = await compileFullProject(
         editor.project as any,
         targetId,
-        (ratio, stage) => updateDownloadProgress(ratio ?? 0, stage || '正在打包表盘…'),
+        (ratio, stage) => {
+          if (!alive()) return;
+          if (stage) setMessage(stage);
+          updateDownloadProgress(ratio == null ? null : ratio, stage || '正在编译表盘…');
+        },
         {
           extraOfficialFont: officialId && officialFrames?.length ? {id: officialId, frames: officialFrames} : undefined,
           publishMeta: (editor.project.design as Record<string, any>).publishMeta ?? null,
         },
       );
+      if (!alive()) return null;
       compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
       if (result.warnings?.length) setMessage(`编译提示：${result.warnings.slice(0, 2).join('；')}`);
       if (fontFailures.length) setMessage(`字体提示：${fontFailures.join('；')}（会回退内置字体）`);
@@ -218,15 +238,19 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
       editor.setBin({bytes: compiled[0].bytes, sha256: compiled[0].sha256, magic: compiled[0].magic, model: compiled[0].targetId});
       /* FX-2237r：编译成功就落一份「我的表盘」（本机草稿 + 工程），但**不上云**。 */
       await editor.save().catch(() => {});
+      if (!alive()) return null;
       await ensureCover();
+      if (!alive()) return null;
       setMessage(`编译完成：${compiled[0].magic} ${compiled[0].bytes.length}B`);
       return compiled;
     } catch (error) {
-      hideDownloadProgress();
-      setMessage(`编译失败：${String((error as Error).message ?? error)}`);
+      if (alive()) {
+        hideDownloadProgress();
+        setMessage(`编译失败：${String((error as Error).message ?? error)}`);
+      }
       return null;
     } finally {
-      setBusy('');
+      if (runId === runRef.current) setBusy('');
     }
   };
 
@@ -268,14 +292,18 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
   };
 
   const installWithBin = async (bin: {targetId: string; bytes: Uint8Array}) => {
+    const runId = ++runRef.current;
+    const alive = () => runId === runRef.current && mountedRef.current;
     setBusy('install');
-    setMessage('');
+    setMessage('正在准备安装包…');
     try {
       /* 2026-12-15：designId 必须用完整编辑器真正的 draftId（以前是随机 pro-xxx，
          导致草稿/槽位封面/已装标记对不上）；安装前再确保草稿与工程已落盘。 */
       await editor.save().catch(() => {});
+      if (!alive()) return;
       const designId = String((editor as any).draftId || (editor.project as any)?.design?.id || (editor.project as any)?.id || `pro-${Date.now()}`);
       const coverUrl = await ensureCover();
+      if (!alive()) return;
       await files.savePackage(designId, bin.bytes);
       await kv.set(`package:meta:${designId}`, {
         version: 'r16-v1',
@@ -288,17 +316,19 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
         savedAt: new Date().toISOString(),
       });
       try { await kv.set(`package:target:${designId}`, bin.targetId); } catch { /* 目标机型缓存失败不拦安装 */ }
+      if (!alive()) return;
       /* 2026-12-14：记下名字（离线中心会显示，而不是一串 id）。 */
       await rememberPackage({id: designId, name: editor.project?.name, targetId: bin.targetId, coverUrl}).catch(() => {});
       void enforceCacheLimit(undefined, {keepId: designId}).catch(() => {});
+      if (!alive()) return;
       /* FX-2237ck：先关掉整屏发布页，再去装机页（否则 Modal 会盖在装机页上面）。 */
       onClose?.();
       /* 2026-12-18（站长）：导入/改编的别人的表盘不显示改名框，直接用原名。 */
       nav.navigate('Install', {designId, name: editor.project.name, coverUrl, allowRename: rights.ok !== false});
     } catch (error) {
-      setMessage(`准备安装包失败：${String((error as Error).message ?? error)}`);
+      if (alive()) setMessage(`准备安装包失败：${String((error as Error).message ?? error)}`);
     } finally {
-      setBusy('');
+      if (runId === runRef.current) setBusy('');
     }
   };
 

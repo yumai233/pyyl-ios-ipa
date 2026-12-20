@@ -33,9 +33,20 @@ export type OfficialIcon = {
 };
 
 const json = async (url: string) => {
-  const res = await fetch(url, {headers: {Accept: 'application/json'}});
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return (await res.json()) as Record<string, any>;
+  /* FX-2660：图标补拉是可选增强，不许因为接口无响应把编译/预览卡在进度 0%；
+     6 秒超时后走原 glyph 兜底。 */
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => { try { controller.abort(); } catch { /* ignore */ } }, 6000) : null;
+  try {
+    const res = await fetch(url, {
+      headers: {Accept: 'application/json'},
+      ...(controller ? {signal: controller.signal} : null),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as Record<string, any>;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 };
 
 export async function fetchIconManifest(): Promise<{sources: {id: string; label: string; license?: string; count?: number}[]; total: number}> {

@@ -115,6 +115,7 @@ async function prefetchMissingPaints(design: any): Promise<void> {
   scan(design?.aod?.layers);
   if (!missing.size) return;
   try {
+    /* FX-2660：fetchIconsByIds 内部带请求超时（iconLibrary.json），接口无响应时不会把编译卡死。 */
     const icons = await fetchIconsByIds([...missing]);
     for (const icon of Array.isArray(icons) ? icons : []) {
       const id = String(icon?.id || '').trim();

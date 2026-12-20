@@ -67,6 +67,12 @@ const MIME: Record<string, string> = {
 };
 
 const uriCache = new Map<string, string>();
+const URI_CACHE_MAX = 2048;
+/** FX-2660：内容寻址/源包快照文件在读期间不会变，跳过每条 RNFS.exists 的桥调用。 */
+function immutableLocalFile(path: string): boolean {
+  return /[\\/]pyyl-sources[\\/][^\\/]+[\\/]entry-\d+\.bin$/i.test(path)
+    || /[\\/]pyyl-assets[\\/][^\\/]+$/i.test(path);
+}
 
 /** file:// / 绝对路径 / data: → data URL（WebView 侧只认 data URL）。 */
 export async function uriToDataUrl(uri: string): Promise<string> {
@@ -79,10 +85,14 @@ export async function uriToDataUrl(uri: string): Promise<string> {
   const ext = (path.split('.').pop() || '').toLowerCase();
   const mime = MIME[ext] || 'image/png';
   try {
-    if (!(await RNFS.exists(path))) return '';
+    if (!immutableLocalFile(path) && !(await RNFS.exists(path))) return '';
     const b64 = await RNFS.readFile(path, 'base64');
+    if (!b64) return '';
     const url = `data:${mime};base64,${b64}`;
-    if (uriCache.size > 160) uriCache.clear();
+    if (uriCache.size >= URI_CACHE_MAX) {
+      const oldest = uriCache.keys().next().value;
+      if (oldest != null) uriCache.delete(oldest);
+    }
     uriCache.set(text, url);
     return url;
   } catch {
@@ -632,23 +642,36 @@ async function renderSimpleBake(
   return out;
 }
 
-/** 从简易稿里保存的官方源文件清单重建原始底包（供原件直出/底稿素材/未建模键透传）。 */
+/** 从简易稿里保存的官方源文件清单重建原始底包（供原件直出/底稿素材/未建模键透传）。
+ *  FX-2660：源包素材现在指向 pyyl-sources 快照的原始字节文件（entry-<i>.bin），
+ *  这里用 8 路并发读回并保留原顺序 —— 原来顺序 332 次 exists+readFile 会把
+ *  「正在编译…」卡在 0% 好几秒。 */
 async function simpleSourceEntries(design: EditorDesignLike, screen: number): Promise<{path: string; data: Uint8Array}[]> {
   const files = Array.isArray((design as any).sourceEntries) ? (design as any).sourceEntries : [];
   const sourceDir = String((design as any).importMeta?.sourceDir || (design as any).importMeta?.sourceConfig?.dir || `watchface_${screen}x${screen}`).replace(/\/+$/, '');
   const dir = sourceDir || `watchface_${screen}x${screen}`;
-  const entries: {path: string; data: Uint8Array}[] = [];
-  for (const file of files) {
+  const slots: ({path: string; data: Uint8Array} | null)[] = new Array(files.length).fill(null);
+  const readEntry = async (file: any): Promise<{path: string; data: Uint8Array} | null> => {
     const url = await uriToDataUrl(String(file?.dataUrl || ''));
     const comma = url.indexOf(',');
-    if (comma < 0) continue;
+    if (comma < 0) return null;
     const bytes = decodeBase64(url.slice(comma + 1));
     const rawRel = String(file?.name || '').replace(/\\/g, '/').replace(/^\/+/, '');
     /* 严格 V2 07：已带源分辨率目录的条目原样保留（两尺寸同名异图不压成一个路径）。 */
     const rel = /^watchface_\d+x\d+\//.test(rawRel) ? rawRel : `${dir}/${rawRel}`;
-    if (!rawRel || !bytes?.length) continue;
-    entries.push({path: rel, data: bytes});
-  }
+    if (!rawRel || !bytes?.length) return null;
+    return {path: rel, data: bytes};
+  };
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < files.length) {
+      const index = cursor;
+      cursor += 1;
+      slots[index] = await readEntry(files[index]).catch(() => null);
+    }
+  };
+  await Promise.all(Array.from({length: Math.min(8, files.length)}, worker));
+  const entries: {path: string; data: Uint8Array}[] = slots.filter((item): item is {path: string; data: Uint8Array} => Boolean(item));
   const srcCfg = (design as any).importMeta?.sourceConfig || {};
   const enc = new TextEncoder();
   if (srcCfg.text) entries.push({path: `${dir}/config.txt`, data: enc.encode(String(srcCfg.text))});
@@ -685,12 +708,13 @@ export async function compileSimpleDesign(
      收敛不到就按默认 PACE 4 继续（用户在安装页选的机型永远在 PUBLISH_MODELS 里）。 */
   const normalizedTarget = PUBLISH_MODELS.some(item => item.targetId === requestedTarget) ? requestedTarget : 'pace-4';
   const screen = targetResolution(normalizedTarget);
+  onProgress?.(null, '正在准备设计稿…');
   /* FX-2631：用户从开源图标库选的远程字形（引擎字表没有）在导出前栅格成 PNG 资产，
      单加步数/心率图标与控件槽图标都能随包烘焙，不再丢失。 */
   design = await materializePaintedGlyphLayers(design, screen) as EditorDesignLike;
   /* 相册 JPEG/WebP 照片在打包前统一转 PNG（否则 bgphoto.jpg 与校验器要的 .png 对不上，安装爆红）。 */
   design = await normalizeEditorImagesToPng(design);
-  onProgress?.(null, '正在准备设计稿…');
+  onProgress?.(null, '正在生成设计稿…');
   const built = designJsonFromEditor(design as any, {
     targetId: normalizedTarget,
     name: design.name,
@@ -716,8 +740,10 @@ export async function compileSimpleDesign(
   }
   const slotImageByKey = simpleSlotImageMap(design);
   if (hybridDesign) {
+    onProgress?.(null, '正在读取原表盘素材…');
     const sourceEntries = await simpleSourceEntries(design, screen);
     if (sourceEntries.length) {
+      onProgress?.(null, '正在准备编译…');
       /* 混合稿背景（官方源背景 / 用户新换的照片）转成 data URL：renderFullBake 会用
          resolveImportSourceAssets 渲染背景，file:// 在这里读不到（会被判成缺素材→黑底）。 */
       const hybridBgDataUrl = design.backgroundImage ? await uriToDataUrl(String(design.backgroundImage)) : '';
@@ -1474,6 +1500,7 @@ export async function compileFullProject(
 ): Promise<CompileOutcome> {
   const normalizedTarget = normalizeTargetId(targetId);
   const screen = targetResolution(normalizedTarget);
+  onProgress?.(null, '正在准备字模…');
   /* 与网页发布同一口径：466 编辑稿→800 exact。App 的工程设计也按同一条往返对齐，
      否则 source 800 原值会让周/月/状态位置比网页多/少 1px。 */
   const clean = toAuthoringCoords(
@@ -1516,7 +1543,7 @@ export async function compileFullProject(
   ).trim();
   const hasSourceTemplate = /^\d{1,20}$/.test(srcTemplateId);
 
-  onProgress?.(null, '正在准备字模…');
+  onProgress?.(null, '正在生成字模…');
   const fontSources = collectFullFontSources(clean, cleanProject, options.extraOfficialFont);
   const fontPlan = await buildFontPlan(clean, fontSources, screen, !hasSourceTemplate);
   const extras = await collectFullCompileExtras(clean, cleanProject, screen);

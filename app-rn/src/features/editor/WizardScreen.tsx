@@ -302,6 +302,10 @@ export function WizardScreen() {
   const [connectOpen, setConnectOpen] = useState(false);
   const pendingInstallRef = useRef<PublishModel | null>(null);
   const installBusyRef = useRef(false);
+  /* FX-2660：编译代次。关闭安装页/离开编辑器时作废当前代次，旧编译完成不再偷偷跳安装页，
+     也不会让重新进入时还残留「正在编译」。 */
+  const installRunRef = useRef(0);
+  const busyRef = useRef(false);
 
   const [design, setDesign] = useState<EditorDesign | null>(null);
   const [, setIconPaintTick] = useState(0);
@@ -1076,12 +1080,39 @@ export function WizardScreen() {
     patchDesign(patch);
   };
 
+  /* FX-2660：关闭安装页/离开编辑器时作废旧编译任务（旧结果不再跳安装页、不再写回状态）。 */
+  const cancelPublishRun = useCallback(() => {
+    installRunRef.current += 1;
+    installBusyRef.current = false;
+    pendingInstallRef.current = null;
+    setBusy(false);
+    setBusyStage('');
+    setCompilePercent(null);
+    setPublishError('');
+    hideDownloadProgress();
+  }, []);
+  const closePublishModal = useCallback(() => {
+    if (busy) {
+      cancelPublishRun();
+      toast.show('已取消本次安装准备', 'normal');
+    }
+    setPublishOpen(false);
+  }, [busy, cancelPublishRun, toast]);
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+  useEffect(() => () => {
+    installRunRef.current += 1;
+    installBusyRef.current = false;
+    if (busyRef.current) hideDownloadProgress();
+  }, []);
+
   /* FX-2237aq：编辑器内的手机返回键只回上一层，绝不退出软件。
      （发布页 → 回到模拟；其它步骤 → 关闭编辑器回创作中心/上一页。） */
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (publishOpen) {
-        setPublishOpen(false);
+        closePublishModal();
         return true;
       }
       if (nav.canGoBack()) {
@@ -1091,7 +1122,7 @@ export function WizardScreen() {
       return false;
     });
     return () => sub.remove();
-  }, [publishOpen, nav, leaveEditor]);
+  }, [publishOpen, closePublishModal, nav, leaveEditor]);
 
   /* ---------------- 步骤与硬闸 ---------------- */
   const target = design ? targetById(design.targetId) : null;
@@ -1305,15 +1336,28 @@ export function WizardScreen() {
   /* ---------------- 编译 / 导出 / 安装 / 发布 ---------------- */
   const compileCurrent = async (model?: PublishModel | null): Promise<{bytes: Uint8Array; sha256: string; magic: string; packageZip?: Uint8Array}> => {
     if (!design) throw new Error('没有设计稿');
+    const runId = installRunRef.current;
     const targetId = model?.targetId || design.targetId;
-    await prepareDesignFonts(design, () => {});
-    beginDownloadProgress('正在打包表盘…', null);
-    setCompilePercent(0);
+    setBusyStage('正在准备设计稿…');
+    setCompilePercent(null);
+    await prepareDesignFonts(design, label => {
+      if (runId === installRunRef.current) setBusyStage(`正在准备字体 · ${label}`);
+    });
+    if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
+    beginDownloadProgress('正在编译表盘…', null);
     try {
       const result = await compileSimpleDesign({...design, targetId}, targetId, (ratio, stage) => {
-        setCompilePercent(typeof ratio === 'number' ? ratio : null);
-        updateDownloadProgress(ratio, stage || '正在打包表盘…');
+        if (runId !== installRunRef.current) return;
+        /* FX-2660：编译链在打包前只给阶段文案（null/0），不要停在「正在编译 0%」；
+           0 当作不确定态 → UI 显示流动光带动画 + 当前阶段。 */
+        const numeric = typeof ratio === 'number' && ratio > 0 ? ratio : null;
+        setCompilePercent(numeric);
+        if (stage) setBusyStage(stage);
+        updateDownloadProgress(numeric, stage || '正在编译表盘…');
       });
+      if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
+      setBusyStage('正在保存安装包…');
+      updateDownloadProgress(null, '正在保存安装包…');
       await files.savePackage(design.id, result.bytes);
       await kv.set(`package:meta:${design.id}`, {
         version: 'r16-v1',
@@ -1329,14 +1373,17 @@ export function WizardScreen() {
       /* 2026-12-14：记下名字（离线中心会显示，而不是一串 id）。 */
       await rememberPackage({id: design.id, name: String((design as any).name || ''), coverUrl: design.coverUri, targetId}).catch(() => {});
       void enforceCacheLimit(undefined, {keepId: design.id}).catch(() => {});
+      if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
       endDownloadProgress();
       setCompilePercent(null);
       setCompiledBin({bytes: result.bytes, targetId, magic: result.magic, sha256: result.sha256, packageZip: result.packageZip});
       if (model) setCompiledModel(model);
       return result;
     } catch (error) {
-      hideDownloadProgress();
-      setCompilePercent(null);
+      if (runId === installRunRef.current) {
+        hideDownloadProgress();
+        setCompilePercent(null);
+      }
       throw error;
     }
   };
@@ -1528,12 +1575,16 @@ export function WizardScreen() {
 
   const install = async (modelOverride?: PublishModel | null) => {
     if (!design) return;
+    const runId = installRunRef.current;
     /* FX-2658：没有连接蓝牙绝不编译/跳安装页/发送 —— 先弹统一的连接面板。 */
     if (!watchConn.connected && !bleSession.connected) {
       pendingInstallRef.current = modelOverride ?? compiledModel ?? null;
       setConnectOpen(true);
-      setBusy(false);
-      setBusyStage('');
+      if (runId === installRunRef.current) {
+        setBusy(false);
+        setBusyStage('');
+        setCompilePercent(null);
+      }
       return;
     }
     if (installBusyRef.current) return;
@@ -1541,17 +1592,19 @@ export function WizardScreen() {
     const track = (st: string, ok = true, message = '') =>
       trackInstallStep(st, {ok, mode: 'wizard', watchfaceId: design.id, firmwareType: modelOverride?.targetId || design.targetId, ...(message ? {message} : null)});
     setBusy(true);
-    setBusyStage('正在编译…');
+    setBusyStage('正在准备…');
     const startedAt = Date.now();
     track('wizard_install_start');
     try {
       await compileCurrent(modelOverride ?? compiledModel);
+      if (runId !== installRunRef.current) return;
       track('wizard_compile_ok', true, `ms=${Date.now() - startedAt}`);
       setBusyStage('正在准备发送…');
       await persistDraft(false);
       /* FX-2197：安装屏要拿这张封面当「表盘背景」；优先复用当前已上屏的真实整帧，
          不再在编译后再起一次大 WebView 渲染（减少安装点击时的内存峰值）。 */
       const cover = await captureCover();
+      if (runId !== installRunRef.current) return;
       track('wizard_cover_ok', true, `ms=${Date.now() - startedAt}`);
       setPublishOpen(false);
       nav.navigate('Install', {
@@ -1564,14 +1617,17 @@ export function WizardScreen() {
       });
       track('wizard_nav_install', true, `ms=${Date.now() - startedAt}`);
     } catch (e) {
+      if (runId !== installRunRef.current) return;
       const message = e instanceof Error ? e.message : String(e ?? '安装失败');
       setPublishError(`没有准备成功：${message}`);
       track('wizard_install_fail', false, `${Date.now() - startedAt}ms:${message}`);
       toast.show(e instanceof Error ? `没有准备成功：${e.message}` : '没有准备成功', 'err');
     } finally {
-      installBusyRef.current = false;
-      setBusy(false);
-      setBusyStage('');
+      if (runId === installRunRef.current) {
+        installBusyRef.current = false;
+        setBusy(false);
+        setBusyStage('');
+      }
     }
   };
 
@@ -1589,11 +1645,15 @@ export function WizardScreen() {
     }
     setPublishError('');
     changeModel({targetId: model.targetId});
+    const runId = ++installRunRef.current;
     setBusy(true);
-    setBusyStage('正在编译…');
+    setBusyStage('正在准备…');
+    setCompilePercent(null);
     void install(model).catch(e => {
+      if (runId !== installRunRef.current) return;
       const message = e instanceof Error ? `安装失败：${e.message}` : '安装失败';
       setPublishError(message);
+      installBusyRef.current = false;
       setBusy(false);
       setBusyStage('');
       toast.show(message, 'err');
@@ -2764,10 +2824,10 @@ export function WizardScreen() {
         visible={publishOpen}
         animationType="slide"
         presentationStyle="fullScreen"
-        onRequestClose={() => setPublishOpen(false)}>
+        onRequestClose={closePublishModal}>
         <View style={[styles.publishScreen, {paddingTop: Math.max(insets.top, 8)}]}>
           <View style={styles.publishHead}>
-            <BackButton onPress={() => setPublishOpen(false)} />
+            <BackButton onPress={closePublishModal} />
             <Text variant="headline" weight="700" style={styles.publishTitle}>
               安装
             </Text>
@@ -2811,16 +2871,22 @@ export function WizardScreen() {
                 setPublishError('');
                 changeModel({targetId: model.targetId});
                 setCompiledModel(null);
+                const runId = ++installRunRef.current;
                 setBusy(true);
-                setBusyStage('正在编译…');
+                setBusyStage('正在准备…');
+                setCompilePercent(null);
                 void compileCurrent(model)
-                  .then(() => toast.show('编译完成', 'ok'))
+                  .then(() => {
+                    if (runId === installRunRef.current) toast.show('编译完成', 'ok');
+                  })
                   .catch(e => {
+                    if (runId !== installRunRef.current) return;
                     const message = e instanceof Error ? `编译失败：${e.message}` : '编译失败';
                     setPublishError(message);
                     toast.show(message, 'err');
                   })
                   .finally(() => {
+                    if (runId !== installRunRef.current) return;
                     setBusy(false);
                     setBusyStage('');
                   });

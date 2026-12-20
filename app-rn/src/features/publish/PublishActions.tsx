@@ -118,6 +118,9 @@ export function PublishActions({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   /* 2026-12-18（站长）：名字框永远空的 —— 不预填「未命名表盘」，也不预填模板名。 */
   const [name, setName] = useState('');
+  /* FX-2660：表盘名为空时不再把「下一步」变灰让人猜原因；点击时给明确提醒并聚焦输入框。 */
+  const [nameError, setNameError] = useState('');
+  const nameInputRef = useRef<TextInput>(null);
   const [author, setAuthor] = useState(defaultAuthor);
   const [description, setDescription] = useState(defaultDescription);
   const meta = useMemo<PublishMeta>(() => ({name: name.trim(), description: description.trim(), author: author.trim(), coverDataUrl: cover}), [name, description, author, cover]);
@@ -126,11 +129,14 @@ export function PublishActions({
   const publishing = busy === 'publish';
   const activeProgress = installing ? installProgress : compiling ? compileProgress : null;
   const activeRatio = activeProgress == null ? null : Math.max(0, Math.min(1, activeProgress));
+  /* FX-2660：编译阶段引擎只回报阶段文案、没有逐帧百分比（0/空都当作不确定态）——
+     显示流动光带动画，而不是停在「正在编译 0%」的一颗小点让用户以为卡死。 */
+  const indeterminate = activeRatio == null || activeRatio <= 0;
   const progressFill = useRef(new Animated.Value(0)).current;
   const slide = useRef(new Animated.Value(0)).current;
   const [trackW, setTrackW] = useState(0);
   useEffect(() => {
-    if (activeRatio == null) return;
+    if (activeRatio == null || activeRatio <= 0) return;
     /* FX-2323：编译/安装按钮里的读条改为补间宽度（不再静态 width 跳格）。 */
     Animated.timing(progressFill, {
       toValue: Math.max(0.02, activeRatio),
@@ -140,12 +146,12 @@ export function PublishActions({
     }).start();
   }, [activeRatio, progressFill]);
   useEffect(() => {
-    if (!(compiling || installing) || activeRatio != null) {
+    if (!(compiling || installing) || !indeterminate) {
       slide.stopAnimation?.();
       slide.setValue(0);
       return;
     }
-    /* 引擎编译没有逐帧真实进度：不伪造百分比，透明轨道里一条平滑来回的光带表示「正在处理」。 */
+    /* 引擎编译没有逐帧真实进度：不伪造百分比，轨道里一条平滑来回的光带表示「正在处理」。 */
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(slide, {toValue: 1, duration: dur.shimmer, easing: easing.linear, useNativeDriver: true}),
@@ -154,7 +160,26 @@ export function PublishActions({
     );
     loop.start();
     return () => loop.stop();
-  }, [compiling, installing, activeRatio, slide]);
+  }, [compiling, installing, indeterminate, slide]);
+  const requireName = (forInstall = false): boolean => {
+    if (name.trim()) {
+      if (nameError) setNameError('');
+      return true;
+    }
+    setNameError(
+      forInstall
+        ? '请先填写表盘名字，再安装到手表。'
+        : '请先填写表盘名字，再点击下一步。',
+    );
+    setStep(1);
+    const timer = setTimeout(() => {
+      try { nameInputRef.current?.focus?.(); } catch { /* 聚焦失败不阻断提醒 */ }
+    }, 60);
+    if (typeof (timer as unknown as {unref?: () => void})?.unref === 'function') {
+      (timer as unknown as {unref: () => void}).unref();
+    }
+    return false;
+  };
   const fillWidth = progressFill.interpolate({inputRange: [0, 1], outputRange: ['0%', '100%']});
   const slideX = slide.interpolate({
     inputRange: [0, 1],
@@ -190,7 +215,12 @@ export function PublishActions({
             <React.Fragment key={label}>
               {index > 0 ? <View style={[styles.stepLine, step > index && styles.stepLineOn]} /> : null}
               <Pressable
-                onPress={() => setStep(at as 1 | 2)}
+                onPress={() => {
+                  if (compiling || installing || publishing) return;
+                  if (at === 1) { setStep(1); return; }
+                  if (!requireName(false)) return;
+                  setStep(2);
+                }}
                 accessibilityLabel={`第 ${at} 步：${label}`}
                 accessibilityState={{selected: active}}
                 style={[styles.stepDot, active && styles.stepDotOn, done && styles.stepDotDone]}>
@@ -213,15 +243,23 @@ export function PublishActions({
                 不管是「未命名表盘」还是带模板名的稿子，名字一律用户自己填。 */}
             <Text variant="caption" weight="700" color="muted" align="center">表盘名</Text>
             <TextInput
+              ref={nameInputRef}
               value={name}
               onChangeText={next => {
                 setName(next);
+                if (nameError && next.trim()) setNameError('');
                 onNameChange?.(next);
               }}
               placeholder="输入表盘名"
               placeholderTextColor={colors.muted2}
-              style={styles.input}
+              accessibilityLabel="表盘名"
+              style={[styles.input, nameError ? styles.inputError : null]}
             />
+            {nameError ? (
+              <Text variant="label" color="err" align="center" style={styles.nameError} accessibilityRole="alert">
+                {nameError}
+              </Text>
+            ) : null}
           </View>
           {/* 2026-12-18（站长：手机端别让用户在一堆机型里挑）：
               这里只认「当前已连接的手表」，一颗按钮直接选它；没连手表才退到手动选机型。 */}
@@ -328,13 +366,15 @@ export function PublishActions({
           ) : null}
           <Pressable
             onPress={() => {
+              if (compiling || installing || publishing) return;
+              if (!requireName(true)) return;
               if (!connectedModel) {
                 onConnect?.();
                 return;
               }
               onInstall(model);
             }}
-            disabled={!name.trim() || compiling || installing || publishing}
+            disabled={compiling || installing || publishing}
             accessibilityRole="button"
             accessibilityLabel="点击手表开始安装"
             style={styles.installWatch}>
@@ -349,6 +389,9 @@ export function PublishActions({
               {installing || compiling ? (
                 <View style={styles.installWatchBusy}>
                   <ActivityIndicator color={colors.accent} />
+                  <Text variant="label" weight="700" color="accent" align="center">
+                    {compiling ? '正在编译…' : '正在安装…'}
+                  </Text>
                 </View>
               ) : null}
             </View>
@@ -364,7 +407,7 @@ export function PublishActions({
                   const next = Math.round(event.nativeEvent.layout.width);
                   if (next > 0 && next !== trackW) setTrackW(next);
                 }}>
-                {activeRatio == null ? (
+                {indeterminate ? (
                   <Animated.View
                     style={[
                       styles.progressIndeterminate,
@@ -376,11 +419,11 @@ export function PublishActions({
                 )}
               </View>
               <Text variant="label" color="accent" align="center">
-                {activeRatio == null
-                  ? installing ? '正在准备安装包…' : '正在编译安装包…'
-                  : installing
-                    ? `正在安装 ${Math.round(activeRatio * 100)}%`
-                    : `正在编译 ${Math.round(activeRatio * 100)}%`}
+                {indeterminate
+                  ? installing
+                    ? (message.trim() || '正在准备安装包…')
+                    : `正在编译 · ${message.trim() || '正在准备安装包…'}`
+                  : `${installing ? '正在安装' : '正在编译'} ${Math.round((activeRatio ?? 0) * 100)}%`}
               </Text>
             </View>
           ) : null}
@@ -397,8 +440,10 @@ export function PublishActions({
                       : '安装到手表'
             }
             full
-            disabled={!name.trim() || compiling || installing || publishing}
+            disabled={compiling || installing || publishing}
             onPress={() => {
+              if (compiling || installing || publishing) return;
+              if (!requireName(true)) return;
               if (!connectedModel) {
                 onConnect?.();
                 return;
@@ -451,14 +496,16 @@ export function PublishActions({
       {/* 底部动作条（FX-2237ck）：取消 / 上一步 / 下一步 在同一行、固定在屏幕底部。 */}
       <View style={[styles.navRow, fill && styles.navSticky]}>
         {step > 1 ? (
-          <Button label="上一步" variant="ghost" onPress={() => setStep(1)} />
+          <Button label="上一步" variant="ghost" disabled={compiling || installing || publishing} onPress={() => setStep(1)} />
         ) : null}
         {onClose ? <Button label="取消" variant="ghost" onPress={onClose} /> : null}
         {step < 2 ? (
           <Button
             label="下一步"
-            disabled={!name.trim()}
-            onPress={() => setStep(2)}
+            onPress={() => {
+              if (!requireName(false)) return;
+              setStep(2);
+            }}
           />
         ) : null}
       </View>
@@ -543,7 +590,8 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.55)',
+    gap: 6,
+    backgroundColor: 'rgba(255,255,255,0.72)',
   },
   coverCircle: {
     width: 140,
@@ -562,7 +610,7 @@ const styles = StyleSheet.create({
   linkBtn: {paddingVertical: 4},
   installHint: {lineHeight: 20, maxWidth: 320},
   progressBox: {width: '100%', gap: 4, paddingTop: 2},
-  progressTrack: {height: 6, borderRadius: 3, backgroundColor: 'transparent', overflow: 'hidden'},
+  progressTrack: {height: 6, borderRadius: 3, backgroundColor: colors.sand, overflow: 'hidden'},
   progressFill: {height: 6, borderRadius: 3, backgroundColor: colors.accent},
   progressIndeterminate: {height: 6, borderRadius: 3, width: '42%', backgroundColor: colors.accent},
   /* 确认页：机型必须显眼（网页 FX-1992）。 */
@@ -614,6 +662,8 @@ const styles = StyleSheet.create({
     fontSize: 14,
     textAlign: 'center',
   },
+  inputError: {borderWidth: 1, borderColor: colors.err},
+  nameError: {marginTop: 2, lineHeight: 18},
   gapSmall: {marginTop: 6},
   row: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingVertical: space.s},
   notice: {padding: space.s, borderRadius: radius.md, backgroundColor: colors.panel2, marginVertical: 4},
