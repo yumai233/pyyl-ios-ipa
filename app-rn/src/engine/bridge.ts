@@ -530,34 +530,55 @@ export type PackageParseResult = {
 export async function parseDesignPackage(
   bytes: Uint8Array,
 ): Promise<PackageParseResult> {
-  const res = await callEngine('parsePackage', {zipBase64: encodeBase64(bytes)}, 30000);
+  /* FX-2661：大源包（公开目录 2~5MB ZIP，解压后上百个条目）在 Android WebView 里走一次
+     postMessage 回传全部 base64 容易把单条桥消息撑到 8~12MB：卡死/渲染进程 OOM 会让
+     「改编」直接失败，草稿当然也进不了创作中心。这里改成分批回读（每批 ≤20 条且
+     ≤768KB 原始字节，回传约 ≤1MB），并给解析 60 秒；结果顺序与一次读回完全一致。 */
+  const res = await callEngine('parsePackage', {zipBase64: encodeBase64(bytes)}, 60000);
   const handle = String(res.handle || '');
   const entryIndex = Array.isArray(res.entryIndex) ? (res.entryIndex as Array<Record<string, unknown>>) : [];
-  let entries: PackageEntry[] = [];
-  if (handle && entryIndex.length) {
-    const fetched = await callEngine(
-      'readPackageEntries',
-      {handle, indexes: entryIndex.map((item) => Number(item.index))},
-      60000,
-    );
-    entries = (Array.isArray(fetched.entries) ? fetched.entries : []).map((item: any) => {
-      const data = decodeBase64(String(item.base64 || ''));
-      const name = String(item.name || '');
-      return {
-        index: Number(item.index),
-        path: name,
-        name,
-        data,
-        method: Number(item.method || 0),
-        size: data.length,
-      };
-    });
-  }
-  if (handle) {
-    try {
-      await callEngine('releasePackage', {handle}, 10000);
-    } catch {
-      /* 释放失败不拦导入（引擎内存随进程回收） */
+  const entries: PackageEntry[] = [];
+  try {
+    if (handle && entryIndex.length) {
+      const batches: number[][] = [];
+      let current: number[] = [];
+      let currentBytes = 0;
+      for (const item of entryIndex) {
+        const idx = Number(item.index);
+        const size = Math.max(0, Number(item.size) || 0);
+        if (current.length && (current.length >= 20 || currentBytes + size > 768 * 1024)) {
+          batches.push(current);
+          current = [];
+          currentBytes = 0;
+        }
+        current.push(idx);
+        currentBytes += size;
+      }
+      if (current.length) batches.push(current);
+      for (const indexes of batches) {
+        const fetched = await callEngine('readPackageEntries', {handle, indexes}, 60000);
+        for (const item of Array.isArray(fetched.entries) ? fetched.entries : []) {
+          const data = decodeBase64(String((item as any).base64 || ''));
+          const name = String((item as any).name || '');
+          entries.push({
+            index: Number((item as any).index),
+            path: name,
+            name,
+            data,
+            method: Number((item as any).method || 0),
+            size: data.length,
+          });
+        }
+      }
+      entries.sort((a, b) => a.index - b.index);
+    }
+  } finally {
+    if (handle) {
+      try {
+        await callEngine('releasePackage', {handle}, 10000);
+      } catch {
+        /* 释放失败不拦导入（引擎内存随进程回收） */
+      }
     }
   }
   return {

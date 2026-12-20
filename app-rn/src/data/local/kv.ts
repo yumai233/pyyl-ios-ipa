@@ -64,6 +64,27 @@ export const kv = {
       return false;
     }
   },
+  /**
+   * FX-2661：不吞错的写/删。草稿索引（`drafts:index`）决定「打开过的表盘在不在创作中心」，
+   * 以前索引走 `set()`——AsyncStorage 偶发写失败会被吞掉，saveDraft 照常返回成功，
+   * 创作中心却看不到刚改编/导入的那份草稿。调用方按返回值重试/走文件兜底。
+   */
+  async setStrict(key: string, value: unknown): Promise<boolean> {
+    try {
+      await AsyncStorage.setItem(NS + key, JSON.stringify(value));
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  async removeStrict(key: string): Promise<boolean> {
+    try {
+      await AsyncStorage.removeItem(NS + key);
+      return true;
+    } catch {
+      return false;
+    }
+  },
   async remove(key: string): Promise<void> {
     try {
       await AsyncStorage.removeItem(NS + key);

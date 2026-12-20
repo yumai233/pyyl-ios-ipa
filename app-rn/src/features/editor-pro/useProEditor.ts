@@ -27,7 +27,7 @@ import {
 } from '../../editor-core';
 import RNFS from 'react-native-fs';
 import {mark} from '../../app/breadcrumb';
-import {getDraft, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
+import {getDraft, listDrafts, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
 import {decodeBase64} from '../../data/local/base64';
 import {registerFont, renderDesignPreview} from '../../engine/bridge';
 import {buildRenderPayload} from './renderPayload';
@@ -1195,6 +1195,29 @@ export function useProEditor(options: Options = {}) {
      距上次保存累计 2 次改动立刻落盘，否则 1.2s 空转后落盘（拖拽/连续改参数不会每帧写盘）。 */
   const saveRef = useRef(save);
   saveRef.current = save;
+  /* FX-2661（站长：打开过的表盘就会去到创作中心草稿，没有例外）：
+     完整编辑器载入完成后，只要索引里还没有这个 id，立刻补写一份轻草稿（不写 proProject）。
+     这样不管从哪个入口打开（改编 / 官方稿 / 特殊深链），创作中心都不会漏掉这一份。 */
+  const draftEnsuredRef = useRef('');
+  useEffect(() => {
+    if (loading || !loadedRef.current || draftEnsuredRef.current === draftId) return;
+    draftEnsuredRef.current = draftId;
+    let alive = true;
+    void listDrafts().then(async list => {
+      if (!alive || list.some(item => item.id === draftId)) return;
+      await saveDraft({
+        id: draftId,
+        name: project.name,
+        targetId,
+        updatedAt: new Date().toISOString(),
+        design: project.design as any,
+        editorMode: 'advanced',
+      });
+    }).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [loading, draftId, project, targetId]);
   const proEditsSinceSave = useRef(0);
   useEffect(() => {
     if (loading || saving) return;

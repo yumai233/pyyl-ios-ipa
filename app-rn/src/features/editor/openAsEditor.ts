@@ -104,7 +104,7 @@ export async function prepareMarketDesignRemix(
   /* FX-2323：改编读条覆盖「下载 → 解析 → 生成改编稿 → 保存草稿」整段（下载按真实 loaded/total，
      后面按阶段推进），按钮上的进度条不再下载完突然跳/长时间停在原地。 */
   onProgress?.(0, '正在下载表盘…');
-  const pkg = await downloadBytesWithProgress(
+  const downloadOnce = () => downloadBytesWithProgress(
     `${API_BASE}/api/public/design-package?key=${encodeURIComponent(sourceKey)}`,
     {
       label: '正在下载表盘…',
@@ -115,6 +115,14 @@ export async function prepareMarketDesignRemix(
       },
     },
   );
+  /* FX-2661：网络抖动/超时自动重试一次（只对 status 0 或 5xx，4xx 原样报错），
+     不让一次短暂断流就让「改编」白点、草稿没进创作中心。 */
+  let pkg = await downloadOnce();
+  if (!pkg.ok && (pkg.status === 0 || pkg.status >= 500)) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    onProgress?.(0, '正在下载表盘…');
+    pkg = await downloadOnce();
+  }
   if (!pkg.ok || !pkg.bytes?.length) {
     throw new Error(
       pkg.status === 404
@@ -207,6 +215,8 @@ export async function prepareMarketDesignRemix(
     design: remixDesign,
     entries: prepared.entries,
   }, {origin: 'remix'});
+  /* FX-2661：saveDraft 内部串行写索引 + 重试；正文在盘上但索引丢失时 listDrafts 会对账补回。
+     这一步 await 完才弹「已放进创作中心」，取消选择也不会丢这份草稿。 */
   await saveDraft({
     id: prepared.id,
     name: prepared.name,
@@ -217,6 +227,7 @@ export async function prepareMarketDesignRemix(
     editorMode: 'advanced',
     ...(prepared.coverUri ? {coverUri: prepared.coverUri} : null),
   } as any);
+  mark(`remix:draft:saved:${prepared.id}`);
   onProgress?.(1, '改编稿已准备好');
   return prepared;
 }
@@ -237,21 +248,27 @@ export async function openMarketRemixInEditor(
       name: prepared.name,
     });
     setPendingProProject(id, project);
+    /* FX-2661：先落「轻草稿」再导航（只写几十 KB 的设计 JSON，仍不等全量写 proProject）——
+       保证进入编辑器那一刻，创作中心的草稿列表里已经有这一份；即使内存交接丢了，
+       EditorPro 也能按 designId 从草稿 + 源包快照直接重建工程。 */
+    try {
+      await saveDraft({
+        id,
+        name: prepared.name,
+        targetId: prepared.targetId,
+        origin: 'remix',
+        updatedAt: now,
+        design: prepared.design as unknown as EditorDesign,
+        editorMode: 'advanced',
+        ...(prepared.coverUri ? {coverUri: prepared.coverUri} : null),
+      } as any);
+      mark(`remix:draft:saved:${id}`);
+    } catch {
+      /* 改编阶段已落过一份草稿（在创作中心）；编辑器打开后的自动保存/离开补存会再写一次 */
+    }
     mark(`nav:EditorPro:${id}`);
-    /* FX-2659（跟 Link 一致：编辑器先打开，落盘不在进入前挡路）：
-       内存工程立即可用，源包快照已在改编阶段原子落盘；草稿刷新放后台，失败也不影响本次打开。
-       不再在进入前把全部条目 base64 再写一遍 pyyl-projects（首帧卡顿的来源之一）。 */
+    /* FX-2659：不再在进入前把全部条目 base64 再写一遍 pyyl-projects（首帧卡顿的来源之一）。 */
     nav.navigate('EditorPro', {designId: id, targetId: prepared.targetId, fromCreate: true});
-    void saveDraft({
-      id,
-      name: prepared.name,
-      targetId: prepared.targetId,
-      origin: 'remix',
-      updatedAt: now,
-      design: prepared.design as unknown as EditorDesign,
-      editorMode: 'advanced',
-      ...(prepared.coverUri ? {coverUri: prepared.coverUri} : null),
-    } as any).catch(() => {});
     return;
   }
 
@@ -279,12 +296,10 @@ export async function openMarketRemixInEditor(
   simple.targetId = prepared.targetId;
   if (prepared.coverUri) simple.coverUri = prepared.coverUri;
   setPendingSimpleDesign(id, simple);
-  mark(`nav:Wizard:${id}`);
-  /* 先导航再写草稿/清旧工程：编辑器的第一帧不用等 AsyncStorage；草稿写盘与删旧目录
-     仍在同一轮异步收尾（失败不拦打开，Wizard 的自动保存会补存）。 */
-  nav.navigate('Wizard', {designId: id, fromCreate: true, startStep: 'model'});
-  await Promise.allSettled([
-    saveDraft({
+  /* FX-2661：先落盘简易稿再导航（设计已物化成文件、JSON 只有几十 KB）。这样创作中心
+     立刻显示「简易编辑器」那份，Wizard 也能在内存交接丢失时用 getDraft(id) 回读。 */
+  try {
+    await saveDraft({
       id,
       name: prepared.name,
       targetId: prepared.targetId,
@@ -293,9 +308,15 @@ export async function openMarketRemixInEditor(
       design: simple,
       editorMode: 'wizard',
       wizardStep: 'model',
-    } as any),
-    removeProProject(id),
-  ]);
+    } as any);
+    mark(`remix:draft:saved:${id}`);
+  } catch {
+    /* 改编阶段已落过一份草稿（在创作中心）；Wizard 载入 pending / 自动保存会再写 */
+  }
+  mark(`nav:Wizard:${id}`);
+  nav.navigate('Wizard', {designId: id, fromCreate: true, startStep: 'model'});
+  /* 清旧完整工程不拦打开（简易稿已落盘；旧 proProject 留着也不影响简易稿）。 */
+  void removeProProject(id).catch(() => {});
 }
 
 /**
@@ -304,5 +325,10 @@ export async function openMarketRemixInEditor(
  */
 export async function openMarketDesignAsDraft(nav: Nav, design: Design, targetId?: string): Promise<void> {
   const prepared = await prepareMarketDesignRemix(design, targetId);
-  await openMarketRemixInEditor(nav, prepared, 'simple');
+  try {
+    await openMarketRemixInEditor(nav, prepared, 'simple');
+  } catch {
+    /* FX-2661：简易还原不了就自动改走完整编辑器（与详情页「改编」同一口径），不再只弹错停在原地。 */
+    await openMarketRemixInEditor(nav, prepared, 'full');
+  }
 }

@@ -84,6 +84,7 @@ type DraftMeta = Pick<Draft, 'id' | 'name' | 'targetId' | 'updatedAt' | 'editorM
 };
 
 let migrated = false;
+let migrationPromise: Promise<void> | null = null;
 
 function metaOf(draft: Draft): DraftMeta {
   const design = draft.design as unknown as {layers?: unknown[]; components?: unknown[]; coverUri?: string} | undefined;
@@ -175,51 +176,139 @@ async function readIndex(): Promise<DraftMeta[]> {
   return Array.isArray(list) ? list : [];
 }
 
-async function writeIndex(list: DraftMeta[]): Promise<void> {
-  await kv.set(INDEX_KEY, list);
+/** FX-2661：索引写入不许静默失败（kv.set 会吞错 → 草稿正文在盘上、创作中心却看不到）。 */
+async function writeIndex(list: DraftMeta[]): Promise<boolean> {
+  let ok = await kv.setStrict(INDEX_KEY, list);
+  if (!ok) ok = await kv.setStrict(INDEX_KEY, list);
+  return ok;
+}
+
+/**
+ * FX-2661：草稿写入串行队列。
+ *
+ * saveDraft 是「读索引 → 改这一条 → 写索引」的读改写；以前多个保存并发（离开编辑器补存 +
+ * 改编/导入新稿 + 编辑器自动保存）会互相用旧索引覆盖，导致刚打开/改编的草稿从创作中心消失。
+ * 这里把 saveDraft / deleteDraft 串成一条链，索引更新不再丢单。
+ */
+let draftWriteChain: Promise<unknown> = Promise.resolve();
+function withDraftWriteLock<T>(work: () => Promise<T>): Promise<T> {
+  const run = draftWriteChain.then(work, work);
+  draftWriteChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** 磁盘上实际存在的草稿正文 id（KV 的 `draft:<id>` 键 + pyyl-drafts 文件兜底）。 */
+async function draftBodyIdsOnDisk(): Promise<string[]> {
+  const ids = new Set<string>();
+  try {
+    const keys = await kv.keys();
+    for (const key of keys) {
+      if (!key.startsWith('draft:')) continue;
+      const id = key.slice('draft:'.length);
+      if (id) ids.add(id);
+    }
+  } catch {
+    /* 读不到键列表就只靠索引 */
+  }
+  try {
+    if (RNFS && typeof RNFS.readDir === 'function' && typeof RNFS.exists === 'function' && (await RNFS.exists(DRAFT_DIR))) {
+      const files = await RNFS.readDir(DRAFT_DIR);
+      for (const file of Array.isArray(files) ? files : []) {
+        const name = String((file as {name?: string})?.name || '');
+        if (!name.endsWith('.json') || name === 'index.json') continue;
+        try {
+          const id = decodeURIComponent(name.slice(0, -5));
+          if (id) ids.add(id);
+        } catch {
+          /* 非法文件名忽略 */
+        }
+      }
+    }
+  } catch {
+    /* 列目录失败不拦列表 */
+  }
+  return [...ids];
+}
+
+/**
+ * FX-2661（站长：打开过的表盘都会去到创作中心草稿，没有例外）：
+ * 索引只是列表缓存；只要草稿正文已经落盘（KV 键或本机文件），索引缺了就在这里补回来。
+ * 这样即使某次索引写失败/丢单，下一次打开创作中心也能看到那份草稿，不会「打开过却没进去」。
+ */
+async function reconcileIndexWithBodies(index: DraftMeta[]): Promise<DraftMeta[]> {
+  const known = new Set(index.map(item => item.id));
+  const missing = (await draftBodyIdsOnDisk()).filter(id => !known.has(id));
+  if (!missing.length) return index;
+  const additions: DraftMeta[] = [];
+  for (const id of missing) {
+    let body: Draft | null = null;
+    try {
+      const read = await kv.getBounded<Draft>(draftKey(id), DRAFT_MAX_CHARS);
+      if (read.value && read.value.id === id) body = read.value;
+    } catch {
+      /* 读正文失败再看文件兜底 */
+    }
+    if (!body) body = await readDraftFile(id);
+    if (body && body.id === id) additions.push(metaOf(body));
+  }
+  if (!additions.length) return index;
+  /* 串行锁内重读一次索引再合并，避免把并发保存刚写入的条目盖回去（只增不删）。 */
+  return withDraftWriteLock(async () => {
+    const fresh = await readIndex();
+    const have = new Set(fresh.map(item => item.id));
+    const addNow = additions.filter(item => !have.has(item.id));
+    const merged = [...addNow, ...fresh].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    if (addNow.length) await writeIndex(merged);
+    return merged;
+  });
 }
 
 /** 老数据：整表读一次，拆成单份，写索引，然后删掉旧 key。 */
 async function migrateLegacy(): Promise<void> {
-  if (migrated) return;
+  /* FX-2661：迁移中的并发调用要等同一趟完成（以前 migrated=true 立刻返回，
+     并发进来的 listDrafts 会读到空索引，看起来就像草稿全没了）。 */
+  if (migrated) return migrationPromise || undefined;
   migrated = true;
-  try {
-    /* FX-2237bc：先看长度，**超过上限绝不 parse**（旧的整表经常几十 MB，
-       `JSON.parse` 会把 Hermes 读崩）。跳过一次之后记住，不再每次进页面都尝试。 */
-    if (await kv.get<number | string>(LEGACY_SKIP_KEY)) return;
-    const raw = await kv.raw(LEGACY_KEY);
-    if (!raw) return;
-    if (raw.length > DRAFT_MAX_CHARS) {
-      await kv.set(LEGACY_SKIP_KEY, raw.length);
-      return;
-    }
-    const legacy = ((): Draft[] | null => {
-      try {
-        return JSON.parse(raw) as Draft[];
-      } catch {
-        return null;
+  migrationPromise = (async () => {
+    try {
+      /* FX-2237bc：先看长度，**超过上限绝不 parse**（旧的整表经常几十 MB，
+         `JSON.parse` 会把 Hermes 读崩）。跳过一次之后记住，不再每次进页面都尝试。 */
+      if (await kv.get<number | string>(LEGACY_SKIP_KEY)) return;
+      const raw = await kv.raw(LEGACY_KEY);
+      if (!raw) return;
+      if (raw.length > DRAFT_MAX_CHARS) {
+        await kv.set(LEGACY_SKIP_KEY, raw.length);
+        return;
       }
-    })();
-    if (!Array.isArray(legacy) || !legacy.length) return;
-    const index: DraftMeta[] = [];
-    for (const draft of legacy) {
-      if (!draft || typeof draft.id !== 'string') continue;
-      /* 单份也可能超限：那种存进去也读不回来，跳过并在索引里标出来。 */
-      const light = await materializeDesignAssets(draft.design).catch(() => draft.design);
-      const next = {...draft, design: light};
-      const ok = await kv.setBounded(draftKey(draft.id), next, DRAFT_MAX_CHARS);
-      let fileBackup = false;
-      if (!ok) fileBackup = await writeDraftFile(next);
-      index.push({...metaOf(next), ...(ok ? null : fileBackup ? {fileBackup: true} : {tooBig: true})});
+      const legacy = ((): Draft[] | null => {
+        try {
+          return JSON.parse(raw) as Draft[];
+        } catch {
+          return null;
+        }
+      })();
+      if (!Array.isArray(legacy) || !legacy.length) return;
+      const index: DraftMeta[] = [];
+      for (const draft of legacy) {
+        if (!draft || typeof draft.id !== 'string') continue;
+        /* 单份也可能超限：那种存进去也读不回来，跳过并在索引里标出来。 */
+        const light = await materializeDesignAssets(draft.design).catch(() => draft.design);
+        const next = {...draft, design: light};
+        const ok = await kv.setBounded(draftKey(draft.id), next, DRAFT_MAX_CHARS);
+        let fileBackup = false;
+        if (!ok) fileBackup = await writeDraftFile(next);
+        index.push({...metaOf(next), ...(ok ? null : fileBackup ? {fileBackup: true} : {tooBig: true})});
+      }
+      await writeIndex(index.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)));
+      /* 迁移成功后删掉旧整表（失败也无所谓，下次会再迁一次）。 */
+      await kv.remove(LEGACY_KEY);
+    } catch {
+      /* 读不出来（例如老整表已经超过安卓单条上限）：记一笔，之后不再试。
+         旧的 `drafts` 键保持原样，不删。 */
+      await kv.set(LEGACY_SKIP_KEY, 'error').catch(() => {});
     }
-    await writeIndex(index.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)));
-    /* 迁移成功后删掉旧整表（失败也无所谓，下次会再迁一次）。 */
-    await kv.remove(LEGACY_KEY);
-  } catch {
-    /* 读不出来（例如老整表已经超过安卓单条上限）：记一笔，之后不再试。
-       旧的 `drafts` 键保持原样，不删。 */
-    await kv.set(LEGACY_SKIP_KEY, 'error').catch(() => {});
-  }
+  })();
+  return migrationPromise;
 }
 
 export async function readDrafts(): Promise<Draft[]> {
@@ -232,55 +321,62 @@ export async function readDrafts(): Promise<Draft[]> {
   return rows.filter((item): item is Draft => Boolean(item && item.id));
 }
 
-/** 列表页只需要元数据 —— 不再把每份草稿的几 MB 设计读出来。 */
+/** 列表页只需要元数据 —— 不再把每份草稿的几 MB 设计读出来。
+ *  FX-2661：读索引时顺带对账——正文已落盘但索引缺了的草稿会在这里补回来。 */
 export async function listDrafts(): Promise<DraftMeta[]> {
   await migrateLegacy();
   const index = await readIndex();
-  return index.slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const repaired = await reconcileIndexWithBodies(index).catch(() => index);
+  return repaired.slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 
 export async function saveDraft(draft: Draft): Promise<Draft[]> {
-  await migrateLegacy();
-  /* FX-2237bc：入库前先把大图落成本机文件，草稿行永远只有几 KB 路径。
-     写不进去（超大或 AsyncStorage 单条失败）就落本机文件兜底，至少正文不丢。 */
-  let light: Draft = draft;
-  try {
-    const materialized = await materializeDesignAssets(draft.design);
-    light = {...draft, design: materialized};
-  } catch {
-    light = draft;
-  }
-  let ok = false;
-  try {
-    ok = await kv.setBounded(draftKey(light.id), light, DRAFT_MAX_CHARS);
-  } catch {
-    ok = false;
-  }
-  /* 05 轮：写失败不再静默标 tooBig 返回成功 —— 本机文件原子写失败直接抛错，
-     旧 KV/旧文件/旧索引保持原样，调用方显错。 */
-  const fileBackup = ok ? false : await writeDraftFile(light);
-  const index = (await readIndex()).filter(item => item.id !== light.id);
-  index.unshift({
-    ...metaOf(light),
-    ...(ok ? null : {fileBackup: true}),
+  return withDraftWriteLock(async () => {
+    await migrateLegacy();
+    /* FX-2237bc：入库前先把大图落成本机文件，草稿行永远只有几 KB 路径。
+       写不进去（超大或 AsyncStorage 单条失败）就落本机文件兜底，至少正文不丢。 */
+    let light: Draft = draft;
+    try {
+      const materialized = await materializeDesignAssets(draft.design);
+      light = {...draft, design: materialized};
+    } catch {
+      light = draft;
+    }
+    let ok = false;
+    try {
+      ok = await kv.setBounded(draftKey(light.id), light, DRAFT_MAX_CHARS);
+    } catch {
+      ok = false;
+    }
+    /* 05 轮：写失败不再静默标 tooBig 返回成功 —— 本机文件原子写失败直接抛错，
+       旧 KV/旧文件/旧索引保持原样，调用方显错。 */
+    const fileBackup = ok ? false : await writeDraftFile(light);
+    const index = (await readIndex()).filter(item => item.id !== light.id);
+    index.unshift({
+      ...metaOf(light),
+      ...(ok ? null : {fileBackup: true}),
+    });
+    /* FX-2661：严格写索引（内部重试）。极端情况下索引仍写失败也不让草稿消失：
+       正文已在盘上，listDrafts 对账会把这份正文补回列表。 */
+    await writeIndex(index.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)));
+    notifyDrafts(light.id);
+    return [];
   });
-  await writeIndex(index.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)));
-  notifyDrafts(light.id);
-  return [];
 }
 
 export async function deleteDraft(id: string): Promise<Draft[]> {
-  await migrateLegacy();
-  const index = (await readIndex()).filter(item => item.id !== id);
-  await writeIndex(index);
-  try {
-    await kv.remove(draftKey(id));
-  } catch {
-    /* 忽略 */
-  }
-  await removeDraftFile(id);
-  notifyDrafts(id);
-  return [];
+  return withDraftWriteLock(async () => {
+    await migrateLegacy();
+    const index = (await readIndex()).filter(item => item.id !== id);
+    await writeIndex(index);
+    /* FX-2661：正文删除要确认成功（否则自愈对账会把已删的草稿又补回来）。 */
+    let removed = await kv.removeStrict(draftKey(id));
+    if (!removed) removed = await kv.removeStrict(draftKey(id));
+    if (!removed) await kv.remove(draftKey(id));
+    await removeDraftFile(id);
+    notifyDrafts(id);
+    return [];
+  });
 }
 
 export async function renameDraft(id: string, name: string): Promise<Draft[]> {
@@ -306,7 +402,7 @@ export async function getDraft(id: string): Promise<Draft | null> {
         mark(`draft:too-big:${Math.round(read.size / 1024)}k`);
         return null;
       }
-    } else one = read.value;
+    } else one = read.value || (await readDraftFile(id));
   }
   if (!one || !one.id) return null;
   try {

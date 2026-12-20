@@ -175,6 +175,21 @@ export function DetailScreen() {
   const [remixProgress, setRemixProgress] = useState<number | null | undefined>(undefined);
   const [remixStage, setRemixStage] = useState('');
   const [remixPrepared, setRemixPrepared] = useState<MarketRemixPrepared | null>(null);
+  /* FX-2661：同步防连点 + 等「用哪个编辑器改编？」的 Modal 退场后再导航。 */
+  const remixOpeningRef = useRef(false);
+  const remixSheetClosedRef = useRef<(() => void) | null>(null);
+  const waitForRemixSheetClosed = useCallback(() => new Promise<void>(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      remixSheetClosedRef.current = null;
+      resolve();
+    };
+    remixSheetClosedRef.current = finish;
+    /* 兜底：Sheet 520ms 强制卸载；再留一点余量不让流程卡死。 */
+    setTimeout(finish, 700);
+  }), []);
   /* FX-2323：详情页点安装先在按钮里跑完「下载 → 编译 → 保存」读条，再进入安装屏发送到手表。 */
   const [installBusy, setInstallBusy] = useState(false);
   const [installProgress, setInstallProgress] = useState<number | undefined>(undefined);
@@ -333,12 +348,17 @@ export function DetailScreen() {
      只有两条路都失败才报错。 */
   const chooseRemixEditor = useCallback(async (mode: RemixEditorMode) => {
     const prepared = remixPrepared;
-    if (!prepared || remixBusy) return;
+    if (!prepared || remixBusy || remixOpeningRef.current) return;
+    remixOpeningRef.current = true;
     setRemixPrepared(null);
     setRemixBusy(true);
     setRemixProgress(undefined);
     setRemixStage(mode === 'full' ? '正在打开完整编辑器…' : '正在打开简易编辑器…');
     try {
+      /* FX-2661：Sheet 是 RN Modal。以前关 Sheet 后马上 nav.navigate，Modal 还在 dismiss，
+         新编辑器偶尔被吞/盖住——表现就是点了「简易/完整编辑器」没正常进去。
+         先等它真正退场（onClosed；最多 700ms 兜底）再导航。 */
+      await waitForRemixSheetClosed();
       try {
         await openMarketRemixInEditor(nav, prepared, mode);
       } catch (e) {
@@ -347,14 +367,18 @@ export function DetailScreen() {
         await openMarketRemixInEditor(nav, prepared, 'full');
       }
     } catch (e) {
-      toast.show(e instanceof Error ? `改编失败：${e.message}` : '改编失败', 'err');
+      toast.show(
+        e instanceof Error ? `改编失败：${e.message}。改编稿已保存在创作中心` : '改编失败，改编稿已保存在创作中心',
+        'err',
+      );
     } finally {
+      remixOpeningRef.current = false;
       if (mountedRef.current) {
         setRemixBusy(false);
         setRemixStage('');
       }
     }
-  }, [nav, remixBusy, remixPrepared, toast]);
+  }, [nav, remixBusy, remixPrepared, toast, waitForRemixSheetClosed]);
 
   const toggleFavorite = useCallback(async () => {
     if (!design) return;
@@ -797,7 +821,12 @@ export function DetailScreen() {
       </View>
 
       {/* 2026-12-16（Link 逻辑）：下载完表盘后问用户用简易还是完整编辑器改编。 */}
-      <Sheet visible={Boolean(remixPrepared)} onClose={() => setRemixPrepared(null)} heightRatio={0.46}>
+      <Sheet visible={Boolean(remixPrepared)} onClose={() => setRemixPrepared(null)} heightRatio={0.46}
+        onClosed={() => {
+          const finish = remixSheetClosedRef.current;
+          remixSheetClosedRef.current = null;
+          finish?.();
+        }}>
         <View style={styles.remixSheet}>
           <Text variant="headline" weight="700">用哪个编辑器改编？</Text>
           <Text variant="caption" color="muted" style={styles.remixLead}>

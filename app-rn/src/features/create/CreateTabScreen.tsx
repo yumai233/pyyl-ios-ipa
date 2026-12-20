@@ -596,7 +596,10 @@ export function CreateTabScreen({
           updatedAt: new Date().toISOString(),
           design: lightDesign as any,
           editorMode: 'advanced',
-        }).catch(() => {});
+        }).catch(e => {
+          /* FX-2661：落盘失败不再静默吞掉（之前创作中心看不到稿也没有任何提示）。 */
+          toast.show(e instanceof Error ? `草稿保存失败：${e.message}` : '草稿保存失败', 'err');
+        });
         setDrafts(await listDrafts().catch(() => []));
         /* FX-2237p：先把工程交给编辑器内存，落盘失败也不能退回默认预设。
            落盘放后台，别让进入画布等 AsyncStorage。 */

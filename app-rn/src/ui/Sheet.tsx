@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo} from 'react';
+import React, {useEffect, useMemo, useRef} from 'react';
 import {Modal, PanResponder, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector, GestureHandlerRootView} from 'react-native-gesture-handler';
@@ -10,6 +10,8 @@ import {textChildren} from './Text';
 type Props = {
   visible: boolean;
   onClose: () => void;
+  /** FX-2661：退场动画结束、Modal 真正卸载后回调（调用方要在这之后导航，避免新屏被 dismiss 中的 Modal 吞掉）。 */
+  onClosed?: () => void;
   children: React.ReactNode;
   /** 高度比例（0~1）。 */
   heightRatio?: number;
@@ -31,7 +33,7 @@ type Props = {
  * 时，第二个原生 Modal 会被第一个的 dismiss 吞掉 —— 表现就是「点了没反应」。
  * 所以退回自绘抽屉：高度可控、可拖拽关闭、层叠也稳。
  */
-export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = true, panEnabled = true, expandable = true, expandedRatio = 0.96}: Props) {
+export function Sheet({visible, onClose, onClosed, children, heightRatio = 0.5, grabber = true, panEnabled = true, expandable = true, expandedRatio = 0.96}: Props) {
   const {height} = useWindowDimensions();
   const sheetHeight = Math.round(height * heightRatio);
   const fullHeight = Math.max(sheetHeight, Math.min(Math.round(height * expandedRatio), height - 32));
@@ -82,6 +84,24 @@ export function Sheet({visible, onClose, children, heightRatio = 0.5, grabber = 
     const timer = setTimeout(() => setMounted(false), 520);
     return () => clearTimeout(timer);
   }, [visible]);
+
+  /* FX-2661：退场真正结束（动画完成或兜底卸载）才通知 onClosed。 */
+  const onClosedRef = useRef(onClosed);
+  onClosedRef.current = onClosed;
+  const wasVisibleRef = useRef(false);
+  useEffect(() => {
+    if (visible) {
+      wasVisibleRef.current = true;
+      return;
+    }
+    if (!wasVisibleRef.current || mounted) return;
+    wasVisibleRef.current = false;
+    try {
+      onClosedRef.current?.();
+    } catch {
+      /* 回调失败不影响抽屉退场 */
+    }
+  }, [visible, mounted]);
 
   useEffect(() => {
     if (visible) expandHeight.value = sheetHeight;

@@ -604,6 +604,11 @@ export function WizardScreen() {
       if (!id) {
         void saveDraft(draftOf(migratedDesign, wanted)).then(() => setSavedAt(new Date())).catch(() => {});
       }
+      /* FX-2661：打开改编/导入稿（内存交接的 pending 简易稿）时也立刻补写一次草稿 ——
+         「打开过的表盘在创作中心必有一份」，不依赖进入前那次写盘是否已落进索引。 */
+      if (pending) {
+        void saveDraft(draftOf(migratedDesign, wanted)).then(() => setSavedAt(new Date())).catch(() => {});
+      }
       /* 首帧之后 800ms 还在，说明画布真的挂住了。 */
       setTimeout(() => mark('wizard:render-ok'), 800);
     })();
