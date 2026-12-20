@@ -73,7 +73,15 @@ export function keyMaskLuminance(rgba, width, height, color) {
       opaque += 1;
       if (opaque >= 4000) break;
     }
-    if (opaque > 0 && lumSum / opaque < 100) return false;
+    /* FX-2662（星期预览像素化/发虚）：透明底字模的轮廓**本来就写在 alpha 通道里**。
+       以前只把「平均亮度 < 100」的透明底帧放行（当已上色），而真实官方星期字模是
+       **中灰 104 不透明笔画 + 透明底**（FOCUS 390 实测 group-17/18 avgLum≈104）——
+       刚好越过阈值被当黑底蒙版按亮度转 alpha ⇒ 笔画 alpha 只剩 105/255、抗锯齿像素
+       alpha 1–2 直接被抹成 0，预览里的「周六」就糊成像素块/半透明鬼影。
+       透明底帧只有**真正白/近白笔画**才继续走亮度键（结果与 alpha 形状等价）；
+       其余（灰/深灰/黑笔画）保留原 alpha，由正常染色路径（source-in）改色 ——
+       与 CorosLink 直接贴源 PNG 的形状逐像素一致。全透明空白帧维持旧返回值 true。 */
+    if (opaque > 0 && lumSum / opaque < 240) return false;
   }
   const r = Math.max(0, Math.min(255, Math.round(Number(color?.r) || 0)));
   const g = Math.max(0, Math.min(255, Math.round(Number(color?.g) || 0)));

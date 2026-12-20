@@ -319,8 +319,10 @@ async function buildSourceBackedWizardPayload(
     }
   }
   const resolved = resolveImportSourceAssets({design: hybrid, entries}) as Record<string, any>;
-  /* 同族组页（电量 / 日期）不显示控件槽的源包图标透传；槽指标页只保留当前指标（上方已隐藏其它组件）。 */
-  if (activeControlPage && activeControlPage.kind === 'group' && Array.isArray(resolved.passthrough)) {
+  /* FX-2662：同族组页（电量 / 日期）与槽指标页都不显示源包 `control_*_icon` 透传：
+     槽指标页当前图标由组件 `paintIcon` 按该指标自己的绝对坐标画（与编译同一份），
+     源包 `control_hr_icon` 等旧透传再贴一层会压在数值/同族日期上（FOCUS 实测）。 */
+  if (activeControlPage && (activeControlPage.kind === 'group' || activeControlPage.kind === 'slot') && Array.isArray(resolved.passthrough)) {
     resolved.passthrough = resolved.passthrough.filter((plan: any) => !/^control_/.test(String(plan?.configKey || '')));
   }
   /* FX-2632：预览日期语言跟系统语言（中文表看中文星期字库），只动预览副本；编译仍写源包全部语言。 */

@@ -1416,7 +1416,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
         const f = dateFontFor(cfg[k.fontKey], part, `${label}字模`);
         if (f) {
           const roleKey = part === "week" ? "week" : part === "month" ? "month" : "day";
-          langFonts[roleKey] = { ...(langFonts[roleKey] || {}), [language]: { id: f.id, kind: f.kind, name: f.name, mask: f.mask === true, sourceDir: f.sourceDir, fontSize: fontSizeOf(f) || null } };
+          langFonts[roleKey] = { ...(langFonts[roleKey] || {}), [language]: { id: f.id, kind: f.kind, name: f.name, source: "zip-import", mask: f.mask === true, sourceDir: f.sourceDir, fontSize: fontSizeOf(f) || null } };
         }
         {
           const roleKey = part === "week" ? "week" : part === "month" ? "month" : "day";
@@ -1486,7 +1486,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
             if (!f2) continue;
             langFonts[role2] = {
               ...(langFonts[role2] || {}),
-              [language2]: { id: f2.id, kind: f2.kind, name: f2.name, mask: f2.mask === true, sourceDir: f2.sourceDir, fontSize: fontSizeOf(f2) || null },
+              [language2]: { id: f2.id, kind: f2.kind, name: f2.name, source: "zip-import", mask: f2.mask === true, sourceDir: f2.sourceDir, fontSize: fontSizeOf(f2) || null },
             };
           }
         }

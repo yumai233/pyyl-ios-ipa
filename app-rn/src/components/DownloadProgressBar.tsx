@@ -6,33 +6,48 @@
  * 只显示百分比（或不确定态）。
  */
 import React, {useEffect, useRef} from 'react';
-import {Animated as RNAnimated, StyleSheet, View} from 'react-native';
-import Animated, {useAnimatedStyle, useSharedValue} from 'react-native-reanimated';
+import {StyleSheet, View} from 'react-native';
+import Animated, {
+  cancelAnimation,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withSequence,
+  withTiming,
+} from 'react-native-reanimated';
 import {Text} from '../ui/Text';
 import {colors, radius, space} from '../design/tokens';
-import {dur, easing} from '../design/motion';
+import {dur, easing, motionEnabled, motionMs} from '../design/motion';
 import {animateProgress, isProgressReset} from '../ui/progressMotion';
 import {useDownloadProgress} from '../data/local/downloadProgress';
 
 export function DownloadProgressBar() {
   const {active, label, ratio} = useDownloadProgress();
-  const pulse = useRef(new RNAnimated.Value(0.45)).current;
+  /* FX-2662（真机闪退）：这里的 Animated.View 是 Reanimated 的，以前不确定态把
+     RN 的 `new RNAnimated.Value(0.45)` 直接塞进 style.opacity —— Reanimated 不认 RN 的
+     Animated.Value，原样过给原生属性 opacity，Android 把它读成 ReadableNativeMap，
+     崩在 `FloatPropSetter … cannot be cast to java.lang.Double`。
+     现在脉冲和填充都用 Reanimated 自己的 sharedValue + useAnimatedStyle，同一个驱动。 */
+  const pulse = useSharedValue(0.45);
   const fill = useSharedValue(0);
   const fillTarget = useRef(0);
 
   useEffect(() => {
-    if (!active || ratio != null) {
-      pulse.setValue(0.45);
+    cancelAnimation(pulse);
+    if (!active || ratio != null || !motionEnabled()) {
+      pulse.value = ratio != null ? 0.45 : (active ? 0.7 : 0.45);
       return;
     }
-    const loop = RNAnimated.loop(
-      RNAnimated.sequence([
-        RNAnimated.timing(pulse, {toValue: 1, duration: dur.pulse, easing: easing.standard, useNativeDriver: true}),
-        RNAnimated.timing(pulse, {toValue: 0.35, duration: dur.pulse, easing: easing.standard, useNativeDriver: true}),
-      ]),
+    const one = motionMs(dur.pulse);
+    pulse.value = withRepeat(
+      withSequence(
+        withTiming(1, {duration: one, easing: easing.standard}),
+        withTiming(0.35, {duration: one, easing: easing.standard}),
+      ),
+      -1,
+      false,
     );
-    loop.start();
-    return () => loop.stop();
+    return () => cancelAnimation(pulse);
   }, [active, ratio, pulse]);
 
   const percent = ratio == null ? null : Math.round(ratio * 100);
@@ -55,6 +70,7 @@ export function DownloadProgressBar() {
     animateProgress(fill, from, to);
   }, [active, percent, fill]);
   const fillStyle = useAnimatedStyle(() => ({width: `${Math.max(0, Math.min(1, fill.value)) * 100}%`}));
+  const pulseStyle = useAnimatedStyle(() => ({opacity: pulse.value}));
 
   /* 2026-12-14（真机闪退）：
      `IllegalStateException: SafeAreaProvider contains null child at index 2 …` ——
@@ -74,12 +90,11 @@ export function DownloadProgressBar() {
             </Text>
           </View>
           <View style={styles.track}>
-            <Animated.View
-              style={[
-                styles.fill,
-                percent == null ? {width: '36%', opacity: pulse} : fillStyle,
-              ]}
-            />
+            {percent == null ? (
+              <Animated.View style={[styles.fill, styles.fillPulse, pulseStyle]} />
+            ) : (
+              <Animated.View style={[styles.fill, fillStyle]} />
+            )}
           </View>
         </View>
       ) : null}
@@ -120,4 +135,5 @@ const styles = StyleSheet.create({
   percent: {minWidth: 56, textAlign: 'right'},
   track: {height: 6, borderRadius: 3, backgroundColor: 'transparent', overflow: 'hidden'},
   fill: {height: 6, borderRadius: 3, backgroundColor: colors.accent},
+  fillPulse: {width: '36%'},
 });

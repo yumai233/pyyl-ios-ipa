@@ -476,6 +476,16 @@ export function resolveImportSourceAssets({ design, entries, at = null }) {
      键与网页编辑器缓存一致 —— `iconset:<状态图 id>:<帧号>`；FX-2627 同时登记 assets，
      让编译链按同一高度重组 studio/<stateId>/… 字库（UV / AQI / 睡眠 HRV / 风向 / 久坐全覆盖）。 */
   const iconFrames = {};
+  /* FX-2662（控件槽冒号）：源包自带的 `control_colon_icon` PNG 交给预览画家按容器比例贴
+     （CorosLink `renderSelectableColonSprite`：有源图就用源图原比例缩放/着色；没图才画两个圆点）。
+     以前预览拿不到源图，永远自绘大圆点 ⇒ 显示器上冒号比源表盘大一截。 */
+  {
+    const colonRaw = String(config.control_colon_icon || config.sunriseset_colon_icon || "").trim();
+    if (colonRaw && !colonRaw.startsWith("#") && /\.png$/i.test(colonRaw)) {
+      const colonRec = lookup(colonRaw);
+      if (colonRec) iconFrames.control_colon_icon = urlOf(colonRec);
+    }
+  }
   const fills = design?.stateFrameFills && typeof design.stateFrameFills === "object"
     ? design.stateFrameFills : null;
   const statusKindOf = (setKind) => {

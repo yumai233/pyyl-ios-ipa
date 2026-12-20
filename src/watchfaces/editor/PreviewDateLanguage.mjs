@@ -86,10 +86,21 @@ export function localizePreviewDateDesign(design, officialFonts, language) {
       listChanged = true;
       const nextStyle = {...style};
       if (langFont) {
-        nextStyle.officialFont = {
-          ...(style.officialFont && typeof style.officialFont === "object" ? style.officialFont : {}),
+        const baseOfficial = style.officialFont && typeof style.officialFont === "object" ? style.officialFont : {};
+        const mergedOfficial = {
+          ...baseOfficial,
           ...langFont,
         };
+        /* FX-2662：语言字模条目（旧导入稿尤其）可能只有 sourceDir/id、没带 `source: "zip-import"`；
+           引擎的 `importedFont && mask` 判据靠它决定是否按亮度键/蒙版重染，丢掉就会被当普通贴图
+           （字模发灰/发虚、像是没有对应字体）。这里把源包血统显式补回，预览副本不改原设计稿。 */
+        if (!mergedOfficial.source && (mergedOfficial.sourceDir || baseOfficial.sourceDir)) {
+          mergedOfficial.source = baseOfficial.source || "zip-import";
+        }
+        if (mergedOfficial.mask === undefined && baseOfficial.mask !== undefined) {
+          mergedOfficial.mask = baseOfficial.mask;
+        }
+        nextStyle.officialFont = mergedOfficial;
         const langKey = `${String(component.id || "")}:${role}:${lang}`;
         if (fonts && fonts[langKey]) {
           const entry = fonts[langKey];

@@ -1153,11 +1153,26 @@ function paintControlTime(ctx, info) {
      style.fontSize 画，也不会比数字大一圈（预览与编译 fallback 同一份几何）。 */
   const digitHeight = controlTimeDigitHeight(ctx, info, { ...DEFAULT_TEXT_STYLE, ...style }, scale);
   const fallbackHeight = Math.max(8, (Number(style.fontSize) || 40) * scale * 0.78);
-  const { radius, offset } = controlColonMetrics(digitHeight > 0 ? digitHeight : fallbackHeight);
+  const colonCellHeight = digitHeight > 0 ? digitHeight : fallbackHeight;
   const color = colorOf(style, "color", info.warnings) || "#FFFFFF";
   const cx = colonX;
   const cy = ((hourBox.y + hourBox.h / 2) + (minuteBox.y + minuteBox.h / 2)) / 2;
   ctx.save();
+  /* FX-2662：先认源包 `control_colon_icon` PNG（CorosLink `renderSelectableColonSprite`：
+     有源图就按原图比例缩到数字格高、染成组件颜色贴上去；没图才自绘两个圆点）。
+     以前一律自绘大圆点，FOCUS 390 的 7×39 源冒号在预览里被换成 2 倍粗、间距 0.18h 的白点。 */
+  const colonImage = info.iconAssets instanceof Map ? info.iconAssets.get("control_colon_icon") : null;
+  const colonW = Number(colonImage?.naturalWidth || colonImage?.width) || 0;
+  const colonH = Number(colonImage?.naturalHeight || colonImage?.height) || 0;
+  if (colonImage && colonW > 0 && colonH > 0) {
+    const drawH = colonCellHeight;
+    const drawW = Math.max(1, drawH * (colonW / colonH));
+    const tinted = typeof info.createCanvas === "function" ? tintedImage(colonImage, color, 1, info.createCanvas) : null;
+    ctx.drawImage(tinted || colonImage, cx - drawW / 2, cy - drawH / 2, drawW, drawH);
+    ctx.restore();
+    return { paint: { x: base.x, y: base.y, w: base.w, h: base.h } };
+  }
+  const { radius, offset } = controlColonMetrics(colonCellHeight);
   ctx.fillStyle = color;
   ctx.beginPath();
   ctx.arc(cx, cy - offset, radius, 0, Math.PI * 2);
