@@ -327,11 +327,31 @@ export function withExplicitSourceDeletions(prev, next) {
   const prevKeys = keysOf(prev);
   const nextKeys = keysOf(next);
   const removed = [...prevKeys].filter(k => !nextKeys.has(k));
-  if (!removed.length) return next;
+  /* FX-2666：息屏里删掉「跟随亮屏复制进来的层」（sourceRef 是 light）或源 AOD 层时，
+     不能只靠源 AOD 墓碑 —— 复制层没有 aod sourceRef，而删掉源 AOD 覆盖后亮屏同 id
+     组件会继承回息屏（表现：息屏莫名出现控件槽、删除删不掉）。按层 id 记一份
+     aodHiddenIds，渲染/编译混合稿时写成显式 visible:false 覆盖；重新加回同 id 层即恢复。 */
+  const oldHidden = Array.isArray(model.aodHiddenIds) ? model.aodHiddenIds.map(String) : [];
+  const hidden = new Set(oldHidden);
+  const nextAodIds = new Set((Array.isArray(next?.aod?.layers) ? next.aod.layers : [])
+    .map((layer) => String(layer?.id || '')).filter(Boolean));
+  for (const id of [...hidden]) if (nextAodIds.has(id)) hidden.delete(id);
+  for (const layer of (Array.isArray(prev?.aod?.layers) ? prev.aod.layers : [])) {
+    const id = String(layer?.id || '');
+    if (!id || nextAodIds.has(id)) continue;
+    /* 只记映射源/亮屏的层；自建 AOD 专属层删掉后直接不在 aod.layers 里，不需要隐藏墓碑。 */
+    if (layer?.sourceRef) hidden.add(id);
+  }
+  const hiddenChanged = hidden.size !== new Set(oldHidden).size
+    || [...hidden].some(id => !oldHidden.includes(id));
+  if (!removed.length && !hiddenChanged) return next;
   const old = Array.isArray(model.deleted) ? model.deleted.map(String) : [];
   const merged = [...old];
   for (const key of removed) if (!merged.includes(key)) merged.push(key);
-  return { ...next, sourceEditModel: { ...model, deleted: merged } };
+  const nextModel = { ...model, deleted: merged };
+  if (hidden.size) nextModel.aodHiddenIds = [...hidden];
+  else delete nextModel.aodHiddenIds;
+  return { ...next, sourceEditModel: nextModel };
 }
 
 export function hasUsableSourceDesign(design) {

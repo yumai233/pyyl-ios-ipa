@@ -208,7 +208,7 @@ export function componentOfLayer(layer, index) {
      互斥口径：原图（iconImage）优先；显式选了图就不再写字形引用，反之亦然。
      两个引用绝不并存 —— 与 applyExplicitPatch 的替换互斥、StyleControls 的提交语义一致，
      重开持久，不会出现「既挂库字形又挂素材图」的二义性。 */
-  if (kind === 'steps' || kind === 'heart' || kind === 'calories') {
+  if (kind === 'steps' || kind === 'heart' || kind === 'calories' || kind === 'battery') {
     const metricGlyph = String(layer.iconGlyph || '').trim();
     const metricHasImage = Boolean(layer.iconImage);
     if (metricHasImage) {
@@ -218,6 +218,10 @@ export function componentOfLayer(layer, index) {
       style.iconGlyph = metricGlyph;
       style.iconStyle = 'library';
     }
+    /* FX-2666：电量自选图标（图标库 / 本机图 / 官方帧）走引擎已有的「静态图标」通道：
+       预览/烘焙按同一个图标槽画、百分比数字让位；没选自选图标时不写 iconMode，
+       仍用原来的 12 帧电量图标。 */
+    if (kind === 'battery' && (metricGlyph || metricHasImage)) binding.iconMode = 'static';
   }
   if (Number(layer.skewX)) style.skewX = Number(layer.skewX);
   if (Number(layer.skewY)) style.skewY = Number(layer.skewY);
@@ -270,7 +274,7 @@ export function componentOfLayer(layer, index) {
     if (layer.batteryShowIcon !== undefined) binding.showIcon = layer.batteryShowIcon !== false;
     else if (isSimpleAddedLayer(layer)) binding.showIcon = true;
   }
-  if ((kind === 'steps' || kind === 'heart' || kind === 'calories') && (layer.iconGlyph || layer.iconImage)) {
+  if ((kind === 'steps' || kind === 'heart' || kind === 'calories' || kind === 'battery') && (layer.iconGlyph || layer.iconImage)) {
     binding.showIcon = true;
   }
   if (type === 'image' && layer.imageId) binding.imageId = String(layer.imageId);
@@ -387,9 +391,28 @@ export function componentOfLayer(layer, index) {
 }
 
 /**
+ * FX-2666（站长：「添加年月日为什么要后面加上月/日那种中文？逻辑完全跟 Link 一致」）：
+ * Link 的日期样式只有数字月/日 + 分隔符 + 星期文字（如 12/07、周日、12/07 周日），
+ * 不会在画面里塞「月」「日」中文字面层。旧简易稿的 MM月DD日 / YYYY年MM月DD日 统一按
+ * 斜杠口径收口，新加日期的默认格式也是 MM/DD。
+ */
+export function normalizeSimpleDateFormat(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return 'MM/DD';
+  if (raw === 'weekday') return 'weekday';
+  let out = raw
+    .replace(/YYYY年/g, 'YYYY/')
+    .replace(/MM月/g, 'MM/')
+    .replace(/DD日/g, 'DD');
+  if (/[年月日]/.test(out)) out = out.replace(/[年月日]/g, '/');
+  out = out.replace(/\/{2,}/g, '/').replace(/^\/+|\/+$/g, '');
+  return out || 'MM/DD';
+}
+
+/**
  * FX-2631：一个简易图层 → 引擎组件（通常 1 个；简易编辑器带格式的日期会拆成
- * 月/日/星期 + 「月 / 日 / /」静态字面层，因为固件日期只有 month / day / week 三组键，
- * 不能在一个 date 组件里同时输出「12月16日 周三」）。
+ * 月/日/星期 + 分隔符 / 等静态字面层，因为固件日期只有 month / day / week 三组键，
+ * 不能在一个 date 组件里同时输出「12/07 周日」）。
  */
 export function componentsOfLayer(layer, index) {
   if (!layer) return [];
@@ -398,7 +421,7 @@ export function componentsOfLayer(layer, index) {
     const one = componentOfLayer(layer, index);
     return one ? [one] : [];
   }
-  const fmt = String(layer.dateFormat || '').trim() || 'MM月DD日';
+  const fmt = normalizeSimpleDateFormat(layer.dateFormat);
   if (fmt === 'weekday') {
     const one = componentOfLayer(layer, index);
     return one ? [one] : [];
@@ -416,7 +439,7 @@ export function componentsOfLayer(layer, index) {
   }
   if (!units.some((u) => u.type === 'month' || u.type === 'day')) {
     units.length = 0;
-    units.push({type: 'month', em: 1.32}, {type: 'text', text: '月', em: 1.0}, {type: 'day', em: 1.32}, {type: 'text', text: '日', em: 1.0});
+    units.push({type: 'month', em: 1.32}, {type: 'text', text: '/', em: 0.42}, {type: 'day', em: 1.32});
   }
   if (layer.showWeekday) units.push({type: 'gap', em: 0.35}, {type: 'weekday', em: 2.15});
 
@@ -714,7 +737,7 @@ function mergeLegacyInto(comp, layer, index, styleKeys) {
       };
     }
   }
-  if (layer.kind === 'steps' || layer.kind === 'heart' || layer.kind === 'calories') {
+  if (layer.kind === 'steps' || layer.kind === 'heart' || layer.kind === 'calories' || layer.kind === 'battery') {
     if (simp.style?.iconGlyph) merged.style.iconGlyph = simp.style.iconGlyph; else delete merged.style.iconGlyph;
     if (simp.style?.iconAssetId) merged.style.iconAssetId = simp.style.iconAssetId; else delete merged.style.iconAssetId;
     if (simp.style?.iconStyle) merged.style.iconStyle = simp.style.iconStyle; else delete merged.style.iconStyle;
@@ -724,6 +747,11 @@ function mergeLegacyInto(comp, layer, index, styleKeys) {
     for (const key of ['showSeconds', 'timeFormat', 'dateFormat', 'showWeekday', 'showPercent', 'showIcon', 'controlMetrics', 'controlPreview', 'controlIcons', 'part', 'monthFormat', 'language']) {
       if (!(key in simp.binding)) continue;
       merged.binding[key] = simp.binding[key];
+    }
+    /* FX-2666：电量自选图标走 binding.iconMode='static'；清回默认图标时也要把它删掉。 */
+    if (layer.kind === 'battery') {
+      if (simp.binding.iconMode) merged.binding.iconMode = simp.binding.iconMode;
+      else delete merged.binding.iconMode;
     }
     if (Array.isArray(merged.binding?.controlSlots)) {
       const chosenIcons = merged.style?.controlIcons && typeof merged.style.controlIcons === 'object'
@@ -825,12 +853,18 @@ export function buildHybridDesignFromSource(design) {
   const aodBgImage = design.aod && typeof design.aod === 'object' && typeof design.aod.backgroundImage === 'string'
     ? String(design.aod.backgroundImage).trim()
     : '';
+  /* FX-2666：源稿声明的「息屏隐藏」层（visible:false）不再当成 AOD 元素层水合到简易编辑器；
+     但旧稿可能带着这些层，且用户可能删除跟随亮屏复制进 AOD 的层 —— `aodHiddenIds` 记录
+     这些被删的源/亮屏组件 id，渲染混合稿时写成显式 visible:false 覆盖，不能像以前那样
+     把覆盖整个扔掉（扔掉后亮屏层会继承回来，看起来就是息屏莫名出现控件槽、删又删不掉）。 */
+  const aodHiddenIds = new Set((Array.isArray(design?.sourceEditModel?.aodHiddenIds) ? design.sourceEditModel.aodHiddenIds : []).map(String));
   if (design.aod && Array.isArray(design.aod.layers)
     && (design.aod.layers.length > 0
       || (Array.isArray(srcAodEarly.components) && srcAodEarly.components.length > 0)
       || srcAodEarly.background
       || aodBgEdited
-      || Boolean(aodBgImage))) {
+      || Boolean(aodBgImage)
+      || aodHiddenIds.size > 0)) {
     const srcAod = srcAodEarly;
     const srcAodComps = Array.isArray(srcAod.components) ? srcAod.components : [];
     const aodSourceIds = new Set(srcAodComps.map((c) => String(c?.id || '')));
@@ -843,13 +877,17 @@ export function buildHybridDesignFromSource(design) {
       aodLayerById.set(String(layer.id), layer);
     }
     const initialAod = new Set((Array.isArray(design.sourceAodIds) ? design.sourceAodIds : []).map(String));
+    const allAodRemoved = !design.aod.layers.length && srcAodComps.length > 0
+      && srcAodComps.every((ov, oi) => (ov && typeof ov === 'object' ? ov.visible === false : false)
+        || deleted.has(sourceRefKey('aod', ov?.id, oi)));
     const nextAod = [];
+    const hiddenCovered = new Set();
     for (let oi = 0; oi < srcAodComps.length; oi++) {
       const ov = srcAodComps[oi];
       if (!ov || typeof ov !== 'object') continue;
       const id = String(ov?.id ?? '');
       const refKey = sourceRefKey('aod', ov?.id, oi);
-      if (deleted.has(refKey)) continue;
+      if (allAodRemoved) continue;
       let layer = aodLayerByKey.get(refKey) || (!hasV2 ? aodLayerById.get(id) : null);
       let copiedLightLayer = false;
       /* 「跟随亮屏」把亮屏层复制进 AOD：它保留 light sourceRef，不是源 AOD 绑定层；
@@ -860,6 +898,14 @@ export function buildHybridDesignFromSource(design) {
           layer = candidate;
           copiedLightLayer = true;
         }
+      }
+      const removedByUser = (deleted.has(refKey) && !layer) || (aodHiddenIds.has(id) && !layer);
+      if (removedByUser) {
+        /* 源稿有同 id 亮屏组件时不能把覆盖删掉，否则亮屏层会继承回 AOD；
+           改成显式隐藏覆盖。AOD 专属组件也保留同一条隐藏覆盖，避免以后重加时复活。 */
+        nextAod.push({...ov, id: ov?.id ?? id, visible: false, opacity: 0});
+        hiddenCovered.add(id);
+        continue;
       }
       if (layer) {
         const explicit = hasV2 && !copiedLightLayer && Boolean(layer.sourceRef) && Boolean(layer.sourceBaseline);
@@ -881,6 +927,17 @@ export function buildHybridDesignFromSource(design) {
         nextAod.push({...ov, visible: false});
       } else {
         nextAod.push(ov);
+      }
+    }
+    /* 被删的亮屏复制层 / 没有源 AOD 覆盖的同 id 亮屏组件：补一条显式隐藏覆盖，
+       否则它会从亮屏继承回息屏（源稿没有 AOD 段时也要能删得掉）。 */
+    if (!allAodRemoved && aodHiddenIds.size) {
+      const outIds = new Set(out.map((comp) => String(comp?.id || '')));
+      for (const id of aodHiddenIds) {
+        if (!id || hiddenCovered.has(id) || !outIds.has(id)) continue;
+        if (nextAod.some((item) => String(item?.id || '') === id)) continue;
+        nextAod.push({id, visible: false, opacity: 0});
+        hiddenCovered.add(id);
       }
     }
     for (const layer of design.aod.layers) {

@@ -10,9 +10,9 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import Animated, {useAnimatedStyle, useSharedValue, withTiming, FadeIn, runOnJS} from 'react-native-reanimated';
+import Animated, {useAnimatedStyle, useReducedMotion, useSharedValue, withTiming, FadeIn, runOnJS} from 'react-native-reanimated';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
-import {easing, motionMs} from '../../design/motion';
+import {easing, motionMs, reactionPop} from '../../design/motion';
 import {clearDetailOrigin, getDetailOrigin} from '../../ui/detailOrigin';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useNavigation, useRoute, useFocusEffect, type RouteProp} from '@react-navigation/native';
@@ -170,6 +170,22 @@ export function DetailScreen() {
   const [forcedState, setForcedState] = useState<'auto' | InstallState>('auto');
   const [liked, setLiked] = useState(false);
   const [likes, setLikes] = useState(0);
+  /* FX-2669（站长）：点赞 / 收藏 / 分享都要有轻微动画 —— 只弹图标本身，不抖整行布局。
+     系统「减弱动效」开启时不播放（复用 Reanimated 统一判据），时长/曲线全部来自 design/motion。 */
+  const reduceMotion = useReducedMotion();
+  const likePulse = useSharedValue(1);
+  const favPulse = useSharedValue(1);
+  const sharePulse = useSharedValue(1);
+  const playReaction = useCallback((pulse: {value: number}) => {
+    if (reduceMotion) return;
+    pulse.value = 1;
+    pulse.value = reactionPop();
+  }, [reduceMotion]);
+  const likeIconStyle = useAnimatedStyle(() => ({transform: [{scale: likePulse.value}]}));
+  const favIconStyle = useAnimatedStyle(() => ({
+    transform: [{scale: favPulse.value}, {rotate: `${(favPulse.value - 1) * 45}deg`}],
+  }));
+  const shareIconStyle = useAnimatedStyle(() => ({transform: [{scale: sharePulse.value}]}));
   /* 2026-12-16（站长：改编 = 下载这款表盘，再问简易/完整编辑器；逻辑同 Link） */
   const [remixBusy, setRemixBusy] = useState(false);
   const [remixProgress, setRemixProgress] = useState<number | null | undefined>(undefined);
@@ -203,6 +219,7 @@ export function DetailScreen() {
   const toggleLike = useCallback(async () => {
     if (!design) return;
     const next = !liked;
+    playReaction(likePulse);
     setLiked(next);
     setLikes(v => Math.max(0, v + (next ? 1 : -1)));
     try {
@@ -224,7 +241,7 @@ export function DetailScreen() {
       setLikes(v => Math.max(0, v + (next ? -1 : 1)));
       toast.show('点赞失败，请稍后再试', 'err');
     }
-  }, [design, liked, account.user, toast]);
+  }, [design, liked, account.user, toast, playReaction, likePulse]);
 
   /* 2026-12-16：改编第一步 —— 下载这款表盘的设计源包（按 Link cloneAsRemix 生成改编稿并先入创作中心），
      完成后弹出「用哪个编辑器改编？」让用户选简易或完整。 */
@@ -383,6 +400,7 @@ export function DetailScreen() {
   const toggleFavorite = useCallback(async () => {
     if (!design) return;
     const adding = !isFavorite(design.id);
+    playReaction(favPulse);
     await toggle(design.id);
     if (account.user) {
       const key = encodeURIComponent(design.key || design.id);
@@ -390,7 +408,7 @@ export function DetailScreen() {
         () => {},
       );
     }
-  }, [design, isFavorite, toggle, account.user]);
+  }, [design, isFavorite, toggle, account.user, playReaction, favPulse]);
 
   /* FX-2237cm：更多改成自己的面板（不再用系统 Alert 菜单）。 */
   const [moreOpen, setMoreOpen] = useState(false);
@@ -410,9 +428,10 @@ export function DetailScreen() {
   /* 2026-12-16：全 App 分享统一走同一个 ShareSheet（二维码 + 下方 App 按钮）。 */
   const [shareOpen, setShareOpen] = useState(false);
   const openShare = useCallback(() => {
+    playReaction(sharePulse);
     setMoreOpen(false);
     setShareOpen(true);
-  }, []);
+  }, [playReaction, sharePulse]);
   const shareKey = String(design?.key || design?.id || '');
   const shareUrl = `${API_BASE}/user#d=${encodeURIComponent(shareKey)}`;
 
@@ -554,8 +573,8 @@ export function DetailScreen() {
     void load();
   }, [load]);
 
-  /* FX-2237bs（站长）：「表盘详情页不应该有评论，会大大增加审核压力」——
-     评论列表与发表入口、以及它们的状态/请求整个移除（服务端接口保留，网页端如需再开）。 */
+  /* FX-2237bs（站长）：「表盘详情页不应该有评论，会大大增加审核压力」；FX-2669 再次确认：
+     表盘详情页评论系统整体移除 —— App 与网页用户端均无评论列表 / 提交框 / 请求（服务端旧接口仅留给跑友反馈复用）。 */
 
   const installState: InstallState = useMemo(() => {
     if (forcedState !== 'auto') return forcedState;
@@ -716,19 +735,25 @@ export function DetailScreen() {
           {/* 点赞 / 收藏 / 分享 / 更多：网页有的能力在 App 里补齐，不再只留一个心。 */}
           <View style={styles.actions}>
             <Pressable onPress={() => void toggleLike()} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="点赞">
-              <Icon name="heart" size={22} color={liked ? 'accent' : 'ink'} filled={liked} />
+              <Animated.View style={likeIconStyle}>
+                <Icon name="heart" size={22} color={liked ? 'accent' : 'ink'} filled={liked} />
+              </Animated.View>
               <Text variant="label" weight="700" color={liked ? 'accent' : 'muted'}>
                 点赞{likes > 0 ? ` ${likes}` : ''}
               </Text>
             </Pressable>
             <Pressable onPress={() => void toggleFavorite()} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="收藏">
-              <Icon name="star" size={22} color={favorited ? 'accent' : 'ink'} filled={favorited} />
+              <Animated.View style={favIconStyle}>
+                <Icon name="star" size={22} color={favorited ? 'accent' : 'ink'} filled={favorited} />
+              </Animated.View>
               <Text variant="label" weight="700" color={favorited ? 'accent' : 'muted'}>
                 收藏
               </Text>
             </Pressable>
             <Pressable onPress={openShare} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="分享">
-              <Icon name="share" size={22} color="ink" />
+              <Animated.View style={shareIconStyle}>
+                <Icon name="share" size={22} color="ink" />
+              </Animated.View>
               <Text variant="label" weight="700" color="muted">
                 分享
               </Text>

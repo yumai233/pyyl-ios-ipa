@@ -183,7 +183,7 @@ export function makeLayer(kind: LayerKind, index: number): Layer {
         : kind === 'seconds'
         ? '36'
         : kind === 'date'
-        ? 'MM月DD日'
+        ? '12/07'
         : kind === 'text'
         ? '文字'
         : undefined,

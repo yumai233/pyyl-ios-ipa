@@ -10,7 +10,7 @@
  *   · 官方：`/api/editor/official-icons`（高驰官方模板抽出的真实 PNG 帧）。
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActivityIndicator, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {ActivityIndicator, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {colors, radius, space} from '../design/tokens';
 import {Text} from '../ui/Text';
 import {Pressable} from '../ui/Pressable';
@@ -28,11 +28,13 @@ import {
   fetchIconsByIds,
   fetchOfficialIcons,
   fetchOfficialIconBytes,
-  officialIconUrl,
   type LibraryIcon,
   type OfficialIcon,
 } from '../data/remote/iconLibrary';
+import {OfficialIconImage} from './OfficialIconImage';
 import {encodeBase64} from '../data/local/base64';
+import {getAccountToken} from '../web/account/client';
+import {openLoginPrompt} from '../app/loginPrompt';
 
 export type IconPickChoice =
   | {kind: 'glyph'; id: string; label: string; paint?: {viewBox?: string; paths: Array<Record<string, any>>}}
@@ -86,6 +88,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
   const [officialLoading, setOfficialLoading] = useState(false);
   const [officialLoaded, setOfficialLoaded] = useState(false);
   const [officialError, setOfficialError] = useState('');
+  const [officialRetry, setOfficialRetry] = useState(0);
 
   const loadOpenManifest = useCallback(async () => {
     if (sources.length) return;
@@ -128,6 +131,14 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
     setOfficialLoading(true);
     setOfficialError('');
     try {
+      /* FX-2663：官方图标帧需要登录引力号（member）才能取；未登录直接说清楚并给登录入口，
+         不再发 500 个必然 401 的请求、格子全空白。 */
+      const token = await getAccountToken();
+      if (!token) {
+        setOfficialIcons([]);
+        setOfficialError('官方图标需要登录引力号后查看（先点「去登录」，再点「重试」）');
+        return;
+      }
       const list = await fetchOfficialIcons({screen, limit: 500});
       setOfficialIcons(list);
       setOfficialLoaded(true);
@@ -171,6 +182,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
 
   const pickOfficial = async (asset: OfficialIcon) => {
     setBusyKey(`official:${asset.id}`);
+    setOfficialError('');
     try {
       const bytes = await fetchOfficialIconBytes(asset);
       if (bytes?.length) {
@@ -178,8 +190,8 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
         onPick({kind: 'image', dataUrl, label: asset.key.replace(/_icon$/, '') || '官方图标'});
         onClose();
       }
-    } catch {
-      /* 单张失败保持面板打开 */
+    } catch (e) {
+      setOfficialError(String((e as Error)?.message || '官方图标下载失败'));
     } finally {
       setBusyKey('');
     }
@@ -361,16 +373,36 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                     scaleTo={0.92}
                     containerStyle={styles.cellWrap}
                     style={styles.cell}>
-                    <Image
-                      source={{uri: officialIconUrl(asset)}}
+                    <OfficialIconImage
+                      key={`${asset.id}:${officialRetry}`}
+                      asset={asset}
                       style={styles.officialImg}
                       resizeMode="contain"
+                      onError={message => setOfficialError(prev => prev || message)}
                     />
                     <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
                       {busyKey === `official:${asset.id}` ? '加载中…' : asset.key.replace(/_icon$/, '')}
                     </Text>
                   </Pressable>
                 ))}
+              {officialError ? (
+                <View style={{width: '100%', gap: 6}}>
+                  <Text variant="label" color="warn">{officialError}</Text>
+                  <View style={{flexDirection: 'row', gap: 8}}>
+                    {/登录/.test(officialError) ? (
+                      <Pressable onPress={() => openLoginPrompt('官方图标需要登录引力号')} scaleTo={0.96} style={styles.moreBtn}>
+                        <Text variant="label" weight="700" color="accent">去登录</Text>
+                      </Pressable>
+                    ) : null}
+                    <Pressable
+                      onPress={() => { setOfficialError(''); setOfficialRetry(v => v + 1); }}
+                      scaleTo={0.96}
+                      style={styles.moreBtn}>
+                      <Text variant="label" weight="700" color="accent">重试</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
               {!officialIcons.some(asset => `${asset.key} ${asset.category}`.toLowerCase().includes(query.trim().toLowerCase())) ? (
                 <Text variant="label" color="muted2">没有匹配的官方图标。</Text>
               ) : null}
@@ -380,6 +412,24 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
               <Text variant="label" color="muted2" align="center">
                 {officialError || '还没有官方图标索引：先导入一份高驰官方表盘，或稍后再试。'}
               </Text>
+              {officialError ? (
+                <View style={{flexDirection: 'row', gap: 8, marginTop: 8}}>
+                  {/登录/.test(officialError) ? (
+                    <Pressable
+                      onPress={() => openLoginPrompt('官方图标需要登录引力号')}
+                      scaleTo={0.96}
+                      style={styles.moreBtn}>
+                      <Text variant="label" weight="700" color="accent">去登录</Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    onPress={() => { setOfficialLoaded(false); setOfficialError(''); void loadOfficial(); }}
+                    scaleTo={0.96}
+                    style={styles.moreBtn}>
+                    <Text variant="label" weight="700" color="accent">重试</Text>
+                  </Pressable>
+                </View>
+              ) : null}
             </View>
           )
         ) : null}

@@ -131,7 +131,8 @@ export function Slider({
 
   const stepBy = (dir: -1 | 1) => {
     const next = quantize(value + dir * step);
-    onLive?.(next);
+    /* FX-2666：点一次 − / + 只提交一次（以前先 onLive 再 onCommit，同一次点击触发两遍
+       patch/重渲染，连续点几下就把预览队列堆起来，看起来像「图标移动有延迟」）。 */
     onCommit(next);
   };
 

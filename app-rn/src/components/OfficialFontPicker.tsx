@@ -37,7 +37,9 @@ const KINDS: {id: OfficialFontKind; label: string}[] = [
   {id: 'month', label: '月份'},
 ];
 
-const PAGE = 40;
+/* FX-2663：一页 20 套（服务端 thumb=64 小预览，响应几十 KB）；旧 40 套×4 张原尺寸预览
+   单次 1.5MB，手机网络超时后一直转圈并报「官方字体没读出来」。 */
+const PAGE = 20;
 
 function screenLabelOf(screen: number): string {
   const sc = Number(screen) || 0;
@@ -91,12 +93,22 @@ export function OfficialFontPicker({
   const [favs, setFavs] = useState<string[]>([]);
   /* 服务端 screens 桶到达前先请求「全部」；之后只有确实存在该机型的专属桶才传 screen 过滤。 */
   const screensRef = useRef<{screen: number; count: number}[]>([]);
+  const loadSeq = useRef(0);
+  const prevQueryRef = useRef(query);
   const modelOptions = MODEL_OPTIONS;
   const hasOwnBucket = screen === 0 || screens.some(item => item.screen === screen);
 
   useEffect(() => {
     void kv.get<string[]>('official-fonts:fav').then(v => setFavs(Array.isArray(v) ? v : []));
   }, []);
+
+  /* FX-2665：每次打开按当前元素需要的类别回到对应分类（以前 duration 留在上次点的「星期/月份」，
+     给时间/步数选了星期字模 → 种类不匹配，预览正常、表上退回内置小字模）。 */
+  useEffect(() => {
+    if (!visible) return;
+    setKind(initialKind);
+    setRole('');
+  }, [visible, initialKind]);
 
   const toggleFav = async (id: string) => {
     const next = favs.includes(id) ? favs.filter(x => x !== id) : [...favs, id];
@@ -105,52 +117,67 @@ export function OfficialFontPicker({
   };
 
   const load = useCallback(async (nextOffset: number, reset: boolean): Promise<void> => {
+    const seq = ++loadSeq.current;
     setLoading(true);
     setError('');
     setNeedLogin(false);
-    let queryScreen = screen > 0 && screensRef.current.some(item => item.screen === screen) ? screen : 0;
-    const request = (screenArg: number) =>
-      listOfficialFonts({
-        kind,
-        role,
-        screen: screenArg,
-        view,
-        q: query.trim(),
-        offset: nextOffset,
-        limit: PAGE,
-        ids: favOnly ? favs : undefined,
-      });
-    let result = await request(queryScreen);
-    /* 首次打开时还不知道服务端有哪些机型桶：先按「全部」探测；若当前设计机型确有专属桶，
-       再补一次带 screen 的请求（避免 Pace 4 这类有 390 桶的机型打开时变成全部混排）。 */
-    if (result.ok && reset && queryScreen === 0 && screen > 0) {
-      const buckets = result.screens || [];
-      screensRef.current = buckets;
-      setScreens(buckets);
-      if (buckets.some(item => item.screen === screen)) {
-        queryScreen = screen;
-        result = await request(queryScreen);
+    try {
+      let queryScreen = screen > 0 && screensRef.current.some(item => item.screen === screen) ? screen : 0;
+      const request = (screenArg: number) =>
+        listOfficialFonts({
+          kind,
+          role,
+          screen: screenArg,
+          view,
+          q: query.trim(),
+          offset: nextOffset,
+          limit: PAGE,
+          thumb: true,
+          ids: favOnly ? favs : undefined,
+        });
+      let result = await request(queryScreen);
+      if (seq !== loadSeq.current) return;
+      /* 首次打开时还不知道服务端有哪些机型桶：先按「全部」探测；若当前设计机型确有专属桶，
+         再补一次带 screen 的请求（避免 Pace 4 这类有 390 桶的机型打开时变成全部混排）。 */
+      if (result.ok && reset && queryScreen === 0 && screen > 0) {
+        const buckets = result.screens || [];
+        screensRef.current = buckets;
+        setScreens(buckets);
+        if (buckets.some(item => item.screen === screen)) {
+          queryScreen = screen;
+          result = await request(queryScreen);
+          if (seq !== loadSeq.current) return;
+        }
       }
-    }
-    if (!result.ok) {
+      if (!result.ok) {
+        if (reset) {
+          setItems([]);
+          setTotal(0);
+          setHasMore(false);
+        }
+        setError(result.message);
+        setNeedLogin(result.needLogin);
+        setLoading(false);
+        return;
+      }
+      const loaded = result;
+      screensRef.current = loaded.screens || [];
+      setScreens(loaded.screens || []);
+      setItems(prev => (reset ? loaded.items : [...prev, ...loaded.items]));
+      setTotal(loaded.total);
+      setHasMore(loaded.hasMore);
+      setRoles(loaded.roles);
+      setLoading(false);
+    } catch (e) {
+      if (seq !== loadSeq.current) return;
       if (reset) {
         setItems([]);
         setTotal(0);
         setHasMore(false);
       }
-      setError(result.message);
-      setNeedLogin(result.needLogin);
+      setError(String((e as Error)?.message || '官方字体没读出来'));
       setLoading(false);
-      return;
     }
-    const loaded = result;
-    screensRef.current = loaded.screens || [];
-    setScreens(loaded.screens || []);
-    setItems(prev => (reset ? loaded.items : [...prev, ...loaded.items]));
-    setTotal(loaded.total);
-    setHasMore(loaded.hasMore);
-    setRoles(loaded.roles);
-    setLoading(false);
   }, [favOnly, favs, kind, query, role, screen, view]);
 
   /* 打开 / 切机型：默认回到当前设计的机型桶（与网页一致）。 */
@@ -167,16 +194,19 @@ export function OfficialFontPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, kind, role, view, favOnly, screen]);
 
-  /* 搜索防抖。 */
+  /* 搜索防抖：只有关键词真的变了才重读；刚打开弹窗那次由上面「条件变化」统一发一次请求
+     （以前 visible=true 时这里也会再发一次，两笔大响应并发把手机拖超时）。 */
   useEffect(() => {
     if (!visible) return;
+    if (query === prevQueryRef.current) return;
+    prevQueryRef.current = query;
     const timer = setTimeout(() => {
       setOffset(0);
       void load(0, true);
     }, 260);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query]);
+  }, [query, visible]);
 
   /* 收藏变化（在「只看收藏」里取消收藏）⇒ 重读。 */
   useEffect(() => {
@@ -288,7 +318,14 @@ export function OfficialFontPicker({
             </View>
           </View>
         ) : error ? (
-          <Text variant="label" color="warn">{error}</Text>
+          <View style={styles.loginBox}>
+            <Text variant="label" color="warn">{error}</Text>
+            <View style={styles.chips}>
+              <Pressable onPress={() => void load(0, true)} style={styles.chip}>
+                <Text variant="caption" weight="700">重试</Text>
+              </Pressable>
+            </View>
+          </View>
         ) : items.length ? (
           <ScrollView style={styles.list} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
             {fontRows.map((row, rowIndex) => (

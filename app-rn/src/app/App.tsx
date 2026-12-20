@@ -15,8 +15,8 @@ import {ErrorBoundary} from './ErrorBoundary';
 import {EngineHost} from '../engine/host/EngineHost';
 import {DownloadProgressBar} from '../components/DownloadProgressBar';
 
-export const APP_VERSION = '3.42.216';
-export const APP_VERSION_CODE = 311;
+export const APP_VERSION = '3.42.222';
+export const APP_VERSION_CODE = 317;
 
 /**
  * App 根：GestureHandlerRootView → SafeAreaProvider → 数据/收藏/Toast → AppGate。

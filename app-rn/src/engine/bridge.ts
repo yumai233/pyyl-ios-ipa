@@ -1085,6 +1085,16 @@ export function editorDesignFromPackage(
       style: mergedAodStyle,
       binding: mergedAodBinding,
     };
+    /* FX-2666：源稿 AODconfig 里大量条目只是「息屏隐藏」墓碑（visible:false）。
+       以前也把它们水合成简易编辑器里的 AOD 隐藏层：息屏元素面板按种类计数会显示
+       「已加 1 个 控件槽」、还自动选中它；点删除又把这条覆盖整个拿掉 → 亮屏控件槽
+       继承回息屏（「莫名其妙出现控件槽、删不掉」）。隐藏项不属于可编辑 AOD 元素，
+       不水合成层；源快照仍保留它，混合稿/编译继续隐藏。 */
+    if (merged.visible === false) {
+      const hiddenRef = makeSourceRef('aod', override.id, oi);
+      sourceItems.push({mode: 'aod', id: String(override.id ?? ''), index: oi, key: hiddenRef.key, modeled: false});
+      continue;
+    }
     const type = String(merged.type ?? '');
     if (!type) continue;
     const box = (merged.box as Record<string, unknown>) || {};

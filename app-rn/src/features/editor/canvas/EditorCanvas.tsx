@@ -9,6 +9,8 @@ import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {colors, radius} from '../../../design/tokens';
 import type {EditorDesign, Layer} from '../../../domain/types';
 import {Pressable} from '../../../ui/Pressable';
+/* FX-2664：命中盒估算 + 小面积优先的层级 + 拖动同尺寸引导（纯函数，见 SimpleHit.mjs）。 */
+import {hitSizeOfLayer, hitZIndexOf, nearestDragSizeTarget} from '../../../editor-core/SimpleHit.mjs';
 
 type Patch = Partial<Pick<Layer, 'x' | 'y' | 'scale' | 'rotation' | 'w' | 'h' | 'fontSize'>>;
 
@@ -79,15 +81,24 @@ export function EditorCanvas({
   const stableCancel = useCallback(() => cb.current.onDragCancel?.(), []);
   const stableSpriteDecoded = useCallback((uri: string | null) => cb.current.onSpriteDecoded?.(uri), []);
   const layers = scope === 'aod' ? design.aod.layers : design.layers;
+  /* FX-2664：触摸层级 —— 小面积元素在前（zIndex 高），大面积底/时间长盒在后；
+     点哪儿就先由落在手指下的最小元素接住，同面积再按图层层次。 */
+  const layerZ = useMemo<Record<string, number>>(
+    () => hitZIndexOf(layers, (layer: Layer) => (
+      layer.imageLayer === 'background' || layer.kind === 'bgImage' ? 0
+        : layer.imageLayer === 'foreground' ? 2 : 1
+    )) as Record<string, number>,
+    [layers],
+  );
   /* FX-2658：把可见图层换算成画布 px 盒子，供拖动/改尺寸吸附（边缘/中心 + 同尺寸）。
      不按 selectedId 过滤（选择变化不能让 gestures 重建中断正在拖的手势）；在 worklet 里按当前层 id 排除自己。 */
   const snapInfo = useMemo(() => {
     const boxes: Array<{id: string; cx: number; cy: number; w: number; h: number}> = [];
     for (const item of layers) {
       if (!item || item.visible === false) continue;
-      const isBox = item.kind === 'image' || item.kind === 'bgImage' || item.kind === 'shape';
-      const w = Math.max(1, (item.w ?? (isBox ? 0.3 : 0.22)) * size);
-      const h = Math.max(1, (item.h ?? (isBox ? 0.12 : Math.max(0.08, item.fontSize / 466))) * size);
+      const hit = hitSizeOfLayer(item);
+      const w = Math.max(1, hit.w * size);
+      const h = Math.max(1, hit.h * size);
       boxes.push({
         id: String(item.id || ''),
         cx: item.x * size,
@@ -112,21 +123,22 @@ export function EditorCanvas({
       <Pressable
         onPress={() => stableSelect(null)}
         accessibilityLabel="取消选择"
+        containerStyle={[StyleSheet.absoluteFillObject, styles.deselect]}
         style={StyleSheet.absoluteFillObject}
       />
       {layers
         .slice()
         .filter(layer => !onlyLayerId || layer.id === onlyLayerId)
-        .sort((a, b) => {
-          const rank = (l: Layer) =>
-            l.imageLayer === 'background' || l.kind === 'bgImage' ? 0 : l.imageLayer === 'foreground' ? 2 : 1;
-          return rank(a) - rank(b);
-        })
-        .map(layer => (
+        .map((layer, index) => ({layer, index, z: layerZ[String(layer.id || '')] ?? 20}))
+        /* FX-2664：大面积透明热区先挂（在下）、小元素热区后挂（在上），手指点小图标/小数字时
+           不会再被大透明框接走；zIndex 同时给选框/把手让到最上层。 */
+        .sort((a, b) => (a.z !== b.z ? a.z - b.z : a.index - b.index))
+        .map(({layer, z}) => (
           <MemoLayer
             key={`${scope}:${layer.id}`}
             layer={layer}
             size={size}
+            zIndex={z}
             selected={selectedId === layer.id}
             handles={handles}
             contentProvider={contentProvider}
@@ -219,6 +231,7 @@ function nearestSameSize(proposed: number, sizes: number[], threshold: number): 
 function DraggableLayer({
   layer,
   size,
+  zIndex = 20,
   selected,
   contentProvider = 'selection-only',
   dragSpriteUri = null,
@@ -236,6 +249,7 @@ function DraggableLayer({
 }: {
   layer: Layer;
   size: number;
+  zIndex?: number;
   selected: boolean;
   handles?: boolean;
   contentProvider?: string;
@@ -269,11 +283,18 @@ function DraggableLayer({
   const startY = useSharedValue(0);
   const startScale = useSharedValue(1);
   const startRotation = useSharedValue(0);
-  const startW = useSharedValue(layer.w ?? 0.3);
-  const startH = useSharedValue(layer.h ?? 0.12);
+  /* FX-2664：命中盒/选框/拖动提交共用同一套「真实内容尺寸」（缺 w/h 的时间/日期/文字不再固定 0.22）。 */
+  const hitBox = hitSizeOfLayer(layer);
+  const normW = hitBox.w;
+  const normH = hitBox.h;
+  const boxLayer = layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape';
+  const boxW = normW * size;
+  const boxH = normH * size;
+  const startW = useSharedValue(normW);
+  const startH = useSharedValue(normH);
   const startFont = useSharedValue(layer.fontSize);
-  const startBoxW = useSharedValue((layer.w ?? 0.3) * size);
-  const startBoxH = useSharedValue((layer.h ?? 0.12) * size);
+  const startBoxW = useSharedValue(boxW);
+  const startBoxH = useSharedValue(boxH);
   const liveW = useSharedValue(1);
   const liveH = useSharedValue(1);
   const liveFont = useSharedValue(1);
@@ -294,12 +315,6 @@ function DraggableLayer({
   /* FX-2658：吸附参考线（画布 px；-1 = 不显示）。 */
   const guideV = useSharedValue(-1);
   const guideH = useSharedValue(-1);
-  const boxLayer = layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape';
-
-  const normW = layer.w ?? (boxLayer ? 0.3 : 0.22);
-  const normH = layer.h ?? (boxLayer ? 0.12 : Math.max(0.08, layer.fontSize / 466));
-  const boxW = normW * size;
-  const boxH = normH * size;
   const [decodedSpriteUri, setDecodedSpriteUri] = useState<string | null>(null);
   /* 切片是哪一份几何渲染出来的：拖完 commit 后 layer.x/w 会变，但旧切片还是按旧几何画，
      必须继续用切片自己的原点定位，否则松手到新整帧回来之间内容会错位/消失。 */
@@ -414,6 +429,43 @@ function DraggableLayer({
     onChange(layerId, patch);
   }, [layerId, onChange, onDragEnd]);
 
+  /* FX-2664：对齐开启后拖动时吸附了同尺寸 —— 松手把 w/h（文字类连 fontSize）一并落盘，
+     并复用改尺寸那套「冻结旧盒 × 最终缩放」等新整帧上屏，避免先缩回旧尺寸再跳一下。 */
+  const finishDragSnap = useCallback((dx: number, dy: number) => {
+    const nx = x.value / size;
+    const ny = y.value / size;
+    const cx = Math.abs(nx - 0.5) < 0.02 ? 0.5 : Math.min(1, Math.max(0, nx));
+    const cy = Math.abs(ny - 0.5) < 0.02 ? 0.5 : Math.min(1, Math.max(0, ny));
+    const baseW = startBoxW.value;
+    const baseH = startBoxH.value;
+    let kx = boxLayer ? liveW.value : liveFont.value;
+    let ky = boxLayer ? liveH.value : liveFont.value;
+    let patch: Patch = {x: cx, y: cy, scale: scale.value, rotation: rotation.value};
+    if (boxLayer) {
+      const nw = Math.min(1, Math.max(0.05, startW.value * liveW.value));
+      const nh = Math.min(1, Math.max(0.05, startH.value * liveH.value));
+      kx = nw / Math.max(0.0001, startW.value);
+      ky = nh / Math.max(0.0001, startH.value);
+      liveW.value = kx;
+      liveH.value = ky;
+      patch = {...patch, w: nw, h: nh};
+    } else {
+      const fs = Math.min(200, Math.max(8, startFont.value * liveFont.value));
+      const k = fs / Math.max(1, startFont.value);
+      const nw = Math.min(1, Math.max(0.05, startW.value * k));
+      const nh = Math.min(1, Math.max(0.05, startH.value * k));
+      kx = k;
+      ky = k;
+      liveFont.value = k;
+      patch = {...patch, w: nw, h: nh, fontSize: fs};
+    }
+    sawSettleRef.current = false;
+    setResizeFreeze({boxW: baseW, boxH: baseH, kx, ky, nx: cx, ny: cy});
+    onDragEnd(dx, dy);
+    onChange(layerId, patch);
+  }, [boxLayer, layerId, onChange, onDragEnd, liveFont, liveH, liveW, rotation, scale, size,
+    startBoxH, startBoxW, startFont, startH, startW, x, y]);
+
   const beginTransform = useCallback(() => {
     sawSettleRef.current = false;
     setResizeFreeze(null);
@@ -430,8 +482,8 @@ function DraggableLayer({
           guideH.value = -1;
           resizeSx.value = sx;
           resizeSy.value = sy;
-          startW.value = layer.w ?? (boxLayer ? 0.3 : 0.22);
-          startH.value = layer.h ?? (boxLayer ? 0.12 : Math.max(0.08, layer.fontSize / 466));
+          startW.value = normW;
+          startH.value = normH;
           startFont.value = layer.fontSize;
           startBoxW.value = boxW;
           startBoxH.value = boxH;
@@ -592,6 +644,16 @@ function DraggableLayer({
         guideH.value = -1;
         startX.value = x.value;
         startY.value = y.value;
+        startW.value = normW;
+        startH.value = normH;
+        startFont.value = layer.fontSize;
+        startBoxW.value = boxW;
+        startBoxH.value = boxH;
+        liveW.value = 1;
+        liveH.value = 1;
+        liveFont.value = 1;
+        liveShiftX.value = 0;
+        liveShiftY.value = 0;
         dragRawX.value = 0;
         dragRawY.value = 0;
         runOnJS(onSelect)(layerId);
@@ -628,6 +690,44 @@ function DraggableLayer({
               ny += hitY.delta;
               hLine = hitY.line;
             }
+            /* FX-2664：拖动也做同尺寸引导 —— 拖分针靠近/对齐时针时，如果两者宽高已接近
+               （sizeTh 内），把分针的宽高/字号实时吸附成和时针一致并画参考线；松手落盘。 */
+            const sizeTh = Math.max(10, size * 0.06);
+            const same = nearestDragSizeTarget(
+              snapInfo.boxes, layerId, nx, ny, renderBoxW, renderBoxH, th, sizeTh,
+            ) as {snapW: boolean; snapH: boolean; w: number; h: number; changed: boolean; gv: number; gh: number} | null;
+            let sizeApplied = false;
+            if (same) {
+              if (boxLayer) {
+                const nw = same.snapW ? same.w : renderBoxW;
+                const nh = same.snapH ? same.h : renderBoxH;
+                liveW.value = nw / Math.max(1, renderBoxW);
+                liveH.value = nh / Math.max(1, renderBoxH);
+                sizeApplied = true;
+                if (same.changed) {
+                  const fitX = nearestSnapDelta([nx - nw / 2, nx, nx + nw / 2], targets.vLines, th);
+                  if (fitX.line >= 0) { nx += fitX.delta; vLine = fitX.line; } else if (same.gv >= 0) vLine = same.gv;
+                  const fitY = nearestSnapDelta([ny - nh / 2, ny, ny + nh / 2], targets.hLines, th);
+                  if (fitY.line >= 0) { ny += fitY.delta; hLine = fitY.line; } else if (same.gh >= 0) hLine = same.gh;
+                }
+              } else if (same.snapH) {
+                const k = same.h / Math.max(1, renderBoxH);
+                liveFont.value = k;
+                sizeApplied = true;
+                if (same.changed) {
+                  const nw = renderBoxW * k;
+                  const fitX = nearestSnapDelta([nx - nw / 2, nx, nx + nw / 2], targets.vLines, th);
+                  if (fitX.line >= 0) { nx += fitX.delta; vLine = fitX.line; } else if (same.gv >= 0) vLine = same.gv;
+                  const fitY = nearestSnapDelta([ny - same.h / 2, ny, ny + same.h / 2], targets.hLines, th);
+                  if (fitY.line >= 0) { ny += fitY.delta; hLine = fitY.line; } else if (same.gh >= 0) hLine = same.gh;
+                }
+              }
+            }
+            if (!sizeApplied) {
+              liveW.value = 1;
+              liveH.value = 1;
+              liveFont.value = 1;
+            }
           }
           x.value = nx;
           y.value = ny;
@@ -644,9 +744,21 @@ function DraggableLayer({
         const dy = (y.value - startY.value) / size;
         const moved = Math.abs(dx) > 0.4 / size || Math.abs(dy) > 0.4 / size;
         if (moved) {
-          runOnJS(onDragEnd)(dx, dy);
-          runOnJS(commit)();
+          const sizeTouched = Math.abs(liveW.value - 1) > 1e-4
+            || Math.abs(liveH.value - 1) > 1e-4
+            || Math.abs(liveFont.value - 1) > 1e-4;
+          if (sizeTouched) {
+            runOnJS(finishDragSnap)(dx, dy);
+          } else {
+            runOnJS(onDragEnd)(dx, dy);
+            runOnJS(commit)();
+          }
         } else {
+          liveW.value = 1;
+          liveH.value = 1;
+          liveFont.value = 1;
+          liveShiftX.value = 0;
+          liveShiftY.value = 0;
           runOnJS(onDragCancel)();
         }
       });
@@ -696,12 +808,12 @@ function DraggableLayer({
     };
   }, [
     layerId, layerLocked, layer.w, layer.h, layer.fontSize, size, boxLayer, boxW, boxH,
-    renderBoxW, renderBoxH, snap, snapInfo, guideV, guideH,
+    normW, normH, renderBoxW, renderBoxH, snap, snapInfo, guideV, guideH,
     dragging, startW, startH, startFont, startBoxW, startBoxH, liveW, liveH, liveFont,
     liveShiftX, liveShiftY, sliceReady, dragRawX, dragRawY, resizeRawX, resizeRawY,
     resizeSx, resizeSy, gestureMode,
     startX, startY, x, y, startScale, scale, startRotation, rotation,
-    onSelect, onDragStart, onDragCancel, commit, beginTransform, finishResize,
+    onSelect, onDragStart, onDragCancel, commit, beginTransform, finishResize, finishDragSnap,
   ]);
   const {gesture, gTL, gTR, gBL, gBR} = gestures;
 
@@ -773,7 +885,7 @@ function DraggableLayer({
         <Animated.View
           style={[
             styles.layer,
-            {width: renderBoxW, height: renderBoxH},
+            {width: renderBoxW, height: renderBoxH, zIndex},
             anim,
           ]}
           accessibilityLabel={`canvas-layer:${layerId}:${contentProvider}`}>
@@ -781,22 +893,31 @@ function DraggableLayer({
             /* FX-2657：透明切片是整张画布大小（只有当前层有像素），直接整张对齐叠上去、不裁窗：
                以前裁窗只盖住盒子+8%余量，日期/长文字比默认盒子宽时选中/拖动会被裁掉一截；
                整张对齐既逐像素不裁切，也能在位移/缩放时和底图始终对得上。 */
-            <Image
-              source={{uri: dragSpriteUri ?? undefined}}
-              fadeDuration={0}
-              resizeMode="stretch"
-              onLoad={() => {
-                if (latestSpriteUri.current === dragSpriteUri) setDecodedSpriteUri(dragSpriteUri ?? null);
-              }}
+            /* FX-2664：透明整画布切片只负责显示，绝不参与触摸 —— 以前选中一层后它盖满整块画布，
+               手指点哪儿都被这一层接走，必须切页重挂画布才恢复。 */
+            <View
+              pointerEvents="none"
               style={{
                 position: 'absolute',
                 left: -((origin.x - origin.w / 2) * size),
                 top: -((origin.y - origin.h / 2) * size),
                 width: size,
                 height: size,
-                opacity: dragSpriteActive && spriteReady ? 1 : 0,
-              }}
-            />
+              }}>
+              <Image
+                source={{uri: dragSpriteUri ?? undefined}}
+                fadeDuration={0}
+                resizeMode="stretch"
+                onLoad={() => {
+                  if (latestSpriteUri.current === dragSpriteUri) setDecodedSpriteUri(dragSpriteUri ?? null);
+                }}
+                style={{
+                  width: size,
+                  height: size,
+                  opacity: dragSpriteActive && spriteReady ? 1 : 0,
+                }}
+              />
+            </View>
           ) : null}
         </Animated.View>
       </GestureDetector>
@@ -835,6 +956,7 @@ function DraggableLayer({
 
 const MemoLayer = React.memo(DraggableLayer, (a, b) => (
   a.layer === b.layer && a.size === b.size && a.selected === b.selected && a.handles === b.handles
+  && a.zIndex === b.zIndex
   && a.contentProvider === b.contentProvider && a.dragSpriteUri === b.dragSpriteUri
   && a.dragSpriteActive === b.dragSpriteActive && a.settleActive === b.settleActive
   && a.snap === b.snap && a.snapInfo === b.snapInfo
@@ -844,8 +966,11 @@ const MemoLayer = React.memo(DraggableLayer, (a, b) => (
 const styles = StyleSheet.create({
   base: {backgroundColor: colors.panel2, overflow: 'hidden'},
   baseTransparent: {backgroundColor: 'transparent'},
+  /* FX-2664：取消选择底层永远在元素热区（zIndex >= 20）之下，且外层 RNPressable 真正铺满画布。 */
+  deselect: {zIndex: 1},
   layer: {alignItems: 'center', justifyContent: 'center', padding: 2},
-  frame: {position: 'absolute'},
+  /* FX-2664：选框/四角把手永远压在所有透明热区之上，小元素再密也抢不走把手。 */
+  frame: {position: 'absolute', zIndex: 100000},
   guideV: {position: 'absolute', left: 0, top: 0, width: 2, backgroundColor: colors.accent},
   guideH: {position: 'absolute', left: 0, top: 0, height: 2, backgroundColor: colors.accent},
   selected: {

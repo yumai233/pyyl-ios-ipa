@@ -11,6 +11,8 @@
  */
 import RNFS from 'react-native-fs';
 import {designJsonFromEditor, buildHybridDesignFromSource, metricIconAssetId, AOD_BG_IMAGE_ID} from '../../../editor-core/designFromEditor.mjs';
+import {componentsOfLayer} from '../../../editor-core/designFromEditor.mjs';
+import {officialKindFor} from '../../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {previewValues} from '../../../../../src/watchfaces/editor/PreviewSamples.mjs';
 import {
   applyControlSlotPageToComponents,
@@ -121,6 +123,60 @@ function readSourceEntryDataUrl(file: {name?: string; path?: string; dataUrl?: s
   return RNFS.readFile(path, 'base64')
     .then(b64 => (b64 ? `data:${mime};base64,${b64}` : ''))
     .catch(() => '');
+}
+
+/**
+ * FX-2665：简易图层上选的官方字模帧 → 引擎预览/编译共用的 componentId 键表。
+ * 日期层在 designFromEditor 里会拆成 <id>-month / -day / -weekday / 文字，官方字模必须按
+ * 每个实际组件登记，并且只落到用途匹配的组件（星期字模→weekday，数字字模→月/日）。
+ * 种类不匹配的组件记进 mismatched：预览要清掉源稿按旧 sourceDir 解析出来的帧，
+ * 与编译端「无效官方字模按默认字随包栅格」保持同一结果，绝不让预览正常、表上退回小字模。
+ */
+async function layerOfficialFontEntries(
+  layers: any[],
+  toUrl: (uri: string) => Promise<string>,
+  skipOverride?: (layer: any, built: any, id: string) => boolean,
+): Promise<{
+  entries: Record<string, {kind: string; images: string[]; w?: number; h?: number}>;
+  mismatched: Set<string>;
+}> {
+  const entries: Record<string, {kind: string; images: string[]; w?: number; h?: number}> = {};
+  const mismatched = new Set<string>();
+  for (let i = 0; i < (Array.isArray(layers) ? layers.length : 0); i += 1) {
+    const layer = layers[i];
+    if (!layer || layer.visible === false) continue;
+    const font = layer.officialFont;
+    if (!font || !Array.isArray(font.frames) || !font.frames.length) continue;
+    const images: string[] = [];
+    for (const frame of font.frames) {
+      const url = await toUrl(String(frame?.dataUrl || ''));
+      if (url) images.push(url);
+    }
+    if (!images.length) continue;
+    const builtList = componentsOfLayer(layer, i);
+    for (const built of builtList) {
+      if (!built) continue;
+      /* 键必须与 `designFromEditor` 里组件的 id 规则一致（它会过滤非法字符并截断）。 */
+      const id = String((built as any).id || '')
+        .replace(/[^A-Za-z0-9._-]/g, '-')
+        .slice(0, 80);
+      const need = officialKindFor(built);
+      if (!id || !need) continue;
+      const kind = String(font.kind || 'digits');
+      if (kind !== need) {
+        mismatched.add(id);
+        continue;
+      }
+      if (skipOverride && skipOverride(layer, built, id)) continue;
+      entries[id] = {
+        kind,
+        images,
+        w: Number(font.frames[0]?.w) || 0,
+        h: Number(font.frames[0]?.h) || 0,
+      };
+    }
+  }
+  return {entries, mismatched};
 }
 
 async function sourceEntryDataUrl(cache: Map<string, Promise<string>>, file: {name?: string; path?: string; dataUrl?: string; mime?: string}): Promise<string> {
@@ -319,6 +375,29 @@ async function buildSourceBackedWizardPayload(
     }
   }
   const resolved = resolveImportSourceAssets({design: hybrid, entries}) as Record<string, any>;
+  /* FX-2665：简易图层上新选/换的官方字模帧合并进预览（优先于源稿旧 sourceDir 解析结果）；
+     无效/种类不匹配的官方引用清掉，与编译端一样回退默认字，避免预览字号正常但表上退回小字模。 */
+  {
+    const srcOfficialById = new Map<string, string>();
+    for (const comp of [...(Array.isArray(d.sourceDesign?.components) ? d.sourceDesign.components : []),
+      ...(Array.isArray(d.sourceDesign?.modeOverrides?.aod?.components) ? d.sourceDesign.modeOverrides.aod.components : [])]) {
+      const cid = String((comp as any)?.id || '');
+      const fid = String((comp as any)?.style?.officialFont?.id || '');
+      if (cid && fid && !srcOfficialById.has(cid)) srcOfficialById.set(cid, fid);
+    }
+    const baseOfficial = resolved.officialFonts && typeof resolved.officialFonts === 'object' ? resolved.officialFonts : {};
+    const layerFonts = await layerOfficialFontEntries(d.layers || [], toDataUrl, (layer, _built, id) => {
+      if (!layer?.sourceRef) return false;
+      const original = srcOfficialById.get(id);
+      if (!original) return false;
+      return original === String(layer?.officialFont?.id || '') && Boolean(baseOfficial[id]);
+    });
+    const mergedOfficial: Record<string, any> = {...baseOfficial};
+    for (const id of layerFonts.mismatched) delete mergedOfficial[id];
+    for (const [id, entry] of Object.entries(layerFonts.entries)) mergedOfficial[id] = entry;
+    if (Object.keys(mergedOfficial).length) resolved.officialFonts = mergedOfficial;
+    else delete resolved.officialFonts;
+  }
   /* FX-2662：同族组页（电量 / 日期）与槽指标页都不显示源包 `control_*_icon` 透传：
      槽指标页当前图标由组件 `paintIcon` 按该指标自己的绝对坐标画（与编译同一份），
      源包 `control_hr_icon` 等旧透传再贴一层会压在数值/同族日期上（FOCUS 实测）。 */
@@ -621,31 +700,20 @@ export async function buildWizardPayload(
     }
   }
 
-  /* 官方字模：整帧交给引擎（键 = 组件 id，与网页同一个约定）。 */
-  const officialFonts: Record<string, {kind: string; images: string[]; w?: number; h?: number}> = {};
+  /* 官方字模：整帧交给引擎（键 = 实际组件 id，日期拆分后的月/日/星期各自匹配）。 */
+  const layerFonts = await layerOfficialFontEntries(assetLayers, toDataUrl);
   for (const layer of assetLayers) {
-    const font = (layer as {officialFont?: {id?: string; kind?: string; frames?: {dataUrl?: string; w?: number; h?: number}[]}}).officialFont;
+    const font = (layer as {officialFont?: {id?: string; frames?: unknown[]}}).officialFont;
     if (!font?.frames?.length) continue;
-    const images: string[] = [];
-    for (const frame of font.frames) {
-      const url = await toDataUrl(String(frame?.dataUrl || ''));
-      if (url) images.push(url);
+    for (const built of componentsOfLayer(layer, 0)) {
+      const id = String((built as any)?.id || '');
+      if (!id || layerFonts.mismatched.has(id)) continue;
+      if (!layerFonts.entries[id] && !warnings.some(w => w.includes(`FONT_MISSING:${String(font.id || '')}`))) {
+        warnings.push(`FONT_MISSING:${String(font.id || '')}`);
+      }
     }
-    if (!images.length) {
-      warnings.push(`FONT_MISSING:${String(font.id || '')}`);
-      continue;
-    }
-    /* 键必须与 `designFromEditor` 里组件的 id 规则一致（它会过滤非法字符并截断）。 */
-    const layerKey = String((layer as {id?: string}).id || '')
-      .replace(/[^A-Za-z0-9._-]/g, '-')
-      .slice(0, 80);
-    officialFonts[layerKey] = {
-      kind: String(font.kind || 'digits'),
-      images,
-      w: Number(font.frames[0]?.w) || 0,
-      h: Number(font.frames[0]?.h) || 0,
-    };
   }
+  const officialFonts = layerFonts.entries;
 
   /* FX-2633：自建稿的息屏预览也必须真正切到 AOD 视图（以前只交了带 modeOverrides 的亮屏
      design，引擎不会替我们 applyModeOverrides ⇒ 点息屏预览画面完全不变/仍显示亮屏元素）。

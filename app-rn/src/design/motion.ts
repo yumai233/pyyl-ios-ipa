@@ -182,6 +182,15 @@ export function likePop() {
     );
 }
 
+/** 详情点赞 / 收藏 / 分享的轻微弹动：1 → 1.2 → 1（260ms 弹簧，只弹图标不抖布局）。 */
+export function reactionPop() {
+  if (!motionEnabled()) return withTiming(1, {duration: 0});
+  return withSequence(
+    withTiming(1.2, {duration: motionMs(90), easing: easing.spring}),
+    withTiming(1, {duration: motionMs(dur.accent - 90), easing: easing.spring}),
+  );
+}
+
 /** 进场延迟：网页卡片网格 28ms 一档、封顶 200ms。 */
 export function enterDelay(index: number, step = 28, max = 200): number {
   return motionDelay(Math.min(index * step, max));

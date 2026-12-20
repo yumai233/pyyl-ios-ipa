@@ -11,6 +11,8 @@ import {Button} from '../../../ui/Button';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {ColorField} from './ColorField';
 import {photoDataUrl} from './photoData';
+import {componentOfLayer} from '../../../editor-core/designFromEditor.mjs';
+import {officialKindFor} from '../../../../../src/watchfaces/editor/DesignFontExport.mjs';
 
 type Props = {
   layer: Layer | null;
@@ -40,7 +42,6 @@ const TEXT_KINDS = new Set<Layer['kind']>([
   'calories',
   'heart',
   'battery',
-  'progress',
   'slot',
   'text',
 ]);
@@ -162,8 +163,17 @@ export function StyleControls({
   const isImage = layer.kind === 'image' || layer.kind === 'bgImage';
   const isShape = layer.kind === 'shape';
   const isSlot = layer.kind === 'slot';
-  /* FX-2630：单独添加的步数 / 心率 / 卡路里也能换图标（与控件槽共用同一个三类图标选择器）。 */
-  const metricIconLabel = layer.kind === 'steps' ? '步数' : layer.kind === 'heart' ? '心率' : layer.kind === 'calories' ? '卡路里' : '';
+  /* FX-2668（站长）：「输入文字没办法用官方字模，就不要显示官方字模按钮；哪个元素支持什么功能
+     就显示对应菜单卡」。官方字模能落哪些层与网页/编译共用 `officialKindFor` 一份判据
+     （普通输入文字 / 进度没有官方字模；时间、日期、数据、电量、控件槽才有）。 */
+  const layerComponent = componentOfLayer(layer, 0);
+  const officialKind = layerComponent ? String(officialKindFor(layerComponent) || '') : '';
+  const canUseOfficialFont = Boolean(officialKind);
+  /* 非文字 / 非形状 / 非图片（如进度）只给主色卡（与网页简易向导 graphicColor 同口径）。 */
+  const isGraphicColor = !isText && !isShape && !isImage;
+  /* FX-2630：单独添加的步数 / 心率 / 卡路里也能换图标（与控件槽共用同一个三类图标选择器）。
+     FX-2666：电量也能换图标（选中后按静态图标槽画，百分比数字自动让位，预览=表上）。 */
+  const metricIconLabel = layer.kind === 'steps' ? '步数' : layer.kind === 'heart' ? '心率' : layer.kind === 'calories' ? '卡路里' : layer.kind === 'battery' ? '电量' : '';
   const canPickMetricIcon = Boolean(metricIconLabel);
   const shadowOn = (layer.shadowBlur ?? 0) > 0;
   const glowOn = (layer.glow ?? 0) > 0;
@@ -182,6 +192,38 @@ export function StyleControls({
   const iconSheetTitle = isSlot ? slotIconTitle : `换图标（${metricIconLabel}）`;
 
   const setSlot = (patch: Partial<Layer>) => onCommit(patch);
+
+  /* FX-2666：图标大小与位置（大小 / 左右 / 上下）抽成同一份 —— 控件槽和单加的心率/步数/
+     卡路里/电量都用它；拖动时 onLive 实时改（不再等松手才动），− / + 由 Slider 单次提交。 */
+  const iconPositionRows = (
+    <>
+      <RangeRow
+        label="大小"
+        value={layer.iconScale ?? 1}
+        min={0.5}
+        max={3}
+        step={0.05}
+        onLive={v => onLive({iconScale: v})}
+        onCommit={v => onCommit({iconScale: v})}
+      />
+      <RangeRow
+        label="左右"
+        value={layer.iconOffsetX ?? 0}
+        min={-300}
+        max={300}
+        onLive={v => onLive({iconOffsetX: v})}
+        onCommit={v => onCommit({iconOffsetX: v})}
+      />
+      <RangeRow
+        label="上下"
+        value={layer.iconOffsetY ?? 0}
+        min={-300}
+        max={300}
+        onLive={v => onLive({iconOffsetY: v})}
+        onCommit={v => onCommit({iconOffsetY: v})}
+      />
+    </>
+  );
 
   const pickImage = () =>
     launchImageLibrary(
@@ -262,6 +304,12 @@ export function StyleControls({
         </Section>
       ) : null}
 
+      {isGraphicColor ? (
+        <Section title="颜色">
+          <ColorField label="颜色" value={layer.color || '#FF5A1F'} onChange={c => onCommit({color: c})} />
+        </Section>
+      ) : null}
+
       {isText ? (
         <>
           <Section title="颜色">
@@ -337,9 +385,9 @@ export function StyleControls({
               <View style={styles.fontRow}>
                 {(
                   [
-                    ['official', '官方字库', 'star'],
-                    ['open', '开源字体', 'text'],
-                    ['upload', '上传字体', 'image'],
+                    ...(canUseOfficialFont ? [['official', '官方字库', 'star'] as const] : []),
+                    ['open', '开源字体', 'text'] as const,
+                    ['upload', '上传字体', 'image'] as const,
                   ] as const
                 ).map(([kind, label, icon]) => (
                   <Pressable
@@ -390,22 +438,23 @@ export function StyleControls({
       ) : null}
 
       {canPickMetricIcon ? (
-        <Section title="图标">
-          <Button label={`换图标（${metricIconLabel}）`} onPress={() => setIconOpen(true)} full />
-          {layer.iconGlyph || layer.iconImage ? (
-            <Pressable
-              onPress={() => onCommit({iconGlyph: undefined, iconImage: undefined, iconPaint: undefined})}
-              scaleTo={0.98}
-              style={styles.linkRow}>
-              <Text variant="label" color="accent">
-                恢复默认图标
-              </Text>
-            </Pressable>
-          ) : null}
-          <Text variant="label" color="muted2" style={styles.note}>
-            支持内置图标、开源图标库（Bootstrap / Phosphor…）和高驰官方图标；选中的图标会随表盘一起发布。
-          </Text>
-        </Section>
+        <>
+          <Section title="图标">
+            <Button label={`换图标（${metricIconLabel}）`} onPress={() => setIconOpen(true)} full />
+            {layer.iconGlyph || layer.iconImage ? (
+              <Pressable
+                onPress={() => onCommit({iconGlyph: undefined, iconImage: undefined, iconPaint: undefined})}
+                scaleTo={0.98}
+                style={styles.linkRow}>
+                <Text variant="label" color="accent">
+                  恢复默认图标
+                </Text>
+              </Pressable>
+            ) : null}
+          </Section>
+          {/* FX-2666：单加的心率/步数/卡路里/电量也能调图标大小与左右/上下（=图标和数据之间的空隙）。 */}
+          <Section title="图标大小与位置">{iconPositionRows}</Section>
+        </>
       ) : null}
 
       <Section title="位置">
@@ -430,6 +479,7 @@ export function StyleControls({
                   key={label}
                   onPress={() => onCommit({y: Number(y.toFixed(4))})}
                   scaleTo={0.95}
+                  containerStyle={styles.posBtnWrap}
                   style={[styles.posBtn, on && styles.posBtnOn]}>
                   <Text variant="label" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
                     {label}
@@ -450,6 +500,7 @@ export function StyleControls({
                     key={a}
                     onPress={() => onCommit({align: a})}
                     scaleTo={0.95}
+                    containerStyle={styles.posBtnWrap}
                     style={[styles.posBtn, on && styles.posBtnOn]}>
                     <Text variant="label" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
                       {a === 'left' ? '靠左' : a === 'center' ? '居中' : '靠右'}
@@ -523,34 +574,8 @@ export function StyleControls({
               onPress={() => setIconOpen(true)}
               full
             />
-            <Text variant="label" color="muted2" style={styles.note}>
-              支持内置图标、开源图标库（Bootstrap / Phosphor…）和高驰官方图标；选中的图标用于「预览哪个指标」那一项。
-            </Text>
           </Section>
-          <Section title="图标大小与位置">
-            <RangeRow
-              label="大小"
-              value={layer.iconScale ?? 1}
-              min={0.5}
-              max={3}
-              step={0.05}
-              onCommit={v => onCommit({iconScale: v})}
-            />
-            <RangeRow
-              label="左右"
-              value={layer.iconOffsetX ?? 0}
-              min={-300}
-              max={300}
-              onCommit={v => onCommit({iconOffsetX: v})}
-            />
-            <RangeRow
-              label="上下"
-              value={layer.iconOffsetY ?? 0}
-              min={-300}
-              max={300}
-              onCommit={v => onCommit({iconOffsetY: v})}
-            />
-          </Section>
+          <Section title="图标大小与位置">{iconPositionRows}</Section>
 
           <Section title="控件槽">
             <Text variant="label" color="muted2" style={styles.note}>
@@ -827,9 +852,10 @@ const styles = StyleSheet.create({
   fontBtnLabel: {width: '100%', textAlign: 'center'},
   subcap: {marginBottom: space.xs, marginTop: space.xs},
   posRow: {flexDirection: 'row', gap: space.s, marginBottom: space.m},
+  /* FX-2664：ui/Pressable 的 style 在内层，flex:1 必须放外层 containerStyle，三个按钮才等宽且两行左右对齐。 */
+  posBtnWrap: {flex: 1, minWidth: 0},
   posBtnOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
   posBtn: {
-    flex: 1,
     paddingVertical: 8,
     borderRadius: radius.sm,
     backgroundColor: colors.panel2,

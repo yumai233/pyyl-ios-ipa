@@ -624,7 +624,10 @@ export function withFontIds(design, options = {}) {
     const wantsOfficial = dynamicText && Boolean(officialId) && officialKindFor(component) === String(official.kind || "");
     /* FX-1180：默认走**源模板字模**（CorosLink 的默认）。只有显式选了字体（fontFamily）、
        官方字体、或 fontSource="custom" 才生成随包字库；否则 fontId=null，编译链按 FX-1171
-       回退到模板自己的 studio/recovered 字体目录 —— 表上就是官方那套字形。 */
+       回退到模板自己的 studio/recovered 字体目录 —— 表上就是官方那套字形。
+       FX-2665：App 侧的「官方字模种类不匹配 / 模板默认新元素退回内置小字模」由
+       `compilePipeline.normalizeAppTemplateDefaultFonts` 在编译入口收敛成 custom，不动这里
+       的网页/模板默认口径。 */
     const wantsCustom = FONT_COMPONENT_TYPES.has(component.type) && dynamicText
       && (wantsOfficial || merged.fontSource === "custom" || Boolean(family)
         || (options.fallbackToCustom === true && !officialId));

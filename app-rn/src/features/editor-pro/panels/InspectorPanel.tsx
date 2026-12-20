@@ -516,6 +516,7 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
                 onPress={() => editor.command('移动位置', [
                   {op: 'update_component', id: layer.id, patch: {box: {x, y, w, h}}},
                 ])}
+                containerStyle={styles.insBtnWrap}
                 style={[styles.insBtn, on && styles.insBtnOn]}>
                 <Text variant="caption" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>{label}</Text>
               </Pressable>
@@ -534,6 +535,7 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
                   key={a}
                   accessibilityRole="button"
                   onPress={() => patchStyle({align: a})}
+                  containerStyle={styles.insBtnWrap}
                   style={[styles.insBtn, on && styles.insBtnOn]}>
                   <Text variant="caption" weight={on ? '700' : '600'} color={on ? 'accent' : 'muted'}>
                     {a === 'left' ? '靠左' : a === 'center' ? '居中' : '靠右'}
@@ -599,8 +601,9 @@ const styles = StyleSheet.create({
   headMain: {flex: 1, minWidth: 0, gap: 1},
   insSubcap: {marginTop: 4, marginBottom: 6},
   insRow: {flexDirection: 'row', gap: 8, marginBottom: 8},
+  /* FX-2664：flex:1 放外层 containerStyle（ui/Pressable 的 style 在内层），上下/左右两行等宽对齐。 */
+  insBtnWrap: {flex: 1, minWidth: 0},
   insBtn: {
-    flex: 1,
     minHeight: 36,
     alignItems: 'center',
     justifyContent: 'center',

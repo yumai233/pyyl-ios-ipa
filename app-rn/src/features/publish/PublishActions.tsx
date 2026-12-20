@@ -22,7 +22,7 @@ export type PublishMeta = {name: string; description: string; author: string; co
 export type PublishCompiled = {label: string; detail?: string} | null;
 
 export type PublishActionsProps = {
-  /** 默认选中的机型（例如当前连接的手表）；不传就用最高分辨率。 */
+  /** 默认选中的机型 = 表盘自己的目标机型（Link 同口径：跟设计走，不跟连接状态走）；不传才退回 connectedModel/最高分辨率。 */
   initialModel?: PublishModel | null;
   /** 编译结果（显示用什么机型、多大）。 */
   compiled?: PublishCompiled;
@@ -103,13 +103,8 @@ export function PublishActions({
   /* 2026-12-15（站长）：恢复机型切换 —— 默认已连接手表/默认机型，可手动切到任意机型（按所选分辨率编译）。 */
   const [model, setModel] = useState<PublishModel>(initialModel ?? connectedModel ?? DEFAULT_PUBLISH_MODEL);
   const [modelOpen, setModelOpen] = useState(false);
-  /* 2026-12-18（站长）：安装机型跟着「当前连上的那只表」走 —— 用户没手动改过机型时，
-     连上的手表一变，这里就自动换成它，不用用户自己选。手动选过就尊重用户的选择。 */
-  const manualModelRef = useRef(false);
-  useEffect(() => {
-    if (!connectedModel || manualModelRef.current) return;
-    setModel(connectedModel);
-  }, [connectedModel]);
+  /* FX-2667：不再因为「连上的手表变了」就自动把默认机型改成连接的手表 ——
+     表盘自己的目标机型是唯一默认（Link 同口径）；连接了别的表只显示提示和一个手动切换按钮。 */
   const [step, setStep] = useState<1 | 2>(1);
   const [cover, setCover] = useState(coverUri);
   /* 抓封面是异步的：打开安装页后才拿到，到了就换上去（用户不需要手动选图）。 */
@@ -261,8 +256,8 @@ export function PublishActions({
               </Text>
             ) : null}
           </View>
-          {/* 2026-12-18（站长：手机端别让用户在一堆机型里挑）：
-              这里只认「当前已连接的手表」，一颗按钮直接选它；没连手表才退到手动选机型。 */}
+          {/* FX-2667（站长：「机制我希望和 Link 一样」）：安装机型默认跟表盘自己的目标走，
+              不再因为没连手表/连了别的表就被改成默认或连接机型；已连接的手表只做提示和手动切换按钮。 */}
           <View style={styles.card}>
             <Text variant="caption" weight="700" color="muted" align="center">安装到</Text>
             <View style={styles.modelCurrent}>
@@ -286,7 +281,6 @@ export function PublishActions({
                 variant={connectedModel.targetId === model.targetId ? 'ghost' : 'secondary'}
                 full
                 onPress={() => {
-                  manualModelRef.current = false;
                   setModel(connectedModel);
                   setModelOpen(false);
                 }}
@@ -317,7 +311,6 @@ export function PublishActions({
                             <Pressable
                               key={`${item.family}-${item.label}`}
                               onPress={() => {
-                                manualModelRef.current = true;
                                 setModel(item);
                                 setModelOpen(false);
                               }}

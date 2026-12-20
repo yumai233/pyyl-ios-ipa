@@ -28,6 +28,7 @@ import {Sheet} from '../../ui/Sheet';
 import {Button} from '../../ui/Button';
 import {ProCanvas} from './ProCanvas';
 import {CanvasStage} from '../editor/canvas/CanvasStage';
+import {StageNextButton} from '../../components/StageNextButton';
 import {useProEditor, findLayer} from './useProEditor';
 import {tabForComponent} from './tabForComponent';
 import {mark} from '../../app/breadcrumb';
@@ -143,9 +144,10 @@ export function EditorProScreen() {
         return true;
       }
       if (navigation.canGoBack()) {
-        /* FX-2306：离开工程前把当前亮屏画布写进封面并落盘。 */
+        /* FX-2663：离开立刻返回；草稿落盘在后台继续，不再等重渲封面把返回键卡死。 */
         leavingRef.current = true;
-        void editor.save(true, {withCover: true}).finally(() => navigation.goBack());
+        void editor.save(true, {withCover: true}).catch(() => {});
+        navigation.goBack();
         return true;
       }
       return false;
@@ -153,13 +155,14 @@ export function EditorProScreen() {
     return () => sub.remove();
   }, [sheet, addOpen, navigation, editor]);
 
-  /* 任何返回路径（含 iOS 侧滑/手势）都先刷新封面，再真正离开。 */
+  /* 任何返回路径（含 iOS 侧滑/手势）都立刻离开；保存/封面刷新在后台继续。 */
   useEffect(() => {
     const unsub = (navigation as any).addListener('beforeRemove', (event: any) => {
       if (leavingRef.current) return;
       event.preventDefault();
       leavingRef.current = true;
-      void editor.save(true, {withCover: true}).finally(() => navigation.dispatch(event.data.action));
+      void editor.save(true, {withCover: true}).catch(() => {});
+      navigation.dispatch(event.data.action);
     });
     return () => { try { unsub(); } catch { /* 老导航版本无返回值 */ } };
   }, [navigation, editor]);
@@ -929,12 +932,11 @@ export function EditorProScreen() {
       <View style={styles.header}>
         <BackButton
           onPress={() => {
-            /* FX-2306：关闭/返回前刷新封面（当前亮屏画布最新一帧） */
+            /* FX-2663：立刻返回，保存与封面刷新在后台继续，不再卡住左上角返回。 */
             leavingRef.current = true;
-            void editor.save(true, {withCover: true}).finally(() => {
-              if (route.params?.fromCreate) navigation.navigate('Tabs', {screen: 'Create'});
-              else navigation.goBack();
-            });
+            void editor.save(true, {withCover: true}).catch(() => {});
+            if (route.params?.fromCreate) navigation.navigate('Tabs', {screen: 'Create'});
+            else navigation.goBack();
           }}
         />
         <View style={styles.titleBlock}>
@@ -1087,6 +1089,10 @@ export function EditorProScreen() {
                 onGroup={(a, b) => editor.groupWith(a, b)}
                 previewFrameUri={previewFrameUri}
                 renderUri={canvasRenderUri}
+                coverUri={(() => {
+                  const cover = String((editor.project.design as any)?.coverUri || '');
+                  return /^(data:image\/png;base64,|file:|https?:)/i.test(cover) ? cover : null;
+                })()}
                 frameUri={currentRenderUri}
                 dragBaseUri={dragBaseUri}
                 dragVisualKeysReady={Boolean(dragActive && dragPlan.surface === 'engine-drag-base' && dragPlan.uri && dragPlan.sprite)}
@@ -1099,21 +1105,9 @@ export function EditorProScreen() {
               />
               </CanvasStage>
               {pageTarget ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="下一页"
-                  onPress={stepPage}
-                  scaleTo={0.94}
-                  /* 2026-12-15（站长：切到控件槽后「下一页」按钮跑到画面中间）：
-                     ui/Pressable 把 style 放在内层 Animated.View 上、外层 RNPressable 没有定位，
-                     absolute(right/bottom) 就失效被 flex 居中。绝对定位必须放 containerStyle。 */
-                  containerStyle={styles.watchKey}
-                  style={styles.watchKeyInner}>
-                  {/* FX-2237bo（站长）：「右下角那个键不要圆形，像 link 一样贴在表盘上凸出来，像一个拟真按键」 */}
-                  <View style={styles.watchKeyCap}>
-                    <Icon name="chevronRight" size={13} color="muted2" />
-                  </View>
-                </Pressable>
+                /* FX-2669（站长）：推翻旧拟真表键样式，统一用 StageNextButton（Link 风格悬浮按钮，
+                   独立浮在预览区右下角、不是表盘圆形的一部分）。 */
+                <StageNextButton onPress={stepPage} />
               ) : null}
             </View>
           </View>
@@ -1602,42 +1596,7 @@ const styles = StyleSheet.create({
   multiActions: {flexDirection: 'row', alignItems: 'center', gap: 6},
   previewCircle: {alignItems: 'center', justifyContent: 'center'},
   previewScale: {alignItems: 'center', justifyContent: 'center'},
-  /* FX-2307（站长）：「下一页」不要再悬浮在表盘上面；
-     放到整个手表预览区的右下角（预览方块角落、表圈之外），点一下切下一页。 */
-  watchKey: {
-    position: 'absolute',
-    right: 0,
-    bottom: 0,
-    width: 58,
-    height: 28,
-    borderRadius: 6,
-    backgroundColor: '#23262B',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.22)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    shadowColor: '#000000',
-    shadowOpacity: 0.45,
-    shadowRadius: 6,
-    shadowOffset: {width: 0, height: 3},
-    elevation: 8,
-  },
-  watchKeyInner: {
-    flex: 1,
-    alignSelf: 'stretch',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  watchKeyCap: {
-    width: 44,
-    height: 16,
-    borderRadius: 4,
-    backgroundColor: '#3A3F46',
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(255,255,255,0.35)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  /* FX-2669：旧拟真表键三件套已删（唯一形态 = components/StageNextButton）。 */
   sheetHead: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: space.l, paddingBottom: 4},
   addGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, paddingHorizontal: 0},
   addCell: {width: '48%', minHeight: 46, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: radius.md, backgroundColor: colors.sand},

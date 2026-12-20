@@ -12,8 +12,10 @@
  *   · 扫描前不再 **等待** 断连（旧实现里 `await bleSession.disconnect()` 一旦不回，
  *     扫描永远不会开始，界面就「卡住」）——断连放后台，扫描立刻开始；
  *   · 连接成功统一 `rememberDevice`；
- *   · 对齐 Link（C-Link/CorosLink）：**打开软件只恢复登录与已记住设备信息，不碰蓝牙、不自动连表**；
- *     只有用户点「连接 / 连接上次的手表 / 查找手表」时才发起连接。
+ *   · FX-2667（站长：「App 打开后好像不会自己连手表，非得我手动；机制我希望和 Link 一样」）：
+ *     **打开软件 / 回前台 / 进设备页自动静默连回上次那只手表**（bootstrap / connectSilently）——
+ *     只用本机记住的 known[0]，只在已有蓝牙权限时尝试（不弹权限），身份不符直接失败不弹窗；
+ *     失败不挡首屏，用户仍可点「连接上次的手表 / 查找其他手表」手动连。
  *   · 连接时先断旧链 → 身份校验（通过前绝不签名）→ SystemBind 认证 → 对时 → 保持一条会话；
  *     操作排队执行；传输失败由传输层关闭链路。
  *
@@ -84,6 +86,8 @@ type Listener = () => void;
 
 const SCAN_WINDOW_MS = 12_000;
 const DISCONNECT_CAP_MS = 4_000;
+/** FX-2667：静默自动重连的冷却窗口（启动 / 回前台 / 进设备页不重复轰炸蓝牙）。 */
+const SILENT_COOLDOWN_MS = 60_000;
 
 function timeout<T>(task: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -132,6 +136,7 @@ class WatchConnection {
   private pendingScanDevices: ScannedDevice[] = [];
   private scanFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastScanTap = 0;
+  private lastSilentAt = 0;
 
   constructor() {
     bleSession.subscribe(() => this.patch({connected: bleSession.connected}));
@@ -158,6 +163,41 @@ class WatchConnection {
     const known = await listKnownDevices().catch(() => [] as KnownDevice[]);
     this.patch({known});
     return known;
+  }
+
+  /**
+   * FX-2667：启动时自动连回上次记住的手表（AppGate 在恢复登录 + refreshKnown 之后调用）。
+   * 不申请权限、不弹窗、失败安静；启动时只尝试一次。
+   */
+  async bootstrap(): Promise<void> {
+    const known = this.snapshot.known.length ? this.snapshot.known : await this.refreshKnown().catch(() => []);
+    if (!known.length || bleSession.connected) return;
+    await this.connectSilently();
+  }
+
+  /**
+   * FX-2667：后台静默连回 known[0]（上次连接过的手表）。
+   *   · 只在已有蓝牙权限且蓝牙空闲时尝试，不请求权限；
+   *   · 冷却 60 秒（启动 / 回前台 / 进设备页都会调，避免重复发起）；
+   *   · 身份校验不通过、超时都安静失败，保留手动连接入口。
+   */
+  async connectSilently(): Promise<ConnectedWatch | null> {
+    if (bleSession.connected) return bleSession.connected;
+    if (this.snapshot.connectingId || this.snapshot.autoConnecting) return null;
+    const now = Date.now();
+    if (now - this.lastSilentAt < SILENT_COOLDOWN_MS) return null;
+    const known = this.snapshot.known.length ? this.snapshot.known : await this.refreshKnown().catch(() => []);
+    const last = known[0];
+    if (!last) return null;
+    const allowed = await hasBlePermissions().catch(() => false);
+    if (!allowed) return null;
+    this.lastSilentAt = now;
+    this.patch({autoConnecting: true, error: ''});
+    try {
+      return await this.connect({id: last.id, name: last.name || ''}, {mode: 'background'});
+    } finally {
+      this.patch({autoConnecting: false});
+    }
   }
 
   /** 开始扫描。返回 false = 没有蓝牙权限。 */
@@ -384,6 +424,8 @@ class WatchConnection {
 
   async disconnect(): Promise<void> {
     this.stopScan();
+    /* FX-2667：用户主动断开后进入冷却，避免马上被「回前台 / 进设备页」又自动连回来。 */
+    this.lastSilentAt = Date.now();
     try {
       await bleSession.disconnect();
     } finally {

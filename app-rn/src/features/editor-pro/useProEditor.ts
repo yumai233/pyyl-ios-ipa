@@ -8,6 +8,7 @@
  *   · 本文件不渲染任何东西。
  */
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {AppState} from 'react-native';
 import {
   buildScene,
   createBlankProject,
@@ -27,6 +28,7 @@ import {
 } from '../../editor-core';
 import RNFS from 'react-native-fs';
 import {mark} from '../../app/breadcrumb';
+import {normalizeTargetId} from '../../engine/targetId';
 import {getDraft, listDrafts, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
 import {decodeBase64} from '../../data/local/base64';
 import {registerFont, renderDesignPreview} from '../../engine/bridge';
@@ -153,8 +155,10 @@ export const EDITOR_CANVAS_SIZE = 466;
 export function useProEditor(options: Options = {}) {
   const routeDesignId = String(options.designId || '');
   const [draftId, setDraftId] = useState(options.designId ?? newDraftId());
-  /* FX-2237v：编辑阶段不再选机型。草稿里只记一个「画布组」用于回读，不参与编译。 */
-  const [targetId] = useState('pace-4-pro');
+  /* FX-2667：编辑画布仍固定用 466 组，但表盘自己的目标机型（发布默认机型）从入口 targetId
+     或草稿记录里带回来（以前写死 pace-4-pro ⇒ 创建/导入 pacepro 表盘最后一步默认成 p4pro）。 */
+  const requestedTargetId = options.targetId ? normalizeTargetId(String(options.targetId)) : '';
+  const [targetId, setTargetId] = useState(requestedTargetId || 'pace-4-pro');
   const [target] = useState(EDITOR_CANVAS_SIZE);
   const [project, setProject] = useState<EditorProject>(() => {
     const starter = starterDesign({name: '我的表盘'});
@@ -179,6 +183,13 @@ export function useProEditor(options: Options = {}) {
   const [savedAt, setSavedAt] = useState<Date>(() => new Date());
   const [loading, setLoading] = useState(Boolean(options.designId));
   const [loadError, setLoadError] = useState('');
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   /* 2026-12-16：有 designId 时，读到真实工程之前绝不允许保存——否则 starter 会覆盖原草稿。 */
   const loadedRef = useRef(!options.designId);
   const [bin, setBin] = useState<{bytes: Uint8Array; sha256: string; magic: string; model: string} | null>(null);
@@ -211,6 +222,10 @@ export function useProEditor(options: Options = {}) {
       try {
         const pendingProject = takePendingProProject(options.designId as string);
         if (pendingProject) {
+          if (!requestedTargetId) {
+            const pendingDraft = await getDraft(options.designId as string).catch(() => null);
+            if (alive && pendingDraft?.targetId) setTargetId(normalizeTargetId(String(pendingDraft.targetId)));
+          }
           if (!alive) return;
           mark('editorpro:load:pending');
           replaceProject(pendingProject);
@@ -223,6 +238,8 @@ export function useProEditor(options: Options = {}) {
         const stored = await loadStoredProject(options.designId as string);
         mark(`editorpro:load:stored:${stored ? 'yes' : 'no'}`);
         const draft = await getDraft(options.designId as string);
+        /* FX-2667：没显式传 targetId 时，从草稿记录恢复表盘自己的目标机型。 */
+        if (alive && !requestedTargetId && draft?.targetId) setTargetId(normalizeTargetId(String(draft.targetId)));
         const tooBig = takeDraftTooBig();
         const snapshot = stored && stored.entries.length
           ? null
@@ -698,6 +715,7 @@ export function useProEditor(options: Options = {}) {
       if (existing) return {ok: true as const};
       const component = createComponent({type: 'number', existing: (project.design.components ?? []) as any[]});
       if (!component) return {ok: false as const};
+      component.style = {...(component.style ?? {}), fontSource: 'custom'};
       component.binding = {...(component.binding ?? {}), metric: 'chart_page', chartPage: pageId, pageHidden: false};
       component.box = {x: 120, y: 250, w: 560, h: 340};
       component.style = {...(component.style ?? {}), color: '#8CE1C0', fontSize: 28, align: 'center'};
@@ -848,6 +866,7 @@ export function useProEditor(options: Options = {}) {
       }
       const component = createComponent({type: metric === 'heartRate' ? 'heartRate' : 'number', existing: (project.design.components ?? []) as any[]});
       if (!component) return {ok: false as const};
+      component.style = {...(component.style ?? {}), fontSource: 'custom'};
       component.binding = {...(component.binding ?? {}), metric};
       const result = command(`添加 ${{heartRate: '心率', steps: '步数', kcal: '卡路里', exercise: '锻炼时长', stress: '压力', stamina: '体能', sleepScore: '睡眠评分', todayRun: '今日跑步', todayBike: '今日骑行', todaySwim: '今日游泳', todayElev: '今日爬升', weekRun: '本周跑步', weekBike: '本周骑行'}[metric] ?? metric}`, [
         {op: 'add_component', component},
@@ -940,6 +959,13 @@ export function useProEditor(options: Options = {}) {
     (type: string, patch?: {name?: string; binding?: Record<string, any>; box?: Record<string, number>; style?: Record<string, any>}) => {
       const component = createComponent({type, existing: (project.design.components ?? []) as any[]});
       if (!component) return {ok: false};
+      /* FX-2665：官方模板上加的新动态文字元素默认 fontSource:'template'、没有官方字模/字体族；
+         有源模板时编译端 fallbackToCustom=false，旧行为让表上退回内置小字模（预览是默认字体原字号）。
+         显式标 custom，让预览与安装都按同一字号现栅格随包字库。 */
+      if (['time', 'number', 'heartRate', 'date', 'battery'].includes(String(component.type))
+        && !component.style?.officialFont && !String(component.style?.fontFamily || '').trim()) {
+        component.style = {...(component.style ?? {}), fontSource: 'custom'};
+      }
       if (patch?.name) component.name = patch.name;
       if (patch?.binding) component.binding = {...(component.binding ?? {}), ...patch.binding};
       if (patch?.box) component.box = {...(component.box ?? {}), ...patch.box};
@@ -980,7 +1006,11 @@ export function useProEditor(options: Options = {}) {
         {iconGlyph: glyphId || null, iconAssetId: null, iconAssetFile: null, iconStyle: 'simple'},
         `图标：${glyphId || "默认"}` ,
       );
-      if (result.ok) setBindingValue(target.id, 'showIcon', true);
+      if (result.ok) {
+        setBindingValue(target.id, 'showIcon', true);
+        /* FX-2666：完整编辑器给电量选图标也走静态图标通道，否则电量仍画 12 帧、图标选了不生效。 */
+        if (target.type === 'battery') setBindingValue(target.id, 'iconMode', 'static');
+      }
       return result;
     },
     [iconTarget, setStylePatch, setBindingValue, say],
@@ -1006,7 +1036,10 @@ export function useProEditor(options: Options = {}) {
         {iconAssetId: assetId, iconAssetFile: asset.frames[0]?.file || '', iconGlyph: null},
         '官方图标',
       );
-      if (result.ok) setBindingValue(target.id, 'showIcon', true);
+      if (result.ok) {
+        setBindingValue(target.id, 'showIcon', true);
+        if (target.type === 'battery') setBindingValue(target.id, 'iconMode', 'static');
+      }
       return result;
     },
     [project, target, iconTarget, setStylePatch, setBindingValue, say],
@@ -1159,33 +1192,40 @@ export function useProEditor(options: Options = {}) {
       if (!silent) say('草稿还没加载好，先不覆盖');
       return false;
     }
-    setSaving(true);
+    if (mountedRef.current) setSaving(true);
     try {
-      const coverUri = String(options?.coverUri || '').trim()
-        || (options?.withCover ? String(await renderCover() || '').trim() : '');
-      const design = coverUri
-        ? {...(project.design as any), coverUri}
-        : project.design as any;
       const draft: Draft = {
         id: draftId,
         name: project.name,
         targetId,
         updatedAt: new Date().toISOString(),
         // 完整模式的草稿 = 内核 design（DesignKernelSchema），与简易模式同一个草稿信封
-        design,
+        design: project.design as any,
         editorMode: 'advanced',
       };
+      /* FX-2669 铁律：返回/自动保存先把草稿正文落盘（不把保存堵在封面重渲后面）；
+         封面渲染只做补充，拿不到也照常保存正文与完整工程。 */
       await saveDraft(draft);
+      const coverUri = String(options?.coverUri || '').trim()
+        || (options?.withCover ? String(await renderCover() || '').trim() : '');
+      const design = coverUri
+        ? {...(project.design as any), coverUri}
+        : project.design as any;
+      if (coverUri && coverUri !== String((project.design as any)?.coverUri || '')) {
+        await saveDraft({...draft, design, updatedAt: new Date().toISOString()});
+      }
       await saveProProject(draftId, coverUri ? {...project, design} : project);
       host.markSaved();
-      setSavedAt(new Date());
-      if (!silent) say('已保存');
+      if (mountedRef.current) {
+        setSavedAt(new Date());
+        if (!silent) say('已保存');
+      }
       return true;
     } catch (error) {
       if (!silent) say(`保存失败：${String((error as Error).message ?? error)}`);
       return false;
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   }, [draftId, project, targetId, host, say, renderCover, routeDesignId]);
 
@@ -1195,6 +1235,15 @@ export function useProEditor(options: Options = {}) {
      距上次保存累计 2 次改动立刻落盘，否则 1.2s 空转后落盘（拖拽/连续改参数不会每帧写盘）。 */
   const saveRef = useRef(save);
   saveRef.current = save;
+  /* FX-2669 铁律：切后台/锁屏也补存一次（返回路径由 EditorProScreen 的 beforeRemove/返回键/顶栏调用保存）。 */
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', state => {
+      if (state !== 'background' && state !== 'inactive') return;
+      if (!loadedRef.current) return;
+      void saveRef.current(true);
+    });
+    return () => sub.remove();
+  }, []);
   /* FX-2661（站长：打开过的表盘就会去到创作中心草稿，没有例外）：
      完整编辑器载入完成后，只要索引里还没有这个 id，立刻补写一份轻草稿（不写 proProject）。
      这样不管从哪个入口打开（改编 / 官方稿 / 特殊深链），创作中心都不会漏掉这一份。 */

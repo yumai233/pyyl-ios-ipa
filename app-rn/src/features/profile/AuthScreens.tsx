@@ -59,7 +59,7 @@ export function RegisterScreen() {
       <PageHeader title="注册账号" onBack={() => nav.goBack()} />
       <ScrollView contentContainerStyle={styles.body}>
         <Text variant="caption" color="muted" style={styles.hint}>
-          注册后可以收藏、投稿和评论。用的是引力号，不是 COROS 账号。
+          注册后可以收藏、投稿和改编。用的是引力号，不是 COROS 账号。
         </Text>
         <Field label="邮箱" value={email} onChange={setEmail} placeholder="you@example.com" />
         <Field label="显示名（可选）" value={name} onChange={setName} placeholder="别人看到的名字" />

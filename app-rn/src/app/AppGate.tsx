@@ -125,29 +125,34 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
       .catch(() => setOnboarded(true));
   }, []);
 
-  /* 对齐 Link（C-Link / CorosLink）：打开软件只恢复已固化的高驰登录与本机记住的设备列表，
-     **不自动扫描、不自动连表、不申请蓝牙权限**。真正连表只由用户在连接面板/设备页/装机页发起
-     （Link 桌面端 `useCorosWatchLink` 启动同样只轮询状态，连接由用户点 Connect 触发）。 */
+  /* FX-2667（站长：「App 打开后不会自己连手表，非得我手动；机制我希望和 Link 一样」）：
+     启动顺序 = 先恢复高驰登录与本机记住的设备列表（先有账号密钥，自动连上才能做 SystemBind），
+     再静默连回上次记住的手表（watchConnection.bootstrap）。不弹权限、不挡首屏；
+     没有权限 / 不在范围 / 身份不符时安静失败，设备页仍可手动重连或扫描。 */
   useEffect(() => {
     if (onboarded !== true || state !== 'ok') return;
     let alive = true;
     (async () => {
       await auth.restore().catch(() => false);
-      if (alive) void watchConnection.refreshKnown().catch(() => []);
+      if (!alive) return;
+      await watchConnection.refreshKnown().catch(() => []);
+      if (alive) void watchConnection.bootstrap();
     })();
     return () => {
       alive = false;
     };
   }, [onboarded, state]);
 
-  /* 回前台同样只恢复登录态，不发起任何 BLE 操作（对齐 Link：轮询/恢复不重连）。 */
+  /* 回前台：先恢复登录态（如果掉了），再静默连回上次的手表（60 秒冷却，不会频繁轰炸蓝牙）。 */
   useEffect(() => {
     if (onboarded !== true || state !== 'ok') return;
     const sub = AppState.addEventListener('change', next => {
       if (next !== 'active') return;
       if (!auth.isLoggedIn()) {
-        void auth.restore().catch(() => false);
+        void auth.restore().catch(() => false).finally(() => { void watchConnection.connectSilently(); });
+        return;
       }
+      void watchConnection.connectSilently();
     });
     return () => sub.remove();
   }, [onboarded, state]);

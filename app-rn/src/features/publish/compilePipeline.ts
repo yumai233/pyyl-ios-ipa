@@ -18,8 +18,9 @@ import RNFS from 'react-native-fs';
 import {decodeBase64, encodeBase64} from '../../data/local/base64';
 import {PUBLISH_MODELS} from '../../domain/publishModels';
 import {buildProjectPackage} from '../../editor-core/package.mjs';
-import {componentOfLayer, designJsonFromEditor, simpleBackgroundZoom, metricIconAssetBase, buildHybridDesignFromSource as buildHybridDesignFromSourceCore, AOD_BG_IMAGE_ID} from '../../editor-core/designFromEditor.mjs';
+import {componentOfLayer, componentsOfLayer, designJsonFromEditor, simpleBackgroundZoom, metricIconAssetBase, buildHybridDesignFromSource as buildHybridDesignFromSourceCore, AOD_BG_IMAGE_ID} from '../../editor-core/designFromEditor.mjs';
 import {sourceSnapshotRequirement} from '../../editor-core/SourceEditModel.mjs';
+import {normalizeAppTemplateDefaultFonts} from '../../editor-core/AppFontNormalize.mjs';
 import {slotIconKey, stableHash, mimeOfPath} from '../../../../src/watchfaces/editor/ResourceResolver.mjs';
 import {normalizeDesignForPublish} from '../../../../src/watchfaces/editor/DesignRepair.mjs';
 import {buildZipStored} from '../../../../src/watchfaces/editor/DesignPackage.mjs';
@@ -517,10 +518,21 @@ async function collectSimpleFontSources(design: EditorDesignLike): Promise<FontS
         if (url) images.push(url);
       }
       if (!images.length) continue;
-      const key = sanitizeComponentId(layer.id, i);
-      /* 亮屏和息屏同 id 的字模可能是不同字体；引擎按组件 id 取，同 id 用亮屏优先。 */
-      if (scope === 'light' || !sources[key]) {
-        sources[key] = {kind: String(font.kind || 'digits'), images};
+      /* FX-2665：简易日期层会拆成 <id>-month / -day / -weekday / 文字；官方字模键要按每个
+         实际组件 id 登记、且只落到用途匹配的组件上（星期字模只给 weekday，数字字模给月/日）。
+         以前只登记 layer.id：拆开的组件拿不到帧，或整层被错种类字模顶掉 → 表上退回内置小字模。 */
+      const builtComponents = componentsOfLayer(layer, i);
+      const list = builtComponents.length ? builtComponents : [];
+      for (const built of list) {
+        if (!built) continue;
+        const need = officialKindFor(built);
+        const fontKind = String(font.kind || 'digits');
+        if (!need || need !== fontKind) continue;
+        const key = sanitizeComponentId(built.id, i);
+        /* 亮屏和息屏同 id 的字模可能是不同字体；引擎按组件 id 取，同 id 用亮屏优先。 */
+        if (scope === 'light' || !sources[key]) {
+          sources[key] = {kind: fontKind, images};
+        }
       }
     }
   };
@@ -727,6 +739,7 @@ export async function compileSimpleDesign(
      放大到 800；App 直接拿 800 源值，两者在取整上差 1px。这里补同一条 800→466→800 往返，
      与网页发布载荷同一口径（只动几何，不动数据量）。 */
   built.design = toAuthoringCoords(toEditorCoords(built.design as any), {exact: true}) as Record<string, any>;
+  normalizeAppTemplateDefaultFonts(built.design);
 
   /* 2026-12-15（站长：官方模板/官方表盘导入后字体、字模、很多元素丢失）：
      带源稿快照的导入稿走完整编译链：在官方原稿上叠加简单图层改动 + 原始源文件底包，
@@ -798,9 +811,13 @@ export async function compileSimpleDesign(
         design: hybridDesign,
         manifest: (design as any).manifest || null,
       };
+      /* FX-2665：源稿导入的简易稿里用户新选/换过的官方字模帧只存在简易图层上
+         （sourceDesign 里的组件只有 sourceDir/id）——带给完整编译链，避免新官方字模没进包。 */
+      const extraFontSources = await collectSimpleFontSources(design);
       return compileFullProject(hybridProject as any, normalizedTarget, onProgress, {
         publishMeta: (hybridDesign as any).publishMeta || null,
         slotIconImages: Object.fromEntries(slotImageByKey),
+        extraFontSources,
         ...(hybridAssets.length ? {extraAssets: hybridAssets} : null),
       });
     }
@@ -1496,6 +1513,8 @@ export async function compileFullProject(
     author?: string;
     /** FX-2322：简易稿在官方源稿上新加/换过的图片字节（壁纸 bgphoto、img-* 图层等）。 */
     extraAssets?: {id: string; ext: string; bytes: Uint8Array}[];
+    /** FX-2665：简易稿图层上用户选/换的官方字模帧（组件 id → dataURL 帧）。 */
+    extraFontSources?: FontSourceMap;
   } = {},
 ): Promise<CompileOutcome> {
   const normalizedTarget = normalizeTargetId(targetId);
@@ -1507,6 +1526,7 @@ export async function compileFullProject(
     toEditorCoords(normalizeDesignForPublish(project.design).design as Record<string, any>),
     {exact: true},
   ) as Record<string, any>;
+  normalizeAppTemplateDefaultFonts(clean);
   /* 2026-12-18：完整编辑器的本机照片同样转真 PNG —— 设计包内图片资产统一 .png，
      避免 jpg/webp 在服务端或编译链再撞 IMAGE_ASSET_MISSING / *_UNSUPPORTED。 */
   if (clean.background && typeof clean.background === 'object' && typeof clean.background.dataUri === 'string' && clean.background.dataUri) {
@@ -1545,6 +1565,14 @@ export async function compileFullProject(
 
   onProgress?.(null, '正在生成字模…');
   const fontSources = collectFullFontSources(clean, cleanProject, options.extraOfficialFont);
+  /* FX-2665：简易稿图层上最新选/换的官方字模帧优先于源稿解析结果（同键覆盖），
+     这样「在官方模板里给时间/星期/步数换官方字模」预览与安装用同一套帧。 */
+  if (options.extraFontSources && typeof options.extraFontSources === 'object') {
+    for (const [key, entry] of Object.entries(options.extraFontSources)) {
+      if (!entry || !Array.isArray(entry.images) || !entry.images.length) continue;
+      fontSources[key] = {kind: String(entry.kind || 'digits'), images: entry.images.map(String)};
+    }
+  }
   const fontPlan = await buildFontPlan(clean, fontSources, screen, !hasSourceTemplate);
   const extras = await collectFullCompileExtras(clean, cleanProject, screen);
   const configAssetsNative = await collectConfigAssetsNative(clean, screen).catch(() => ({}));

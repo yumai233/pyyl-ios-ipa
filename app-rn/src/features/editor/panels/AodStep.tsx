@@ -79,14 +79,16 @@ export function AodStep({design, selectedId, onAddAodLayer, onSelect, onFollowLi
 
       <View style={styles.grid}>
         {KINDS.map(k => {
-          const count = design.aod.layers.filter(l => l.kind === k.kind).length;
+          /* FX-2666：源稿里 visible:false 的隐藏覆盖不是息屏元素 —— 不计数、不能被选中，
+             否则一进「添加息屏元素」就看到「控件槽 已加 1 个」，其实画面里根本没有。 */
+          const count = design.aod.layers.filter(l => l.kind === k.kind && l.visible !== false).length;
           return (
             <Pressable
               key={k.kind}
               onPress={() => onAddAodLayer(k.kind)}
               onLongPress={() => {
                 /* 长按 = 选中已有的那一个（跟亮屏一样：点加新的，长按改旧的）。 */
-                const existing = design.aod.layers.find(l => l.kind === k.kind);
+                const existing = design.aod.layers.find(l => l.kind === k.kind && l.visible !== false);
                 if (existing && onSelect) onSelect(existing.id);
               }}
               scaleTo={0.97}

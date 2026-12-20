@@ -89,6 +89,49 @@ export async function __resetAccountForTests(): Promise<void> {
   await clearAccountToken();
 }
 
+/** 带 Bearer 取二进制（官方图标帧等需要登录的小图）。 */
+export async function accountGetBytes(
+  path: string,
+  timeoutMs = 15000,
+): Promise<{ok: boolean; status: number; bytes?: Uint8Array; message?: string}> {
+  const token = await getAccountToken();
+  const headers: Record<string, string> = {
+    Accept: 'image/*,application/octet-stream',
+    'X-App-Client': 'pyyl-app',
+    'User-Agent': APP_UA,
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {headers, signal: controller.signal});
+    if (!res.ok) {
+      let message = '';
+      try {
+        const text = await res.text();
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === 'object' && typeof parsed.message === 'string') message = parsed.message;
+        } catch { /* 非 JSON 错误页 */ }
+      } catch { /* 读不到错误正文 */ }
+      return {
+        ok: false,
+        status: res.status,
+        message: message || (res.status === 401 || res.status === 403
+          ? '官方素材需要登录引力号后使用'
+          : `读取失败 HTTP ${res.status}`),
+      };
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (!bytes.length) return {ok: false, status: res.status, message: '返回内容为空'};
+    return {ok: true, status: res.status, bytes};
+  } catch (e) {
+    return {ok: false, status: 0, message: e instanceof Error && /abort/i.test(e.message) ? '读取超时，请检查网络后重试' : String((e as Error)?.message || e)};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** 稳定短哈希：同一条预览路径永远落到同一个缓存文件。 */
 function previewKey(path: string): string {
   let h = 5381;
@@ -120,7 +163,17 @@ export async function accountGetImageUri(path: string): Promise<string> {
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   const res = await fetch(`${API_BASE}${path}`, {headers});
-  if (!res.ok) throw new Error(`预览图读取失败 HTTP ${res.status}`);
+  if (!res.ok) {
+    let message = '';
+    try {
+      const text = await res.text();
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && typeof parsed.message === 'string') message = parsed.message;
+      } catch { /* 非 JSON 错误页 */ }
+    } catch { /* 读不到错误正文 */ }
+    throw new Error(message || `预览图读取失败 HTTP ${res.status}`);
+  }
   const bytes = new Uint8Array(await res.arrayBuffer());
   if (!bytes.length) throw new Error('预览图为空');
   try {

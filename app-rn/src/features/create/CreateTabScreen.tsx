@@ -634,23 +634,32 @@ export function CreateTabScreen({
     const choice = editorChoice;
     if (!choice) return;
     setEditorChoice(null);
-    void saveDraft({
-      id: choice.id,
-      name: choice.name,
-      targetId: choice.targetId,
-      updatedAt: new Date().toISOString(),
-      design: choice.design as any,
-      editorMode: 'advanced',
-    }).catch(() => {});
-    afterClose(() => {
-      leaveOverlay();
-      nav.navigate('EditorPro', {
-        designId: choice.id,
-        targetId: choice.targetId,
-        fromCreate: true,
+    void (async () => {
+      /* FX-2669 铁律：打开过的草稿必须先在磁盘上有一份 —— 先 await 落盘再进编辑器，
+         不再 fire-and-forget 留给内存工程。 */
+      try {
+        await saveDraft({
+          id: choice.id,
+          name: choice.name,
+          targetId: choice.targetId,
+          updatedAt: new Date().toISOString(),
+          design: choice.design as any,
+          editorMode: 'advanced',
+        });
+        setDrafts(await listDrafts().catch(() => []));
+      } catch (e) {
+        toast.show(e instanceof Error ? `草稿保存失败：${e.message}` : '草稿保存失败', 'err');
+      }
+      afterClose(() => {
+        leaveOverlay();
+        nav.navigate('EditorPro', {
+          designId: choice.id,
+          targetId: choice.targetId,
+          fromCreate: true,
+        });
       });
-    });
-  }, [afterClose, editorChoice, leaveOverlay, nav]);
+    })();
+  }, [afterClose, editorChoice, leaveOverlay, nav, toast]);
 
   const chooseSimpleEditor = useCallback(() => {
     const choice = editorChoice;
@@ -1134,7 +1143,8 @@ export function CreateTabScreen({
               setModeOpen(false);
               afterClose(() => {
                 leaveOverlay();
-                nav.navigate('Wizard', {fromCreate: true});
+                /* FX-2667：新建空白简易稿也带上当前选的机型（发布默认机型跟表盘自己的目标走）。 */
+                nav.navigate('Wizard', {fromCreate: true, targetId: activeModelId});
               });
             }}
             scaleTo={0.98}
@@ -1162,7 +1172,8 @@ export function CreateTabScreen({
               setModeOpen(false);
               afterClose(() => {
                 leaveOverlay();
-                nav.navigate('EditorPro', {fromCreate: true});
+                /* FX-2667：把当前选的机型带进完整编辑器（发布默认机型跟表盘自己的目标走）。 */
+                nav.navigate('EditorPro', {fromCreate: true, targetId: activeModelId});
               });
             }}
             scaleTo={0.98}

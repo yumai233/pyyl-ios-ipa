@@ -145,12 +145,13 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
     runRef.current += 1;
     if (busyRef.current) hideDownloadProgress();
   }, []);
-  /** FX-2237v/2026-12-15：默认已连接手表/最高分辨率；发布/安装页里可以切机型。 */
+  /** 当前已连接的手表（只用于提示和手动切换按钮，不再决定默认机型）。 */
   const connectedModel = useMemo(() => {
     const connected = bleSession.connected?.target?.id;
     return PUBLISH_MODELS.find(item => item.targetId === connected) ?? null;
   }, []);
-  const initialModel = connectedModel ?? DEFAULT_PUBLISH_MODEL;
+  /* FX-2667：默认机型跟表盘自己的目标走（Link 口径），不跟连接状态/最高分辨率走。 */
+  const initialModel = PUBLISH_MODELS.find(item => item.targetId === editor.targetId) ?? DEFAULT_PUBLISH_MODEL;
   const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
   const [bins, setBins] = useState<{targetId: string; bytes: Uint8Array; magic: string; sha256: string}[]>([]);
   /* FX-2303：发布的是设计源包 ZIP（本轮编译同一次生成）；BIN 只用于安装。 */

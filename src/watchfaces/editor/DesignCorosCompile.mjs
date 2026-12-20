@@ -79,6 +79,56 @@ import { metricIconReservesText, complicationIconChosen, defaultControlIconGlyph
 import { controlSlotIconDecision } from "./ControlSlotIcons.mjs";
 import { metricIconSlot, textBoxAfterIcon, clampIconScale } from "./IconSlot.mjs";
 
+/* FX-2668：息屏壁纸对齐 Link（`watchfaceCompose.ts#buildAodBackgroundComposition`）——
+   用户调整 AOD 壁纸 / 生成息屏背景时，铺平后的背景写入每个布局的
+   `studio/aod_background/00.png`，`AODconfig.txt` 只改两行：
+     [background_icon_pos]={0,0}
+     [background_icon]=studio\aod_background\00.png
+   未改过息屏背景的源模板仍沿用源包自己的 `background_icon` 与素材。 */
+export const AOD_BACKGROUND_LINK_PATH = "studio/aod_background/00.png";
+export const AOD_BACKGROUND_LINK_CONFIG_VALUE = "studio\\aod_background\\00.png";
+
+function normalizeAodBgRef(value) {
+  return String(value || "").trim().replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^\/+/, "");
+}
+
+/**
+ * 源模板里未改动的息屏背景引用（Link：`backgroundEdited` 为 false 时原样保留模板的
+ * `background_icon` / 素材）。返回 `""` = 用户改过息屏背景（或源包没有/文件缺失），
+ * 此时代码走 Link 的 `studio\aod_background\00.png` 引用。
+ */
+function sourceAodBackgroundIcon({ design, screen, sourceAodText, availableNames }) {
+  const meta = design?.modeOverrides?.aod?.background;
+  if (meta && typeof meta === "object") {
+    if (meta.dataUri) return "";
+    const imageId = String(meta.imageId || "").trim();
+    if (imageId !== "aod_bg_import") return "";
+  }
+  const hit = /^[ \t]*\[background_icon\][ \t]*=[ \t]*([^\r\n]*)/m.exec(String(sourceAodText || ""));
+  const value = hit ? hit[1].trim() : "";
+  if (!value) return "";
+  const rel = normalizeAodBgRef(value);
+  if (!rel) return "";
+  const dir = `watchface_${Number(screen) || 390}x${Number(screen) || 390}`;
+  if (availableNames instanceof Set) {
+    const full = `${dir}/${rel}`;
+    if (!availableNames.has(full) && ![...availableNames].some((name) => name.startsWith(`${full}/`))) return "";
+  }
+  return value;
+}
+
+function importAodBackgroundIcon({ design, screen, importSrc, templateFonts }) {
+  if (!importSrc) return "";
+  const srcScreen = Number(importSrc.screen) || 0;
+  if (!srcScreen || srcScreen !== Number(screen)) return "";
+  return sourceAodBackgroundIcon({
+    design,
+    screen,
+    sourceAodText: importSrc.aodText,
+    availableNames: templateFonts?.available instanceof Set ? templateFonts.available : null,
+  });
+}
+
 const FIRMWARE_TYPES = new Set(["time", "analog", "number", "heartRate", "date", "battery", "progress", "stateIcon"]);
 const BAKED_TYPES = new Set(["text", "image", "shape"]);
 
@@ -651,7 +701,7 @@ function colorValue(style, factor = 1) {
  */
 export function buildCorosConfig({
   design, screen, staticMode = false, mode = "normal", fonts = null, aodOpacity = null, fontMetrics = null, templateFonts = null, fontPad = null, baseStudioDirs = null,
-  baseLayoutPresent = true, baseAssetDirs = null, verbatimConfig = false,
+  baseLayoutPresent = true, baseAssetDirs = null, verbatimConfig = false, preservedAodBgIconValue = undefined,
 } = {}) {
   /* FX-1273：三类层投影成组件后再编（幂等；没有三类层时原样返回）。
      CLINK-G13：设计时主题也在这一层解析，预览与发布读的是同一份。 */
@@ -805,27 +855,18 @@ export function buildCorosConfig({
     }
   }
   const sourceThemeColor = aod ? null : sourceMetaValue("watchface_default_theme_color");
-  /* FX-2627：编辑态源包息屏背景（原始 AODconfig 的 background_icon，如 recovered\group-26\00.png）
-     在用户没改息屏背景时原样沿用；否则改一个亮屏颜色会把息屏背景键偷偷换成 AODbg.png，
-     与 CorosLink（只改被编辑的键）不一致。只认 aod_bg_import 占位、无 dataUri 覆盖、且文件真的在源包里。 */
+  /* FX-2627/FX-2668：编辑态源包息屏背景（原始 AODconfig 的 background_icon，如 recovered\group-26\00.png
+     或 AODbg.png）在用户没改息屏背景时原样沿用；改过息屏壁纸（aod_bg_photo / dataUri / 非 aod_bg_import）
+     才按 Link 的口径写 `studio\aod_background\00.png`。 */
   const preservedAodBgIcon = (() => {
-    if (!aod || !importSrc || srcScreen !== s) return "";
-    const meta = design?.modeOverrides?.aod?.background;
-    if (!meta || typeof meta !== "object") return "";
-    if (String(meta.imageId || "") !== "aod_bg_import" || meta.dataUri) return "";
-    const rawText = String(importSrc.aodText || "");
-    const hit = /^[ \t]*\[background_icon\][ \t]*=[ \t]*([^\r\n]*)/m.exec(rawText);
-    const value = hit ? hit[1].trim() : "";
-    if (!value || /^AODbg\.png$/i.test(value)) return "";
-    const rel = value.replace(/\\/g, "/").replace(/^\.?\//, "");
-    const available = templateFonts?.available;
-    if (available instanceof Set && !available.has(`watchface_${s}x${s}/${rel}`)) return "";
-    return value;
+    if (!aod) return "";
+    if (preservedAodBgIconValue !== undefined) return String(preservedAodBgIconValue || "");
+    return importAodBackgroundIcon({ design, screen: s, importSrc, templateFonts });
   })();
   const lines = [
     `// ${aod ? "AOD" : "R12-b"} generated from design.json`,
     `[background_icon_pos]=${bgOffset}`,
-    `[background_icon]=${aod ? (preservedAodBgIcon || "AODbg.png") : "background.png"}`,
+    `[background_icon]=${aod ? (preservedAodBgIcon || AOD_BACKGROUND_LINK_CONFIG_VALUE) : "background.png"}`,
     `[bg_color]=${aod ? aodBgColor : bgColor}`,
     `[watchface_id]=${watchfaceIdValue}`,
     /* FX-1520y：主题色开关照抄源包（实测官方包一律写 1；我们以前硬写 0；空值也照发）。 */
@@ -4592,6 +4633,12 @@ function compileDesignPackageToCorosBody(input = {}) {
   const metrics800 = metricsForScreen({
     custom: customMetrics, templateMetrics: plan800.fontMetrics, fallbackBuiltin: plan800.fontMetrics, screen: 800, nativeScreen: fontsNativeScreen,
   });
+  /* FX-2668：目标 / 800 两份源 AODconfig 各自读取未编辑的 `background_icon`（Link 保留模板引用）；
+     改过息屏壁纸则返回空，走 `studio\aod_background\00.png`。 */
+  const sourceAodTargetText = input.baseZipBytes ? readBaseConfigText(input.baseZipBytes, layout, "AODconfig.txt") : "";
+  const sourceAod800Text = input.baseZipBytes ? readBaseConfigText(input.baseZipBytes, "watchface_800x800", "AODconfig.txt") : "";
+  const aodBgPreservedTarget = sourceAodBackgroundIcon({ design, screen, sourceAodText: sourceAodTargetText, availableNames: baseNameSet });
+  const aodBgPreserved800 = sourceAodBackgroundIcon({ design, screen: 800, sourceAodText: sourceAod800Text, availableNames: baseNameSet });
   const cfgTarget = buildCorosConfig({ design, screen, staticMode, fonts: parsed.fonts, fontMetrics: metricsTarget, templateFonts: planTarget, fontPad: fontPadTarget, baseStudioDirs, baseLayoutPresent: baseLayoutPresent, baseAssetDirs, verbatimConfig: verbatim });
   const cfg800 = buildCorosConfig({ design, screen: 800, staticMode, fonts: parsed.fonts, fontMetrics: metrics800, templateFonts: plan800, fontPad: fontPad800, baseStudioDirs: baseStudioDirs800, baseLayoutPresent: true, baseAssetDirs: baseAssetDirs800, verbatimConfig: verbatim });
   /* FX-1169：AMOLED 机型生成与当前表同布局的息屏配置；MIP / 静态包不生成。
@@ -4603,10 +4650,10 @@ function compileDesignPackageToCorosBody(input = {}) {
   }
   /* FX-1197：`aodDesign` 已在背景生成前算好（位置/样式/背景合并），这里直接用。 */
   const cfgAodTarget = supportsAodEffective
-    ? buildCorosConfig({ design: aodDesign, screen, staticMode, mode: "aod", fonts: parsed.fonts, aodOpacity, fontMetrics: metricsTarget, templateFonts: planTarget, fontPad: fontPadTarget, baseStudioDirs, baseLayoutPresent: baseLayoutPresent, baseAssetDirs, verbatimConfig: verbatim })
+    ? buildCorosConfig({ design: aodDesign, screen, staticMode, mode: "aod", fonts: parsed.fonts, aodOpacity, fontMetrics: metricsTarget, templateFonts: planTarget, fontPad: fontPadTarget, baseStudioDirs, baseLayoutPresent: baseLayoutPresent, baseAssetDirs, verbatimConfig: verbatim, preservedAodBgIconValue: aodBgPreservedTarget })
     : null;
   const cfgAod800 = supportsAodEffective
-    ? buildCorosConfig({ design: aodDesign, screen: 800, staticMode, mode: "aod", fonts: parsed.fonts, aodOpacity, fontMetrics: metrics800, templateFonts: plan800, fontPad: fontPad800, baseStudioDirs: baseStudioDirs800, baseLayoutPresent: true, baseAssetDirs: baseAssetDirs800, verbatimConfig: verbatim })
+    ? buildCorosConfig({ design: aodDesign, screen: 800, staticMode, mode: "aod", fonts: parsed.fonts, aodOpacity, fontMetrics: metrics800, templateFonts: plan800, fontPad: fontPad800, baseStudioDirs: baseStudioDirs800, baseLayoutPresent: true, baseAssetDirs: baseAssetDirs800, verbatimConfig: verbatim, preservedAodBgIconValue: aodBgPreserved800 })
     : null;
   const warnings = [
     ...(parsed.warnings || []),
@@ -4941,6 +4988,32 @@ function compileDesignPackageToCorosBody(input = {}) {
     || /thmb\.png/i.test(`${cfgFinalTargetText}\n${cfgFinalAodTargetText}`);
   const includeTargetAodBg = Boolean(verbatimAodBg)
     || /AODbg\.png/i.test(`${cfgFinalTargetText}\n${cfgFinalAodTargetText}`);
+  /* FX-2668：Link 口径的息屏背景引用识别（`studio\aod_background\00.png`）。
+     生成/用户改过的息屏背景放到 `<layout>/studio/aod_background/00.png`；
+     未改过的源模板引用原样保留，不覆盖源包文件。 */
+  const configRefValue = (text, key) => {
+    const hit = new RegExp(`^[ \\t]*\\[${String(key).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\][ \\t]*=[ \\t]*([^\\r\\n]*)`, "m").exec(String(text || ""));
+    return hit ? hit[1].trim() : "";
+  };
+  const usesLinkAodBgRef = (value) => normalizeAodBgRef(value).toLowerCase() === AOD_BACKGROUND_LINK_PATH.toLowerCase();
+  const aodTargetUsesLinkBg = Boolean(cfgAodTarget) && usesLinkAodBgRef(configRefValue(cfgFinalAodTargetText, "background_icon"));
+  const aod800UsesLinkBg = Boolean(cfgAod800) && usesLinkAodBgRef(configRefValue(cfgFinalAod800Text, "background_icon"));
+  const aodBgMeta = design?.modeOverrides?.aod?.background;
+  const aodBgUserData = Boolean(aodBgMeta && typeof aodBgMeta === "object" && aodBgMeta.dataUri);
+  const aodLinkTargetData = (() => {
+    if (!aodTargetUsesLinkBg) return null;
+    const preservedFromSource = usesLinkAodBgRef(aodBgPreservedTarget) && !overrideAodBg && !aodBgUserData
+      && baseNameSet.has(`${layout}/${AOD_BACKGROUND_LINK_PATH}`);
+    if (preservedFromSource) return null;
+    return (overrideAodBg || hasOwnAodBg) && aodBackgroundTarget ? aodBackgroundTarget : solidPng(screen, "#000000");
+  })();
+  const aodLink800Data = (() => {
+    if (!aod800UsesLinkBg) return null;
+    const preservedFromSource = usesLinkAodBgRef(aodBgPreserved800) && !overrideAodBg800 && !aodBgUserData
+      && baseNameSet.has(`watchface_800x800/${AOD_BACKGROUND_LINK_PATH}`);
+    if (preservedFromSource) return null;
+    return (overrideAodBg800 || hasOwnAodBg) && aodBackground800 ? aodBackground800 : solidPng(800, "#000000");
+  })();
   const baseLayoutCustomizeRaw = baseEntryBytes(layout, "watchface_customize.png");
   const layoutCustomizeTarget = (() => {
     if (!baseLayoutCustomizeRaw) return null;
@@ -4959,9 +5032,12 @@ function compileDesignPackageToCorosBody(input = {}) {
     ...(includeTargetThmb ? [{ name: `${layout}/thmb.png`, data: thumbTarget }] : []),
     ...(cfgAodTarget ? [
       { name: `${layout}/AODconfig.txt`, data: cfgAodTargetBytes },
+      /* FX-2668：Link 的息屏壁纸引用——`<layout>/studio/aod_background/00.png`。 */
+      ...(aodLinkTargetData ? [{ name: `${layout}/${AOD_BACKGROUND_LINK_PATH}`, data: aodLinkTargetData }] : []),
       /* FX-1199：AOD 专属背景原样用；没有专属背景才压暗亮屏背景（0.55）。 */
       /* FX-1227：没有 AOD 专属背景时，AODbg 必须是**纯黑**（与预览一致）；
-         以前压暗亮屏背景，表上会出现“变暗的亮屏”，正是站长否掉的观感。 */
+         以前压暗亮屏背景，表上会出现“变暗的亮屏”，正是站长否掉的观感。
+         FX-2668：仅源模板未编辑且仍引用 AODbg.png 时保留这一条；生成稿走 Link 的 studio 路径。 */
       ...(includeTargetAodBg ? [{ name: `${layout}/AODbg.png`, data: (overrideAodBg || hasOwnAodBg) && aodBackgroundTarget ? aodBackgroundTarget : solidPng(screen, "#000000") }] : []),
       /* FX-1370：息屏前景层（有才随包，不造空白图）。 */
       ...(foregroundTarget ? [{ name: `${layout}/Fg.png`, data: foregroundTarget }] : []),
@@ -4973,7 +5049,8 @@ function compileDesignPackageToCorosBody(input = {}) {
     { name: "watchface_800x800/watchface_customize.png", data: cover },
     ...(cfgAod800 ? [
       { name: "watchface_800x800/AODconfig.txt", data: Buffer.from(cfgFinalAod800Text, "utf8") },
-      { name: "watchface_800x800/AODbg.png", data: (overrideAodBg800 || hasOwnAodBg) && aodBackground800 ? aodBackground800 : solidPng(800, "#000000") },
+      ...(aodLink800Data ? [{ name: `watchface_800x800/${AOD_BACKGROUND_LINK_PATH}`, data: aodLink800Data }] : []),
+      ...(!aod800UsesLinkBg ? [{ name: "watchface_800x800/AODbg.png", data: (overrideAodBg800 || hasOwnAodBg) && aodBackground800 ? aodBackground800 : solidPng(800, "#000000") }] : []),
       ...(foreground800 ? [{ name: "watchface_800x800/Fg.png", data: foreground800 }] : []),
     ...(aodForeground800 ? [{ name: "watchface_800x800/AODfg.png", data: aodForeground800 }] : []),
     ] : []),

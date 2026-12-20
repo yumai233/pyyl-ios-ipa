@@ -36,7 +36,7 @@ export type OfficialFontsResult =
   | {ok: false; code: string; message: string; needLogin: boolean};
 
 export async function listOfficialFonts(
-  params: {kind?: string; role?: string; screen?: number; limit?: number; q?: string; view?: 'unique' | 'face'; offset?: number; ids?: string[]} = {},
+  params: {kind?: string; role?: string; screen?: number; limit?: number; q?: string; view?: 'unique' | 'face'; offset?: number; ids?: string[]; thumb?: boolean} = {},
 ): Promise<OfficialFontsResult> {
   /* FX-2209：React Native 的 URLSearchParams 没实现 set()，一调就报
      「URLSearchParams.set is not implemented」⇒ 官方字库整页打不开。这里手拼查询串。 */
@@ -47,17 +47,26 @@ export async function listOfficialFonts(
     `view=${params.view === 'face' ? 'face' : 'unique'}`,
     `offset=${encodeURIComponent(String(params.offset ?? 0))}`,
     `limit=${encodeURIComponent(String(params.limit ?? 24))}`,
+    /* FX-2663：App 列表卡片只要小预览（服务端缩到最长边 64px）—— 旧接口 40 套 1.5MB，
+       手机网络容易 30 秒超时，界面一直转圈后报「官方字体没读出来」。 */
+    params.thumb ? 'thumb=64' : '',
     params.q ? `q=${encodeURIComponent(params.q)}` : '',
     params.ids?.length ? `ids=${encodeURIComponent(params.ids.slice(0, 200).join(','))}` : '',
   ]
     .filter(Boolean)
     .join('&');
-  const res = await accountCall('GET', `/api/editor/official-fonts?${query}`, undefined, 30000);
+  let res = await accountCall('GET', `/api/editor/official-fonts?${query}`, undefined, 60000);
+  /* 网络抖动/超时重试一次（与改编下载同一口径）；只有 status=0 才重试，4xx/5xx 不重试。 */
+  if (res.status === 0) {
+    await new Promise(resolve => setTimeout(resolve, 320));
+    res = await accountCall('GET', `/api/editor/official-fonts?${query}`, undefined, 60000);
+  }
   if (res.status !== 200 || res.body?.ok !== true) {
+    const timeoutLike = res.status === 0;
     return {
       ok: false,
-      code: String(res.body?.code ?? `HTTP_${res.status}`),
-      message: String(res.body?.message ?? '官方字体没读出来'),
+      code: String(res.body?.code ?? (timeoutLike ? 'NETWORK_ERROR' : `HTTP_${res.status}`)),
+      message: String(res.body?.message ?? (timeoutLike ? '官方字体库连接超时，请检查网络后重试' : '官方字体没读出来')),
       needLogin: res.status === 401 || res.status === 403,
     };
   }
@@ -101,12 +110,16 @@ export type OfficialFontFramesResult =
   | {ok: false; code: string; message: string; needLogin: boolean};
 
 export async function readOfficialFontFrames(id: string): Promise<OfficialFontFramesResult> {
-  const res = await accountCall('GET', `/api/editor/official-font?id=${encodeURIComponent(id)}`, undefined, 30000);
+  let res = await accountCall('GET', `/api/editor/official-font?id=${encodeURIComponent(id)}`, undefined, 60000);
+  if (res.status === 0) {
+    await new Promise(resolve => setTimeout(resolve, 320));
+    res = await accountCall('GET', `/api/editor/official-font?id=${encodeURIComponent(id)}`, undefined, 60000);
+  }
   if (res.status !== 200 || res.body?.ok !== true) {
     return {
       ok: false,
-      code: String(res.body?.code ?? `HTTP_${res.status}`),
-      message: String(res.body?.message ?? '这套官方字模没取到'),
+      code: String(res.body?.code ?? (res.status === 0 ? 'NETWORK_ERROR' : `HTTP_${res.status}`)),
+      message: String(res.body?.message ?? (res.status === 0 ? '取官方字模超时，请检查网络后重试' : '这套官方字模没取到')),
       needLogin: res.status === 401 || res.status === 403,
     };
   }

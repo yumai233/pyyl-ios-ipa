@@ -31,8 +31,8 @@ import {iconGroups, recommendationScore, recommendationTokens} from './iconCatal
 import {listFonts, previewFontFamily, type FontEntry} from '../../../data/local/fonts';
 import {fetchIconManifest, fetchIconPage, fetchIconsByIds, fetchOfficialIcons, type LibraryIcon, type OfficialIcon} from '../../../data/remote/iconLibrary';
 import {kv} from '../../../data/local/kv';
-import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
 import {OfficialFontPicker} from '../../../components/OfficialFontPicker';
+import {OfficialIconImage} from '../../../components/OfficialIconImage';
 import {OpenFontPicker} from './OpenFontPicker';
 import {corosUserStatus} from '../../../data/remote/corosAccount';
 import {CorosLoginModal} from '../ui/CorosLoginModal';
@@ -43,6 +43,7 @@ import {ConfigAssetCards} from './ConfigAssetCards';
 import {tabForComponent} from '../tabForComponent';
 import {auth} from '../../../ble/auth';
 import {openLoginPrompt} from '../../../app/loginPrompt';
+import {getAccountToken} from '../../../web/account/client';
 import {
   importOfficialTemplate,
   listOfficialTemplates,
@@ -239,6 +240,18 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
   /* FX-2192：官方字模改成**共享弹窗**（与简易编辑器同一个组件），不再在这里内联列表。 */
   const [fontPickerOpen, setFontPickerOpen] = useState(false);
   const [fontKind, setFontKind] = useState<'digits' | 'week' | 'month'>('digits');
+  /* FX-2665：官方字模弹窗默认分类跟随当前选中元素（时间/数据=数字，星期=星期，月份标签=月份），
+     避免给星期元素从数字分类挑字模 → 种类不匹配，预览正常、表上退回内置小字模。 */
+  useEffect(() => {
+    if (!component) return;
+    const part = String(component.binding?.part || '');
+    const next: 'digits' | 'week' | 'month' = component.type === 'date'
+      ? (part === 'weekday' || part === 'week' || component.binding?.showWeekday === true
+        ? 'week'
+        : (part === 'month' && component.style?.monthFormat === 'labels' ? 'month' : 'digits'))
+      : 'digits';
+    setFontKind(next);
+  }, [component?.id, component?.type, component?.binding?.part, component?.binding?.showWeekday, component?.style?.monthFormat]);
   const [animPlaying, setAnimPlaying] = useState(false);
   const [iconSource, setIconSource] = useState<'builtin' | 'open' | 'official'>('builtin');
   /* 2026-12-15（站长）：网页有几个开源图标库（Bootstrap / Phosphor…）可下载可选 —— App 也接同一套接口。 */
@@ -259,6 +272,8 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
   const [iconCategory, setIconCategory] = useState('');
   const [iconQuery, setIconQuery] = useState('');
   const [officialIcons, setOfficialIcons] = useState<OfficialIcon[]>([]);
+  const [officialIconError, setOfficialIconError] = useState('');
+  const [officialIconsReload, setOfficialIconsReload] = useState(0);
   const [iconBusy, setIconBusy] = useState('');
   const [fontLibrary, setFontLibrary] = useState<FontEntry[]>([]);
   const [fontLibraryLoading, setFontLibraryLoading] = useState(false);
@@ -298,21 +313,33 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
   useEffect(() => {
     if (activeTab !== 'icons' || iconSource !== 'official' || officialIcons.length) return;
     let alive = true;
-    setIconBusy('official');
-    void fetchOfficialIcons({screen: editor.target, limit: 200})
-      .then(list => {
+    void (async () => {
+      try {
+        /* FX-2663：官方图标帧需要登录引力号（member）；未登录先说清楚并给登录入口。 */
+        const token = await getAccountToken();
+        if (!token) {
+          if (alive) setOfficialIconError('官方图标需要登录引力号后查看（点「去登录」后回来重试）');
+          return;
+        }
+        if (alive) {
+          setIconBusy('official');
+          setOfficialIconError('');
+        }
+        const list = await fetchOfficialIcons({screen: editor.target, limit: 200});
         if (alive) setOfficialIcons(list);
-      })
-      .catch(() => {
-        if (alive) setOfficialIcons([]);
-      })
-      .finally(() => {
+      } catch (e) {
+        if (alive) {
+          setOfficialIcons([]);
+          setOfficialIconError(String((e as Error)?.message || '官方图标加载失败'));
+        }
+      } finally {
         if (alive) setIconBusy('');
-      });
+      }
+    })();
     return () => {
       alive = false;
     };
-  }, [activeTab, iconSource, officialIcons.length, editor.target]);
+  }, [activeTab, iconSource, officialIcons.length, editor.target, officialIconsReload]);
 
   useEffect(() => {
     void kv.get<string[]>('editor:openIconFavorites').then(v => setOpenFavorites(Array.isArray(v) ? v.filter(Boolean) : []));
@@ -979,7 +1006,7 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
 
       {activeTab === 'icons' && tabAllowed('icons') ? (
         <>
-          <Card title="图标" hint="电池图标四种形态；心率/步数等图标颜色在「颜色」里统一改。">
+          <Card title="图标">
             <Text variant="caption" weight="700" color="muted">电池图标</Text>
             <View style={styles.chipRow}>
               {[
@@ -992,7 +1019,7 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
               ))}
             </View>
           </Card>
-          <Card title="图标库" hint="选中一个数字/心率元素后点图标就会换掉它；官方图标是真实帧（与网页同一组）。">
+          <Card title="图标库">
             <View style={styles.chipRow}>
               {(['builtin', 'open', 'official'] as const).map(id => (
                 <Chip
@@ -1107,14 +1134,28 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
                     }}
                     style={styles.iconCell}
                   >
-                    <Image
-                      source={{uri: `${API_BASE}/api/editor/asset-library/file?id=${encodeURIComponent(asset.id)}&file=${encodeURIComponent(asset.frames[0]?.file || '')}&for=editor`}}
+                    <OfficialIconImage
+                      asset={asset}
                       style={styles.iconImage}
                       resizeMode="contain"
+                      onError={message => setOfficialIconError(prev => prev || message)}
                     />
                     <Text variant="label" color="muted2" numberOfLines={1}>{asset.key.replace(/_icon$/, '')}</Text>
                   </Pressable>
                 ))}
+                {officialIconError ? (
+                  <>
+                    <Text variant="label" color="warn">{officialIconError}</Text>
+                    {/登录/.test(officialIconError) ? (
+                      <Pressable onPress={() => openLoginPrompt('官方图标需要登录引力号')} style={styles.iconCell}>
+                        <Text variant="label" weight="700" color="accent">去登录</Text>
+                      </Pressable>
+                    ) : null}
+                    <Pressable onPress={() => { setOfficialIconError(''); setOfficialIcons([]); setOfficialIconsReload(v => v + 1); }} style={styles.iconCell}>
+                      <Text variant="label" weight="700" color="accent">重试</Text>
+                    </Pressable>
+                  </>
+                ) : null}
                 {iconBusy === 'official' ? <Text variant="label" color="muted2">加载官方图标…</Text> : null}
                 {!officialIcons.length && iconBusy !== 'official' ? (
                   <Text variant="label" color="muted2">还没有官方图标索引：先导入一份你自己的官方表盘。</Text>

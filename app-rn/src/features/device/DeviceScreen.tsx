@@ -211,8 +211,12 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         void loadSlots();
         return;
       }
-      /* 对齐 Link：进设备页只读本机记住的手表，不自动连表；用户点「连接上次的手表」才连。 */
-      void watchConnection.refreshKnown();
+      /* FX-2667：进设备页先读本机记住的手表，再静默自动连回上次那只（60 秒冷却，
+         启动时已连上就直接显示已连接；失败仍有下面的「连接上次的手表 / 查找其他手表」）。 */
+      void (async () => {
+        await watchConnection.refreshKnown().catch(() => []);
+        if (!bleSession.connected) void watchConnection.connectSilently();
+      })();
     }, [loadSlots]),
   );
 

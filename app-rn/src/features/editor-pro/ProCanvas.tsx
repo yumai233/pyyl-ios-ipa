@@ -49,6 +49,8 @@ type Props = {
   previewFrameUri?: string | null;
   /** 引擎用网页同源 DesignRender 渲出的整张 PNG（拖动期可能是底图）；有它就不再自绘图层。 */
   renderUri?: string | null;
+  /** FX-2663：刚进入工程、首帧还没渲好时先显示草稿已有封面（不再转圈圈等首帧）。 */
+  coverUri?: string | null;
   /** 当前完整整帧（不随拖动切成底图）；用于 StableImage 不闪换帧。 */
   frameUri?: string | null;
   /** 拖动底图（静止时也传入用于隐藏预解码）。 */
@@ -79,7 +81,7 @@ type Props = {
   onGuideChange?: (kind: 'v' | 'h', index: number, value: number) => void;
 };
 
-export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, settleDrag, previewFrameUri, renderUri, frameUri, dragBaseUri, dragVisualKeysReady = true, onFrameShown, frameProvider = 'engine-current', frameWaiting = false, frameError = false, onRetryFrame, grid = false, gridSize = 8, ruler = false, snap = true, safeInset = null, guideLines, onGuideChange, dragSpriteUri = null}: Props) {
+export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect, onDragEnd, onZoom, aodDim = 1, onLongPress, onGroup, onDragStart, onDragMove, onDragCancel, coverUri, settleDrag, previewFrameUri, renderUri, frameUri, dragBaseUri, dragVisualKeysReady = true, onFrameShown, frameProvider = 'engine-current', frameWaiting = false, frameError = false, onRetryFrame, grid = false, gridSize = 8, ruler = false, snap = true, safeInset = null, guideLines, onGuideChange, dragSpriteUri = null}: Props) {
   const [dragActive, setDragActive] = useState(false);
   const [dragGuides, setDragGuides] = useState<{v: number[]; h: number[]} | null>(null);
   const [baseDecodedUri, setBaseDecodedUri] = useState<string | null>(null);
@@ -343,6 +345,13 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
       ) : renderUri ? (
         <StableImage
           uri={stableRenderUri}
+          onShownUri={onFrameShown}
+          accessibilityLabel={`canvas-content:${frameProvider}`}
+          style={StyleSheet.absoluteFillObject}
+          resizeMode="contain" />
+      ) : coverUri ? (
+        <StableImage
+          uri={coverUri}
           onShownUri={onFrameShown}
           accessibilityLabel={`canvas-content:${frameProvider}`}
           style={StyleSheet.absoluteFillObject}

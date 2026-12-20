@@ -7,6 +7,7 @@
  *   · `/api/editor/asset-library/file?id=&file=`  官方图标 PNG
  */
 import {API_BASE} from './RemoteMarketRepository';
+import {accountGetBytes, accountGetImageUri} from '../../web/account/client';
 
 export type IconPaint = {
   viewBox: string;
@@ -126,16 +127,57 @@ export async function fetchOfficialIcons(options: {screen?: number; q?: string; 
     }));
 }
 
-/** 官方图标帧的 PNG 地址（与网页 assetLibraryFileUrl 同一条）。 */
-export function officialIconUrl(asset: OfficialIcon, index = 0): string {
+/** 官方图标帧的站内路径（与网页 assetLibraryFileUrl 同一条）。 */
+export function officialIconPath(asset: OfficialIcon, index = 0): string {
   const file = asset.frames[index]?.file || asset.frames[0]?.file || '';
-  return `${API_BASE}/api/editor/asset-library/file?id=${encodeURIComponent(asset.id)}&file=${encodeURIComponent(file)}&for=editor`;
+  return `/api/editor/asset-library/file?id=${encodeURIComponent(asset.id)}&file=${encodeURIComponent(file)}&for=editor`;
+}
+
+/** 官方图标帧的 PNG 绝对地址（仅网页/兼容用；App 取字节必须走带 Bearer 的通道）。 */
+export function officialIconUrl(asset: OfficialIcon, index = 0): string {
+  return `${API_BASE}${officialIconPath(asset, index)}`;
 }
 
 export async function fetchOfficialIconBytes(asset: OfficialIcon, index = 0): Promise<Uint8Array> {
-  const res = await fetch(officialIconUrl(asset, index));
-  if (!res.ok) throw new Error(`图标下载失败 HTTP ${res.status}`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (!bytes.length) throw new Error('图标字节为空');
-  return bytes;
+  /* FX-2663：`/api/editor/asset-library/file?...&for=editor` 要求登录（member）。
+     以前这里裸 `fetch` 不带 Authorization ⇒ 公网/App 永远 401，点官方图标没反应、缩略图全空白。 */
+  const res = await accountGetBytes(officialIconPath(asset, index));
+  if (!res.ok || !res.bytes?.length) throw new Error(res.message || '图标下载失败');
+  return res.bytes;
+}
+
+/* FX-2663：官方图标缩略图也走带 Bearer 的通道（RN <Image> 不能带 Authorization 头）。
+   先落盘缓存成 file://（accountGetImageUri），再交给 <Image>；并发限制 8，避免一屏 500 张同时请求。 */
+const officialIconDisplayCache = new Map<string, Promise<string>>();
+let officialIconActive = 0;
+const officialIconQueue: Array<() => void> = [];
+const OFFICIAL_ICON_CONCURRENCY = 8;
+
+function runOfficialIconJob<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      officialIconActive += 1;
+      Promise.resolve()
+        .then(task)
+        .then(resolve, reject)
+        .finally(() => {
+          officialIconActive = Math.max(0, officialIconActive - 1);
+          const next = officialIconQueue.shift();
+          if (next) next();
+        });
+    };
+    if (officialIconActive < OFFICIAL_ICON_CONCURRENCY) start();
+    else officialIconQueue.push(start);
+  });
+}
+
+export function officialIconDisplayUri(asset: OfficialIcon, index = 0): Promise<string> {
+  const path = officialIconPath(asset, index);
+  let job = officialIconDisplayCache.get(path);
+  if (!job) {
+    job = runOfficialIconJob(() => accountGetImageUri(path));
+    officialIconDisplayCache.set(path, job);
+    job.catch(() => { officialIconDisplayCache.delete(path); });
+  }
+  return job;
 }

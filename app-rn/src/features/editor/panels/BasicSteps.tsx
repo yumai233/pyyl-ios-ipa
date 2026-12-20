@@ -495,11 +495,13 @@ export function ElementsStep({
       ],
     },
   ];
+  /* FX-2666（站长：「添加年月日为什么后面加上月/日那种中文？逻辑完全跟 Link 一致」）：
+     Link 的日期样本只有数字月/日 + 斜杠 + 星期文字（12/07 / 周日 / 12/07 周日），
+     不在画面里加「月」「日」中文字面；按 Link 的样本口径提供这三个。 */
   const dateOptions: {label: string; extra: Partial<Layer>}[] = [
-    {label: '12月07日', extra: {dateFormat: 'MM月DD日', showWeekday: false}},
     {label: '12/07', extra: {dateFormat: 'MM/DD', showWeekday: false}},
     {label: '周日', extra: {dateFormat: 'weekday', showWeekday: true}},
-    {label: '12月07日 周日', extra: {dateFormat: 'MM月DD日', showWeekday: true}},
+    {label: '12/07 周日', extra: {dateFormat: 'MM/DD', showWeekday: true}},
   ];
 
   return (
