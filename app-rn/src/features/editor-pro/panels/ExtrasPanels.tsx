@@ -10,7 +10,7 @@
  *   · 装机：`ble/writeWatchface`（与设备页同一条协议）。
  */
 import React, {useEffect, useMemo, useRef, useState} from 'react';
-import {useNavigation} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../../app/navigation/useSafeNavigation';
 import {ScrollView, StyleSheet, View} from 'react-native';
 import {colors, radius, space} from '../../../design/tokens';
 import {Pressable} from '../../../ui/Pressable';

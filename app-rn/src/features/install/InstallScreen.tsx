@@ -11,7 +11,8 @@ import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActivityIndicator, Alert, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
-import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
+import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import Animated, {
   useAnimatedProps,

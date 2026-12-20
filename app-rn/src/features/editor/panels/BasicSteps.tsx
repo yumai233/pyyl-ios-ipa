@@ -17,7 +17,7 @@ import {launchImageLibrary} from 'react-native-image-picker';
 import {photoDataUrl} from './photoData';
 import type {Layer} from '../../../domain/types';
 import {accountCall} from '../../../web/account/client';
-import {WALLPAPER_COLORS, LAYER_COLORS, SINGLETON_KINDS, targetById} from '../wizard/createDesign';
+import {WALLPAPER_COLORS, LAYER_COLORS, SINGLETON_KINDS, SPLIT_METRIC_KINDS, targetById, splitMetricEntries} from '../wizard/createDesign';
 
 type ModelRow = {id: string; label: string; family: string};
 
@@ -441,17 +441,28 @@ export function ElementsStep({
     /* 时间在 App 里永远是拆分图层：hours / minutes / seconds / 冒号。
        已经放过任意一块，就视为「时间已添加」——点它直接选中，不再打开格式窗口。 */
     const timeLayer = design.layers.find(l => l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'time');
+    /* FX-2672：日期默认拆成月/斜杠/日/星期独立图层；只要有一块就算已添加。 */
+    const dateLayer = design.layers.find(l => l.kind === 'date' || l.kind === 'weekday');
     const once = kind === 'time' || kind === 'date' || kind === 'steps' || kind === 'heart' || kind === 'battery' || kind === 'slot';
     if (kind === 'time' && timeLayer) {
       onSelect(timeLayer.id);
       return;
     }
-    if (once && existing) {
+    if (kind === 'date' && dateLayer) {
+      onSelect(dateLayer.id);
+      return;
+    }
+    if (once && kind !== 'date' && existing) {
       onSelect(existing.id);
       return;
     }
     if (kind === 'time' || kind === 'date') {
       setFormatKind(kind);
+      return;
+    }
+    /* FX-2672：指标默认拆成「数据层 + 独立图标层」两个独立个体（先按 Link 4px 间距摆一起）。 */
+    if (SPLIT_METRIC_KINDS.includes(kind) && onAddMany) {
+      onAddMany(splitMetricEntries(kind));
       return;
     }
     addWithImage(kind);
@@ -497,11 +508,17 @@ export function ElementsStep({
   ];
   /* FX-2666（站长：「添加年月日为什么后面加上月/日那种中文？逻辑完全跟 Link 一致」）：
      Link 的日期样本只有数字月/日 + 斜杠 + 星期文字（12/07 / 周日 / 12/07 周日），
-     不在画面里加「月」「日」中文字面；按 Link 的样本口径提供这三个。 */
-  const dateOptions: {label: string; extra: Partial<Layer>}[] = [
-    {label: '12/07', extra: {dateFormat: 'MM/DD', showWeekday: false}},
-    {label: '周日', extra: {dateFormat: 'weekday', showWeekday: true}},
-    {label: '12/07 周日', extra: {dateFormat: 'MM/DD', showWeekday: true}},
+     不在画面里加「月」「日」中文字面；按 Link 的样本口径提供这三个。
+     FX-2672（站长：「周日和斜杠跟 Link 不一样，改不了字体/样式；默认就要拆成完全独立的个体」）：
+     每个日期格式一次放成独立图层 —— 月 / 斜杠 / 日 / 星期 各自可选、可拖动、可改字体与样式。 */
+  const dateMonth = {kind: 'date' as LayerKind, extra: {x: 0.4, y: 0.44, datePart: 'month', showWeekday: false, fontSize: 26}};
+  const dateDay = {kind: 'date' as LayerKind, extra: {x: 0.6, y: 0.44, datePart: 'day', showWeekday: false, fontSize: 26}};
+  const dateSlash = {kind: 'text' as LayerKind, extra: {x: 0.5, y: 0.44, text: '/', name: '斜杠', fontSize: 26, textLocked: true}};
+  const dateWeek = {kind: 'weekday' as LayerKind, extra: {x: 0.7, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', showWeekday: true, fontSize: 26}};
+  const dateOptions: {label: string; parts: {kind: LayerKind; extra?: Partial<Layer>}[]}[] = [
+    {label: '12/07', parts: [dateMonth, dateSlash, dateDay]},
+    {label: '周日', parts: [dateWeek]},
+    {label: '12/07 周日', parts: [dateMonth, dateSlash, dateDay, dateWeek]},
   ];
 
   return (
@@ -523,8 +540,9 @@ export function ElementsStep({
         {kinds.map(k => {
           const existing = design.layers.find(l => l.kind === k.kind);
           const timePlaced = design.layers.some(l => l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'time');
+          const datePlaced = design.layers.some(l => l.kind === 'date' || l.kind === 'weekday');
           const exists =
-            (k.kind === 'time' ? timePlaced : Boolean(existing)) &&
+            (k.kind === 'time' ? timePlaced : k.kind === 'date' ? datePlaced : Boolean(existing)) &&
             k.kind !== 'image' && k.kind !== 'bgImage' && k.kind !== 'text' && k.kind !== 'shape';
           return (
             <Pressable
@@ -588,13 +606,8 @@ export function ElementsStep({
             <Pressable
               key={opt.label}
               onPress={() => {
-                const optAny = opt as {parts?: {kind: LayerKind; extra?: Partial<Layer>}[]; extra?: Partial<Layer>};
                 setFormatKind(null);
-                if (optAny.parts) {
-                  onAddMany?.(optAny.parts);
-                  return;
-                }
-                addWithImage(formatKind === 'time' ? 'time' : 'date', optAny.extra);
+                onAddMany?.(opt.parts);
               }}
               scaleTo={0.98}
               style={styles.formatRow}>

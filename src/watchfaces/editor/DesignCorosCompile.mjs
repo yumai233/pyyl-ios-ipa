@@ -530,7 +530,7 @@ function textBoxAfterMetricIcon(box, style, screen) {
   /* FX-1383：固件 rect 的让位宽度也固定为默认图标槽 —— 图标缩放/移动不改变数字的 rect，
      与预览同一口径（图标默认大小仍在槽内，不会压住数字）。 */
   const slot = metricIconSlot(boxPx);
-  const text = textBoxAfterIcon(boxPx, slot);
+  const text = textBoxAfterIcon(boxPx, slot, { scale: px });
   return { x: text.x / px, y: text.y / px, w: text.w / px, h: text.h / px };
 }
 
@@ -1815,6 +1815,8 @@ export function buildCorosConfig({
     const style = { ...(d.style || {}), ...(c.style || {}) };
     const factor = opacityOf(c);
     if (factor <= 0) return;
+    /* FX-2672：控件槽拆出的独立图标层只写 control_*_icon / _pos，不写 rect/font/font_color。 */
+    const iconOnly = c.binding?.iconOnly === true;
     /* CLINK-G21：佩戴者可选 spot 只在配置文件真的有 control_* 键时写；
        没有就只做预览并标 BLOCKED，不写假键。 */
     const spotPlan = statusSpotExportPlan(c, { availableKeys: Object.keys(FIELDS) });
@@ -1837,11 +1839,15 @@ export function buildCorosConfig({
       warnings.push(`${c.id}: 控件槽没有选中任何指标，这次不写 control_* 键。`);
       return;
     }
-    const font = resolveComponentFont(c, "digits", "number", style, s, fonts, fontsUsed, aod, "", {
-      fallback: templateFonts?.digits,
-      defaultFolder: "auto", builtinCodes: templateFonts?.builtin,
-    });
-    const color = colorValue(style, aod && !font.folderId && !aodExplicitColor.has(String(c.id)) ? AOD_DIM_FACTOR * factor : 1);
+    const font = iconOnly
+      ? { value: "", folderId: "" }
+      : resolveComponentFont(c, "digits", "number", style, s, fonts, fontsUsed, aod, "", {
+        fallback: templateFonts?.digits,
+        defaultFolder: "auto", builtinCodes: templateFonts?.builtin,
+      });
+    const color = iconOnly
+      ? ""
+      : colorValue(style, aod && !font.folderId && !aodExplicitColor.has(String(c.id)) ? AOD_DIM_FACTOR * factor : 1);
     /* FX-1710：官方口径是「文字矩形就是设计里的盒子（不为图标让位）」——那只对**源包透传**成立
        （源包的 rect 本来就从图标右边开始）。FX-1830 真包实测：手绘稿的图标是**我们**摆在盒子
        左缘的（`source:"icon-pack"`，没有源包 pos），rect 若还是整盒，表上数字会被图标压住；
@@ -1853,8 +1859,24 @@ export function buildCorosConfig({
       return slotNow && slotNow.icon && typeof slotNow.icon === "object" ? slotNow.icon : null;
     };
     const iconIsOurs = (icon) => Boolean(icon && (icon.source === "icon-pack" || icon.source === "editor-glyph") && !icon.pos && icon.hidden !== true);
-    const shiftForIcon = (bx, metricId) => (iconIsOurs(slotIconOf(metricId))
-      ? textBoxAfterIcon(bx, metricIconSlot(bx, { iconScale: style.iconScale }))
+    const iconDecisionOf = (metricId) => controlSlotIconDecision(c, metricId, {
+      defaultGlyphOf: defaultControlIconGlyph,
+      page: aod ? "aod" : "light",
+    });
+    /* FX-2671：手绘控件槽打开图标（default / 显式替换）时，图标由固件 control_*_icon 画在盒子左缘；
+       预览 textInfoAfterMetricIcon() 会让位，编译 rect 必须用同一份 IconSlot 几何让位。
+       以前只对 controlSlots 里「我们摆的源图标」让位，手绘槽没有 controlSlots ⇒ 表上数字被图标压住。 */
+    const iconReservesRect = (metricId) => {
+      const per = style.controlIcons && typeof style.controlIcons === "object" ? style.controlIcons[metricId] : null;
+      if (per && per.iconAt && typeof per.iconAt === "object") return false;
+      if (iconIsOurs(slotIconOf(metricId))) return true;
+      const decision = iconDecisionOf(metricId);
+      return decision.decision === "default"
+        || decision.decision === "replacement-glyph"
+        || decision.decision === "replacement-image";
+    };
+    const shiftForIcon = (bx, metricId) => (iconReservesRect(metricId)
+      ? textBoxAfterMetricIcon(bx, style, s)
       : bx);
     const labels = [];
     /* FX-1520s：导入稿带着**每个指标自己的矩形**（源包原值，绝对坐标）。
@@ -1882,6 +1904,8 @@ export function buildCorosConfig({
          PACE Pro：month/day/week），11 种语言；韩/俄未出现 ⇒ 不写。
          AOD 也不写：这 19 份的 AODconfig 里没有任何 control_*_date_*。 */
       if (def.date) {
+        /* FX-2672：独立图标层不写日期 6 键（日期数据由数据层写）。 */
+        if (iconOnly) continue;
         const info = controlDateLanguageInfo(c.binding || {});
         if (aod) {
           warnings.push(`${c.id}: 控件槽「日期」在息屏不写（19 份真包 AODconfig 都没有 control_*_date_*）`);
@@ -1911,26 +1935,30 @@ export function buildCorosConfig({
       if (def.split) {
         /* FX-1927：时 / 分两段中间留出冒号位置（与预览 `controlValueSplit` 同一份几何）。
            时数字右对齐、分数字左对齐；源包自带的两段矩形（activeParts）原样透传。 */
-        const synthetic = controlValueSplit(baseBox, { gap: Number(baseBox.h) * 0.28 });
-        const hourBox = activeParts?.hour ? controlBox(activeParts.hour) : synthetic.hour;
-        const minuteBox = activeParts?.minute ? controlBox(activeParts.minute) : synthetic.minute;
-        /* FX-1613：图标在左 ⇒ 时/分两段各自让位（两段都比原盒窄，不能让完再切）。 */
-        emit(`control_${def.prefix}_hour_rect`, rectValue(shiftForIcon(hourBox, id), s, activeParts?.hour?.align || (activeParts?.hour ? align : "right"), 0, activeParts?.hour?.alignV || alignV, activeParts?.hour ? slotRectOpts : null));
-        emit(`control_${def.prefix}_minute_rect`, rectValue(shiftForIcon(minuteBox, id), s, activeParts?.minute?.align || (activeParts?.minute ? align : "left"), 0, activeParts?.minute?.alignV || alignV, activeParts?.minute ? slotRectOpts : null));
-      } else {
+        if (!iconOnly) {
+          const synthetic = controlValueSplit(baseBox, { gap: Number(baseBox.h) * 0.28 });
+          const hourBox = activeParts?.hour ? controlBox(activeParts.hour) : synthetic.hour;
+          const minuteBox = activeParts?.minute ? controlBox(activeParts.minute) : synthetic.minute;
+          /* FX-1613：图标在左 ⇒ 时/分两段各自让位（两段都比原盒窄，不能让完再切）。 */
+          emit(`control_${def.prefix}_hour_rect`, rectValue(shiftForIcon(hourBox, id), s, activeParts?.hour?.align || (activeParts?.hour ? align : "right"), 0, activeParts?.hour?.alignV || alignV, activeParts?.hour ? slotRectOpts : null));
+          emit(`control_${def.prefix}_minute_rect`, rectValue(shiftForIcon(minuteBox, id), s, activeParts?.minute?.align || (activeParts?.minute ? align : "left"), 0, activeParts?.minute?.alignV || alignV, activeParts?.minute ? slotRectOpts : null));
+        }
+      } else if (!iconOnly) {
         emit(`control_${def.prefix}_rect`, rectValue(shiftForIcon(baseBox, id), s, align, 0, alignV, slotRectOpts));
       }
-      emit(`control_${def.prefix}_font`, font.value);
-      /* FX-1520x：逐项颜色优先（源包每个指标自己的 font_color）。
-         FX-1720：控件槽指标的 `_font_color` 只在**源包本来就有**时写；
-         源包没有的颜色键不补（实测一份往返凭空多出 5 个 `control_*_font_color`）。 */
-      const controlColorKey = `control_${def.prefix}_font_color`;
-      const allowControlColor = !importSrc || sourceHasKey(controlColorKey);
-      const slotColor = slot && /^#[0-9a-f]{6}$/i.test(String(slot.color || "")) ? colorValue({ color: slot.color }, 1) : "";
-      if (!allowControlColor) { /* 源包没有颜色键 —— 不补 */ }
-      else if (slot && slot.colorUnset) { /* 源包这一项没写颜色 —— 不填 */ }
-      else if (slotColor) emit(controlColorKey, fontTintColor(slotColor, font.value, importSrc));
-      else if (color && !style.colorUnset && colorKeyAllowed(controlColorKey)) emit(controlColorKey, fontTintColor(color, font.value, importSrc));
+      if (!iconOnly) {
+        emit(`control_${def.prefix}_font`, font.value);
+        /* FX-1520x：逐项颜色优先（源包每个指标自己的 font_color）。
+           FX-1720：控件槽指标的 `_font_color` 只在**源包本来就有**时写；
+           源包没有的颜色键不补（实测一份往返凭空多出 5 个 `control_*_font_color`）。 */
+        const controlColorKey = `control_${def.prefix}_font_color`;
+        const allowControlColor = !importSrc || sourceHasKey(controlColorKey);
+        const slotColor = slot && /^#[0-9a-f]{6}$/i.test(String(slot.color || "")) ? colorValue({ color: slot.color }, 1) : "";
+        if (!allowControlColor) { /* 源包没有颜色键 —— 不补 */ }
+        else if (slot && slot.colorUnset) { /* 源包这一项没写颜色 —— 不填 */ }
+        else if (slotColor) emit(controlColorKey, fontTintColor(slotColor, font.value, importSrc));
+        else if (color && !style.colorUnset && colorKeyAllowed(controlColorKey)) emit(controlColorKey, fontTintColor(color, font.value, importSrc));
+      }
       /* FX-1520z（站长 2026-11-25）：「控件槽默认没有任何图标在左侧」——
          现在**每一项都写图标**：源模板有真实 PNG 就用（日出/日落）；没有就用我们随包的
          `studio\ctl_<prefix>\00.png`（浏览器按同一份图标几何画、发布时铺进包）。
@@ -1943,10 +1971,7 @@ export function buildCorosConfig({
       /* V2 10：图标最终优先级唯一真源 ControlSlotIcons.mjs
          明确关闭 > 显式替换 > 源包原件透传 > 手绘默认/旧帧兜底。
          源图未改（source-original）绝不走默认生成；替换/默认无帧时只清继承键并告警，不回退默认。 */
-      const iconDecision = controlSlotIconDecision(c, id, {
-        defaultGlyphOf: defaultControlIconGlyph,
-        page: aod ? "aod" : "light",
-      });
+      const iconDecision = iconDecisionOf(id);
       const iconKeyPrefix = iconDecision.iconKeyPrefix || (def.id === "battery" ? "battery_level" : (def.iconPrefix || def.prefix));
       /* 旧键名表达式 control_${def.iconPrefix}_icon（battery 特例 control_battery_level_icon）；
          实际统一走 control_${iconKeyPrefix}_icon。 */
@@ -1962,6 +1987,19 @@ export function buildCorosConfig({
         controlIconClaims.set(iconKey, {sig, where: `${c.id}#${aod ? "aod" : "light"}/${id}`});
         return true;
       };
+      /* FX-2672：独立图标层的盒子就是图标盒；旧单层槽仍用左侧图标槽几何。 */
+      const iconGeomOf = (iconBox) => (iconOnly
+        ? {
+          x: Number(iconBox.x) || 0,
+          y: Number(iconBox.y) || 0,
+          size: Math.max(4, Math.min(Number(iconBox.w) || 0, Number(iconBox.h) || 0)),
+        }
+        : metricIconSlot({
+          x: Number(iconBox.x) || 0,
+          y: Number(iconBox.y) || 0,
+          w: Number(iconBox.w) || 0,
+          h: Number(iconBox.h) || 0,
+        }, { iconScale: style.iconScale }));
       const emitCtlFolderIcon = (folder, label) => {
         const frames = fonts instanceof Map ? fonts.get(folder) : null;
         if (!(frames && frames.size)) return false;
@@ -1969,12 +2007,7 @@ export function buildCorosConfig({
         fontsUsed.add(folder);
         emit(`control_${iconKeyPrefix}_icon`, `studio\\${folder}\\00.png`);
         const iconBox = aod && aodRect ? aodRect : (slotRect || box);
-        const geom = metricIconSlot({
-          x: Number(iconBox.x) || 0,
-          y: Number(iconBox.y) || 0,
-          w: Number(iconBox.w) || 0,
-          h: Number(iconBox.h) || 0,
-        }, { iconScale: style.iconScale });
+        const geom = iconGeomOf(iconBox);
         const ix = posFloor(Math.round(geom.x * px - originTarget.x));
         const iy = posFloor(Math.round(geom.y * px - originTarget.y));
         emit(`control_${iconKeyPrefix}_icon_pos`, `{${ix},${iy}}`);
@@ -2019,20 +2052,18 @@ export function buildCorosConfig({
         }
         if ((sourceIcon.source === "icon-pack" || sourceIcon.source === "editor-glyph") && !sourceIcon.pos && !aodIcon) {
           const iconBox = aod && aodRect ? aodRect : (slotRect || box);
-          const geom = metricIconSlot({
-            x: Number(iconBox.x) || 0,
-            y: Number(iconBox.y) || 0,
-            w: Number(iconBox.w) || 0,
-            h: Number(iconBox.h) || 0,
-          }, { iconScale: style.iconScale });
+          const geom = iconGeomOf(iconBox);
           const ix = posFloor(Math.round(geom.x * px - originTarget.x));
           const iy = posFloor(Math.round(geom.y * px - originTarget.y));
           emit(iconPosKey, `{${ix},${iy}}`);
         }
       };
       if (iconDecision.decision === "explicit-off") {
+        /* FX-2671：手绘控件槽默认就是「不显示图标」（Link 同口径）——不是用户显式关闭的，
+           不逐指标刷告警；只有源包本来有该图标键、现在被关闭/清继承键时才说明。 */
+        const hadInherited = Boolean(importSrc && sourceHasKey(iconKey));
         clearInheritedIcon();
-        warnings.push(`${c.id}: 控件槽「${def.label}」图标明确关闭（${iconDecision.reason}），不写图标键${importSrc ? "并清继承键" : ""}`);
+        if (hadInherited) warnings.push(`${c.id}: 控件槽「${def.label}」图标明确关闭（${iconDecision.reason}），不写图标键并清继承键`);
       } else if (iconDecision.decision === "replacement-glyph" || iconDecision.decision === "replacement-image") {
         if (!emitCtlFolderIcon(iconDecision.fontId, def.label)) {
           clearInheritedIcon();
@@ -2084,7 +2115,7 @@ export function buildCorosConfig({
         if (Object.prototype.hasOwnProperty.call(FIELDS, key)) emit(key, "");
       }
     }
-    warnings.push(`${c.id}: 控件槽已写入 ${selected.length} 个可切换指标（${labels.join("、")}）；手表设置里的切换顺序/真机行为未确认。`);
+    if (!iconOnly) warnings.push(`${c.id}: 控件槽已写入 ${selected.length} 个可切换指标（${labels.join("、")}）；手表设置里的切换顺序/真机行为未确认。`);
 
   };
 
@@ -2239,6 +2270,8 @@ export function buildCorosConfig({
     const style = { ...(d.style || {}), ...(c.style || {}) };
     const factor = opacityOf(c);
     if (factor <= 0) return;
+    /* FX-2672：拆分后的独立图标层只烘图标，不写任何数字 rect/font/gate 键（避免盖掉数据层）。 */
+    if (c.binding && c.binding.iconOnly === true) return;
     const box = componentBox(c, "number");
     const font = resolveComponentFont(c, "digits", "number", style, s, fonts, fontsUsed, aod, "", {
       fallback: templateFonts?.metrics?.[metric] || templateFonts?.digits,

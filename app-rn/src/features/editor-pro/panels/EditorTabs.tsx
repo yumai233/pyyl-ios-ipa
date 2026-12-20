@@ -10,7 +10,7 @@ import Slider from '@react-native-community/slider';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import {colors, radius, space} from '../../../design/tokens';
-import {useNavigation} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../../app/navigation/useSafeNavigation';
 import {Pressable} from '../../../ui/Pressable';
 import {Text} from '../../../ui/Text';
 import {LockStatusButton} from '../../../ui/LockStatusButton';

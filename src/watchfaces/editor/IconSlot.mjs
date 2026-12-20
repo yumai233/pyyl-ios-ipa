@@ -47,11 +47,18 @@ export function metricIconSlot(boxPx, options = {}) {
   };
 }
 
-/** 图标之后还剩多少给文字（左边界 = 图标右缘 + 间距）。 */
-export function textBoxAfterIcon(boxPx, slot, gapRatio = 0.22) {
+/** FX-2672：Link `nativeDataParts` 默认 icon 36×48、value x=40 ⇒ 图标右缘到文字左缘 = 4 母版 px。 */
+export const LINK_ICON_TEXT_GAP_MASTER = 4;
+
+/**
+ * 图标之后还剩多少给文字（左边界 = 图标右缘 + 间距）。
+ * 间距按 Link 口径固定 4 母版 px（`options.scale` = 当前画布 px / 800，默认 1 = 800 母版）。
+ */
+export function textBoxAfterIcon(boxPx, slot, options = {}) {
   const box = boxPx || { x: 0, y: 0, w: 0, h: 0 };
   const size = Math.max(4, Number(slot?.size) || 4);
-  const gap = Math.max(2, Math.round(size * gapRatio));
+  const scale = Number(options && options.scale) > 0 ? Number(options.scale) : 1;
+  const gap = Math.max(1, Math.round(LINK_ICON_TEXT_GAP_MASTER * scale));
   const left = Math.min(Number(box.x) + Number(box.w) - 1, (Number(slot?.x) || Number(box.x)) + size + gap);
   return {
     x: left,

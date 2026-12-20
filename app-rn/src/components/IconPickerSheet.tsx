@@ -32,13 +32,16 @@ import {
   type OfficialIcon,
 } from '../data/remote/iconLibrary';
 import {OfficialIconImage} from './OfficialIconImage';
+import {Button} from '../ui/Button';
+import {launchImageLibrary} from 'react-native-image-picker';
+import {photoDataUrl} from '../features/editor/panels/photoData';
 import {encodeBase64} from '../data/local/base64';
 import {getAccountToken} from '../web/account/client';
 import {openLoginPrompt} from '../app/loginPrompt';
 
 export type IconPickChoice =
   | {kind: 'glyph'; id: string; label: string; paint?: {viewBox?: string; paths: Array<Record<string, any>>}}
-  | {kind: 'image'; dataUrl: string; label: string};
+  | {kind: 'image'; dataUrl: string; label: string; width?: number; height?: number;};
 
 type Props = {
   visible: boolean;
@@ -49,7 +52,7 @@ type Props = {
   screen?: number;
 };
 
-type SourceTab = 'builtin' | 'open' | 'official';
+type SourceTab = 'builtin' | 'open' | 'official' | 'photo';
 type BuiltinItem = {id: string; label?: string; zh?: string; name?: string; paint?: any};
 
 const OPEN_PAGE = 120;
@@ -187,7 +190,15 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
       const bytes = await fetchOfficialIconBytes(asset);
       if (bytes?.length) {
         const dataUrl = `data:image/png;base64,${encodeBase64(bytes)}`;
-        onPick({kind: 'image', dataUrl, label: asset.key.replace(/_icon$/, '') || '官方图标'});
+        const frame = asset.frames?.[0];
+        const width = Number(frame?.width) || Number(asset.width) || 0;
+        const height = Number(frame?.height) || Number(asset.height) || 0;
+        onPick({
+          kind: 'image',
+          dataUrl,
+          label: asset.key.replace(/_icon$/, '') || '官方图标',
+          ...(width > 0 && height > 0 ? {width, height} : null),
+        });
         onClose();
       }
     } catch (e) {
@@ -195,6 +206,33 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
     } finally {
       setBusyKey('');
     }
+  };
+
+  /* FX-2673：本机图片/照片作为图标 —— 按图片本身尺寸映射进表盘，选完还能自由放大缩小。 */
+  const pickPhoto = () => {
+    setBusyKey('photo');
+    void launchImageLibrary(
+      {mediaType: 'photo', selectionLimit: 1, includeBase64: true, maxWidth: 1024, maxHeight: 1024, quality: 0.9},
+      res => {
+        const asset = res.assets?.[0];
+        if (!asset) {
+          setBusyKey('');
+          return;
+        }
+        void photoDataUrl(asset).then(dataUrl => {
+          setBusyKey('');
+          if (!dataUrl) return;
+          onPick({
+            kind: 'image',
+            dataUrl,
+            label: '本机图片',
+            width: Number(asset.width) || 0,
+            height: Number(asset.height) || 0,
+          });
+          onClose();
+        });
+      },
+    );
   };
 
   return (
@@ -207,6 +245,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
               ['builtin', '内置'],
               ['open', '开源图标库'],
               ['official', '官方图标'],
+              ['photo', '本机图片'],
             ] as const
           ).map(([id, label]) => (
             <Pressable
@@ -221,15 +260,31 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
           ))}
         </View>
 
-        <TextInput
-          value={query}
-          onChangeText={setQuery}
-          placeholder="搜索图标（英文名 / 中文标签）"
-          placeholderTextColor={colors.muted2}
-          style={styles.search}
-          autoCapitalize="none"
-          autoCorrect={false}
-        />
+        {tab !== 'photo' ? (
+          <TextInput
+            value={query}
+            onChangeText={setQuery}
+            placeholder="搜索图标（英文名 / 中文标签）"
+            placeholderTextColor={colors.muted2}
+            style={styles.search}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+        ) : null}
+
+        {tab === 'photo' ? (
+          <View style={styles.photoPane}>
+            <Text variant="secondary" weight="700">从相册选择一张图片作为图标</Text>
+            <Text variant="caption" color="muted2" style={styles.photoHint}>
+              按图片本身尺寸放进表盘，选完还能在图标大小里自由放大缩小。
+            </Text>
+            <Button
+              label={busyKey === 'photo' ? '正在读取图片…' : '从相册选择图片'}
+              onPress={pickPhoto}
+              full
+            />
+          </View>
+        ) : null}
 
         {tab === 'builtin' ? (
           <>
@@ -525,6 +580,8 @@ const styles = StyleSheet.create({
   },
   cellLabel: {maxWidth: '100%', fontSize: 10},
   officialImg: {width: 32, height: 32},
+  photoPane: {paddingVertical: 18, gap: 10},
+  photoHint: {lineHeight: 18, marginBottom: 6},
   loadingRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 18},
   emptyBox: {alignItems: 'center', paddingVertical: 22, gap: 10},
   moreWrap: {width: '100%'},

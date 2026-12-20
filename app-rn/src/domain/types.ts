@@ -184,6 +184,10 @@ export type Layer = {
   iconScale?: number;
   iconOffsetX?: number;
   iconOffsetY?: number;
+  /** FX-2672：拆分后的独立图标层（只画图标，不写数字/百分比）。 */
+  iconOnly?: boolean;
+  /** FX-2672：拆分后的数据层是否还自带图标（新建拆分数据层显式 false；旧稿缺省沿用原口径）。 */
+  showIcon?: boolean;
   /** FX-2630：独立数据元素（步数 / 心率 / 卡路里）自选图标 —— 内置/开源字形 id 或官方 PNG dataURL。 */
   iconGlyph?: string;
   iconImage?: string;

@@ -161,7 +161,10 @@ export function controlSlotIconRequests(component, metric, decision, screen) {
   if (!decision || !decision.fontId) return null;
   const generative = decision.decision === "replacement-glyph" || decision.decision === "replacement-image" || decision.decision === "default";
   if (!generative) return null;
-  const size800 = metricIconSlot(component.box || {}, { iconScale: style.iconScale }).size;
+  /* FX-2672：独立图标层的盒子本身就是图标盒（不再套左侧图标槽）。 */
+  const size800 = component?.binding?.iconOnly === true
+    ? Math.max(4, Math.min(Number(component.box?.w) || 0, Number(component.box?.h) || 0))
+    : metricIconSlot(component.box || {}, { iconScale: style.iconScale }).size;
   const size = Math.max(4, Math.round(size800 * screen / 800));
   const color = String(decision.chosen?.color || style.iconColor || style.color || "#FFFFFF");
   return {

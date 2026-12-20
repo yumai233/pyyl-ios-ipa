@@ -11,6 +11,7 @@
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
 import {assertWatchfaceBin, compilePackage, parseDesignPackage} from '../../engine/bridge';
+import {compileFullProject} from '../publish/compilePipeline';
 import {sha256Hex} from '../../engine/sha256';
 import {binMagicFor, targetById} from '../../ble/models';
 import {files} from '../../data/local/files';
@@ -67,6 +68,9 @@ export async function ensureInstallPackage(input: EnsureInstallPackageInput): Pr
   try {
   let sourceZip: Uint8Array | null = null;
   let bin: Uint8Array | null = null;
+  /* FX-2671：下载到的设计源包先解析一次：既给安装编译（走完整链：烘焙 + 生成随包字模）用，
+     也给后面的「落一份创作中心草稿」复用，不再解析两遍。 */
+  let parsedPackage: Awaited<ReturnType<typeof parseDesignPackage>> | null = null;
   /* FX-2218：有 ZIP：下载 ZIP → 本机编译；编译失败如实报错，不偷偷回退服务器 BIN。 */
   report(0, '正在下载表盘…');
   track('download_start', {ok: true});
@@ -90,12 +94,46 @@ export async function ensureInstallPackage(input: EnsureInstallPackageInput): Pr
     track('compile_start', {ok: true});
     const compileStartedAt = Date.now();
     try {
-      const out = await compilePackage(sourceZip, targetId, ratio => {
-        if (typeof ratio === 'number') {
-          report(PREP_DOWNLOAD_END + ratio * (PREP_COMPILE_END - PREP_DOWNLOAD_END), '正在生成安装包…');
-        }
-      });
-      bin = out.bytes;
+      /* FX-2671（站长：装到手表后数据数字特别小 + 控件槽默认多一个步数图标）：
+         以前这里直接 `compilePackage(sourceZip)` —— 引擎页没收到 `fontPlan` 也不烘焙背景：
+         设计包里 `fontSource:"custom"` 的自定义字库从未生成（fontId 为空）⇒ 固件退回
+         内置 df_02（15×21 小字模），数据数字变得特别小；图标/静态层也没烘进背景。
+         设计包（design.json 带 components）现在改走与编辑器/发布同一条 `compileFullProject`
+         （静态层+图标烘焙 → 随包字模 fontPlan → 编译），只有旧版 layers 包才保留 raw 兜底。 */
+      try {
+        parsedPackage = await parseDesignPackage(sourceZip);
+      } catch {
+        parsedPackage = null;
+      }
+      const designComponents = parsedPackage && parsedPackage.kind === 'design'
+        && Array.isArray(parsedPackage.design?.components)
+        ? parsedPackage.design.components
+        : null;
+      if (parsedPackage && designComponents) {
+        const entries = (Array.isArray(parsedPackage.entries) ? parsedPackage.entries : [])
+          .map((entry: any) => ({path: String(entry?.path || entry?.name || ''), data: entry?.data}))
+          .filter((entry: {path: string; data?: Uint8Array}) => Boolean(entry.path) && entry.path !== 'manifest.json'
+            && entry.path !== 'design.json' && entry.path !== 'preview.png'
+            && !/^assets\/fonts\/ctl_/.test(entry.path));
+        const out = await compileFullProject({
+          name: input.name || String(parsedPackage.manifest?.name || '我的表盘'),
+          entries,
+          design: parsedPackage.design as Record<string, any>,
+          manifest: parsedPackage.manifest || null,
+        }, targetId, ratio => {
+          if (typeof ratio === 'number') {
+            report(PREP_DOWNLOAD_END + ratio * (PREP_COMPILE_END - PREP_DOWNLOAD_END), '正在生成安装包…');
+          }
+        });
+        bin = out.bytes;
+      } else {
+        const out = await compilePackage(sourceZip, targetId, ratio => {
+          if (typeof ratio === 'number') {
+            report(PREP_DOWNLOAD_END + ratio * (PREP_COMPILE_END - PREP_DOWNLOAD_END), '正在生成安装包…');
+          }
+        });
+        bin = out.bytes;
+      }
       track('compile_ok', {ok: true, ms: Date.now() - compileStartedAt});
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
@@ -189,7 +227,7 @@ export async function ensureInstallPackage(input: EnsureInstallPackageInput): Pr
        · 只有「仍是导入原样」的同一 key 草稿才原地更新（不产生重复卡）。 */
   if (sourceZip) {
     try {
-      const parsed = await parseDesignPackage(sourceZip);
+      const parsed = parsedPackage || await parseDesignPackage(sourceZip);
       const rawDesign = parsed?.design && typeof parsed.design === 'object' ? parsed.design as Record<string, any> : null;
       const editableKind = parsed.kind === 'design' || parsed.kind === 'layers';
       if (rawDesign && editableKind && parsed.editable && (Array.isArray(rawDesign.components) || Array.isArray(rawDesign.layers))) {

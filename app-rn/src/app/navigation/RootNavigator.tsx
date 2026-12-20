@@ -1,6 +1,5 @@
 import React from 'react';
 import {Platform, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
-import {useNavigation, useNavigationState} from '@react-navigation/native';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {createNativeStackNavigator} from '@react-navigation/native-stack';

@@ -55,6 +55,233 @@ const KIND_META: Record<LayerKind, {name: string; fontSize: number; color: strin
 
 export const SINGLETON_KINDS: LayerKind[] = ['time', 'date', 'steps', 'heart', 'battery', 'slot'];
 
+/** FX-2672（站长：控件槽数据与前面图标的间隙要和 Link 完全一致）：
+ *  Link `nativeDataParts` 默认 icon 36×48、value x=40 ⇒ 图标右缘到数字左缘 = 4 母版 px。
+ *  拆成独立图标层 + 数据层后，两者默认也按这 4 母版 px 摆在一起。 */
+export const LINK_ICON_TEXT_GAP_MASTER = 4;
+const EDITOR_CANVAS_PX = 466;
+/** 会被拆成「数据层 + 独立图标层」的指标。 */
+export const SPLIT_METRIC_KINDS: LayerKind[] = ['steps', 'heart', 'calories', 'battery', 'slot'];
+
+/** 拆分后的默认数据盒（归一化 0~1）：按最多几位数字给宽度，左对齐（Link native data 同口径）。 */
+export function splitMetricDataBox(kind: LayerKind, fontSize: number): {w: number; h: number} {
+  const fs = Math.max(8, Number(fontSize) || 36);
+  const digits = kind === 'heart' ? 3 : kind === 'battery' ? 2.5 : 4;
+  return {
+    w: Math.max(0.05, Math.min(0.9, (digits * 0.62 * fs) / EDITOR_CANVAS_PX)),
+    h: Math.max(0.05, Math.min(0.5, (fs * 1.3) / EDITOR_CANVAS_PX)),
+  };
+}
+
+/** 拆分后的独立图标盒（归一化）：电量 12 帧保持 Link 默认 7.5% 屏宽 / 2:1；其它方形约 1.08×字号。 */
+export function splitMetricIconBox(kind: LayerKind, fontSize: number): {w: number; h: number} {
+  if (kind === 'battery') return {w: 0.075, h: 0.0375};
+  const fs = Math.max(8, Number(fontSize) || 36);
+  const side = Math.max(0.04, Math.min(0.5, (fs * 1.08) / EDITOR_CANVAS_PX));
+  return {w: side, h: side};
+}
+
+/**
+ * FX-2672：新建指标默认拆成两个独立图层（数据层 + 图标层），只是先按 Link 的 4px 间距
+ * 摆在一起，之后可分别拖动/缩放/改样式。控件槽按 FX-2671 默认不显示图标（Link 同口径）：
+ * 图标层先建好但隐藏，用户在「显示图标」打开时直接显示这枚独立图标层。
+ */
+export function splitMetricEntries(kind: LayerKind): {kind: LayerKind; extra?: Partial<Layer>}[] {
+  if (!SPLIT_METRIC_KINDS.includes(kind)) return [{kind}];
+  const meta = KIND_META[kind];
+  const dataExtra: Partial<Layer> = {
+    name: meta.name,
+    showIcon: false,
+    align: 'left',
+    ...(kind === 'battery' ? {batteryShowIcon: false, batteryShowPercent: true} : null),
+    ...(kind === 'slot' ? {slotShowIcon: false} : null),
+  };
+  const iconExtra: Partial<Layer> = {
+    name: `${meta.name}图标`,
+    iconOnly: true,
+    showIcon: true,
+    color: meta.color,
+    fontSize: meta.fontSize,
+    ...(kind === 'battery' ? {batteryShowIcon: true, batteryShowPercent: false} : null),
+    ...(kind === 'slot' ? {slotShowIcon: true, slotIcons: {}, visible: false} : null),
+  };
+  return [{kind, extra: dataExtra}, {kind, extra: iconExtra}];
+}
+
+/** 把数据层与独立图标层按 Link 的 4 母版 px 间距摆在一起（数据层中心不动）。 */
+export function layoutSplitMetricPair(layers: Layer[], dataId: string, iconId: string, kind: LayerKind): Layer[] {
+  const data = layers.find(l => l.id === dataId);
+  const icon = layers.find(l => l.id === iconId);
+  if (!data || !icon) return layers;
+  const dbox = splitMetricDataBox(kind, Number(data.fontSize) || 36);
+  const ibox = splitMetricIconBox(kind, Number(icon.fontSize) || Number(data.fontSize) || 36);
+  const gap = LINK_ICON_TEXT_GAP_MASTER / 800;
+  const dataLeft = data.x - dbox.w / 2;
+  const iconCenterX = dataLeft - gap - ibox.w / 2;
+  return layers.map(l => {
+    if (l.id === dataId) return {...l, w: dbox.w, h: dbox.h};
+    if (l.id === iconId) return {...l, w: ibox.w, h: ibox.h, x: iconCenterX, y: data.y};
+    return l;
+  });
+}
+
+/** FX-2672：控件槽的独立图标层（切换「显示图标」时创建/显示；与数据层同样独立可拖动）。 */
+export function makeSlotIconLayer(data: Layer, index: number): Layer {
+  const base = makeLayer('slot', index);
+  return {
+    ...base,
+    id: `sloticon-${Date.now()}-${index}`,
+    name: '控件槽图标',
+    added: true,
+    iconOnly: true,
+    showIcon: true,
+    slotShowIcon: true,
+    visible: true,
+    slotMetrics: Array.isArray(data.slotMetrics) ? [...data.slotMetrics] : base.slotMetrics,
+    slotPreview: data.slotPreview || base.slotPreview,
+    slotIcons: data.slotIcons && typeof data.slotIcons === 'object' ? JSON.parse(JSON.stringify(data.slotIcons)) : {},
+    color: data.color || base.color,
+    fontSize: data.fontSize || base.fontSize,
+  };
+}
+
+/**
+ * FX-2672：把「月 / 斜杠 / 日 / 星期」排成一行（与旧组合日期内部拆分同一套 em 宽度），
+ * 但每段是独立图层：可分别点选、拖动、改字体/字号/颜色/官方字模。
+ */
+export function layoutSplitDateRow(layers: Layer[], ids?: Set<string>, centerX = 0.5): Layer[] {
+  const isPart = (l: Layer) => {
+    if (!l) return false;
+    if (ids && !ids.has(l.id)) return false;
+    if (l.kind === 'date' && (l.datePart === 'month' || l.datePart === 'day')) return true;
+    if (l.kind === 'weekday' || l.datePart === 'weekday') return true;
+    return l.kind === 'text' && String(l.text || '').trim() === '/';
+  };
+  const parts = layers.filter(isPart);
+  if (!parts.length) return layers;
+  const sorted = parts.map(l => ({...l})).sort((a, b) => {
+    if (Math.abs((a.x || 0) - (b.x || 0)) > 1e-6) return (a.x || 0) - (b.x || 0);
+    const order = (l: Layer) => (l.kind === 'text' ? 1 : l.datePart === 'month' ? 0 : l.datePart === 'day' ? 2 : 3);
+    return order(a) - order(b);
+  });
+  const emOf = (l: Layer) =>
+    l.kind === 'text' ? 0.42 : (l.kind === 'weekday' || l.datePart === 'weekday') ? 2.15 : 1.32;
+  const widthOf = (l: Layer) => Math.max(4, emOf(l) * (Number(l.fontSize) || 26));
+  const heightOf = (l: Layer) => Math.max(8, (Number(l.fontSize) || 26) * 1.3);
+  const hasMonthDay = sorted.some(l => l.kind === 'date' && (l.datePart === 'month' || l.datePart === 'day'));
+  const gapBefore = (l: Layer) => (hasMonthDay && (l.kind === 'weekday' || l.datePart === 'weekday') ? 0.35 * (Number(l.fontSize) || 26) : 0);
+  let total = 0;
+  sorted.forEach((l, i) => { total += (i > 0 ? gapBefore(l) : 0) + widthOf(l); });
+  const maxTotal = EDITOR_CANVAS_PX * 0.9;
+  if (total > maxTotal) {
+    const k = maxTotal / total;
+    sorted.forEach(l => { l.fontSize = Math.max(12, Math.round((Number(l.fontSize) || 26) * k)); });
+    total = 0;
+    sorted.forEach((l, i) => { total += (i > 0 ? gapBefore(l) : 0) + widthOf(l); });
+  }
+  let cursor = (Number.isFinite(Number(centerX)) ? Number(centerX) : 0.5) * EDITOR_CANVAS_PX - total / 2;
+  const y = Number(sorted[0].y) || 0.44;
+  const placed = new Map<string, {x: number; y: number; w: number; h: number; fontSize: number}>();
+  sorted.forEach((l, i) => {
+    if (i > 0) cursor += gapBefore(l);
+    const w = widthOf(l);
+    const h = heightOf(l);
+    placed.set(l.id, {
+      x: (cursor + w / 2) / EDITOR_CANVAS_PX,
+      y,
+      w: w / EDITOR_CANVAS_PX,
+      h: h / EDITOR_CANVAS_PX,
+      fontSize: Number(l.fontSize) || 26,
+    });
+    cursor += w;
+  });
+  return layers.map(l => (placed.has(l.id) ? {...l, ...placed.get(l.id)} : l));
+}
+
+/**
+ * FX-2672：旧草稿里「一整块简易日期层」在载入时拆成 月 / 斜杠 / 日 / 星期 独立层，
+ * 让老稿也能分别改周日与斜杠的字体/样式、分别拖动（保留原中心与字号）。
+ * 官方导入稿（added!==true）或已有 datePart 的层不动。
+ */
+export function splitLegacyDateLayers(layers: Layer[]): Layer[] {
+  let changed = false;
+  const out: Layer[] = [];
+  for (const layer of Array.isArray(layers) ? layers : []) {
+    if (!layer || layer.kind !== 'date' || layer.datePart || layer.added !== true) {
+      out.push(layer);
+      continue;
+    }
+    const rawFmt = String(layer.dateFormat || 'MM/DD').trim();
+    const fmt = rawFmt === 'weekday' ? 'weekday' : rawFmt.replace(/YYYY年/g, 'YYYY/').replace(/MM月/g, 'MM/').replace(/DD日/g, 'DD');
+    if (fmt !== 'weekday' && !(fmt.includes('MM') && fmt.includes('DD'))) {
+      out.push(layer);
+      continue;
+    }
+    changed = true;
+    const baseId = String(layer.id || `date-${Date.now()}`);
+    const common = {
+      added: true as const,
+      x: layer.x, y: layer.y, scale: layer.scale, rotation: layer.rotation,
+      opacity: layer.opacity, visible: layer.visible,
+      fontSize: layer.fontSize, color: layer.color, align: layer.align,
+      strokeWidth: layer.strokeWidth, fontWeight: layer.fontWeight,
+      fontSource: layer.fontSource, fontFamily: layer.fontFamily,
+      dateLanguage: layer.dateLanguage || 'chinese',
+    };
+    const parts: Layer[] = [];
+    if (fmt === 'weekday') {
+      parts.push({
+        ...layer, ...common, id: `${baseId}-weekday`, kind: 'weekday', name: `${layer.name || '日期'}·星期`,
+        datePart: 'weekday', dateFormat: 'weekday', showWeekday: true, text: undefined,
+      });
+    } else {
+      const month: Layer = {
+        ...layer, ...common, id: `${baseId}-month`, kind: 'date', name: `${layer.name || '日期'}·月`,
+        datePart: 'month', dateFormat: undefined, showWeekday: false, text: undefined,
+      };
+      const slash: Layer = {
+        ...layer, ...common, id: `${baseId}-slash`, kind: 'text', name: '斜杠', text: '/', textLocked: true,
+        officialFont: undefined, fontId: undefined, datePart: undefined, dateFormat: undefined, showWeekday: false,
+      };
+      const day: Layer = {
+        ...layer, ...common, id: `${baseId}-day`, kind: 'date', name: `${layer.name || '日期'}·日`,
+        datePart: 'day', dateFormat: undefined, showWeekday: false, text: undefined,
+      };
+      parts.push(month, slash, day);
+      if (layer.showWeekday) {
+        parts.push({
+          ...layer, ...common, id: `${baseId}-weekday`, kind: 'weekday', name: `${layer.name || '日期'}·星期`,
+          datePart: 'weekday', dateFormat: 'weekday', showWeekday: true, text: undefined,
+        });
+      }
+    }
+    /* 先放进 out 再统一排一行，保证同一行按 em 宽度居中在原中心。 */
+    const ids = new Set(parts.map(p => p.id));
+    out.push(...parts);
+    const laid = layoutSplitDateRow(out, ids, Number(layer.x) || 0.5);
+    out.length = 0;
+    out.push(...laid);
+  }
+  return changed ? out : layers;
+}
+
+/** 把亮屏与息屏里的旧简易日期层一起迁移；没有旧层时原样返回同一对象。 */
+export function migrateSplitDateDesign(design: EditorDesign): EditorDesign {
+  if (!design || typeof design !== 'object') return design;
+  const layers = splitLegacyDateLayers(design.layers || []);
+  const aodLayers = design.aod?.mode === 'custom' && Array.isArray(design.aod.layers)
+    ? splitLegacyDateLayers(design.aod.layers)
+    : design.aod?.layers;
+  if (layers === design.layers && aodLayers === design.aod?.layers) return design;
+  return {
+    ...design,
+    layers,
+    ...(aodLayers && aodLayers !== design.aod?.layers
+      ? {aod: {...design.aod, mode: 'custom', layers: aodLayers}}
+      : null),
+  };
+}
+
 export function targetById(id: string): WatchTarget {
   /* FX-2193：机型 id 可能来自服务端/官方包（W336、390x390、COROS PACE 4…），
      先收敛成 App 的 id 再查；查不到退回 PACE 4，而不是永远显示 PACE 4 Pro。 */
@@ -173,7 +400,10 @@ export function makeLayer(kind: LayerKind, index: number): Layer {
       ? {
           slotMetrics: ['steps', 'heartRate', 'calories'],
           slotPreview: 'steps',
-          slotShowIcon: true,
+          /* FX-2671（站长：Link 不会给新加的控件槽默认塞一个步数图标）：
+             新建控件槽默认**不显示图标**（用户要图标可在样式面板打开「显示图标」）。
+             以前默认 true + 默认字形 ⇒ 表上永远多一枚步数图标并压住数字。 */
+          slotShowIcon: false,
           slotIcons: {},
         }
       : null),

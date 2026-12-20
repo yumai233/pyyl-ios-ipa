@@ -18,7 +18,8 @@ import Animated, {
 } from 'react-native-reanimated';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
-import {useFocusEffect, useIsFocused, useNavigation} from '@react-navigation/native';
+import {useFocusEffect, useIsFocused} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import {dur, easing, motionMs} from '../../design/motion';

@@ -8,9 +8,10 @@
  * 内容：头像 / 名字 / 认证 / UID·第 N 位注册 / 简介 / 外链 / 累计获赞·已上架 /
  *      最近作品（8 个）+ 查看全部 / 分享主页。访客可看（与列表同一份公开投影）。
  */
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {FlatList, Linking, StyleSheet, useWindowDimensions, View} from 'react-native';
-import {useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
+import {useRoute, type RouteProp} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
@@ -100,11 +101,16 @@ export function AuthorScreen() {
 
   const shareUrl = author ? authorPageUrl(author.slug) : '';
 
+  const openDesignRef = useRef(0);
   const openDesign = (d: Design) => {
     /* 2026-12-14：从「作者页」再点一款表盘，必须和首页一样有「从卡片长到详情」的动画。
        以前用 navigate：栈里已经有一个 Detail（是上一款）时会被**复用**而不是新开一屏，
        看起来就是「没有动画 / 打开的还是上一款」。这里改用 push，新实例挂载时才会用
-       DesignCard 量到的卡片矩形做连续放大。 */
+       DesignCard 量到的卡片矩形做连续放大。
+       FX-2670：push 每次都会真入栈 —— 700ms 内只放行一次，连点不会叠出五六个详情页。 */
+    const now = Date.now();
+    if (now - openDesignRef.current < 700) return;
+    openDesignRef.current = now;
     nav.push('Detail', {designId: d.id, ids: designs.map(x => x.id)});
   };
 

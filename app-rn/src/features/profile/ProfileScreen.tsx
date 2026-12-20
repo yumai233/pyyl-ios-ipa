@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 import Animated, {useAnimatedStyle, useReducedMotion, useSharedValue, withTiming} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
-import {useNavigation} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, shadow, space} from '../../design/tokens';
 import {easing, material, motionMs} from '../../design/motion';

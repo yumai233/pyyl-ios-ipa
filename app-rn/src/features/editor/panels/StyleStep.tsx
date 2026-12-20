@@ -45,6 +45,10 @@ export function StyleStep({
 }: Props) {
   const layers = scope === 'aod' ? design.aod.layers : design.layers;
   const selected = layers.find(l => l.id === selectedId) ?? null;
+  /* FX-2672：控件槽「显示图标」开关回显的是独立图标层是否可见（不是数据层自带图标）。 */
+  const splitIconOn = selected && selected.kind === 'slot' && selected.iconOnly !== true
+    ? layers.some(l => l.kind === 'slot' && l.iconOnly === true && l.visible !== false)
+    : false;
 
   return (
     <View style={styles.root}>
@@ -76,6 +80,7 @@ export function StyleStep({
         onFixLayout={onFixLayout}
         screen={targetById(design.targetId)?.width || 466}
         slotPreviewOverride={slotPreviewOverride}
+        splitIconOn={splitIconOn}
       />
     </View>
   );

@@ -59,6 +59,12 @@ export function hitSizeOfLayer(layer) {
   if (isBox) return {w: hasW ? clamp01(rawW) : 0.3, h: hasH ? clamp01(rawH) : 0.12};
   if (hasW && hasH) return {w: clamp01(rawW), h: clamp01(rawH)};
   const fs = Math.max(4, Number(layer && layer.fontSize) || 20);
+  /* FX-2672：拆出的独立图标层缺 w/h 时按方形图标盒估（电量 2:1）。 */
+  if (layer && layer.iconOnly === true) {
+    if (kind === 'battery') return {w: 0.075, h: 0.0375};
+    const side = clamp01((fs * 1.08) / 466);
+    return {w: side, h: side};
+  }
   let em = 2.4;
   if (kind === 'text') {
     const text = String((layer && layer.text) ?? '文字');

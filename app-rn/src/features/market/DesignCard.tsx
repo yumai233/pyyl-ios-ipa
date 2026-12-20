@@ -6,7 +6,7 @@ import {shape} from '../../design/platform';
 import {Cover} from '../../ui/Cover';
 import {Pressable} from '../../ui/Pressable';
 import {setDetailOrigin} from '../../ui/detailOrigin';
-import {useRef} from 'react';
+import {useEffect, useRef} from 'react';
 import {Text} from '../../ui/Text';
 import {Icon} from '../../ui/Icon';
 import {CARD_CHROME, CARD_GEOMETRY, cardBoxHeight, coverSize} from '../../ui/cardGeometry';
@@ -46,18 +46,52 @@ function DesignCardImpl({design, width, index = 0, favorite = false, rank, onPre
     onToggleFavorite();
   }, [onToggleFavorite]);
 
-  /* FX-2237cm：点卡片时量一次封面在窗口里的矩形，交给详情页做「从卡片长到详情」的连续动画。 */
+  /* FX-2237cm：点卡片时量一次封面在窗口里的矩形，交给详情页做「从卡片长到详情」的连续动画。
+     FX-2670（站长：第一下可能卡住没反应，连点五六次后叠出五六页）：
+       · 同一张卡 700ms 内只放行一次，连点不会排出一串回调；
+       · measureInWindow 在安卓列表回收/首帧繁忙时可能很慢或丢回调 —— 最多等 160ms 就直接打开
+         （没有起点矩形时详情页自己退化为普通淡入），第一下一定有反应；
+       · 回调迟到（已兜底打开）或卡片已卸载时丢弃，不重复 onPress。 */
   const thumbRef = useRef<View | null>(null);
+  const openRef = useRef(0);
+  const openTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const aliveRef = useRef(true);
+  useEffect(
+    () => () => {
+      aliveRef.current = false;
+      if (openTimer.current) {
+        clearTimeout(openTimer.current);
+        openTimer.current = null;
+      }
+    },
+    [],
+  );
   const openCard = React.useCallback(() => {
-    const node = thumbRef.current as unknown as {measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void} | null;
+    const now = Date.now();
+    if (now - openRef.current < 700) return;
+    openRef.current = now;
+    let fired = false;
+    const fire = (rect?: {x: number; y: number; w: number; h: number}) => {
+      if (fired || !aliveRef.current) return;
+      fired = true;
+      if (openTimer.current) {
+        clearTimeout(openTimer.current);
+        openTimer.current = null;
+      }
+      if (rect) {
+        setDetailOrigin({...rect, coverUrl: design.coverUrl, palette: design.palette, seed: design.id});
+      }
+      onPress();
+    };
+    openTimer.current = setTimeout(() => fire(), 160);
+    const node = thumbRef.current as unknown as {
+      measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void;
+    } | null;
     if (node?.measureInWindow) {
-      node.measureInWindow((x, y, w, h) => {
-        setDetailOrigin({x, y, w, h, coverUrl: design.coverUrl, palette: design.palette, seed: design.id});
-        onPress();
-      });
+      node.measureInWindow((x, y, w, h) => fire({x, y, w, h}));
       return;
     }
-    onPress();
+    fire();
   }, [design.coverUrl, design.id, design.palette, onPress]);
 
   return (

@@ -26,6 +26,7 @@ export function normalizeAppTemplateDefaultFonts(design) {
     if (!Array.isArray(list)) return;
     for (const component of list) {
       if (!component || typeof component !== 'object') continue;
+      if (component.binding?.iconOnly === true && component.type !== 'battery') continue;
       if (!DYNAMIC_TEXT_TYPES.has(String(component.type || ''))) continue;
       const style = component.style && typeof component.style === 'object' ? component.style : null;
       if (!style) continue;

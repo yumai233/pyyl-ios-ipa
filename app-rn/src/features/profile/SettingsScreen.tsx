@@ -2,7 +2,7 @@ import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useState} from 'react';
 import {Alert, Clipboard, Image, Modal, ScrollView, StyleSheet, Switch, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
-import {useNavigation} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';

@@ -29,6 +29,8 @@ type Props = {
   screen?: number;
   /** FX-2658：画布右下角「下一页」切到的指标（只影响面板显示与图标选择，不改设计稿）。 */
   slotPreviewOverride?: string;
+  /** FX-2672：控件槽的独立图标层当前是否显示（「显示图标」开关回显）。 */
+  splitIconOn?: boolean;
 };
 
 const TEXT_KINDS = new Set<Layer['kind']>([
@@ -144,6 +146,7 @@ export function StyleControls({
   onFixLayout,
   screen = 466,
   slotPreviewOverride = '',
+  splitIconOn = false,
 }: Props) {
   const [more, setMore] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -159,10 +162,15 @@ export function StyleControls({
     );
   }
 
-  const isText = isTextLike(layer);
+  const screenPx = Math.max(1, Number(screen) || 466);
+  const iconOnly = layer.iconOnly === true;
+  const isText = isTextLike(layer) && !iconOnly;
   const isImage = layer.kind === 'image' || layer.kind === 'bgImage';
   const isShape = layer.kind === 'shape';
   const isSlot = layer.kind === 'slot';
+  /* FX-2672：控件槽默认拆成数据层 + 独立图标层；旧稿/导入槽（slotShowIcon=true 或非手绘）
+     仍保留原来的单层图标控件。 */
+  const slotLegacyIconControls = isSlot && !iconOnly && (layer.slotShowIcon === true || layer.added !== true);
   /* FX-2668（站长）：「输入文字没办法用官方字模，就不要显示官方字模按钮；哪个元素支持什么功能
      就显示对应菜单卡」。官方字模能落哪些层与网页/编译共用 `officialKindFor` 一份判据
      （普通输入文字 / 进度没有官方字模；时间、日期、数据、电量、控件槽才有）。 */
@@ -170,11 +178,13 @@ export function StyleControls({
   const officialKind = layerComponent ? String(officialKindFor(layerComponent) || '') : '';
   const canUseOfficialFont = Boolean(officialKind);
   /* 非文字 / 非形状 / 非图片（如进度）只给主色卡（与网页简易向导 graphicColor 同口径）。 */
-  const isGraphicColor = !isText && !isShape && !isImage;
+  const isGraphicColor = !isText && !isShape && !isImage && !iconOnly;
   /* FX-2630：单独添加的步数 / 心率 / 卡路里也能换图标（与控件槽共用同一个三类图标选择器）。
-     FX-2666：电量也能换图标（选中后按静态图标槽画，百分比数字自动让位，预览=表上）。 */
+     FX-2666：电量也能换图标（选中后按静态图标槽画，百分比数字自动让位，预览=表上）。
+     FX-2672：拆开后只有独立图标层能换图标；数据层不再挂回图标。 */
   const metricIconLabel = layer.kind === 'steps' ? '步数' : layer.kind === 'heart' ? '心率' : layer.kind === 'calories' ? '卡路里' : layer.kind === 'battery' ? '电量' : '';
-  const canPickMetricIcon = Boolean(metricIconLabel);
+  const canPickMetricIcon = Boolean(metricIconLabel)
+    && (iconOnly || (layer.showIcon !== false && !(layer.kind === 'battery' && layer.batteryShowIcon === false)));
   const shadowOn = (layer.shadowBlur ?? 0) > 0;
   const glowOn = (layer.glow ?? 0) > 0;
   const strokeOn = (layer.strokeWidth ?? 0) > 0;
@@ -310,18 +320,78 @@ export function StyleControls({
         </Section>
       ) : null}
 
+      {/* FX-2672：拆分后的独立图标层 —— 只给图标本身的入口（换图标 / 颜色），不再混入文字字体卡。 */}
+      {iconOnly ? (
+        <>
+          <Section title="图标">
+            {isSlot ? (
+              <Button
+                label={`换图标（${SLOT_METRICS.find(m => m.id === slotPreview)?.label || slotPreview}）`}
+                onPress={() => setIconOpen(true)}
+                full
+              />
+            ) : canPickMetricIcon ? (
+              <Button label={`换图标（${metricIconLabel}）`} onPress={() => setIconOpen(true)} full />
+            ) : null}
+            {(isSlot
+              ? Boolean(layer.slotIcons?.[slotPreview]?.icon || layer.slotIcons?.[slotPreview]?.image)
+              : Boolean(layer.iconGlyph || layer.iconImage)) ? (
+              <Pressable
+                onPress={() => {
+                  if (isSlot) {
+                    const prev = {...(layer.slotIcons || {})};
+                    const current = prev[slotPreview];
+                    if (!current) return;
+                    const nextSpec = {...current};
+                    delete nextSpec.icon;
+                    delete nextSpec.image;
+                    delete nextSpec.paint;
+                    if (Object.keys(nextSpec).length) prev[slotPreview] = nextSpec;
+                    else delete prev[slotPreview];
+                    onCommit({slotIcons: prev});
+                    return;
+                  }
+                  onCommit({iconGlyph: undefined, iconImage: undefined, iconPaint: undefined});
+                }}
+                scaleTo={0.98}
+                style={styles.linkRow}>
+                <Text variant="label" color="accent">
+                  恢复默认图标
+                </Text>
+              </Pressable>
+            ) : null}
+          </Section>
+          <Section title="颜色">
+            <ColorField label="图标颜色" value={layer.color || '#FF5A1F'} onChange={c => onCommit({color: c})} />
+          </Section>
+          {/* FX-2673：控件槽/指标图标可以自由放大缩小（也可直接在画布上拖四角）。 */}
+          <Section title="图标大小">
+            <RangeRow
+              label="大小"
+              value={Math.round(Math.max(Number(layer.w) || 0.0834, Number(layer.h) || 0.0834) * screenPx)}
+              min={8}
+              max={Math.round(screenPx * 0.9)}
+              step={1}
+              unit="px"
+              onLive={v => onLive({w: v / screenPx, h: v / screenPx})}
+              onCommit={v => onCommit({w: v / screenPx, h: v / screenPx})}
+            />
+          </Section>
+        </>
+      ) : null}
+
       {isText ? (
         <>
           <Section title="颜色">
             <ColorField label="文字颜色" value={layer.color} onChange={c => onCommit({color: c})} />
-            {isSlot || canPickMetricIcon ? (
+            {(isSlot && slotLegacyIconControls) || (!isSlot && canPickMetricIcon) ? (
               <ColorField
                 label="图标颜色"
                 value={layer.iconColor ?? layer.color}
                 onChange={c => onCommit({iconColor: c})}
               />
             ) : null}
-            {isSlot || canPickMetricIcon ? (
+            {(isSlot && slotLegacyIconControls) || (!isSlot && canPickMetricIcon) ? (
               <Pressable onPress={() => onCommit({iconColor: undefined})} scaleTo={0.98} style={styles.linkRow}>
                 <Text variant="label" color="accent">
                   图标跟随文字颜色
@@ -437,7 +507,7 @@ export function StyleControls({
         </>
       ) : null}
 
-      {canPickMetricIcon ? (
+      {!iconOnly && canPickMetricIcon ? (
         <>
           <Section title="图标">
             <Button label={`换图标（${metricIconLabel}）`} onPress={() => setIconOpen(true)} full />
@@ -564,18 +634,22 @@ export function StyleControls({
         </Section>
       ) : null}
 
-      {isSlot ? (
+      {isSlot && !iconOnly ? (
         <>
-          <Section title="图标">
-            {/* 2026-12-15（站长）：「换图标好像两套按钮」——只留这一个入口，打开统一图标选择器
-                （内置 / 开源图标库 / 高驰官方图标）；尺寸与左右/上下也只在图标这一块调。 */}
-            <Button
-              label={`换图标（${SLOT_METRICS.find(m => m.id === slotPreview)?.label || slotPreview}）`}
-              onPress={() => setIconOpen(true)}
-              full
-            />
-          </Section>
-          <Section title="图标大小与位置">{iconPositionRows}</Section>
+          {slotLegacyIconControls ? (
+            <>
+              <Section title="图标">
+                {/* 2026-12-15（站长）：「换图标好像两套按钮」——只留这一个入口，打开统一图标选择器
+                    （内置 / 开源图标库 / 高驰官方图标）；尺寸与左右/上下也只在图标这一块调。 */}
+                <Button
+                  label={`换图标（${SLOT_METRICS.find(m => m.id === slotPreview)?.label || slotPreview}）`}
+                  onPress={() => setIconOpen(true)}
+                  full
+                />
+              </Section>
+              <Section title="图标大小与位置">{iconPositionRows}</Section>
+            </>
+          ) : null}
 
           <Section title="控件槽">
             <Text variant="label" color="muted2" style={styles.note}>
@@ -620,10 +694,10 @@ export function StyleControls({
             <View style={styles.switchRow}>
               <Text variant="caption">显示图标</Text>
               <Switch
-                value={layer.slotShowIcon !== false}
+                value={layer.slotShowIcon === true || splitIconOn === true}
                 onValueChange={v => setSlot({slotShowIcon: v})}
                 trackColor={{false: colors.panel3, true: colors.accent2}}
-                thumbColor={layer.slotShowIcon !== false ? colors.accent : colors.panel}
+                thumbColor={layer.slotShowIcon === true || splitIconOn === true ? colors.accent : colors.panel}
               />
             </View>
           </Section>
@@ -790,6 +864,16 @@ export function StyleControls({
         title={iconSheetTitle}
         screen={screen}
         onPick={(choice: IconPickChoice) => {
+          /* FX-2673：选了图片/照片就按图片本身尺寸映射进表盘（方形图标盒取最大边，等比不裁切），
+             之后还能在「图标大小」滑杆或画布四角自由放大缩小。 */
+          const imageSizePatch = (() => {
+            if (!iconOnly || choice.kind !== 'image') return null;
+            const w = Number(choice.width) || 0;
+            const h = Number(choice.height) || 0;
+            if (!(w > 0 && h > 0)) return null;
+            const side = Math.min(0.9, Math.max(0.05, Math.max(w, h) / screenPx));
+            return {w: side, h: side};
+          })();
           if (isSlot) {
             const prev = layer.slotIcons?.[slotPreview] || {};
             const nextSpec =
@@ -798,6 +882,7 @@ export function StyleControls({
                 : {...prev, image: choice.dataUrl, icon: undefined, paint: undefined};
             onCommit({
               slotIcons: {...(layer.slotIcons || {}), [slotPreview]: nextSpec},
+              ...(imageSizePatch || null),
             });
             return;
           }
@@ -805,7 +890,7 @@ export function StyleControls({
           if (choice.kind === 'glyph') {
             onCommit({iconGlyph: choice.id, ...(choice.paint ? {iconPaint: choice.paint} : null), iconImage: undefined});
           } else {
-            onCommit({iconImage: choice.dataUrl, iconGlyph: undefined, iconPaint: undefined});
+            onCommit({iconImage: choice.dataUrl, iconGlyph: undefined, iconPaint: undefined, ...(imageSizePatch || null)});
           }
         }}
       />

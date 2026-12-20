@@ -811,11 +811,13 @@ function paintFirmwareDigits(ctx, info, text, { slots = [...String(text)].length
 /* FX-1363：勾了「显示图标」时，把文字盒子让到图标右边（图标仍画在原盒子左侧）。
    烘焙（drawDesignIcons）与编译（addNumber 的 rect）用同一份 IconSlot 几何。 */
 function textInfoAfterMetricIcon(info) {
+  /* FX-2672：独立图标层不画数字，不需要让位。 */
+  if (info.binding?.iconOnly === true) return info;
   if (!metricIconReservesText(info)) return info;
   /* FX-1383：让位宽度固定为「默认图标槽」——数字与图标的位置/大小各自独立，
      拖图标不会把数字一起拖走（默认 scale=1、无偏移 ⇒ 两者仍不会叠）。 */
   const slot = metricIconSlot(info.boxPx);
-  return { ...info, boxPx: textBoxAfterIcon(info.boxPx, slot) };
+  return { ...info, boxPx: textBoxAfterIcon(info.boxPx, slot, { scale: info.scale }) };
 }
 
 function paintIcon(ctx, info) {
@@ -823,6 +825,7 @@ function paintIcon(ctx, info) {
      FX-1532：控件槽默认不画"我们配的"图标（源包图标由透传层画）；
      FX-1613：**用户选了图标**之后才画（与烘焙/编译同一判据）。 */
   const metric = String(info.binding?.metric || "");
+  const iconOnly = info.binding?.iconOnly === true;
   if (metric === "chart_page") return;
   /* FX-1661：控件槽的图标按**当前预览指标**取（卡路里不再借用步数那枚）。
      FX-1705：与烘焙/编译共用同一份 `slotIconStyleOf`，预览与表上不再分叉。 */
@@ -906,8 +909,12 @@ function paintIcon(ctx, info) {
   if (!kind) return;
   const color = colorOf(slotStyle, "iconColor", info.warnings) || colorOf(slotStyle, "color", info.warnings) || "#FFFFFF";
   const assetImage = info.iconAssets instanceof Map ? info.iconAssets.get(String(slotStyle?.iconAssetId || "")) : null;
-  /* FX-1382：所有指标图标都必须走同一个「左侧图标槽」——否则图片图标会铺满数字盒、压在数字上。 */
+  /* FX-1382：所有指标图标都必须走同一个「左侧图标槽」——否则图片图标会铺满数字盒、压在数字上。
+     FX-2672：拆分后的独立图标层 box 本身就是图标盒（不再套左侧槽）。 */
   const iconSlotBox = () => {
+    if (iconOnly) {
+      return { x: info.boxPx.x, y: info.boxPx.y, w: info.boxPx.w, h: info.boxPx.h };
+    }
     const slot = metricIconSlot(info.boxPx, {
       iconScale: slotStyle?.iconScale,
       dx: (Number(slotStyle?.iconOffsetX) || 0) * info.scale,
@@ -944,6 +951,7 @@ function paintIcon(ctx, info) {
     dx: (Number(slotStyle?.iconOffsetX) || 0) * info.scale,
     dy: (Number(slotStyle?.iconOffsetY) || 0) * info.scale,
     gradient: slotStyle?.iconGradient,
+    fillBox: iconOnly,
   });
 }
 
@@ -1352,6 +1360,8 @@ export const RENDER_PAINTERS = {
     paintIcon(ctx, info);
     const b = info.binding || {};
     const metric = String(b.metric || "");
+    /* FX-2672：独立图标层只画图标，不写数字键/不画数字。 */
+    if (b.iconOnly === true) return { paint: { ...info.boxPx } };
     /* FX-1363：勾了「显示图标」时，文字盒子让出图标那一段（与烘焙/编译同一份几何）。 */
     const textInfo0 = textInfoAfterMetricIcon(info);
     /* FX-1354：UV / AQI 的真实等级帧（预览按 stateSamples 选帧；没有帧就不画）。 */
@@ -1414,6 +1424,7 @@ export const RENDER_PAINTERS = {
   heartRate(ctx, info) {
     paintIcon(ctx, info);
     const b = info.binding || {};
+    if (b.iconOnly === true) return { paint: { ...info.boxPx } };
     const digits = String(info.value.text || "").replace(/[^\d]/g, "");
     const suffix = b.showUnit === true ? String(b.unit || METRIC_UNITS.heartRate || "") : "";
     /* FX-1363：与 number 同一条让位规则。 */
@@ -1457,6 +1468,7 @@ export const RENDER_PAINTERS = {
   },
 
   battery(ctx, info) {
+    const iconOnly = info.binding?.iconOnly === true;
     /* FX-1520v：源包只有百分比、没有电池图标时（`showIcon === false`）——
        画布也不许凭模板/默认帧画一个图标，否则又变成「Link 没有、我们有」。 */
     if (info.binding && info.binding.showIcon === false) {
@@ -1473,8 +1485,11 @@ export const RENDER_PAINTERS = {
         dx: (Number(info.style?.iconOffsetX) || 0) * info.scale,
         dy: (Number(info.style?.iconOffsetY) || 0) * info.scale,
       });
-      const icon = { x: slot.x, y: slot.y, w: slot.size, h: slot.size };
-      if (info.binding.showPercent !== true || !info.value.text) return { paint: icon };
+      /* FX-2672：独立图标层直接用层盒子（与 drawDesignIcons / paintIcon 同一盒）。 */
+      const icon = iconOnly
+        ? { x: info.boxPx.x, y: info.boxPx.y, w: info.boxPx.w, h: info.boxPx.h }
+        : { x: slot.x, y: slot.y, w: slot.size, h: slot.size };
+      if (iconOnly || info.binding.showPercent !== true || !info.value.text) return { paint: icon };
       const textInfo = textInfoAfterMetricIcon(info);
       const digits = String(info.value.text || "").replace(/[^\d]/g, "");
       const result = paintFirmwareDigits(ctx, textInfo, digits, { slots: digits.length });
@@ -1588,7 +1603,7 @@ export const RENDER_PAINTERS = {
       icon = { x: iconBox.x, y: iconBox.y, w: icon.w, h: icon.h };
       ctx.restore();
     }
-    if (info.binding.showPercent === true && info.value.text) {
+    if (info.binding.showPercent === true && info.value.text && !iconOnly) {
       const textBox = iconAt
         ? { ...info.boxPx }
         : {

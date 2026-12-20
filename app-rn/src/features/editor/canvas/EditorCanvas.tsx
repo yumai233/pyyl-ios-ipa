@@ -287,7 +287,7 @@ function DraggableLayer({
   const hitBox = hitSizeOfLayer(layer);
   const normW = hitBox.w;
   const normH = hitBox.h;
-  const boxLayer = layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape';
+  const boxLayer = layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape' || layer.iconOnly === true;
   const boxW = normW * size;
   const boxH = normH * size;
   const startW = useSharedValue(normW);

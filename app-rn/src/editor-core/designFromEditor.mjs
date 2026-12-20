@@ -137,8 +137,11 @@ export function sourceDateAddConflict(design, kind, extra = {}) {
   const existing = sourceGlobalDateParts(design);
   if (!existing.size) return '';
   const fmt = String(extra && extra.dateFormat || '').trim();
+  const part = String(extra && extra.datePart || '').trim();
   const wants = new Set();
-  if (kind === 'weekday' || fmt === 'weekday') wants.add('week');
+  if (kind === 'weekday' || fmt === 'weekday' || part === 'weekday') wants.add('week');
+  else if (part === 'month') wants.add('month');
+  else if (part === 'day') wants.add('day');
   else {
     wants.add('month');
     wants.add('day');
@@ -277,6 +280,22 @@ export function componentOfLayer(layer, index) {
   if ((kind === 'steps' || kind === 'heart' || kind === 'calories' || kind === 'battery') && (layer.iconGlyph || layer.iconImage)) {
     binding.showIcon = true;
   }
+  /* FX-2672：拆开后的独立图标层（只画图标）与数据层（不再自带图标）。
+     旧稿没有这两个字段 ⇒ 完全沿用上面的原口径。 */
+  if (kind === 'steps' || kind === 'heart' || kind === 'calories' || kind === 'battery') {
+    if (layer.iconOnly === true) {
+      binding.iconOnly = true;
+      binding.showIcon = true;
+      if (kind === 'battery') binding.showPercent = false;
+    } else if (layer.showIcon === false) {
+      binding.showIcon = false;
+    }
+  }
+  if (kind === 'battery' && layer.iconOnly === true) {
+    /* 电量 12 帧图标尺寸按层宽（默认 0.075 屏宽）；拖大/拖小图标层即同步缩放。 */
+    const scale = Math.max(0.5, Math.min(8, (Number(layer.w) || 0.075) / 0.075));
+    style.iconScale = Math.round(scale * 100) / 100;
+  }
   if (type === 'image' && layer.imageId) binding.imageId = String(layer.imageId);
   if (type === 'image' && (layer.imageLayer || kind === 'bgImage')) {
     binding.layer = kind === 'bgImage' ? 'background' : layer.imageLayer;
@@ -321,7 +340,16 @@ export function componentOfLayer(layer, index) {
   if (type === 'number' && kind === 'slot') {
     binding.controlMetrics = Array.isArray(layer.slotMetrics) ? layer.slotMetrics.map(String) : ['steps', 'heartRate', 'calories'];
     binding.controlPreview = String(layer.slotPreview || 'steps');
-    binding.showIcon = layer.slotShowIcon !== false;
+    /* FX-2671：手绘控件槽默认不显示图标（与 Link 一致：新建槽只有数字，没有默认步数图标）；
+       只有显式打开「显示图标」（slotShowIcon === true）才写 showIcon:true。
+       源稿导入的控件槽（带 slotSource.slots）保留源稿口径（旧草稿缺字段时仍按源稿显示）。 */
+    const hasSourceSlots = Boolean(layer.slotSource && Array.isArray(layer.slotSource.slots) && layer.slotSource.slots.length);
+    binding.showIcon = layer.slotShowIcon === true || (layer.slotShowIcon === undefined && hasSourceSlots);
+    /* FX-2672：控件槽拆出的独立图标层只写图标键（control_*_icon / _pos），数字键由数据层写。 */
+    if (layer.iconOnly === true) {
+      binding.iconOnly = true;
+      binding.showIcon = true;
+    }
     /* FX-2237bv：导入稿的控件槽官方图标要能跟着走（预览 + 发布）。
        约定：图标素材 id = `sloticons:<层 id>:<指标>`，发布时把字节写到这个 id 下。 */
     if (layer.slotIcons && typeof layer.slotIcons === 'object') {
@@ -487,6 +515,31 @@ export function componentsOfLayer(layer, index) {
 }
 
 /**
+ * FX-2673（站长：控件槽图标 / 控件槽肯定是覆盖于时间之上的，表盘没有图层概念、不给用户留改层级入口）：
+ * 手绘控件槽（含拆出的独立图标层）在绘制序里一律抬到所有组件之上，不管它是先加还是后加。
+ * 源包导入的控件槽带 binding.controlSlots，保留源稿 z 不动。
+ */
+function raiseControlSlotsAboveTime(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  const isHandDrawnSlot = (c) => Boolean(c)
+    && String(c.type || '') === 'number'
+    && String(c.binding?.metric || '') === 'complication'
+    && !Array.isArray(c.binding?.controlSlots);
+  if (!list.some(isHandDrawnSlot)) return;
+  const maxZ = list.reduce((max, c) => {
+    const z = Number(c?.z);
+    return Number.isFinite(z) ? Math.max(max, z) : max;
+  }, -Infinity);
+  const base = Number.isFinite(maxZ) ? maxZ : 0;
+  let k = 0;
+  for (const c of list) {
+    if (!isHandDrawnSlot(c)) continue;
+    c.z = base + 1 + k;
+    k += 1;
+  }
+}
+
+/**
  * @param {object} design App 的 EditorDesign
  * @param {{name?:string, author?:string, targetId?:string, allowEmptyComponents?:boolean}} options
  * @returns {{ok:boolean, design?:object, backgroundAsset?:boolean, imageIds:string[], message?:string}}
@@ -536,6 +589,8 @@ export function designJsonFromEditor(design, options = {}) {
     const extra = rawComponents.filter((c) => c && c.id && !ids.has(String(c.id)));
     if (extra.length) out.components = [...extra, ...components];
   }
+  /* FX-2673：手绘控件槽（数据层 + 独立图标层）永远画在时间之上。 */
+  raiseControlSlotsAboveTime(out.components);
 
   if (design.aod && design.aod.mode === 'custom' && Array.isArray(design.aod.layers)) {
     const known = new Set(components.map((c) => c.id));
@@ -560,6 +615,7 @@ export function designJsonFromEditor(design, options = {}) {
         aodComponents.push({id});
       }
     });
+    raiseControlSlotsAboveTime(aodComponents);
     /* V2-14：自建稿的息屏是独立一套布局（与参考 C-LINK 的 AOD mode state 一致）：
        亮屏已有、但息屏里没出现的组件必须在覆盖里显式隐藏。
        否则「息屏清空 / 只留部分元素」会从 applyModeOverrides 漏回全部亮屏层，

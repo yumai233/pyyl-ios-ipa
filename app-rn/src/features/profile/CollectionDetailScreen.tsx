@@ -1,7 +1,8 @@
 import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useState} from 'react';
 import {ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
-import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
+import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';

@@ -243,9 +243,22 @@ export function drawMetricIcon(ctx, kind, box, color = DEFAULT_COLOR, scale = 1,
      FX-1363：几何收进 IconSlot.mjs（预览 / 烘焙 / 编译同一份）。 */
   const iconScale = clampIconScale(options.iconScale);
   const slot = metricIconSlot(box, { iconScale, dx: options.dx, dy: options.dy });
-  const size = slot.size;
-  const x = slot.x;
-  const y = slot.y;
+  /* FX-2672：独立图标层直接用层盒子（方形/2:1 盒里居中取最大正方形），不再套左侧图标槽。 */
+  const drawSlot = options.fillBox === true
+    ? (() => {
+      const bw = Math.max(1, Number(box.w) || 0);
+      const bh = Math.max(1, Number(box.h) || 0);
+      const side = Math.max(4, Math.min(bw, bh));
+      return {
+        size: side,
+        x: Number(box.x) + (bw - side) / 2 + (Number(options.dx) || 0),
+        y: Number(box.y) + (bh - side) / 2 + (Number(options.dy) || 0),
+      };
+    })()
+    : slot;
+  const size = drawSlot.size;
+  const x = drawSlot.x;
+  const y = drawSlot.y;
   const s = Number(scale) > 0 ? Number(scale) : 1;
   const stroke = Math.max(1, size * 0.11);
   const wanted = String(options.variant || "simple");
@@ -513,6 +526,8 @@ export function slotIconStyleOf(component, binding, style) {
  */
 export function metricIconReservesText({ component, binding, style, metric } = {}) {
   if (!component || !binding) return false;
+  /* FX-2672：独立图标层只画图标、没有文字，不需要让位。 */
+  if (binding.iconOnly === true) return false;
   const kind = String(metric ?? binding.metric ?? "");
   const chosenSlotIcon = kind === "complication" && complicationIconChosen(component, binding, style);
   if (binding.showIcon !== true && !chosenSlotIcon) return false;
@@ -632,6 +647,10 @@ export function drawDesignIcons(ctx, design, { scale = 1, firmwareOpacity = fals
     if (component.type === "battery" && String(component.binding?.iconMode || "") !== "static") continue;
     const defaults = DESIGN_TYPE_DEFAULTS[component.type] || { binding: {}, style: {} };
     const binding = { ...(defaults.binding || {}), ...(component.binding || {}) };
+    /* FX-2671（FX-1613/FX-1833 同口径）：控件槽图标由固件 `control_*_icon` 画（预览 paintIcon 画），
+       **绝不烘进 background.png**。以前手绘控件槽走「默认字形」判据被烘进背景 ⇒ 表上永远钉着一枚
+       步数图标（切到心率/卡路里也不变，还会叠在别的元素/数字上）。 */
+    if (String(binding.metric || "") === "complication" || component.type === "complication") continue;
     /* FX-1705：控件槽的图标按**当前预览指标**取（与预览同一份 `slotIconStyleOf`）。 */
     const style = slotIconStyleOf(component, binding, { ...(defaults.style || {}), ...(component.style || {}) });
     const iconSet = style.iconSet && typeof style.iconSet === "object" ? style.iconSet : null;
@@ -657,8 +676,16 @@ export function drawDesignIcons(ctx, design, { scale = 1, firmwareOpacity = fals
     if (wantsWeatherIcon || wantsSolarIcon) continue;
     if (!kind) continue;
     const assetImage = iconAssets instanceof Map ? iconAssets.get(String(style.iconAssetId || "")) : null;
-    /* FX-1382：指标图标统一走左侧图标槽（与预览/编译同一份几何）。 */
+    const iconOnly = binding.iconOnly === true;
+    /* FX-1382：指标图标统一走左侧图标槽（与预览/编译同一份几何）。
+       FX-2672：独立图标层直接用组件盒子。 */
     const iconSlotBox = () => {
+      if (iconOnly) {
+        return {
+          x: Number(box.x) * scale, y: Number(box.y) * scale,
+          w: Number(box.w) * scale, h: Number(box.h) * scale,
+        };
+      }
       const slot = metricIconSlot({
         x: Number(box.x) * scale, y: Number(box.y) * scale,
         w: Number(box.w) * scale, h: Number(box.h) * scale,
@@ -708,6 +735,7 @@ export function drawDesignIcons(ctx, design, { scale = 1, firmwareOpacity = fals
       dy: (Number(style.iconOffsetY) || 0) * scale,
       alpha,
       gradient: style.iconGradient,
+      fillBox: iconOnly,
     });
     if (ok) painted += 1;
   }

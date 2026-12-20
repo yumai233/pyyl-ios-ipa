@@ -380,6 +380,8 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
     /* FX-1175：**不再按 visible 跳过**。`withFontIds` 不给隐藏组件免票，
        校验器也只认 design.json 里的引用 —— 跳过就会让一个隐藏图层把整单发布弄挂。 */
     if (!component) continue;
+    /* FX-2672：拆分后的独立图标层只画图标（不写数字字库）；电量保留 __battery 12 帧。 */
+    if (component.binding?.iconOnly === true && component.type !== "battery") continue;
     const baseId = String(component?.style?.fontId || "").trim();
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(baseId)) continue;
     /* FX-1175：只要有 fontId 就必须出字模。**不许再按组件类型判**：
@@ -612,6 +614,12 @@ export function withFontIds(design, options = {}) {
   design = withProjectedLayers(design);
   const components = (Array.isArray(design?.components) ? design.components : []).map((component) => {
     if (!component || typeof component !== "object") return component;
+    /* FX-2672：独立图标层只画图标（不写数字/不生成数字字库）；电量保留 __battery 12 帧。 */
+    if (component.binding?.iconOnly === true && component.type !== "battery") {
+      const style = { ...(component.style || {}), fontId: null };
+      delete style.officialFont;
+      return { ...component, style };
+    }
     const defaults = DESIGN_TYPE_DEFAULTS[component.type] || { style: {} };
     const merged = { ...(defaults.style || {}), ...(component.style || {}) };
     const style = { ...(component.style || {}) };

@@ -23,7 +23,7 @@ import {Icon} from '../ui/Icon';
 import {Button} from '../ui/Button';
 import {Pressable} from '../ui/Pressable';
 import {useAccount} from '../app/providers/AccountProvider';
-import {useNavigation} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import type {RootStackParamList} from '../app/navigation/types';
 

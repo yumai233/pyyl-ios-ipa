@@ -15,7 +15,8 @@ import {
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import RNFS from 'react-native-fs';
-import {useFocusEffect, useNavigation, useRoute, type RouteProp} from '@react-navigation/native';
+import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
@@ -77,10 +78,15 @@ import {CanvasStage} from './canvas/CanvasStage';
 import {DecodedImage, StableImage} from './canvas/StableImage';
 import {
   createBlankDesign,
+  layoutSplitDateRow,
+  layoutSplitMetricPair,
   layoutSplitTimeRow,
   makeLayer,
+  makeSlotIconLayer,
+  migrateSplitDateDesign,
   placeLayer,
   SINGLETON_KINDS,
+  SPLIT_METRIC_KINDS,
   targetById,
 } from './wizard/createDesign';
 import {
@@ -609,7 +615,7 @@ export function WizardScreen() {
               layers: [],
             },
       };
-      const migratedDesign = migrateSourceEditModel(base as any).design as EditorDesign;
+      const migratedDesign = migrateSplitDateDesign(migrateSourceEditModel(base as any).design as EditorDesign);
       setDesign(migratedDesign);
       mark('wizard:load:ok');
       const wantedRaw = (route.params?.startStep || (pending ? 'style' : draft?.wizardStep) || 'model') as StepId;
@@ -947,9 +953,50 @@ export function WizardScreen() {
       const cur = latest.current.design ?? design;
       if (!cur) return;
       /* FX-2237：手动改颜色/阴影 ⇒ 这一层退出「自动对比色」，换壁纸不再覆盖它（网页同一规则）。 */
-      const nextPatch = !('autoContrast' in patch) && clearsAutoContrast(patch)
+      let nextPatch: Partial<Layer> = !('autoContrast' in patch) && clearsAutoContrast(patch)
         ? {...patch, autoContrast: false}
         : patch;
+      /* FX-2672：控件槽的图标是独立图层 —— 「显示图标」开关不再把图标重新绑回数据层：
+         打开时显示/创建 sibling 图标层，关闭时隐藏它；改指标/预览页时同步给图标层。 */
+      const scopeLayers = scope === 'aod' ? cur.aod.layers : cur.layers;
+      const curLayer = scopeLayers.find(l => l.id === id);
+      let extraLayerOps: ((layers: Layer[]) => Layer[]) | null = null;
+      if (curLayer && curLayer.kind === 'slot') {
+        const hasToggle = Object.prototype.hasOwnProperty.call(nextPatch, 'slotShowIcon');
+        const hasSync = 'slotMetrics' in nextPatch || 'slotPreview' in nextPatch;
+        if (hasToggle) {
+          const want = nextPatch.slotShowIcon === true;
+          if (curLayer.slotShowIcon !== true) {
+            const {slotShowIcon: _dropSlotIcon, ...rest} = nextPatch;
+            nextPatch = rest;
+            const sibling = scopeLayers.find(l => l.kind === 'slot' && l.iconOnly === true && l.id !== id);
+            if (want) {
+              extraLayerOps = (layers) => {
+                if (sibling) {
+                  return layers.map(l => (l.id === sibling.id
+                    ? {...l, visible: true, slotMetrics: curLayer.slotMetrics ?? l.slotMetrics, slotPreview: curLayer.slotPreview ?? l.slotPreview}
+                    : l));
+                }
+                const created = makeSlotIconLayer(curLayer, layers.length + 1);
+                return layoutSplitMetricPair([...layers, created], curLayer.id, created.id, 'slot');
+              };
+            } else {
+              extraLayerOps = (layers) => layers.map(l => (l.kind === 'slot' && l.iconOnly === true && l.id !== id
+                ? {...l, visible: false}
+                : l));
+            }
+          }
+        } else if (hasSync) {
+          extraLayerOps = (layers) => layers.map(l => {
+            if (l.kind !== 'slot' || l.id === id) return l;
+            return {
+              ...l,
+              ...('slotMetrics' in nextPatch ? {slotMetrics: nextPatch.slotMetrics} : null),
+              ...('slotPreview' in nextPatch ? {slotPreview: nextPatch.slotPreview} : null),
+            };
+          });
+        }
+      }
       if (record) {
         const base = liveHistoryBaseRef.current;
         const undoBase = base && base.id === id && base.scope === scope ? base.design : cur;
@@ -962,7 +1009,10 @@ export function WizardScreen() {
           liveHistoryBaseRef.current = {id, scope, design: cur};
         }
       }
-      const apply = (layers: Layer[]) => layers.map(l => (l.id === id ? {...l, ...nextPatch} : l));
+      const apply = (layers: Layer[]) => {
+        const mapped = layers.map(l => (l.id === id ? {...l, ...nextPatch} : l));
+        return extraLayerOps ? extraLayerOps(mapped) : mapped;
+      };
       const nextDesign = markEdited(
         scope === 'aod'
           /* V2-14：对息屏层做任何编辑（含拖动/改样式）都切到 custom —— follow 态下改层不能没生效。 */
@@ -1042,9 +1092,24 @@ export function WizardScreen() {
     if (entries.some(e => e.kind === 'hours')) layers = layers.filter(l => l.kind !== 'time');
     const added: Layer[] = [];
     const splitTime = entries.some(e => e.kind === 'hours');
+    /* FX-2672：日期默认拆成 月 / 斜杠 / 日 / 星期 独立图层；指标默认拆成 数据层 + 图标层。 */
+    const splitDate = entries.some(e => (e.kind === 'date' && Boolean(e.extra?.datePart)) || e.kind === 'weekday');
+    const metricSplit = (kind: LayerKind) =>
+      SPLIT_METRIC_KINDS.includes(kind)
+      && entries.some(e => e.kind === kind && e.extra && Object.prototype.hasOwnProperty.call(e.extra, 'iconOnly'));
+    /* 同一 role（kind + datePart + 数据/图标）才算重复；拆开的月/日或数据/图标各自独立。 */
+    const sameRole = (l: Layer, kind: LayerKind, extra?: Partial<Layer>) => {
+      if (l.kind !== kind) return false;
+      if (kind === 'date' || kind === 'weekday') {
+        const wantPart = String(extra?.datePart || (kind === 'weekday' ? 'weekday' : ''));
+        return String(l.datePart || (l.kind === 'weekday' ? 'weekday' : '')) === wantPart;
+      }
+      if (SPLIT_METRIC_KINDS.includes(kind)) return Boolean(l.iconOnly) === Boolean(extra?.iconOnly);
+      return true;
+    };
     for (const entry of entries) {
       const kind = entry.kind;
-      if (kind !== 'text' && layers.some(l => l.kind === kind)) continue;
+      if (kind !== 'text' && layers.some(l => sameRole(l, kind, entry.extra))) continue;
       if (kind === 'text' && entry.extra?.textLocked && layers.some(l => l.textLocked && l.text === entry.extra?.text)) continue;
       const dateConflict = sourceDateAddConflict(design, kind, entry.extra);
       if (dateConflict) {
@@ -1053,18 +1118,30 @@ export function WizardScreen() {
       }
       const base: Layer = {...makeLayer(kind, layers.length + 1), ...entry.extra};
       const toned = !entry.extra?.color && !entry.extra?.textGradient?.enabled ? withAutoContrast(base, wallpaperTone) : base;
-      /* 拆分时间不用「找空位」算法（它会把时/分/冒号挤成一坨），而是同一行按字形宽度排。 */
-      const placed = splitTime ? toned : placeLayer(layers, toned);
+      /* 拆分时间/日期同一行排；拆分指标的图标层由 layoutSplitMetricPair 相对数据层摆（Link 4px 间距）。 */
+      const placed = splitTime || splitDate || (metricSplit(kind) && entry.extra?.iconOnly) ? toned : placeLayer(layers, toned);
       added.push(placed);
       layers = [...layers, placed];
     }
     if (!added.length) {
-      toast.show('时间已经放好了，点它就能改样式', 'normal');
+      toast.show(splitDate ? '日期已经放好了，点它就能改样式' : '这个元素已经放好了，点它就能改样式', 'normal');
       return;
     }
     if (splitTime) layers = layoutSplitTimeRow(layers);
+    if (splitDate) layers = layoutSplitDateRow(layers, new Set(added.map(l => l.id)));
+    for (const kind of SPLIT_METRIC_KINDS) {
+      const dataAdded = added.find(l => l.kind === kind && !l.iconOnly);
+      const iconAdded = added.find(l => l.kind === kind && l.iconOnly === true);
+      if (dataAdded && iconAdded) layers = layoutSplitMetricPair(layers, dataAdded.id, iconAdded.id, kind);
+    }
     commit({...design, layers});
-    setSelectedLight(splitTime ? (added.find(l => l.kind === 'hours')?.id ?? added[0].id) : added[added.length - 1].id);
+    setSelectedLight(
+      splitTime
+        ? (added.find(l => l.kind === 'hours')?.id ?? added[0].id)
+        : splitDate
+          ? (added.find(l => l.datePart === 'month')?.id ?? added[0].id)
+          : (added.find(l => !l.iconOnly)?.id ?? added[added.length - 1].id),
+    );
   };
 
   const removeLayer = (scope: 'light' | 'aod', id: string) => {

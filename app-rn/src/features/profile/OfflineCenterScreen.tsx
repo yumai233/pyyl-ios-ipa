@@ -1,7 +1,8 @@
 import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {Alert, ScrollView, StyleSheet, View} from 'react-native';
-import {useFocusEffect, useNavigation} from '@react-navigation/native';
+import {useFocusEffect} from '@react-navigation/native';
+import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
 import type {OutboxItem} from '../../domain/types';
