@@ -33,7 +33,6 @@ import {
   SERVICE_CONTROL,
   encodeSyncTime,
   hour12FromSwitchWord,
-  localeUses12HourClock,
   settingsSwitchWord,
   sum8,
 } from './protocol';
@@ -47,7 +46,7 @@ import {
 } from '../../../src/watchfaces/editor/InstallHandoff.mjs';
 import {assertWatchfaceBin} from '../engine/bridge';
 import {friendlyScanError, isCorosDevice} from './scanMatch';
-import {resolveWatchModel} from './models';
+import {resolveWatchModel, watchSupportsClockFormat} from './models';
 
 export type ScannedDevice = {id: string; name: string; rssi: number | null; coros?: boolean; /** FX-2226：系统已配对（不广播，靠配对表拿到） */ bonded?: boolean};
 
@@ -188,6 +187,8 @@ function blocksDone(ack: Uint8Array, fileIndex: number): boolean {
 export class BleTransport {
   private manager: BleManager | null = null;
   private device: Device | null = null;
+  /** FX-2689：connectToDevice/discover 还在进行时的设备 id，disconnect 可以取消它（扫描前解并发）。 */
+  private connectingId: string | null = null;
   private notifySub: Subscription | null = null;
   private extraSubs: Subscription[] = [];
   private goneSub: Subscription | null = null;
@@ -396,101 +397,118 @@ export class BleTransport {
 
   async connect(id: string): Promise<WatchInfo> {
     this.stopScan();
-    const device = await this.mgr().connectToDevice(id, {timeout: 15000});
-    /* 顺序与原生 App 一致：先发现服务，再要 MTU（反过来的话部分机型会把 MTU 协商吞掉）。 */
-    await device.discoverAllServicesAndCharacteristics();
-    /* FX-2210：尽量要更大的 MTU（失败就维持默认，不影响连接）。 */
-    await device.requestMTU(517).catch(() => {});
-    this.device = device;
-    this.authenticated = false;
-    this.authPromise = null;
-    /* FX-2210：装表盘时提高 Android 连接优先级（更短的连接间隔 ⇒ 传得更快）；失败忽略。 */
-    if (Platform.OS === 'android') {
-      await device.requestConnectionPriority(ConnectionPriority.High)
-        .then(() => {
-          this.linkPriority = 'high';
-        })
-        .catch(() => {
-          this.linkPriority = 'failed';
-        });
-    }
-
-    this.notifySub?.remove();
-    this.notifySub = device.monitorCharacteristicForService(
-      SERVICE_CONTROL,
-      CHAR_CONTROL_NOTIFY,
-      (error, characteristic) => {
-        if (error || !characteristic?.value) return;
-        const frame = decodeBase64(characteristic.value);
-        this.queue.push(frame);
-        this.flush();
-      },
-    );
-    this.goneSub?.remove();
-    this.goneSub = device.onDisconnected(() => {
-      this.device = null;
-      this.info = null;
-      this.queue = [];
+    this.connectingId = id;
+    try {
+      const device = await this.mgr().connectToDevice(id, {timeout: 15000});
+      if (this.connectingId !== id) {
+        await this.mgr().cancelDeviceConnection(id).catch(() => {});
+        this.connectingId = null;
+        throw new BleTransportError('BLE_CONNECT_CANCELLED', '连接已取消。');
+      }
+      /* 顺序与原生 App 一致：先发现服务，再要 MTU（反过来的话部分机型会把 MTU 协商吞掉）。 */
+      await device.discoverAllServicesAndCharacteristics();
+      /* FX-2210：尽量要更大的 MTU（失败就维持默认，不影响连接）。 */
+      await device.requestMTU(517).catch(() => {});
+      if (this.connectingId !== id) {
+        await this.mgr().cancelDeviceConnection(id).catch(() => {});
+        this.connectingId = null;
+        throw new BleTransportError('BLE_CONNECT_CANCELLED', '连接已取消。');
+      }
+      this.connectingId = null;
+      this.device = device;
       this.authenticated = false;
       this.authPromise = null;
-      /* 第 16 轮：断线时立刻叫醒正在等 ACK / 槽位响应的请求，让上层区分「断线」而不是干等 15~20s 超时。 */
-      this.failPending(new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。'));
-      try {
-        this.onLost?.();
-      } catch {
-        /* 回调失败不影响清理 */
+      /* FX-2210：装表盘时提高 Android 连接优先级（更短的连接间隔 ⇒ 传得更快）；失败忽略。 */
+      if (Platform.OS === 'android') {
+        await device.requestConnectionPriority(ConnectionPriority.High)
+          .then(() => {
+            this.linkPriority = 'high';
+          })
+          .catch(() => {
+            this.linkPriority = 'failed';
+          });
       }
-    });
 
-    /* 原生 App 会同时订阅 控制 / 数据 / 辅助 三个通知通道（缺一个，某些机型上手表就不发某些应答）。
-       我们只把控制通道的数据喂给解码器，另外两个订阅着但忽略内容。 */
-    this.extraSubs.forEach(s => {
-      try {
-        s.remove();
-      } catch {
-        /* 已移除 */
-      }
-    });
-    this.extraSubs = [];
-    for (const [service, char] of [
-      [SERVICE_BULK, CHAR_BULK_NOTIFY],
-      [SERVICE_AUX, CHAR_AUX_NOTIFY],
-    ] as const) {
-      try {
-        this.extraSubs.push(device.monitorCharacteristicForService(service, char, () => {}));
-      } catch {
-        /* 这台表没有这个通道 */
-      }
-    }
-
-    const read = async (service: string, char: string): Promise<string> => {
-      try {
-        const c = await device.readCharacteristicForService(service, char);
-        if (!c.value) return '';
-        const bytes = decodeBase64(c.value);
-        let s = '';
-        for (let i = 0; i < bytes.length; i++) {
-          const b = bytes[i];
-          if (b === 0) break;
-          s += String.fromCharCode(b);
+      this.notifySub?.remove();
+      this.notifySub = device.monitorCharacteristicForService(
+        SERVICE_CONTROL,
+        CHAR_CONTROL_NOTIFY,
+        (error, characteristic) => {
+          if (error || !characteristic?.value) return;
+          const frame = decodeBase64(characteristic.value);
+          this.queue.push(frame);
+          this.flush();
+        },
+      );
+      this.goneSub?.remove();
+      this.goneSub = device.onDisconnected(() => {
+        this.device = null;
+        this.info = null;
+        this.queue = [];
+        this.authenticated = false;
+        this.authPromise = null;
+        /* 第 16 轮：断线时立刻叫醒正在等 ACK / 槽位响应的请求，让上层区分「断线」而不是干等 15~20s 超时。 */
+        this.failPending(new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。'));
+        try {
+          this.onLost?.();
+        } catch {
+          /* 回调失败不影响清理 */
         }
-        return s.trim();
-      } catch {
-        return '';
-      }
-    };
+      });
 
-    this.info = {
-      deviceId: id,
-      deviceName: (await read(SERVICE_GENERIC_ACCESS, CHAR_DEVICE_NAME)) || (device.localName ?? '') || (device.name ?? ''),
-      modelNumber: await read(SERVICE_DEVICE_INFO, CHAR_MODEL_NUMBER),
-      firmwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_FIRMWARE),
-      softwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_SOFTWARE),
-      serialNumber: await read(SERVICE_DEVICE_INFO, CHAR_SERIAL),
-      hardwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_HARDWARE),
-      manufacturerName: await read(SERVICE_DEVICE_INFO, CHAR_MANUFACTURER),
-    };
-    return this.info;
+      /* 原生 App 会同时订阅 控制 / 数据 / 辅助 三个通知通道（缺一个，某些机型上手表就不发某些应答）。
+         我们只把控制通道的数据喂给解码器，另外两个订阅着但忽略内容。 */
+      this.extraSubs.forEach(s => {
+        try {
+          s.remove();
+        } catch {
+          /* 已移除 */
+        }
+      });
+      this.extraSubs = [];
+      for (const [service, char] of [
+        [SERVICE_BULK, CHAR_BULK_NOTIFY],
+        [SERVICE_AUX, CHAR_AUX_NOTIFY],
+      ] as const) {
+        try {
+          this.extraSubs.push(device.monitorCharacteristicForService(service, char, () => {}));
+        } catch {
+          /* 这台表没有这个通道 */
+        }
+      }
+
+      const read = async (service: string, char: string): Promise<string> => {
+        try {
+          const c = await device.readCharacteristicForService(service, char);
+          if (!c.value) return '';
+          const bytes = decodeBase64(c.value);
+          let s = '';
+          for (let i = 0; i < bytes.length; i++) {
+            const b = bytes[i];
+            if (b === 0) break;
+            s += String.fromCharCode(b);
+          }
+          return s.trim();
+        } catch {
+          return '';
+        }
+      };
+
+      this.info = {
+        deviceId: id,
+        deviceName: (await read(SERVICE_GENERIC_ACCESS, CHAR_DEVICE_NAME)) || (device.localName ?? '') || (device.name ?? ''),
+        modelNumber: await read(SERVICE_DEVICE_INFO, CHAR_MODEL_NUMBER),
+        firmwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_FIRMWARE),
+        softwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_SOFTWARE),
+        serialNumber: await read(SERVICE_DEVICE_INFO, CHAR_SERIAL),
+        hardwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_HARDWARE),
+        manufacturerName: await read(SERVICE_DEVICE_INFO, CHAR_MANUFACTURER),
+      };
+      return this.info;
+    } catch (error) {
+      if (this.connectingId === id) this.connectingId = null;
+      throw error;
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -512,8 +530,11 @@ export class BleTransport {
     this.authenticated = false;
     this.authPromise = null;
     const device = this.device;
+    const pendingId = this.connectingId;
     this.device = null;
+    this.connectingId = null;
     if (device) await this.mgr().cancelDeviceConnection(device.id).catch(() => {});
+    else if (pendingId) await this.mgr().cancelDeviceConnection(pendingId).catch(() => {});
   }
 
   /** 装表失败（已开始写块）后按 Link 的做法关闭链路，避免半截数据留在手表上被当正常表盘。 */
@@ -734,30 +755,24 @@ export class BleTransport {
   }
 
   /**
-   * 对齐 Link/C-Link：认证通过后把手机当前时间/时区写进手表（0x8C SYNC_TIME）。
-   * - 先读系统开关（0xA7，类型 0 + 31），保留手表自己的 12/24 小时制；
-   * - 在已核对过 12/24 制式支持的机型上读不到开关 ⇒ 不对时（与 C-Link `setClock` 同口径，绝不猜）；
-   * - 其它机型按系统区域决定 12/24 制；
-   * - 失败只返回 false，不把已建立的连接弄断（Link 同样是 best effort）。
+   * 对齐 C-Link 的 setWatchClock 口径（严格版）：
+   * - 只对 C-Link 已核对过 0xA7 bit13 语义的 5 个机型尝试；其它/未知机型直接 false（不发 0x8C）；
+   * - 必须先通过 0xA7 读到 setting 0 的开关字并解析成功，再按手表自己的 bit13（12 小时=1 / 24 小时=0）
+   *   写 0x8C；读不到、空回复、截断或解析失败都返回 false，绝不使用手机 locale/系统 12 小时设置兜底；
+   * - 失败只返回 false，不把已建立的连接弄断（best effort）。
    */
   async syncClock(): Promise<boolean> {
     if (!this.device) return false;
     const modelId = this.info ? resolveWatchModel(this.info.deviceName, this.info.modelNumber)?.target?.id : '';
-    const checkedFormat = ['pace-4', 'pace-4-pro', 'pace-pro', 'apex-4', 'pace-3'].includes(String(modelId || ''));
-    let hour12 = localeUses12HourClock();
-    if (checkedFormat) {
-      try {
-        const reply = await this.exclusive(() => this.controlExchange(new Uint8Array([0, 31]), OPCODE_SETTINGS_GET, 20, 8000));
-        const parsed = hour12FromSwitchWord(settingsSwitchWord(reply));
-        if (parsed === null) return false;
-        hour12 = parsed;
-      } catch {
-        return false;
-      }
-    }
+    if (!watchSupportsClockFormat(modelId)) return false;
     try {
-      const ack = await this.exclusive(() => this.controlExchange(encodeSyncTime(new Date(), hour12), OPCODE_SYNC_TIME, 20, 8000));
-      return Boolean(ack && ack.length >= 1 && (ack[0] & 0xff) === 1);
+      return await this.exclusive(async () => {
+        const reply = await this.controlExchange(new Uint8Array([0, 31]), OPCODE_SETTINGS_GET, 20, 8000);
+        const hour12 = hour12FromSwitchWord(settingsSwitchWord(reply));
+        if (hour12 === null) return false;
+        const ack = await this.controlExchange(encodeSyncTime(new Date(), hour12), OPCODE_SYNC_TIME, 20, 8000);
+        return Boolean(ack && ack.length >= 1 && (ack[0] & 0xff) === 1);
+      });
     } catch {
       return false;
     }

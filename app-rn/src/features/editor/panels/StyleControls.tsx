@@ -549,7 +549,8 @@ export function StyleControls({
               unit="px"
               /* FX-2206：拖动过程中就实时改字号，松手再记账。 */
               onLive={v => onLive({fontSize: v})}
-              onCommit={v => onCommit({fontSize: v})}
+              /* FX-2688：记下用户手动改过字号；旧稿迁移不再把「恰好等于旧默认值」的手调字号放大。 */
+              onCommit={v => onCommit({fontSize: v, fontSizeTouched: true})}
             />
             {onOpenFonts ? (
               /* FX-2207：三个入口改成等宽卡片（图标 + 一行文字），不再是一排小字按钮；

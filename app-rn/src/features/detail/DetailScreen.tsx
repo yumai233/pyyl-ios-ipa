@@ -282,7 +282,7 @@ export function DetailScreen() {
     setRemixStage('正在下载表盘…');
     const emitter = createProgressEmitter(ratio => {
       if (mountedRef.current) setRemixProgress(ratio);
-    }, 64);
+    }, 64, {smooth: true});
     remixEmitterRef.current = emitter;
     try {
       const targetId = bleSession.connected?.target?.id || 'pace-4';
@@ -355,7 +355,7 @@ export function DetailScreen() {
       setInstallStage('正在下载表盘…');
       emitter = createProgressEmitter(ratio => {
         if (mountedRef.current) setInstallProgress(ratio);
-      }, 64);
+      }, 64, {smooth: true});
       installEmitterRef.current = emitter;
       try {
         await ensureInstallPackage({
@@ -796,7 +796,6 @@ export function DetailScreen() {
                 fontSize={12.5}
                 color={colors.text}
                 weight="600"
-                edgeColor={colors.bg}
               />
               <Text variant="caption" color="muted" style={styles.installsText}>次</Text>
             </View>
@@ -816,7 +815,6 @@ export function DetailScreen() {
                     fontSize={11}
                     color={liked ? colors.accent : colors.muted}
                     weight="700"
-                    edgeColor={colors.bg}
                   />
                 ) : null}
               </View>

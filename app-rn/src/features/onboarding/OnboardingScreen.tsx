@@ -9,7 +9,7 @@
  *   · 连接过程不许教用户「去手表设置里配对」——直接就能连。
  */
 import React, {useState} from 'react';
-import {ScrollView, StatusBar, StyleSheet, TextInput, View} from 'react-native';
+import {ScrollView, StatusBar, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
 import {auth, COROS_LOGIN_REGIONS, type CorosRegion} from '../../ble/auth';
@@ -24,6 +24,7 @@ import {WatchConnectSheet} from '../../components/WatchConnectSheet';
 
 export function OnboardingScreen({onDone}: {onDone: () => void}) {
   const insets = useSafeAreaInsets();
+  const {height: windowHeight} = useWindowDimensions();
   const conn = useWatchConnection();
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
@@ -211,17 +212,30 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         )}
       </ScrollView>
 
-      {/* 站长 2026-12-12：不许提名任何竞品，只说「另一个设备」。 */}
-      <Sheet visible={confirmOpen} onClose={() => setConfirmOpen(false)} heightRatio={0.34}>
-        <View style={styles.confirm}>
+      {/* 站长 2026-12-12：不许提名任何竞品，只说「另一个设备」。
+          FX-2692：固定 0.34 高度在小屏/有底部安全区的手机上会把「取消」裁到屏幕外；
+          现在按内容高度 + 底部安全区实时算高度比例，去掉无意义的拖拽把手，按钮改为等宽一行。 */}
+      <Sheet
+        visible={confirmOpen}
+        onClose={() => setConfirmOpen(false)}
+        heightRatio={Math.max(0.3, Math.min(0.72, (252 + insets.bottom) / Math.max(1, windowHeight)))}
+        grabber={false}
+        expandable={false}>
+        <View style={[styles.confirm, {paddingBottom: insets.bottom + space.l}]}>
           <Text variant="secondary" weight="700" align="center">
             你的账号可能已在别处登录
           </Text>
           <Text variant="caption" color="muted" align="center" style={styles.confirmText}>
             继续登录会让另一个设备上的登录退出，之后可以在那边重新登录。
           </Text>
-          <Button label="继续登录" full onPress={() => void submitLogin()} />
-          <Button label="取消" variant="secondary" full onPress={() => setConfirmOpen(false)} />
+          <View style={styles.confirmActions}>
+            <View style={styles.confirmActionCell}>
+              <Button label="取消" variant="secondary" full onPress={() => setConfirmOpen(false)} />
+            </View>
+            <View style={styles.confirmActionCell}>
+              <Button label="继续登录" full onPress={() => void submitLogin()} />
+            </View>
+          </View>
         </View>
       </Sheet>
 
@@ -305,5 +319,7 @@ const styles = StyleSheet.create({
   connectIcon: {alignSelf: 'center', marginBottom: space.xs},
   connectHint: {lineHeight: 20, marginBottom: space.xs},
   confirm: {paddingHorizontal: space.l, paddingTop: space.m, gap: space.m},
-  confirmText: {lineHeight: 20, marginBottom: space.s},
+  confirmText: {lineHeight: 20},
+  confirmActions: {flexDirection: 'row', gap: space.s, marginTop: space.xs},
+  confirmActionCell: {flex: 1, minWidth: 0},
 });

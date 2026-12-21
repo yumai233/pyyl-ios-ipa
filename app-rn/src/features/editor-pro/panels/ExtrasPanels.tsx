@@ -25,6 +25,7 @@ import {files} from '../../../data/local/files';
 import {rememberPackage} from '../../../data/local/library';
 import {enforceCacheLimit} from '../../../data/local/cachePolicy';
 import {enqueuePublishFailure} from '../../../data/local/outboxRunner';
+import {linkPublishedDraft} from '../../../data/local/publishedLinks';
 import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../../data/local/downloadProgress';
 import {kv} from '../../../data/local/kv';
 import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
@@ -129,7 +130,7 @@ export function SimulatePanel({editor}: {editor: ProEditor}) {
 
 /* ---------------- 发布 ---------------- */
 
-export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClose?: () => void}) {
+export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor: ProEditor; onClose?: () => void; resubmitWorkKey?: string}) {
   const nav = useNavigation<any>();
   const [busy, setBusy] = useState<'' | 'compile' | 'install' | 'publish'>('');
   const [message, setMessage] = useState('');
@@ -268,10 +269,14 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
         targetId: model.targetId,
         zip: packageZip,
         coverDataUrl: meta.coverDataUrl,
+        ...(String(resubmitWorkKey || '').trim() ? {workKey: String(resubmitWorkKey || '').trim()} : null),
       });
+      try {
+        await linkPublishedDraft(result.key || result.id, String(editor.draftId || ''));
+      } catch { /* 关联草稿失败不影响发布结果 */ }
       const url = `${API_BASE}/user#d=${encodeURIComponent(result.key || result.id)}`;
       setShareUrl(url);
-      setMessage(`已提交：${result.key || result.id} · ${result.message}`);
+      setMessage(`${result.updated ? '已更新投稿 · ' : ''}已提交：${result.key || result.id} · ${result.message}`);
     } catch (error) {
       const message = String((error as Error).message ?? error);
       setMessage(`发布失败：${message}`);
@@ -285,6 +290,7 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
           author: meta.author,
           description: meta.description,
           targetId: model.targetId,
+          ...(String(resubmitWorkKey || '').trim() ? {workKey: String(resubmitWorkKey || '').trim()} : null),
         }, message).catch(() => {});
       }
     } finally {
@@ -371,6 +377,7 @@ export function InstallPublishPanel({editor, onClose}: {editor: ProEditor; onClo
         onCompile={model => void compile(model)}
         onInstall={model => void compileAndInstall(model)}
         onPublish={(model, meta) => void publish(model, meta)}
+        publishLabel={String(resubmitWorkKey || '').trim() ? '重新提交审核' : '上传到社区'}
         publishedUrl={shareUrl}
         onShare={url => {
           if (url) setShareUrl(url);

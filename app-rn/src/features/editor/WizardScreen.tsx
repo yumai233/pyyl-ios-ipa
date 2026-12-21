@@ -41,6 +41,7 @@ import {openLoginPrompt} from '../../app/loginPrompt';
 import {mark} from '../../app/breadcrumb';
 import {trackInstallStep} from '../../app/appStats';
 import {getDraft, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
+import {linkPublishedDraft} from '../../data/local/publishedLinks';
 import {takePendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {files} from '../../data/local/files';
 import {rememberPackage} from '../../data/local/library';
@@ -84,6 +85,7 @@ import {
   makeLayer,
   makeSlotIconLayer,
   migrateSimpleDefaultSizes,
+  migrateSlotIconsToIconLayers,
   migrateSplitDateDesign,
   placeLayer,
   SINGLETON_KINDS,
@@ -111,6 +113,8 @@ import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExpor
 import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
 import {
   createGenerationGate,
+  isPureMovePatch,
+  layerStateSignature,
   resourceDigestOf,
   resolveDrawPlan,
   resolveDragPlan,
@@ -228,6 +232,7 @@ function engineValuesOf(sceneValues: Record<string, number> | undefined): Record
     : undefined;
 }
 
+
 /** 拖动底图/切片缓存键：必须带被拖的那一层 id（底图排除了它），但带 3↔4 / 6↔7 共用。 */
 function dragFrameKeyOf({
   updatedAt,
@@ -294,6 +299,7 @@ function previewKeyOf({
   const res = resourceDigest || resourceDigestOf(design);
   const page = previewFramePageOf(step);
   const mode = stageAod ? 'aod' : 'bright';
+  const layerSig = `${layerStateSignature(design?.layers)}|${layerStateSignature(design?.aod?.layers)}`;
   return [
     'wiz-v3',
     design ? 'd' : 'null',
@@ -313,6 +319,7 @@ function previewKeyOf({
     `scene=${previewMinutes}:${dayOffset}:${JSON.stringify(sceneValues ?? null)}`,
     /* 第 13 轮：资源摘要（背景/图层图/图标 paint/字体帧）进键，同长度不同内容不再撞缓存。 */
     `res=${res}`,
+    `layers=${layerSig}`,
     /* FX-2656：控件槽当前页也进键 —— 换页必须重渲染。 */
     `cp=${controlPage || ''}`,
   ].join('|');
@@ -335,6 +342,8 @@ function simpleOfficialFontKind(layer: {kind?: string; dateFormat?: string} | nu
 export function WizardScreen() {
   const nav = useNavigation<Nav>();
   const route = useRoute<RouteProp<RootStackParamList, 'Wizard'>>();
+  /* FX-2688：从「我的表盘 / 我的投稿」改稿重提进来时带原投稿 key；发布时原地覆盖 + 重新审核。 */
+  const resubmitWorkKey = String(route.params?.resubmitWorkKey || '').trim();
   const insets = useSafeAreaInsets();
   const toast = useToast();
   const account = useAccount();
@@ -443,14 +452,21 @@ export function WizardScreen() {
       return next;
     };
     if (!hiddenControlLayerIds.size && !metric) return design;
+    /* 2026-12-21：息屏默认 follow（第 6/7 步展示「生效息屏层」，即亮屏层镜像）——
+       EditorCanvas 的 aod 分支读 design.aod.layers；follow 时那里是空数组，叠加层没有热区，
+       用户在息屏步骤里点不到控件槽/其它元素（删除按钮也就只能删预选中的那一个）。
+       画布叠加层必须与 ElementsStep/StyleStep 使用同一份 effectiveAodLayers(design)。 */
+    const aodCanvasLayers = step === 'aodElements' || step === 'aodStyle'
+      ? effectiveAodLayers(design)
+      : (design.aod?.layers || []);
     return {
       ...design,
       layers: (design.layers || []).map(viewLayer),
       ...(design.aod
-        ? {aod: {...design.aod, layers: (design.aod.layers || []).map(viewLayer)}}
+        ? {aod: {...design.aod, layers: aodCanvasLayers.map(viewLayer)}}
         : null),
     };
-  }, [design, hiddenControlLayerIds, controlPagesInfo, currentControlPage]);
+  }, [design, hiddenControlLayerIds, controlPagesInfo, currentControlPage, step]);
   /* 换页后若当前选中层正好被隐藏（例如从槽指标页切到电量/日期页），把选中挪到当前页那一层。 */
   useEffect(() => {
     if (!hiddenControlLayerIds.size) return;
@@ -646,7 +662,9 @@ export function WizardScreen() {
             },
       };
       const migratedDesign = migrateSimpleDefaultSizes(
-        migrateSplitDateDesign(migrateSourceEditModel(base as any).design as EditorDesign),
+        migrateSlotIconsToIconLayers(
+          migrateSplitDateDesign(migrateSourceEditModel(base as any).design as EditorDesign),
+        ),
       );
       /* FX-2677：旧稿/快速连点可能留下重复的控件槽或电量层（数据层+图标层各只该一份），
          载入时统一去重，画布与表上不再叠两层。 */
@@ -768,7 +786,17 @@ export function WizardScreen() {
   }, [wallpaperKey]);
 
   useEffect(() => {
-    setDesign(current => (current ? recolorAutoLayers(current, wallpaperTone) : current));
+    setDesign(current => {
+      if (!current) return current;
+      const next = recolorAutoLayers(current, wallpaperTone);
+      if (next === current) return current;
+      /* 2026-12-21：自动配色更新也必须抬 updatedAt 并同步 latest —— 否则预览键（rev=updatedAt）不变，
+         刚加的日期等 autoContrast 层颜色已改但画面还停在旧帧（浅色壁纸上白字 = 看着像空框），
+         要退出重开才显示。 */
+      const stamped = {...next, updatedAt: new Date().toISOString()};
+      latest.current = {...latest.current, design: stamped};
+      return stamped;
+    });
   }, [wallpaperTone]);
 
   /* 重新打开带「上传字体」的草稿：先把本地字体注册成原生字体，预览才不会退回系统族。 */
@@ -993,11 +1021,14 @@ export function WizardScreen() {
 
   const patchDesign = useCallback(
     (patch: Partial<EditorDesign>) => {
-      if (!design) return;
-      setHistory(h => [...h, design].slice(-HISTORY));
+      const cur = latest.current.design ?? design;
+      if (!cur) return;
+      setHistory(h => [...h, cur].slice(-HISTORY));
       setFuture([]);
-      const patched = withExplicitSourceDeletions(design, {...design, ...patch} as EditorDesign);
-      setDesign({...markEdited(patched), updatedAt: new Date().toISOString()});
+      const patched = withExplicitSourceDeletions(cur, {...cur, ...patch} as EditorDesign);
+      const stamped = {...markEdited(patched), updatedAt: new Date().toISOString()};
+      latest.current = {...latest.current, design: stamped};
+      setDesign(stamped);
     },
     [design],
   );
@@ -1200,6 +1231,8 @@ export function WizardScreen() {
         continue;
       }
       const base: Layer = {...makeLayer(kind, layers.length + 1), ...entry.extra};
+      /* 拆开的月/日不再带 makeLayer('date') 的占位文本 12/07（它只是整块日期的默认值）。 */
+      if (kind === 'date' && entry.extra?.datePart) base.text = undefined;
       const toned = !entry.extra?.color && !entry.extra?.textGradient?.enabled ? withAutoContrast(base, wallpaperTone) : base;
       /* 拆分时间/日期同一行排；拆分指标的图标层由 layoutSplitMetricPair 相对数据层摆（Link 4px 间距）。 */
       const placed = splitTime || splitDate || (metricSplit(kind) && entry.extra?.iconOnly) ? toned : placeLayer(layers, toned);
@@ -1267,16 +1300,24 @@ export function WizardScreen() {
       toast.show('先解锁再删除', 'normal');
       return;
     }
+    /* 2026-12-21：拆分指标的「数据层 + 独立图标层」是一个逻辑元素（如控件槽）。
+       同 kind 的配对唯一时，删任一半一起删掉两半，避免删完只剩图标/只剩数字、看起来「删不掉」。 */
+    let sibling: Layer | null = null;
+    if (one && SPLIT_METRIC_KINDS.includes(one.kind)) {
+      const opposite = source.filter(l => l && l.kind === one.kind && Boolean(l.iconOnly) !== Boolean(one.iconOnly));
+      if (opposite.length === 1) sibling = opposite[0];
+    }
+    const removeIds = new Set<string>([id, ...(sibling ? [String(sibling.id)] : [])]);
     if (scope === 'aod') {
-      if (selectedAod === id) setSelectedAod(null);
-      commit({...base, aod: {...base.aod, mode: 'custom', layers: base.aod.layers.filter(l => l.id !== id)}});
+      if (selectedAod && removeIds.has(selectedAod)) setSelectedAod(null);
+      commit({...base, aod: {...base.aod, mode: 'custom', layers: base.aod.layers.filter(l => !removeIds.has(l.id))}});
     } else {
-      if (selectedLight === id) setSelectedLight(null);
+      if (selectedLight && removeIds.has(selectedLight)) setSelectedLight(null);
       /* 删亮屏元素时把同 id 的息屏覆盖一起删 —— 否则它会以「息屏专属组件」的身份复活。 */
       const aod = base.aod.mode === 'custom'
-        ? {...base.aod, layers: base.aod.layers.filter(l => l.id !== id)}
+        ? {...base.aod, layers: base.aod.layers.filter(l => !removeIds.has(l.id))}
         : base.aod;
-      commit({...base, layers: base.layers.filter(l => l.id !== id), aod});
+      commit({...base, layers: base.layers.filter(l => !removeIds.has(l.id)), aod});
     }
   };
 
@@ -2038,8 +2079,10 @@ export function WizardScreen() {
         targetId: compiledBin.targetId,
         zip: compiledBin.packageZip,
         coverDataUrl: coverDataUrl ? `data:image/png;base64,${coverDataUrl}` : undefined,
+        ...(resubmitWorkKey ? {workKey: resubmitWorkKey} : null),
       });
       toast.show(out.message, 'ok');
+      await linkPublishedDraft(out.key || out.id, String(design.id || '')).catch(() => {});
       setPublishedUrl(`${API_BASE}/user#d=${encodeURIComponent(out.key || out.id)}`);
       await persistDraft(false);
     } catch (e) {
@@ -2055,6 +2098,7 @@ export function WizardScreen() {
           author: meta.author,
           description: meta.description,
           targetId: compiledBin.targetId,
+          ...(resubmitWorkKey ? {workKey: resubmitWorkKey} : null),
         }, message).catch(() => {});
       }
     } finally {
@@ -2328,6 +2372,10 @@ export function WizardScreen() {
   const dragCache = useRef<{id: string; key: string; uri: string} | null>(null);
   const dragLayerCache = useRef<{id: string; key: string; uri: string} | null>(null);
   const dragPreheatRef = useRef<{id: string; key: string} | null>(null);
+  /* FX-2691：拖动只改了 x/y 时，底图（不含选中层）与透明切片的像素都没有变化；记下这次提交，
+     下一次 render 把缓存键改挂到新 updatedAt 上，而不是逼引擎重新烘两张图。 */
+  const lastMoveCommitRef = useRef<{id: string; scope: 'light' | 'aod'} | null>(null);
+  const preheatDesignRevRef = useRef('');
   const dragScope: 'light' | 'aod' = step === 'aodElements' || step === 'aodStyle' ? 'aod' : 'light';
   const dragKeyFor = useCallback((id: string) => dragFrameKeyOf({
     updatedAt: design?.updatedAt ?? '',
@@ -2392,15 +2440,49 @@ export function WizardScreen() {
     return out.dataUrl;
   }, [design, canvasSize, dragGate, stageAod, previewMinutes, simDayOffset, engineValues, dragKeyFor, currentControlPage]);
 
-  /* 选中后 60ms 备底图 + 贴图；同一元素缓存复用，键不匹配后台刷新一版。 */
+  /* FX-2691：画布提交（拖动/改尺寸松手）先判断是不是纯位移。
+     是 → 底图与切片继续有效，不重烘（连续拖动立即可再拖）；否 → 让位给新底图/新切片。 */
+  const handleCanvasChange = useCallback((id: string, patch: Partial<Pick<Layer, 'x' | 'y' | 'scale' | 'rotation' | 'w' | 'h' | 'fontSize'>>) => {
+    const cur = latest.current.design ?? design;
+    let pureMove = false;
+    if (cur && id) {
+      const curForScope = dragScope === 'aod' ? materializeAodDesign(cur) : cur;
+      const scopeLayers = dragScope === 'aod' ? curForScope.aod.layers : curForScope.layers;
+      const layer = (scopeLayers || []).find(item => item.id === id);
+      pureMove = isPureMovePatch(layer, patch);
+    }
+    lastMoveCommitRef.current = pureMove ? {id, scope: dragScope} : null;
+    patchLayer(id, patch, dragScope, true);
+  }, [design, dragScope, patchLayer]);
+
+  /* 纯位移提交后：把同一份底图/切片缓存改挂到新键（updatedAt 变了，像素没变）。 */
   useEffect(() => {
+    const move = lastMoveCommitRef.current;
+    if (!move) return;
+    lastMoveCommitRef.current = null;
+    if (!editingLayer || move.id !== editingLayer || move.scope !== dragScope) return;
+    const base = dragCache.current;
+    const sprite = dragLayerCache.current;
+    if (!base || !sprite || base.id !== editingLayer || sprite.id !== editingLayer) return;
+    if (dragBaseUri !== base.uri || dragSpriteUri !== sprite.uri) return;
+    dragCache.current = {...base, key: dragBaseKey};
+    dragLayerCache.current = {...sprite, key: dragBaseKey};
+  }, [dragBaseKey, editingLayer, dragScope, dragBaseUri, dragSpriteUri]);
+
+  /* 选中后空闲预热底图 + 贴图；同一元素缓存复用，键不匹配后台刷新一版。
+     FX-2691：只是换选中元素（设计稿 updatedAt 没变）时不再等 120ms；改样式后才让位 120ms，
+     避免和主预览抢同一个 WebView。 */
+  useEffect(() => {
+    const rev = design?.updatedAt ?? '';
+    const designChanged = preheatDesignRevRef.current !== rev;
+    preheatDesignRevRef.current = rev;
     if (!editingLayer || dragging || settleDrag) return;
     const id = editingLayer;
     const baseReady = dragCache.current?.id === id && dragCache.current.key === dragBaseKey;
     const layerReady = dragLayerCache.current?.id === id && dragLayerCache.current.key === dragBaseKey;
     if (baseReady && layerReady) return;
     /* FX-2657：选中后预热切片并把底图+切片在静止选中时就铺上，起手拖动不再「整帧→底图+切片」。
-       FX-2666：改为 280ms 空闲再预热 —— 以前每次改样式（updatedAt 变）都在 0ms 同时再烘底图+切片
+       FX-2666：改为空闲再预热 —— 以前每次改样式（updatedAt 变）都在 0ms 同时再烘底图+切片
        两张引擎图，和主预览抢同一个 WebView，连续点图标的 −/+ 时越点越慢。 */
     const timer = setTimeout(() => {
       const gen = dragGate.begin(dragBaseKey);
@@ -2434,9 +2516,9 @@ export function WizardScreen() {
           .catch(() => {})
           .finally(doneOne);
       }
-    }, 120);
+    }, designChanged ? 120 : 0);
     return () => clearTimeout(timer);
-  }, [editingLayer, dragging, settleDrag, dragBaseKey, renderDragBase, renderDragLayer, dragGate]);
+  }, [editingLayer, dragging, settleDrag, dragBaseKey, design?.updatedAt, renderDragBase, renderDragLayer, dragGate]);
 
   const startDrag = useCallback((id: string) => {
     setDragging(true);
@@ -2559,14 +2641,28 @@ export function WizardScreen() {
     if (dragging || !settleDrag || !previewUri) return;
     if (paintedPreviewUri !== previewUri) return;
     if (!settleFromKeyRef.current || dragBaseKey === settleFromKeyRef.current) return;
+    /* FX-2691：纯位移提交后缓存已改挂到新键，底图+切片仍然逐像素正确 —— 保留它们直接进入
+       静止态，下一次拖动零等待；改尺寸/改样式/换层仍然撤掉等新切片。 */
+    const base = dragCache.current;
+    const sprite = dragLayerCache.current;
+    const reusableMove = Boolean(
+      editingLayer && base && sprite
+      && base.id === editingLayer && sprite.id === editingLayer
+      && base.key === dragBaseKey && sprite.key === dragBaseKey
+      && dragBaseUri === base.uri && dragSpriteUri === sprite.uri,
+    );
     settleRef.current = false;
     settleFromKeyRef.current = '';
     dragIdRef.current = '';
-    dragUriKeys.current = {base: '', sprite: ''};
     setSettleDrag(null);
-    setDragBaseUri(null);
-    setDragSpriteUri(null);
-  }, [dragging, settleDrag, previewUri, previewKey, dragBaseKey, paintedPreviewUri]);
+    if (reusableMove) {
+      dragUriKeys.current = {base: dragBaseKey, sprite: dragBaseKey};
+    } else {
+      dragUriKeys.current = {base: '', sprite: ''};
+      setDragBaseUri(null);
+      setDragSpriteUri(null);
+    }
+  }, [dragging, settleDrag, previewUri, previewKey, dragBaseKey, paintedPreviewUri, editingLayer, dragBaseUri, dragSpriteUri]);
 
   /* FX-2658：控件槽多页时后台顺序预取其它页整帧（只入缓存，不切当前画面），
      点右下角「下一页」直接命中缓存，不再出现加载转圈。 */
@@ -2889,7 +2985,7 @@ export function WizardScreen() {
                     else setSelectedLight(id);
                     /* 2026-12-19：第 3 步点/拖元素只选中，不再自动跳去第 4 步（拖动中途换步会让框和元素脱节）。 */
                   }}
-                  onChange={(id, patch) => patchLayer(id, patch, dragScope, true)}
+                  onChange={handleCanvasChange}
                 />
               ) : null}
               {photoEnabled && activePhotoUri ? (
@@ -3273,6 +3369,7 @@ export function WizardScreen() {
               compileProgress={compilePercent}
               message={busyStage}
               canPublish={Boolean(account.user) && rights.ok !== false}
+              publishLabel={resubmitWorkKey ? '重新提交审核' : '上传到社区'}
               defaultName={design.name}
               onNameChange={nextName => {
                 const cur = latest.current.design;

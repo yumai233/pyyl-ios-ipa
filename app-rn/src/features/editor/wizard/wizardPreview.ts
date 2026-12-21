@@ -10,7 +10,7 @@
  * 失败一律返回 null（调用方回退到现在的自绘画布），绝不让画布变空。
  */
 import RNFS from 'react-native-fs';
-import {designJsonFromEditor, buildHybridDesignFromSource, metricIconAssetId, AOD_BG_IMAGE_ID, customBatteryFramesOfDesign} from '../../../editor-core/designFromEditor.mjs';
+import {designJsonFromEditor, buildHybridDesignFromSource, metricIconAssetId, AOD_BG_IMAGE_ID, customBatteryFramesOfDesign, componentBelongsToLayer} from '../../../editor-core/designFromEditor.mjs';
 import {componentsOfLayer} from '../../../editor-core/designFromEditor.mjs';
 import {officialKindFor} from '../../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {previewValues} from '../../../../../src/watchfaces/editor/PreviewSamples.mjs';
@@ -230,16 +230,9 @@ type SourceWizardOptions = {
 function isolateDesignLayer(designObj: Record<string, any>, layerId: string): Record<string, any> {
   const id = String(layerId || '').trim();
   if (!id) return designObj;
-  const safe = id.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80);
   /* 日期图层在 designFromEditor 里会拆成 <id>-month / -day / -weekday / -litN 多个组件，
      只按精确 id 过滤会让日期图层拖动切片整张空白；这里把同一图层的派生组件一并保留。 */
-  const keep = (item: any) => {
-    if (!item) return false;
-    const cid = String(item.id ?? '');
-    if (cid === id || cid === safe) return true;
-    if (!safe || !cid.startsWith(safe)) return false;
-    return /^-(month|day|weekday|lit\d+)$/.test(cid.slice(safe.length));
-  };
+  const keep = (item: any) => Boolean(item) && componentBelongsToLayer(item.id, id);
   const out: Record<string, any> = {
     ...designObj,
     components: (Array.isArray(designObj.components) ? designObj.components : []).filter(keep),
@@ -467,7 +460,10 @@ async function buildSourceBackedWizardPayload(
   let resolvedDesign = base.resolvedDesign;
   const excludeId = options.excludeLayerId ? String(options.excludeLayerId) : '';
   if (excludeId) {
-    const hide = (list: any[]) => (Array.isArray(list) ? list.map((c) => String(c?.id || '') === excludeId ? {...c, visible: false} : c) : list);
+    /* FX-2691：简易日期在引擎里拆成 <id>-month/-day/-weekday/-litN；只隐藏同名组件会漏掉
+       派生组件，底图仍带着旧位置的日期（拖动时看起来就是「元素没跟过来」）。同一规则收敛到
+       componentBelongsToLayer。 */
+    const hide = (list: any[]) => (Array.isArray(list) ? list.map((c) => componentBelongsToLayer(c?.id, excludeId) ? {...c, visible: false} : c) : list);
     resolvedDesign = {
       ...resolvedDesign,
       components: hide(resolvedDesign.components || []),
@@ -626,10 +622,13 @@ export async function buildWizardPayload(
   if (isSourceBackedDesign(design)) return buildSourceBackedWizardPayload(design, screen, options);
   const warnings: string[] = [];
   const backgroundOnly = options.backgroundOnly === true;
+  const excludedId = options.excludeLayerId ? String(options.excludeLayerId) : '';
+  /* FX-2691：跟随亮屏（AOD follow）也要真的排除正在拖的那一层 —— 以前只有 custom AOD 走
+     hiddenBase，follow 分支把 excludeLayerId 放过了，底图里旧元素留在原位。 */
   const layers = backgroundOnly
     ? []
     : (design.layers ?? []).filter(
-        layer => layer && (options.aod || layer.id !== options.excludeLayerId),
+        layer => layer && !componentBelongsToLayer(layer.id, excludedId),
       );
   /**
    * 2026-12-15（站长）：「第 5 步只该显示息屏壁纸；息屏有元素才显示元素。」
@@ -643,13 +642,13 @@ export async function buildWizardPayload(
   const customAod = design.aod?.mode === 'custom';
   const aodPreviewLayers =
     !backgroundOnly && !options.aodWallpaperOnly && customAod ? design.aod?.layers ?? [] : [];
-  const visibleAod = aodPreviewLayers.filter(layer => layer && layer.id !== options.excludeLayerId);
+  const visibleAod = aodPreviewLayers.filter(layer => layer && !componentBelongsToLayer(layer.id, excludedId));
   const aodIds = new Set(visibleAod.map(layer => layer.id));
   /* V2-14：只有 mode==='custom' 才是「独立息屏布局」；mode==='follow'（继承亮屏）不能把
      全部亮屏层标成 visible:false 当成自定义稿，否则「继承」预览变成空黑屏，和编译（无覆盖=继承）分叉。 */
   const hiddenBase = options.aod && !backgroundOnly && customAod
     ? (design.layers ?? [])
-        .filter(layer => layer && !aodIds.has(layer.id))
+        .filter(layer => layer && !componentBelongsToLayer(layer.id, excludedId) && !aodIds.has(layer.id))
         .map(layer => ({...layer, visible: false}))
     : [];
   const aodSource = backgroundOnly

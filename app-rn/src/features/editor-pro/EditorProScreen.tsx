@@ -859,25 +859,25 @@ export function EditorProScreen() {
       group('日期', [
         {label: '月份', icon: 'compass' as const, run: add(() => { editor.addComponent('date', {name: '月份', binding: {part: 'month'}}); })},
         {label: '几号', icon: 'compass' as const, run: add(() => { editor.addComponent('date', {name: '日', binding: {part: 'day'}}); })},
-        {label: '星期', icon: 'compass' as const, run: add(() => { editor.addComponent('date', {name: '星期', binding: {part: 'week'}}); })},
+        {label: '星期', icon: 'compass' as const, run: add(() => { editor.addComponent('date', {name: '星期', binding: {part: 'weekday'}}); })},
         {label: '年份', icon: 'text' as const, run: add(() => { editor.addLiveMetric('date_year'); })},
       ]),
       group('健康', [
         {label: '心率', icon: 'heart' as const, run: add(() => { editor.addLiveMetric('heartRate'); })},
         {label: '步数', icon: 'text' as const, run: add(() => { editor.addLiveMetric('steps'); })},
-        {label: '卡路里', icon: 'text' as const, run: add(() => { editor.addLiveMetric('kcal'); })},
+        {label: '卡路里', icon: 'text' as const, run: add(() => { editor.addLiveMetric('calories'); })},
         {label: '压力', icon: 'heart' as const, run: add(() => { editor.addLiveMetric('stress'); })},
         {label: '体能', icon: 'battery' as const, run: add(() => { editor.addLiveMetric('stamina'); })},
-        {label: '睡眠评分', icon: 'eyeOff' as const, run: add(() => { editor.addLiveMetric('sleepScore'); })},
+        {label: '睡眠评分', icon: 'eyeOff' as const, run: add(() => { editor.addLiveMetric('sleep_score'); })},
       ]),
       group('训练', [
         {label: '运动时长', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('exercise'); })},
-        {label: '今日跑步', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('todayRun'); })},
-        {label: '今日骑行', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('todayBike'); })},
-        {label: '今日游泳', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('todaySwim'); })},
-        {label: '今日爬升', icon: 'text' as const, run: add(() => { editor.addLiveMetric('todayElev'); })},
-        {label: '本周跑步', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('weekRun'); })},
-        {label: '本周骑行', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('weekBike'); })},
+        {label: '今日跑步', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('today_run'); })},
+        {label: '今日骑行', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('today_bike'); })},
+        {label: '今日游泳', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('today_swim'); })},
+        {label: '今日爬升', icon: 'text' as const, run: add(() => { editor.addLiveMetric('today_elev'); })},
+        {label: '本周跑步', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('week_run'); })},
+        {label: '本周骑行', icon: 'clock' as const, run: add(() => { editor.addLiveMetric('week_bike'); })},
       ]),
       group('设计', [
         {label: '文字', icon: 'text' as const, run: add(() => { editor.addComponent('text'); })},
@@ -1322,7 +1322,7 @@ export function EditorProScreen() {
               <Icon name="close" size={20} color="text" />
             </Pressable>
           </View>
-          <InstallPublishPanel editor={editor} onClose={() => setSheet(null)} />
+          <InstallPublishPanel editor={editor} onClose={() => setSheet(null)} resubmitWorkKey={String(route.params?.resubmitWorkKey || '')} />
         </View>
       </Modal>
 

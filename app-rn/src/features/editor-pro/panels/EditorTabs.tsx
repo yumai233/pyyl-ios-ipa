@@ -112,19 +112,19 @@ const ROLE_ROWS: {role: string; label: string}[] = [
 const HEALTH_METRICS: {metric: string; label: string}[] = [
   {metric: 'heartRate', label: '心率'},
   {metric: 'steps', label: '步数'},
-  {metric: 'kcal', label: '卡路里'},
+  {metric: 'calories', label: '卡路里'},
   {metric: 'exercise', label: '锻炼时长'},
   {metric: 'stress', label: '压力'},
   {metric: 'stamina', label: '体能'},
-  {metric: 'sleepScore', label: '睡眠评分'},
+  {metric: 'sleep_score', label: '睡眠评分'},
 ];
 const TRAIN_METRICS: {metric: string; label: string}[] = [
-  {metric: 'todayRun', label: '今日跑步'},
-  {metric: 'todayBike', label: '今日骑行'},
-  {metric: 'todaySwim', label: '今日游泳'},
-  {metric: 'todayElev', label: '今日爬升'},
-  {metric: 'weekRun', label: '本周跑步'},
-  {metric: 'weekBike', label: '本周骑行'},
+  {metric: 'today_run', label: '今日跑步'},
+  {metric: 'today_bike', label: '今日骑行'},
+  {metric: 'today_swim', label: '今日游泳'},
+  {metric: 'today_elev', label: '今日爬升'},
+  {metric: 'week_run', label: '本周跑步'},
+  {metric: 'week_bike', label: '本周骑行'},
 ];
 const DATE_LANGS: {id: string; label: string}[] = [
   {id: 'english', label: '英'},

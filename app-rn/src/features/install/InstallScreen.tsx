@@ -9,23 +9,22 @@
  */
 import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActivityIndicator, Alert, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {ActivityIndicator, Alert, Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import Animated, {
-  useAnimatedProps,
+  cancelAnimation,
+  type SharedValue,
   useAnimatedStyle,
   useSharedValue,
-  withSequence,
-  withSpring,
+  withRepeat,
   withTiming,
-  ZoomIn,
 } from 'react-native-reanimated';
-import Svg, {Circle} from 'react-native-svg';
+import Svg, {Path} from 'react-native-svg';
 import {colors, radius, space} from '../../design/tokens';
-import {easing, motionMs} from '../../design/motion';
+import {dur, easing, motionMs} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
@@ -56,10 +55,6 @@ import {
 
 const EMPTY = 0xffffffff;
 const slotEmpty = (id: number | undefined) => id === undefined || (id >>> 0) === EMPTY;
-const RING = 232;
-const RING_STROKE = 9;
-const RING_R = (RING - RING_STROKE) / 2;
-const RING_C = 2 * Math.PI * RING_R;
 
 type Stage = 'choose' | 'sending' | 'done';
 
@@ -128,8 +123,11 @@ export function InstallScreen() {
       setSlots(ids);
       const firstEmpty = ids.findIndex(slotEmpty);
       setSelected(firstEmpty >= 0 ? firstEmpty : 0);
+      setLoadingSlots(false);
       const deviceId = bleSession.connected?.id || '';
-      setSavedFaces(await listSlotFaces(deviceId).catch(() => ({})));
+      void listSlotFaces(deviceId).then(faces => {
+        if (seq === loadSeq.current) setSavedFaces(faces);
+      }).catch(() => {});
     } catch (e) {
       if (seq !== loadSeq.current) return;
       /* 2026-12-15（对齐 Link）：读槽位失败时绝不能造 10 个假空槽让用户乱装 ——
@@ -461,42 +459,19 @@ export function InstallScreen() {
       </View>
 
       <ScrollView
-        contentContainerStyle={{paddingHorizontal: space.screenPadding, paddingBottom: insets.bottom + 120}}
+        contentContainerStyle={{paddingHorizontal: space.screenPadding, paddingBottom: insets.bottom + 56}}
         showsVerticalScrollIndicator={false}>
-        {/* 2026-12-18（站长）：安装别人的表盘（市场/官方模板/导入/改编）不显示名称卡，
-            直接用对方原名；只有自己原创的作品才在这里给输入框改名。 */}
-        {allowRename ? (
-          <View style={styles.nameCard}>
-            <View style={styles.nameHead}>
-              <Icon name="text" size={18} color={!nameReady ? colors.err : colors.accent} />
-              <Text variant="secondary" weight="700">
-                表盘名
-              </Text>
-            </View>
-            <TextInput
-              value={name}
-              onChangeText={value => {
-                setName(value);
-                if (error) setError('');
-              }}
-              placeholder="输入表盘名"
-              placeholderTextColor={colors.muted2}
-              maxLength={40}
-              style={[styles.nameInput, !nameReady && styles.nameInputMissing]}
-              accessibilityLabel="表盘名"
-            />
-            <Text variant="label" color={nameReady ? 'muted2' : 'err'} style={styles.nameHint}>
-              {nameReady
-                ? '安装后，手表槽位和「我的表盘」都会用这个名字；自己的作品可以在这里改名。'
-                : '先给它起个名字，再安装。'}
-            </Text>
-          </View>
-        ) : null}
-
+        {/* FX-2689（站长）：卡片顺序固定为「真机图 → 表盘名字 → 槽位 → 直接安装」。 */}
         {conn.connected ? (
-          <Text variant="caption" color="muted" style={styles.lead}>
-            选择在 {conn.connected.target?.label || conn.connected.name} 上的安装位置。
-          </Text>
+          <View style={styles.targetHero}>
+            <WatchModel
+              size={172}
+              modelNumber={conn.connected.info?.modelNumber}
+              deviceName={conn.connected.name}
+              targetHardware={conn.connected.target?.hardware}
+              faceUri={coverUrl}
+            />
+          </View>
         ) : (
           <View style={styles.connectCard}>
             <View style={styles.connectIcon}>
@@ -512,17 +487,48 @@ export function InstallScreen() {
           </View>
         )}
 
+        {/* FX-2689：名称卡始终排第二；自己的作品/改编稿可改名，市场作品按上架名只读展示。 */}
+        <View style={styles.nameCard}>
+          <View style={styles.nameHead}>
+            <Icon name="text" size={18} color={!nameReady && allowRename ? colors.err : colors.accent} />
+            <Text variant="secondary" weight="700">
+              表盘名
+            </Text>
+          </View>
+          {allowRename ? (
+            <TextInput
+              value={name}
+              onChangeText={value => {
+                setName(value);
+                if (error) setError('');
+              }}
+              placeholder="输入表盘名"
+              placeholderTextColor={colors.muted2}
+              maxLength={40}
+              style={[styles.nameInput, !nameReady && styles.nameInputMissing]}
+              accessibilityLabel="表盘名"
+            />
+          ) : (
+            <View style={styles.nameReadonly}>
+              <Text variant="secondary" weight="700" numberOfLines={1}>
+                {cleanName || initialName || '未命名表盘'}
+              </Text>
+            </View>
+          )}
+          <Text variant="label" color={nameReady ? 'muted2' : 'err'} style={styles.nameHint}>
+            {allowRename
+              ? (nameReady
+                ? '安装后，手表槽位和「我的表盘」都会用这个名字；自己的作品可以在这里改名。'
+                : '先给它起个名字，再安装。')
+              : '按上架名称安装（市场作品不可改名）。'}
+          </Text>
+        </View>
+
         {conn.connected ? (
           <>
-            <View style={styles.targetHero}>
-              <WatchModel
-                size={164}
-                modelNumber={conn.connected.info?.modelNumber}
-                deviceName={conn.connected.name}
-                targetHardware={conn.connected.target?.hardware}
-                faceUri={coverUrl}
-              />
-            </View>
+            <Text variant="caption" color="muted" style={styles.lead}>
+              选择在 {conn.connected.target?.label || conn.connected.name} 上的安装位置。
+            </Text>
             <View style={styles.slotCard}>
               {slots ? (
                 rows.map((row, rowIndex) => (
@@ -624,6 +630,15 @@ export function InstallScreen() {
                 这 ${slots.length} 个槽位都占满了 —— 直接点一个槽位就能用新表盘替换它，不需要先删表盘。
               </Text>
             ) : null}
+            {/* FX-2689：槽位选完，紧接着就是安装动作（不再在屏幕底部另挂一条固定的 footer）。 */}
+            <Button
+              label={selectedEmpty ? `安装到槽位 ${selected + 1}` : `覆盖槽位 ${selected + 1} 的表盘`}
+              full
+              loading={loadingSlots}
+              disabled={!slots || Boolean(slotsError) || loadingSlots || !nameReady}
+              onPress={() => (selectedEmpty ? void install(selected) : confirmOverwrite(selected))}
+              style={styles.installAction}
+            />
           </>
         ) : null}
 
@@ -633,19 +648,6 @@ export function InstallScreen() {
           </Text>
         ) : null}
       </ScrollView>
-
-      {conn.connected ? (
-        <View style={[styles.footer, {paddingBottom: insets.bottom + space.m}]}>
-          <Button
-            label={selectedEmpty ? `安装到槽位 ${selected + 1}` : `覆盖槽位 ${selected + 1} 的表盘`}
-            full
-            loading={loadingSlots}
-            disabled={!slots || Boolean(slotsError) || loadingSlots || !nameReady}
-            onPress={() => (selectedEmpty ? void install(selected) : confirmOverwrite(selected))}
-          />
-        </View>
-        ) : null}
-
 
       <WatchConnectSheet
         visible={scanVisible}
@@ -675,11 +677,13 @@ export function InstallScreen() {
 }
 
 /**
- * 发送动画的圆盘：外圈平滑进度 + 表盘封面 + 居中的滚轮百分比。
- * 装完换成弹出的勾。
+ * FX-2689：安装动画 = 真实机模居中 + 屏孔内「置灰表盘 / 水位上升彩色表盘 / 居中百分比」。
+ * - 屏孔底下是置灰的待安装表盘预览；
+ * - 水位从下往上升，水位以下的表盘是有颜色的，水面有湍湍流动的双层水波；
+ * - 百分比数字在表盘正中，百分号静止；不再画外侧橙色进度环，也没有勾/光晕/阴影层。
  */
-const AnimatedCircle = Animated.createAnimatedComponent(Circle);
-const AnimatedTextInput = Animated.createAnimatedComponent(TextInput);
+const FACE_ART_SCREEN = 2040;
+const FACE_ART_FACE = 820;
 
 function InstallDial({
   stage,
@@ -696,10 +700,14 @@ function InstallDial({
   deviceName?: string;
   targetHardware?: string;
 }) {
+  const {width: windowWidth} = useWindowDimensions();
+  const watchSize = Math.max(220, Math.min(300, Math.round(windowWidth * 0.8)));
+  const faceSize = (watchSize * FACE_ART_FACE) / FACE_ART_SCREEN;
+  const numberFont = Math.max(30, Math.min(48, Math.round(faceSize * 0.4)));
   const progress = useSharedValue(0);
 
   useEffect(() => {
-    /* 进度按「当前值 → 新值」补间，连着上一段继续滑过去（不重置、不跳变），顺滑且显得更快。 */
+    /* 进度按「当前值 → 新值」补间，水位/颜色跟着真实百分比连续上涨。 */
     const target = stage === 'done' ? 1 : Math.max(0, Math.min(100, pct)) / 100;
     progress.value = withTiming(target, {
       duration: motionMs(stage === 'done' ? 280 : 320),
@@ -707,95 +715,161 @@ function InstallDial({
     });
   }, [pct, progress, stage]);
 
-  const ringProps = useAnimatedProps(() => ({strokeDashoffset: RING_C * (1 - progress.value)}));
-
   return (
     <View style={styles.dialBlock}>
-      <View style={styles.dial}>
-        <Svg width={RING} height={RING} style={StyleSheet.absoluteFill}>
-          {/* FX-2318：未读取/未发送到的地方保持没有颜色（透明轨道），只有已填充的弧才上色。 */}
-          <Circle cx={RING / 2} cy={RING / 2} r={RING_R} stroke="transparent" strokeWidth={RING_STROKE} fill="none" />
-          <AnimatedCircle
-            cx={RING / 2}
-            cy={RING / 2}
-            r={RING_R}
-            stroke={colors.accent}
-            strokeWidth={RING_STROKE}
-            strokeLinecap="round"
-            fill="none"
-            strokeDasharray={`${RING_C}`}
-            animatedProps={ringProps}
-            transform={`rotate(-90 ${RING / 2} ${RING / 2})`}
-          />
-        </Svg>
-
-        {/* 真实机模 + 屏孔里的待安装表盘封面；有进度环围着，不再用一块遮罩挡住表盘。 */}
-        <View pointerEvents="none" style={styles.dialCenter}>
-          <WatchModel
-            size={188}
-            modelNumber={modelNumber}
-            deviceName={deviceName}
-            targetHardware={targetHardware}
-            faceUri={coverUrl}
-          />
-        </View>
-
-        {stage === 'done' ? (
-          <View pointerEvents="none" style={styles.dialCheck}>
-            <Animated.View entering={ZoomIn.springify().damping(11).stiffness(160)}>
-              <Icon name="check" size={32} color={colors.onAccent} strokeWidth={3} />
-            </Animated.View>
-          </View>
-        ) : null}
+      <View style={{width: watchSize, height: watchSize}}>
+        <WatchModel
+          size={watchSize}
+          modelNumber={modelNumber}
+          deviceName={deviceName}
+          targetHardware={targetHardware}
+          faceUri={coverUrl}
+          renderFaceOverlay={({width, height}) => (
+            <InstallWaterOverlay
+              width={width}
+              height={height}
+              progress={progress}
+              coverUrl={coverUrl}
+              numberFont={numberFont}
+              showNumber={stage !== 'done'}
+              pct={pct}
+            />
+          )}
+        />
       </View>
+    </View>
+  );
+}
 
-      {stage === 'done' ? null : (
-        <View pointerEvents="none" style={styles.dialNumber}>
-          <Odometer value={pct} />
-          <Text variant="title" weight="800" style={styles.percentSign}>
-            %
-          </Text>
+function InstallWaterOverlay({
+  width,
+  height,
+  progress,
+  coverUrl,
+  numberFont,
+  showNumber,
+  pct,
+}: {
+  width: number;
+  height: number;
+  progress: SharedValue<number>;
+  coverUrl?: string;
+  numberFont: number;
+  showNumber: boolean;
+  pct: number;
+}) {
+  const fillStyle = useAnimatedStyle(() => ({
+    height: Math.max(0, Math.min(height, height * progress.value)),
+  }));
+  return (
+    <View style={[styles.waterStage, {width, height, borderRadius: width / 2}]}>
+      {/* 置灰的表盘预览：留在水下彩色层后面。 */}
+      <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.greyWash]} />
+      <Animated.View pointerEvents="none" style={[styles.waterClip, {width}, fillStyle]}>
+        {coverUrl ? (
+          <Image
+            source={{uri: coverUrl}}
+            style={{position: 'absolute', left: 0, bottom: 0, width, height}}
+            resizeMode="cover"
+          />
+        ) : (
+          <View style={[StyleSheet.absoluteFill, styles.waterColorFallback]} />
+        )}
+        <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.waterTint]} />
+        <WaterWaves width={width} />
+      </Animated.View>
+      {showNumber ? (
+        <View pointerEvents="none" style={styles.faceNumber}>
+          <Odometer value={pct} fontSize={numberFont} />
         </View>
-      )}
+      ) : null}
+    </View>
+  );
+}
+
+function buildWavePath(w: number, h: number, wavelength: number, amp: number): string {
+  const half = Math.max(8, wavelength / 2);
+  let d = `M0 ${h / 2}`;
+  let x = 0;
+  let dir = -1;
+  while (x < w + half) {
+    d += ` Q ${x + half / 2} ${h / 2 + dir * amp} ${x + half} ${h / 2}`;
+    x += half;
+    dir *= -1;
+  }
+  return `${d} L ${x} ${h} L 0 ${h} Z`;
+}
+
+function WaterWaves({width}: {width: number}) {
+  const period = Math.max(22, Math.round(width / 2));
+  const waveWidth = width + period * 2;
+  const waveH = Math.max(10, Math.round(width * 0.11));
+  const backX = useSharedValue(0);
+  const frontX = useSharedValue(-period);
+
+  useEffect(() => {
+    backX.value = 0;
+    backX.value = withRepeat(
+      withTiming(-period, {duration: motionMs(dur.waterBack), easing: easing.linear}),
+      -1,
+      false,
+    );
+    frontX.value = -period;
+    frontX.value = withRepeat(
+      withTiming(0, {duration: motionMs(dur.waterFront), easing: easing.linear}),
+      -1,
+      false,
+    );
+    return () => {
+      cancelAnimation(backX);
+      cancelAnimation(frontX);
+    };
+  }, [backX, frontX, period]);
+
+  const backStyle = useAnimatedStyle(() => ({transform: [{translateX: backX.value}]}));
+  const frontStyle = useAnimatedStyle(() => ({transform: [{translateX: frontX.value}]}));
+
+  return (
+    <View pointerEvents="none" style={styles.waveWrap}>
+      <Animated.View style={[styles.waveLayer, {width: waveWidth, height: waveH}, backStyle]}>
+        <Svg width={waveWidth} height={waveH} viewBox={`0 0 ${waveWidth} ${waveH}`}>
+          <Path d={buildWavePath(waveWidth, waveH, period, waveH * 0.32)} fill="rgba(126, 214, 255, 0.55)" />
+        </Svg>
+      </Animated.View>
+      <Animated.View style={[styles.waveLayer, styles.waveLayerFront, {width: waveWidth, height: waveH}, frontStyle]}>
+        <Svg width={waveWidth} height={waveH} viewBox={`0 0 ${waveWidth} ${waveH}`}>
+          <Path d={buildWavePath(waveWidth, waveH, period * 1.25, waveH * 0.22)} fill="rgba(221, 247, 255, 0.58)" />
+        </Svg>
+      </Animated.View>
     </View>
   );
 }
 
 /**
- * FX-2323：大号进度数字改成主流做法 —— UI 线程连续数字补间（逐个数滚动而不是整格跳）、
- * 等宽数字（tabular-nums）不抖宽、每次推进带一点轻弹（spring）和柔和主色光晕；
- * 显示的仍是真实进度 pct，只做视觉平滑。
+ * 居中等宽百分比：数字位独立滚动 + 渐变遮罩 + 渐进模糊；百分号静止，不参与动画。
+ * 固定 3 个数字位（000%），9% → 10% → 100% 时百分号始终在同一位置。
  */
-function Odometer({value}: {value: number}) {
+function Odometer({value, fontSize = 56}: {value: number; fontSize?: number}) {
   const target = Math.max(0, Math.min(100, Math.round(value)));
-  const bump = useSharedValue(0);
-  const first = useRef(true);
-  useEffect(() => {
-    if (!first.current) {
-      bump.value = 0;
-      bump.value = withSequence(
-        withTiming(1, {duration: motionMs(80), easing: easing.standard}),
-        withSpring(0, {damping: 13, stiffness: 180, mass: 0.7}),
-      );
-    }
-    first.current = false;
-  }, [target, bump]);
-  const numberStyle = useAnimatedStyle(() => ({
-    transform: [{translateY: -bump.value * 2}, {scale: 1 + bump.value * 0.045}],
-  }));
   return (
-    <Animated.View style={[styles.numberBox, numberStyle]}>
+    <View style={styles.numberRow} pointerEvents="none">
       <RollingDigits
         value={String(target)}
-        fontSize={56}
-        color={colors.text}
+        fontSize={fontSize}
+        color="#FFFFFF"
         weight="800"
-        edgeColor="#FBF8F2"
-        edgeMaxAlpha={0.55}
-        glow
-        duration={motionMs(320)}
+        reserveDigits={3}
+        duration={motionMs(280)}
       />
-    </Animated.View>
+      <Text
+        allowFontScaling={false}
+        style={[
+          styles.percentSign,
+          {fontSize: Math.round(fontSize * 0.62), lineHeight: Math.round(fontSize * 1.16)},
+        ]}>
+        %
+      </Text>
+    </View>
   );
 }
 
@@ -830,6 +904,12 @@ const styles = StyleSheet.create({
     fontSize: 15,
   },
   nameInputMissing: {borderWidth: 1, borderColor: colors.err},
+  nameReadonly: {
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    paddingHorizontal: space.m,
+    paddingVertical: 11,
+  },
   nameHint: {marginTop: space.s, lineHeight: 18},
   connectCard: {
     marginTop: space.l,
@@ -872,56 +952,22 @@ const styles = StyleSheet.create({
   slotLoadingText: {marginLeft: space.s},
   slotNote: {marginTop: space.m, lineHeight: 20},
   retrySlots: {marginTop: space.s},
+  installAction: {marginTop: space.l},
   fullNote: {marginTop: space.xs, lineHeight: 18},
   error: {marginTop: space.s},
-  footer: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    paddingHorizontal: space.screenPadding,
-    paddingTop: space.s,
-    backgroundColor: colors.bg,
-  },
   sendingBody: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.xl},
   dialBlock: {alignItems: 'center', justifyContent: 'center'},
-  dial: {width: RING, height: RING, alignItems: 'center', justifyContent: 'center'},
-  dialCenter: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
-  dialCheck: {
-    position: 'absolute',
-    right: 6,
-    bottom: 18,
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.accent,
-    borderWidth: 3,
-    borderColor: colors.surface,
-  },
-  dialNumber: {flexDirection: 'row', alignItems: 'center', marginTop: space.xs},
-  /* FX-2675（站长：百分号离数字太远）：数字右对齐，百分号紧贴数字右侧。 */
-  percentSign: {fontSize: 34, lineHeight: 74, marginLeft: 4},
-  numberBox: {width: 112, height: 74, alignItems: 'center', justifyContent: 'center'},
-  numberInput: {
-    width: 112,
-    height: 74,
-    padding: 0,
-    paddingRight: 4,
-    margin: 0,
-    fontSize: 56,
-    lineHeight: 74,
-    fontWeight: '800',
-    textAlign: 'right',
-    color: colors.text,
-    fontVariant: ['tabular-nums'],
-    includeFontPadding: false,
-    textShadowColor: 'rgba(255,90,31,0.32)',
-    textShadowRadius: 14,
-    textShadowOffset: {width: 0, height: 0},
-    backgroundColor: 'transparent',
-  },
+  waterStage: {overflow: 'hidden', alignItems: 'center', justifyContent: 'center'},
+  greyWash: {backgroundColor: 'rgba(86, 90, 96, 0.58)'},
+  waterClip: {position: 'absolute', left: 0, bottom: 0, overflow: 'hidden'},
+  waterColorFallback: {backgroundColor: 'rgba(74, 174, 232, 0.72)'},
+  waterTint: {backgroundColor: 'rgba(74, 174, 232, 0.10)'},
+  waveWrap: {position: 'absolute', left: 0, right: 0, top: -1, height: 20},
+  waveLayer: {position: 'absolute', left: 0, top: 0},
+  waveLayerFront: {top: 2},
+  faceNumber: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
+  numberRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
+  percentSign: {color: '#FFFFFF', fontWeight: '800', marginLeft: 2, includeFontPadding: false},
   sendingTitle: {marginTop: space.xl},
   sendingMeta: {marginTop: space.s, lineHeight: 20},
   sendingHint: {marginTop: space.xl},

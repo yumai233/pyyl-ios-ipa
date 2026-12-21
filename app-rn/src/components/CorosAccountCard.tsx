@@ -1,16 +1,18 @@
 /**
- * CorosAccountCard.tsx — 设备页里的「高驰账号」卡片（FX-2678）
+ * CorosAccountCard.tsx — 设备页里的「高驰账号」卡片（FX-2678 / FX-2689）
  *
  * 站长 2026-12-21：把设置页的「账号与设备」卡移到设备页（设备信息下方），
- * 重新设计得简约、好看、易懂：只保留账号是谁 / 云端会话 / 手表密钥 / 必要操作。
+ * 重新设计得简约、好看、易懂：只保留账号是谁 / 云端会话 / 手表密钥。
+ * FX-2689：所有账号按钮（登录 / 切换账号 / 退出云端会话 / 移除手表密钥）收进「更多」，
+ * 卡片上不再裸露一排操作按钮。
  */
 import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, StyleSheet, View} from 'react-native';
+import {Alert, Modal, StyleSheet, View} from 'react-native';
 import {useFocusEffect} from '@react-navigation/native';
 import {colors, radius, space} from '../design/tokens';
 import {Text} from '../ui/Text';
 import {Icon} from '../ui/Icon';
-import {Button} from '../ui/Button';
+import {Pressable} from '../ui/Pressable';
 import {auth, COROS_LOGIN_REGIONS, type CorosAccountSummary} from '../ble/auth';
 import {corosUserStatus} from '../data/remote/corosAccount';
 import {CorosLoginModal} from '../features/editor-pro/ui/CorosLoginModal';
@@ -26,6 +28,7 @@ export function CorosAccountCard() {
   const [summary, setSummary] = useState<CorosAccountSummary | null>(null);
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   const refresh = useCallback(async () => {
     await auth.restore().catch(() => false);
@@ -96,6 +99,20 @@ export function CorosAccountCard() {
   const accountLabel = summary?.accountEmail
     || (summary?.accountIdTail ? `账号 •••• ${summary.accountIdTail}` : '未登录');
 
+  const closeMenu = () => setMenuOpen(false);
+  const openLogin = () => {
+    closeMenu();
+    setTimeout(() => setOpen(true), 180);
+  };
+  const logoutFromMenu = () => {
+    closeMenu();
+    setTimeout(confirmLogout, 180);
+  };
+  const forgetKeyFromMenu = () => {
+    closeMenu();
+    setTimeout(confirmForgetKey, 180);
+  };
+
   return (
     <View style={styles.card}>
       <View style={styles.head}>
@@ -106,12 +123,15 @@ export function CorosAccountCard() {
           <Text variant="secondary" weight="700">高驰账号</Text>
           <Text variant="label" color="muted2" numberOfLines={1}>{accountLabel}</Text>
         </View>
-        <Button
-          label={signedIn ? '切换账号' : '登录高驰'}
-          size="small"
-          variant={signedIn ? 'secondary' : undefined}
-          onPress={() => setOpen(true)}
-        />
+        <Pressable
+          onPress={() => setMenuOpen(true)}
+          scaleTo={0.94}
+          accessibilityRole="button"
+          accessibilityLabel="账号更多操作"
+          style={styles.moreBtn}>
+          <Text variant="label" weight="600" color="accent">更多</Text>
+          <Icon name="chevronDown" size={14} color="accent" />
+        </Pressable>
       </View>
 
       <View style={styles.statusBox}>
@@ -161,30 +181,26 @@ export function CorosAccountCard() {
         </Text>
       ) : null}
 
-      {summary?.hasSession || summary?.hasWatchKey ? (
-        <View style={styles.actions}>
-          {summary?.hasSession ? (
-            <Button
-              label="退出云端会话"
-              variant="secondary"
-              size="small"
-              loading={busy}
-              disabled={busy}
-              onPress={confirmLogout}
-            />
-          ) : null}
-          {summary?.hasWatchKey ? (
-            <Button
-              label="移除手表密钥"
-              variant="danger"
-              size="small"
-              loading={busy}
-              disabled={busy}
-              onPress={confirmForgetKey}
-            />
-          ) : null}
+      <Modal transparent visible={menuOpen} animationType="fade" onRequestClose={closeMenu}>
+        <View style={styles.menuStage}>
+          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={closeMenu} accessibilityLabel="关闭账号操作" />
+          <View style={styles.menuCard} accessibilityRole="menu">
+            <Text variant="label" color="muted2" style={styles.menuTitle}>高驰账号</Text>
+            {!signedIn ? (
+              <MenuRow label="登录高驰" onPress={openLogin} />
+            ) : (
+              <MenuRow label="切换账号" onPress={openLogin} />
+            )}
+            {summary?.hasSession ? (
+              <MenuRow label="退出云端会话" danger disabled={busy} onPress={logoutFromMenu} />
+            ) : null}
+            {summary?.hasWatchKey ? (
+              <MenuRow label="移除手表密钥" danger disabled={busy} onPress={forgetKeyFromMenu} />
+            ) : null}
+            <MenuRow label="取消" onPress={closeMenu} />
+          </View>
         </View>
-      ) : null}
+      </Modal>
 
       <CorosLoginModal
         visible={open}
@@ -195,6 +211,32 @@ export function CorosAccountCard() {
         }}
       />
     </View>
+  );
+}
+
+function MenuRow({
+  label,
+  onPress,
+  danger = false,
+  disabled = false,
+}: {
+  label: string;
+  onPress: () => void;
+  danger?: boolean;
+  disabled?: boolean;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={disabled}
+      scaleTo={0.98}
+      style={[styles.menuRow, disabled && styles.menuRowDisabled]}
+      accessibilityRole="menuitem"
+      accessibilityLabel={label}>
+      <Text variant="secondary" weight="600" color={danger ? 'err' : 'text'}>
+        {label}
+      </Text>
+    </Pressable>
   );
 }
 
@@ -216,6 +258,15 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accentSoft,
   },
   headMeta: {flex: 1, minWidth: 0, gap: 1},
+  moreBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel2,
+  },
   statusBox: {
     marginTop: space.m,
     borderRadius: radius.lg,
@@ -240,5 +291,27 @@ const styles = StyleSheet.create({
   },
   warnMeta: {marginTop: 2},
   note: {marginTop: space.m, lineHeight: 16},
-  actions: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.m},
+  menuStage: {
+    flex: 1,
+    backgroundColor: colors.overlay,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: space.xl,
+  },
+  menuCard: {
+    width: '100%',
+    maxWidth: 340,
+    borderRadius: radius.xl,
+    backgroundColor: colors.panel,
+    paddingVertical: space.s,
+    overflow: 'hidden',
+  },
+  menuTitle: {paddingHorizontal: space.l, paddingVertical: space.s},
+  menuRow: {
+    paddingHorizontal: space.l,
+    paddingVertical: 15,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.line,
+  },
+  menuRowDisabled: {opacity: 0.5},
 });

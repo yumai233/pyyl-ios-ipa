@@ -52,14 +52,21 @@ export function isFullDesign(design: unknown): boolean {
 }
 
 /** 继续编辑一份草稿：完整设计进完整编辑器，其余一律进简易编辑器。 */
-export function openDraftInEditor(nav: Nav, id: string, design: unknown, fromCreate = true): void {
+export function openDraftInEditor(
+  nav: Nav,
+  id: string,
+  design: unknown,
+  fromCreate = true,
+  extra?: {resubmitWorkKey?: string},
+): void {
+  const resubmitWorkKey = String(extra?.resubmitWorkKey || '').trim();
   if (isFullDesign(design)) {
     mark(`nav:EditorPro:${id}`);
-    nav.navigate('EditorPro', {designId: id, fromCreate});
+    nav.navigate('EditorPro', {designId: id, fromCreate, ...(resubmitWorkKey ? {resubmitWorkKey} : null)});
     return;
   }
   mark(`nav:Wizard:${id}`);
-  nav.navigate('Wizard', {designId: id, fromCreate});
+  nav.navigate('Wizard', {designId: id, fromCreate, ...(resubmitWorkKey ? {resubmitWorkKey} : null)});
 }
 
 async function persistRemixCover(id: string, coverUrl: string, preview: Uint8Array | undefined): Promise<string> {

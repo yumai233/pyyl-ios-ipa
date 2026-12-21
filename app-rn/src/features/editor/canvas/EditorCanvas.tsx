@@ -170,6 +170,41 @@ type ResizeFreeze = {
 
 type SnapInfo = {size: number; boxes: Array<{id: string; cx: number; cy: number; w: number; h: number}>};
 
+/**
+ * FX-2691：选框四角把手跟着选框的 transform 缩放时，抵消父层 scale，保持 12px 圆形不忽大忽小。
+ * 只做 transform，不读写 layout（width/height/left/top），避免每帧触发原生 layout。
+ */
+function ResizeHandle({
+  gesture,
+  positionStyle,
+  boxLayer,
+  liveW,
+  liveH,
+  liveFont,
+  scale,
+}: {
+  gesture: any;
+  positionStyle: any;
+  boxLayer: boolean;
+  liveW: {value: number};
+  liveH: {value: number};
+  liveFont: {value: number};
+  scale: {value: number};
+}) {
+  const counterScale = useAnimatedStyle(() => {
+    const kx = boxLayer ? liveW.value : liveFont.value;
+    const ky = boxLayer ? liveH.value : liveFont.value;
+    const sx = Math.max(0.05, Math.abs(kx * scale.value));
+    const sy = Math.max(0.05, Math.abs(ky * scale.value));
+    return {transform: [{scaleX: 1 / sx}, {scaleY: 1 / sy}]};
+  });
+  return (
+    <GestureDetector gesture={gesture}>
+      <Animated.View style={[styles.handle, positionStyle, counterScale]} />
+    </GestureDetector>
+  );
+}
+
 /** FX-2658：当次手势的吸附目标（画布边/中心 + 其它可见层的边/中心 + 同尺寸宽高）。 */
 function snapTargetsFor(
   boxes: SnapInfo['boxes'],
@@ -475,6 +510,9 @@ function DraggableLayer({
   const gestures = useMemo(() => {
     const resize = (sx: 1 | -1, sy: 1 | -1) =>
       Gesture.Pan()
+        /* FX-2691：把手改尺寸故意按住就动，不要等系统 touchSlop（约 8dp）才更新 —— 以前前几像素
+           框完全不动、然后一跳，主观就是「调整框大小有延迟」。 */
+        .minDistance(1)
         .onBegin(() => {
       try {
           dragging.value = true;
@@ -845,12 +883,15 @@ function DraggableLayer({
   ]);
   const {gesture, gTL, gTR, gBL, gBR} = gestures;
 
+  /* FX-2691：只动 transform（GPU/UI 线程合成），不再每帧改 left/top/width/height 布局属性。
+     以前 left/top 落在 layout 阶段，选框（轻）先刷新、装着整张切片的元素（重）后刷新，
+     真机上就表现为「框先过去了，元素过一会才到」；改尺寸时选框 width/height 每帧 layout 也卡。
+     translate 放最外层（父坐标像素），后面的 scale/rotate/scaleX/scaleY 都绕自身中心，
+     与旧 left/top + transform 的几何完全等价。 */
   const anim = useAnimatedStyle(() => ({
-    position: 'absolute',
-    opacity: 1,
-    left: x.value - renderBoxW / 2 + liveShiftX.value,
-    top: y.value - renderBoxH / 2 + liveShiftY.value,
     transform: [
+      {translateX: x.value - renderBoxW / 2 + liveShiftX.value},
+      {translateY: y.value - renderBoxH / 2 + liveShiftY.value},
       {scale: scale.value},
       {rotate: `${rotation.value}deg`},
       {scaleX: boxLayer ? liveW.value : liveFont.value},
@@ -859,7 +900,9 @@ function DraggableLayer({
   }));
 
   /* FX-2657：选框和四角把手单独一层，不跟元素一起被 scaleX/scaleY 拉大拉扁
-     （以前拖把手时把手越拖越大、边框变粗；放手后框又缩回原尺寸和数字对不上）。 */
+     （以前拖把手时把手越拖越大、边框变粗；放手后框又缩回原尺寸和数字对不上）。
+     FX-2691：选框也改纯 transform（translate + rotate + scaleX/scaleY），不再每帧改
+     left/top/width/height —— 与元素层同一组 shared value、同一帧提交，不再脱节。 */
   const frameAnim = useAnimatedStyle(() => {
     const kx = boxLayer ? liveW.value : liveFont.value;
     const ky = boxLayer ? liveH.value : liveFont.value;
@@ -869,11 +912,17 @@ function DraggableLayer({
     const cy = y.value + liveShiftY.value;
     return {
       position: 'absolute',
-      left: cx - gw / 2,
-      top: cy - gh / 2,
-      width: gw,
-      height: gh,
-      transform: [{rotate: `${rotation.value}deg`}],
+      left: 0,
+      top: 0,
+      width: renderBoxW,
+      height: renderBoxH,
+      transform: [
+        {translateX: cx - renderBoxW / 2},
+        {translateY: cy - renderBoxH / 2},
+        {rotate: `${rotation.value}deg`},
+        {scaleX: gw / Math.max(0.0001, renderBoxW)},
+        {scaleY: gh / Math.max(0.0001, renderBoxH)},
+      ],
     };
   });
 
@@ -956,18 +1005,10 @@ function DraggableLayer({
           accessibilityLabel={`canvas-selection:${layerId}:selection-only`}>
           {handles ? (
             <>
-              <GestureDetector gesture={gTL}>
-                <View style={[styles.handle, styles.hTL]} />
-              </GestureDetector>
-              <GestureDetector gesture={gTR}>
-                <View style={[styles.handle, styles.hTR]} />
-              </GestureDetector>
-              <GestureDetector gesture={gBL}>
-                <View style={[styles.handle, styles.hBL]} />
-              </GestureDetector>
-              <GestureDetector gesture={gBR}>
-                <View style={[styles.handle, styles.hBR]} />
-              </GestureDetector>
+              <ResizeHandle gesture={gTL} positionStyle={styles.hTL} boxLayer={boxLayer} liveW={liveW} liveH={liveH} liveFont={liveFont} scale={scale} />
+              <ResizeHandle gesture={gTR} positionStyle={styles.hTR} boxLayer={boxLayer} liveW={liveW} liveH={liveH} liveFont={liveFont} scale={scale} />
+              <ResizeHandle gesture={gBL} positionStyle={styles.hBL} boxLayer={boxLayer} liveW={liveW} liveH={liveH} liveFont={liveFont} scale={scale} />
+              <ResizeHandle gesture={gBR} positionStyle={styles.hBR} boxLayer={boxLayer} liveW={liveW} liveH={liveH} liveFont={liveFont} scale={scale} />
             </>
           ) : null}
         </Animated.View>
@@ -996,7 +1037,7 @@ const styles = StyleSheet.create({
   baseTransparent: {backgroundColor: 'transparent'},
   /* FX-2664：取消选择底层永远在元素热区（zIndex >= 20）之下，且外层 RNPressable 真正铺满画布。 */
   deselect: {zIndex: 1},
-  layer: {alignItems: 'center', justifyContent: 'center', padding: 2},
+  layer: {position: 'absolute', left: 0, top: 0, alignItems: 'center', justifyContent: 'center', padding: 2},
   /* FX-2664：选框/四角把手永远压在所有透明热区之上，小元素再密也抢不走把手。 */
   frame: {position: 'absolute', zIndex: 100000},
   guideV: {position: 'absolute', left: 0, top: 0, width: 2, backgroundColor: colors.accent},

@@ -232,6 +232,46 @@ export function wizardScopeKeyOf({designId, mode, size, page, resourceDigest, co
   return ['wiz-scope', designId || '', mode || 'bright', size ?? '', page || '', resourceDigest || ''].join('|');
 }
 
+/** FX-2691：这一次图层 patch 是否只是纯位移（x/y 变了，其它尺寸/缩放/旋转/字号都没变）。
+ *  纯位移不影响「挖掉选中层」的底图，也不改变透明切片的像素；可以沿用上一份底图+切片，
+ *  连续拖动不再每放一次手都重新烘两张引擎图（以前要等一会才能再跟手）。 */
+export function isPureMovePatch(layer, patch) {
+  if (!layer || !patch || typeof patch !== 'object') return false;
+  const keys = Object.keys(patch);
+  if (!keys.length) return false;
+  let hasPosition = false;
+  for (const key of keys) {
+    if (key === 'x' || key === 'y') {
+      hasPosition = true;
+      continue;
+    }
+    if (layer[key] !== patch[key]) return false;
+  }
+  return hasPosition;
+}
+
+/** 2026-12-21：简易图层结构签名（不含大资源）—— 加日期/改可见性等即使 updatedAt 相同也要换键。 */
+export function layerStateSignature(layers) {
+  if (!Array.isArray(layers) || !layers.length) return '';
+  let h = 0x811c9dc5;
+  const push = (text) => {
+    const value = String(text ?? '');
+    for (let i = 0; i < value.length; i += 1) {
+      h = Math.imul(h ^ value.charCodeAt(i), 0x01000193) >>> 0;
+    }
+  };
+  for (const l of layers) {
+    push([
+      l?.id, l?.kind, l?.iconOnly === true ? 'i' : 'd', l?.visible === false ? 'h' : 'v',
+      l?.datePart || '', l?.text || '', l?.textLocked === true ? 'L' : '',
+      l?.x, l?.y, l?.w, l?.h, l?.fontSize, l?.fontWeight, l?.color,
+      l?.iconGlyph || '', l?.iconImage ? `img${String(l.iconImage).length}` : '',
+    ].join(','));
+    push(';');
+  }
+  return `${layers.length}:${h.toString(16)}`;
+}
+
 /**
  * 简易编辑器统一键：修订、模式、尺寸、两页（亮屏/AOD 页 + 当前步骤页）、场景、资源摘要。
  * `revision` 可由调用方传入（背景步骤可用背景修订键）；默认取 design.updatedAt。
@@ -256,6 +296,7 @@ export function wizardFrameKeyOf(input) {
     : String(stepId || '');
   const mode = stageAod ? 'aod' : 'bright';
   const digest = resourceDigest || resourceDigestOf(design);
+  const layers = `${layerStateSignature(design?.layers)}|${layerStateSignature(design?.aod?.layers)}`;
   return [
     'wiz-v3',
     design ? 'd' : 'null',
@@ -266,6 +307,7 @@ export function wizardFrameKeyOf(input) {
     `page=${page}`,
     `pages=${page}/${mode}`,
     `counts=${design?.layers?.length ?? 0}/${design?.aod?.layers?.length ?? 0}`,
+    `layers=${layers}`,
     `scene=${previewMinutes}:${dayOffset}:${canonicalScene(sceneValues)}`,
     `res=${digest}`,
   ].join('|');

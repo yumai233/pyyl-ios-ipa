@@ -542,8 +542,105 @@ export function layoutSplitTimeRow(
 
 function isSimpleDefaultSizeLayer(layer: Layer): boolean {
   if (!layer || typeof layer !== 'object' || (layer as any).sourceRef) return false;
+  /* FX-2688：用户手动拖过字号（哪怕恰好拖到旧默认值 72/36/26）绝不自动放大；
+     选了自定义字/官方字模的排版也视为人工调过，不参与旧默认字号迁移。 */
+  if ((layer as any).fontSizeTouched === true || (layer as any).fontSizeManual === true) return false;
+  if (layer.officialFont || layer.fontFamily || layer.fontFile || layer.fontId) return false;
   if (layer.added === true) return true;
   return /^(?:sloticon|[A-Za-z][A-Za-z0-9]*)-\d{13}-\d+$/.test(String(layer.id || ''));
+}
+
+/**
+ * FX-2688：旧草稿的控件槽图标迁到独立图标层（iconOnly）。
+ *
+ * FX-2672 把控件槽拆成「数据层 + 独立图标层」之前，旧稿只有一层 kind:'slot'：
+ * 图标配置写在数据层的 slotIcons 里；FX-2672~2682 之间的一些稿子则已经有独立图标层，
+ * 但用户从数据层选图标时仍写进了数据层 slotIcons。两类统一兼容：
+ *   · 数据层上的 slotIcons 合并进独立图标层（已有图标层优先，不覆盖用户更新的选择），
+ *     并把数据层 slotIcons 清空；
+ *   · 没有独立图标层的旧稿，就新建一个 iconOnly 图标层（保留原图标配置、显示/隐藏状态、
+ *     字号/颜色/指标），按 Link 4px 间距摆在数据层左侧；
+ *   · 数据层 slotShowIcon 统一成 false（与新建拆分数据层同形，面板开关仍由图标层可见性驱动）。
+ * 幂等：数据层 slotIcons 清空后第二次调用原样返回同一对象。
+ */
+export function migrateSlotIconsToIconLayers(design: EditorDesign): EditorDesign {
+  if (!design || typeof design !== 'object') return design;
+  const migrateList = (list: Layer[]): {layers: Layer[]; changed: boolean} => {
+    if (!Array.isArray(list) || !list.length) return {layers: list, changed: false};
+    let next = list.slice();
+    let changed = false;
+    for (let i = 0; i < next.length; i += 1) {
+      const layer = next[i];
+      if (!layer || layer.kind !== 'slot' || layer.iconOnly === true) continue;
+      /* 只迁简易编辑器新建的控件槽；官方导入层（sourceRef / 非 added）保持原绑定。 */
+      if ((layer as any).sourceRef) continue;
+      if (layer.added !== true && !/^slot(?:icon)?-\d{13}-\d+$/.test(String(layer.id || ''))) continue;
+      const rawIcons = layer.slotIcons && typeof layer.slotIcons === 'object' && !Array.isArray(layer.slotIcons)
+        ? layer.slotIcons
+        : null;
+      const hasIcons = Boolean(rawIcons && Object.keys(rawIcons).length);
+      const needsFlagFix = layer.slotShowIcon !== false;
+      if (!hasIcons && !needsFlagFix) continue;
+      /* 只有数据层上没有图标且开关本来就已经是 false 才完全跳过；否则统一把
+         slotShowIcon 归一成 false（图标显示由独立图标层 visible 表达）。 */
+      changed = true;
+      const dataLayer: Layer = {...layer, slotIcons: {}, slotShowIcon: false};
+      const sibIdx = next.findIndex((l, j) => j !== i && l && l.kind === 'slot' && l.iconOnly === true);
+      if (sibIdx >= 0) {
+        const sib = next[sibIdx];
+        const siblingIcons = sib.slotIcons && typeof sib.slotIcons === 'object' && !Array.isArray(sib.slotIcons)
+          ? sib.slotIcons
+          : {};
+        const mergedIcons = hasIcons ? {...rawIcons, ...siblingIcons} : siblingIcons;
+        const wantVisible = layer.slotShowIcon === true || layer.visible === false ? (layer.visible === false ? false : true) : sib.visible;
+        next[i] = dataLayer;
+        next[sibIdx] = {
+          ...sib,
+          slotIcons: mergedIcons,
+          slotMetrics: Array.isArray(sib.slotMetrics) && sib.slotMetrics.length
+            ? sib.slotMetrics
+            : dataLayer.slotMetrics,
+          slotPreview: sib.slotPreview || dataLayer.slotPreview || 'steps',
+          ...(hasIcons || layer.slotShowIcon === true
+            ? {visible: wantVisible, slotShowIcon: true}
+            : null),
+        };
+        continue;
+      }
+      /* 没有独立图标层：旧单层控件槽 → 数据层 + 新独立图标层。 */
+      next[i] = dataLayer;
+      const createdBase = makeSlotIconLayer({...layer, slotShowIcon: false}, next.length + 1);
+      const legacyVisible = layer.visible !== false && layer.slotShowIcon !== false;
+      const created: Layer = {
+        ...createdBase,
+        id: `sloticon-${String(layer.id || `slot-${i}`)}`,
+        visible: legacyVisible,
+        slotShowIcon: true,
+        slotIcons: hasIcons ? JSON.parse(JSON.stringify(rawIcons)) : {},
+        slotMetrics: dataLayer.slotMetrics,
+        slotPreview: dataLayer.slotPreview || createdBase.slotPreview,
+        color: dataLayer.color || createdBase.color,
+        fontSize: dataLayer.fontSize || createdBase.fontSize,
+        y: dataLayer.y,
+      };
+      next.push(created);
+      next = layoutSplitMetricPair(next, dataLayer.id, created.id, 'slot');
+    }
+    return {layers: changed ? next : list, changed};
+  };
+  const layers = migrateList(design.layers || []);
+  const aod = design.aod && Array.isArray(design.aod.layers)
+    ? (() => {
+      const res = migrateList(design.aod.layers);
+      return res.changed ? {...design.aod, layers: res.layers} : design.aod;
+    })()
+    : design.aod;
+  if (layers.layers === design.layers && aod === design.aod) return design;
+  return {
+    ...design,
+    layers: layers.layers,
+    ...(aod !== design.aod ? {aod} : null),
+  };
 }
 
 function migrateLayerList(layers: Layer[]): {layers: Layer[]; changed: boolean; migrated: Set<string>} {

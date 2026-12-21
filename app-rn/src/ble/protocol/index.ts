@@ -160,19 +160,31 @@ export function localeUses12HourClock(): boolean {
  */
 export function settingsSwitchWord(reply: Uint8Array | null): number | null {
   if (!reply || reply.length < 2) return null;
+  /* C-Link/CorosLink decodeSettings：settings 是 [type][length][value] 序列，同一 type 超过 255 字节
+     会拆成多段同 type 条目（按顺序拼接）。解析整包，任一段截断就返回 null（不猜）。 */
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   let offset = 0;
-  let word: number | null = null;
   while (offset + 2 <= reply.length) {
     const type = reply[offset] & 0xff;
     const length = reply[offset + 1] & 0xff;
     if (offset + 2 + length > reply.length) return null;
-    if (type === 0 && length >= 4) {
-      word = readU32LE(reply, offset + 2);
-      break;
+    if (type === 0) {
+      chunks.push(reply.subarray(offset + 2, offset + 2 + length));
+      total += length;
     }
     offset += 2 + length;
   }
-  return word;
+  if (!chunks.length || total < 4) return null;
+  const joined = new Uint8Array(Math.min(total, 4));
+  let at = 0;
+  for (const chunk of chunks) {
+    if (at >= joined.length) break;
+    const take = Math.min(chunk.length, joined.length - at);
+    joined.set(chunk.subarray(0, take), at);
+    at += take;
+  }
+  return readU32LE(joined, 0);
 }
 
 /** setting 0 bit 13 = 手表自己的 12 小时制开关（C-Link `WatchSwitches.hour12`）。 */

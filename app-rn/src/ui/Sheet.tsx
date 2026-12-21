@@ -23,6 +23,8 @@ type Props = {
   expandable?: boolean;
   /** 拉满后的高度比例（默认 0.96，留出状态栏）。 */
   expandedRatio?: number;
+  /** FX-2692：全屏覆盖层（例如连接手表时弹出的高斯模糊/磨砂连接界面），渲染在抽屉与遮罩之上、Modal 根内。 */
+  overlay?: React.ReactNode;
 };
 
 /**
@@ -88,6 +90,7 @@ function SheetHost({
   panEnabled = true,
   expandable = true,
   expandedRatio = 0.96,
+  overlay = null,
   onHidden,
 }: HostProps) {
   const {height} = useWindowDimensions();
@@ -272,6 +275,11 @@ function SheetHost({
               {textChildren(children)}
             </Animated.View>
           </GestureDetector>
+          {overlay ? (
+            <View pointerEvents="auto" style={styles.overlayHost}>
+              {overlay}
+            </View>
+          ) : null}
         </View>
       </GestureHandlerRootView>
     </Modal>
@@ -282,6 +290,7 @@ const styles = StyleSheet.create({
   modalRoot: {flex: 1},
   root: {flex: 1, justifyContent: 'flex-end'},
   backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: colors.overlay},
+  overlayHost: {...StyleSheet.absoluteFillObject, zIndex: 30},
   sheet: {
     backgroundColor: colors.panel,
     borderTopLeftRadius: shape.sheet,

@@ -122,6 +122,8 @@ export type Layer = {
   /** 锁定后不能拖动 / 删除（网页端的「锁定」）。 */
   locked?: boolean;
   fontSize: number;
+  /** FX-2688：用户手动拖过字号（旧草稿迁移启发式收口：手动设成旧默认值也不自动放大）。 */
+  fontSizeTouched?: boolean;
   color: string;
   align: 'left' | 'center' | 'right';
   /** 2026-12-15：导入官方稿保留纵向对齐（源 config 的 left|top 等），simple 编译不再全变居中。 */

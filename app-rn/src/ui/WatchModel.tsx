@@ -9,7 +9,8 @@
 import React, {useEffect, useState} from 'react';
 import {Image, StyleSheet, View, type ImageSourcePropType, type StyleProp, type ViewStyle} from 'react-native';
 import {colors} from '../design/tokens';
-import {modelArtForDevice, type DeviceModelLookup} from '../assets/deviceModels';
+import {baseDeviceModelCode, modelArtForCode, resolveDeviceModelCode, type DeviceModelLookup} from '../assets/deviceModels';
+import {useDeviceModelVariant} from '../assets/deviceModelSelection';
 import {WatchIcon} from './WatchIcon';
 
 const ART_CANVAS = 2040;
@@ -19,11 +20,15 @@ const FACE_SIZE = 820;
 type Props = DeviceModelLookup & {
   /** 要放进屏孔的已安装/待安装表盘封面；为空时显示机模默认 face.webp。 */
   faceUri?: string | null;
+  /** 手动指定外观变体代号（不传则读本机手动选择；都没选显示基础款）。 */
+  variant?: string | null;
   /** 正方形显示边长（px）。 */
   size: number;
   style?: StyleProp<ViewStyle>;
   /** 网络封面加载失败时退回默认表盘，而不是留一个空白圆。 */
   onFaceError?: () => void;
+  /** FX-2689：在表盘屏孔裁圆区域内叠加自定义内容（安装水流动画等），坐标以屏孔像素为准。 */
+  renderFaceOverlay?: (face: {width: number; height: number}) => React.ReactNode;
 };
 
 export function WatchModel({
@@ -32,19 +37,26 @@ export function WatchModel({
   deviceName,
   targetHardware,
   faceUri,
+  variant,
   size,
   style,
   onFaceError,
+  renderFaceOverlay,
 }: Props) {
   const [failedFaceUri, setFailedFaceUri] = useState<string | null>(null);
   useEffect(() => {
     setFailedFaceUri(null);
   }, [faceUri]);
 
-  const art = modelArtForDevice({modelCode, modelNumber, deviceName, targetHardware});
+  const resolvedCode = resolveDeviceModelCode({modelCode, modelNumber, deviceName, targetHardware});
+  const family = baseDeviceModelCode(resolvedCode);
+  const selectedVariant = useDeviceModelVariant(family);
+  const art = modelArtForCode(resolvedCode, variant || selectedVariant || null);
   if (!art) {
     return (
-      <View style={[styles.fallback, {width: size, height: size, borderRadius: size / 2}, style]}>
+      <View
+        accessibilityLabel="机型待识别"
+        style={[styles.fallback, {width: size, height: size, borderRadius: size / 2}, style]}>
         <WatchIcon size={Math.max(18, Math.round(size * 0.42))} color={colors.muted2} />
       </View>
     );
@@ -77,6 +89,11 @@ export function WatchModel({
             onFaceError?.();
           }}
         />
+        {renderFaceOverlay ? (
+          <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+            {renderFaceOverlay({width: faceBox, height: faceBox})}
+          </View>
+        ) : null}
       </View>
       <Image source={art.bg} style={[StyleSheet.absoluteFillObject, styles.body]} resizeMode="contain" />
     </View>

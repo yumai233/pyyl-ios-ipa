@@ -60,6 +60,9 @@ export const dur = {
   confetti: 1100,
   /** 扫描虚线环转一圈 */
   spin: 9000,
+  /** FX-2689：安装屏屏孔内水位表面两层水波（后层慢、前层快） */
+  waterBack: 1700,
+  waterFront: 1150,
 } as const;
 
 export const easing = {

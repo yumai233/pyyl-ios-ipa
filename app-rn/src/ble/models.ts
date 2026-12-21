@@ -17,6 +17,15 @@ export function binMagicFor(target: WatchTarget): string {
   return String(screen).split('').reverse().join('') + (target.mip ? 'R' : 'A');
 }
 
+/** 与 C-Link `REPORTED_MODELS` 同口径：PACE 4（W336）部分固件蓝牙型号报 R4。 */
+const REPORTED_MODEL_ALIASES: Record<string, string> = {R4: 'pace-4'};
+/** C-Link 已核对过 0xA7 setting 0 bit13 语义（手表 12/24 小时开关）的 5 个机型；其它机型不读不写 SYNC_TIME。 */
+export const CLOCK_FORMAT_CHECKED_MODELS: readonly string[] = ['pace-4', 'pace-4-pro', 'pace-pro', 'apex-4', 'pace-3'];
+
+export function watchSupportsClockFormat(modelId: string | null | undefined): boolean {
+  return Boolean(modelId) && CLOCK_FORMAT_CHECKED_MODELS.includes(String(modelId));
+}
+
 function normalizeName(deviceName: string): string {
   return String(deviceName || '')
     .trim()
@@ -33,12 +42,22 @@ export function resolveWatchModel(deviceName: string, modelNumber: string): Reso
       .sort((a, b) => (b.hardware?.length ?? 0) - (a.hardware?.length ?? 0))
       .find(t => new RegExp(`(^|[^A-Z0-9])${t.hardware}([^A-Z0-9]|$)`).test(model));
     if (byCode) return {target: byCode, source: 'model-number', magic: binMagicFor(byCode)};
+    const aliasId = Object.entries(REPORTED_MODEL_ALIASES)
+      .find(([alias]) => new RegExp(`(^|[^A-Z0-9])${alias}([^A-Z0-9]|$)`).test(model))?.[1];
+    const alias = aliasId ? WATCH_TARGETS.find(t => t.id === aliasId) : null;
+    if (alias) return {target: alias, source: 'model-number', magic: binMagicFor(alias)};
   }
 
   const name = normalizeName(deviceName);
   if (!name) return null;
   const byExact = WATCH_TARGETS.find(t => `COROS ${t.label}`.toUpperCase() === name);
   if (byExact) return {target: byExact, source: 'name', magic: binMagicFor(byExact)};
+
+  /* PACE 4 也常广播成 COROS R4（C-Link 同口径别名）：名字解析不到标签时再认。 */
+  const reportedName = Object.entries(REPORTED_MODEL_ALIASES)
+    .find(([alias]) => new RegExp(`^COROS ${alias}$`).test(name))?.[1];
+  const byAlias = reportedName ? WATCH_TARGETS.find(t => t.id === reportedName) : null;
+  if (byAlias) return {target: byAlias, source: 'name', magic: binMagicFor(byAlias)};
 
   // "COROS PACE 4" 这类可能带后缀；按标签最长优先匹配，要求完整词。
   const byLabel = [...WATCH_TARGETS]

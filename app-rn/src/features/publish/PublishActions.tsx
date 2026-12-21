@@ -246,6 +246,8 @@ export function PublishActions({
                 if (nameError && next.trim()) setNameError('');
                 onNameChange?.(next);
               }}
+              /* FX-2692：清空文字后把光标固定在索引 0（居中输入框里不再跳到最右边/末尾）。 */
+              selection={name.length === 0 ? {start: 0, end: 0} : undefined}
               placeholder="输入表盘名"
               placeholderTextColor={colors.muted2}
               accessibilityLabel="表盘名"

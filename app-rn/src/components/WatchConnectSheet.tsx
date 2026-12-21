@@ -9,9 +9,11 @@
  *   · 连过的手表直接列在最上面，不用等扫描、不用再配一次。
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {ActivityIndicator, Linking, ScrollView, StyleSheet, View} from 'react-native';
+import {ActivityIndicator, Linking, ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
+import {BlurView} from '@react-native-community/blur';
 import Animated, {
+  cancelAnimation,
   useAnimatedStyle,
   useSharedValue,
   withDelay,
@@ -20,6 +22,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import {colors, radius, space} from '../design/tokens';
+import {isIOS} from '../design/platform';
 import {dur} from '../design/motion';
 import {Text} from '../ui/Text';
 import {Button} from '../ui/Button';
@@ -32,6 +35,7 @@ import {watchConnection} from '../ble/connection';
 import {useWatchConnection} from '../ble/useWatchConnection';
 import {normalizeIdentity} from '../ble/watchIdentity';
 import {scannedLabelOf} from '../ble/scanMatch';
+import {resolveDeviceModelCode} from '../assets/deviceModels';
 import type {ScannedDevice} from '../ble/transport';
 import type {ConnectedWatch} from '../ble/session';
 
@@ -45,27 +49,103 @@ type Props = {
   scanOnOpen?: boolean;
 };
 
+type FocusState = {
+  id: string;
+  name: string;
+  modelNumber?: string;
+  /** FX-2688：从被点击的列表行图标中心 → 面板中心做共享元素位移/缩放。 */
+  origin?: {dx: number; dy: number; scale: number};
+};
+const FOCUS_WATCH_SIZE = 188;
+const ROW_WATCH_SIZE = 52;
+
 export function WatchConnectSheet({visible, onClose, onConnected, title = '连接手表', scanOnOpen = false}: Props) {
   const insets = useSafeAreaInsets();
+  const {width: windowWidth, height: windowHeight} = useWindowDimensions();
   const toast = useToast();
   const conn = useWatchConnection();
   const started = useRef(false);
-  /** 点击连接时被放大的那只表（扫描行/记住的手表共用同一个放大连接动画）。 */
-  const [focus, setFocus] = useState<{id: string; name: string; modelNumber?: string} | null>(null);
-  const focusScale = useSharedValue(0.38);
+  const deviceIconRefs = useRef<Record<string, View | null>>({});
+  /** 点击连接时被放大的那只表（扫描行/记住的手表共用同一个共享元素动画）。 */
+  const [focus, setFocus] = useState<FocusState | null>(null);
+  const focusX = useSharedValue(0);
+  const focusY = useSharedValue(0);
+  const focusScale = useSharedValue(ROW_WATCH_SIZE / FOCUS_WATCH_SIZE);
   const focusOpacity = useSharedValue(0);
+  const focusDetailOpacity = useSharedValue(0);
+  const focusBackdrop = useSharedValue(0);
   const focusStyle = useAnimatedStyle(() => ({
     opacity: focusOpacity.value,
-    transform: [{scale: focusScale.value}],
+    transform: [
+      {translateX: focusX.value},
+      {translateY: focusY.value},
+      {scale: focusScale.value},
+    ],
   }));
+  const focusDetailStyle = useAnimatedStyle(() => ({opacity: focusDetailOpacity.value}));
+  const focusBackdropStyle = useAnimatedStyle(() => ({opacity: focusBackdrop.value}));
 
   useEffect(() => {
-    if (!focus) return;
-    focusScale.value = 0.38;
+    if (!focus) {
+      focusBackdrop.value = 0;
+      return;
+    }
+    const origin = focus.origin;
+    focusX.value = origin?.dx ?? 0;
+    focusY.value = origin?.dy ?? 0;
+    focusScale.value = origin?.scale ?? 0.38;
     focusOpacity.value = 0;
-    focusScale.value = withSpring(1, {damping: 15, stiffness: 170, mass: 0.8});
+    focusDetailOpacity.value = 0;
+    focusBackdrop.value = 0;
+    focusBackdrop.value = withTiming(1, {duration: dur.normal});
     focusOpacity.value = withTiming(1, {duration: dur.normal});
-  }, [focus, focusScale, focusOpacity]);
+    focusX.value = withSpring(0, {damping: 16, stiffness: 180, mass: 0.8});
+    focusY.value = withSpring(0, {damping: 16, stiffness: 180, mass: 0.8});
+    focusScale.value = withSpring(1, {damping: 15, stiffness: 170, mass: 0.8});
+    focusDetailOpacity.value = withDelay(90, withTiming(1, {duration: dur.normal}));
+  }, [focus, focusX, focusY, focusScale, focusOpacity, focusDetailOpacity, focusBackdrop]);
+
+  /** 量出被点击行的机模图标中心，换算成相对全屏中心的起点；量不到就退回居中弹簧。 */
+  const startFocus = (info: {id: string; name: string; modelNumber?: string}, iconKey: string) => {
+    const icon = deviceIconRefs.current[iconKey];
+    if (!icon || typeof icon.measureInWindow !== 'function') {
+      setFocus(info);
+      return;
+    }
+    let settled = false;
+    const fallback = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      setFocus(info);
+    }, 80);
+    const finish = (origin?: {dx: number; dy: number; scale: number}) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallback);
+      setFocus(origin ? {...info, origin} : info);
+    };
+    try {
+      icon.measureInWindow((ix, iy, iw, ih) => {
+        if (settled) return;
+        try {
+          /* FX-2692：连接界面升为全屏，起点按窗口中心换算（沿用 sheetCx/sheetCy 变量名）。 */
+          const sheetCx = windowWidth / 2;
+          const sheetCy = windowHeight / 2;
+          const iconCx = ix + iw / 2;
+          const iconCy = iy + ih / 2;
+          finish({
+            dx: iconCx - sheetCx,
+            dy: iconCy - sheetCy,
+            scale: Math.max(0.2, Math.min(1, ROW_WATCH_SIZE / FOCUS_WATCH_SIZE)),
+          });
+        } catch {
+          finish();
+        }
+      });
+    } catch {
+      finish();
+    }
+  };
 
   useEffect(() => {
     if (!visible) {
@@ -94,17 +174,19 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
     onClose();
   };
 
-  const connect = async (device: ScannedDevice | {id: string; name: string}, modelNumber?: string) => {
+  const connect = async (device: ScannedDevice | {id: string; name: string}, modelNumber?: string, iconKey?: string) => {
     const remembered = watchConnection
       .getSnapshot()
       .known.find(k => normalizeIdentity(k.id) === normalizeIdentity(device.id));
-    setFocus({
+    const info = {
       id: device.id,
       name: device.name || device.id,
       modelNumber: modelNumber || remembered?.modelNumber || '',
-    });
-    const info = await watchConnection.connect(device);
-    if (!info) {
+    };
+    if (iconKey) startFocus(info, iconKey);
+    else setFocus(info);
+    const connected = await watchConnection.connect(device);
+    if (!connected) {
       setFocus(null);
       const snap = watchConnection.getSnapshot();
       /* 身份不符：面板内显示「仍然连接 / 取消」确认条，不弹 toast（对齐 Link refuseIdentity）。 */
@@ -112,7 +194,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
       return;
     }
     setFocus(null);
-    finishConnect(info);
+    finishConnect(connected);
   };
 
   const connectAnyway = async () => {
@@ -136,9 +218,48 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
     .slice()
     .sort((a, b) => Number(Boolean(b.coros)) - Number(Boolean(a.coros)) || (b.rssi ?? -999) - (a.rssi ?? -999));
   const mismatch = conn.identityMismatch;
+  /* FX-2692：连接时手表单独弹到全屏毛玻璃舞台上 —— 背景高斯模糊/磨砂、暖色光晕，
+     不再在抽屉内容上叠一层半透明灰罩（旧版会把下面的按钮透出来、显得杂乱）。 */
+  const focusOverlay = focus ? (
+    <View style={styles.connectingRoot} accessibilityViewIsModal>
+      <View pointerEvents="none" style={styles.connectingBackdrop}>
+        {isIOS ? (
+          <BlurView
+            pointerEvents="none"
+            style={StyleSheet.absoluteFill}
+            blurType="ultraThinMaterialLight"
+            blurAmount={26}
+            reducedTransparencyFallbackColor={colors.bg}
+          />
+        ) : null}
+        <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, focusBackdropStyle]}>
+          <View style={[styles.connectingTint, !isIOS ? styles.connectingTintAndroid : null]} />
+          <View style={styles.focusHalo} />
+          <View style={styles.focusHaloCore} />
+        </Animated.View>
+      </View>
+      <Animated.View style={[styles.focusModelStage, focusStyle]}>
+        <WatchModel size={FOCUS_WATCH_SIZE} deviceName={focus.name} modelNumber={focus.modelNumber} />
+      </Animated.View>
+      <Animated.View style={[styles.focusDetails, focusDetailStyle]}>
+        <Text variant="title" weight="800" numberOfLines={1} style={styles.focusName}>
+          {scannedLabelOf(focus.id, focus.name)}
+        </Text>
+        <View style={styles.focusStatus}>
+          <ActivityIndicator size="small" color={colors.accent} />
+          <Text variant="secondary" weight="600" color="muted">
+            {resolveDeviceModelCode({deviceName: focus.name, modelNumber: focus.modelNumber}) ? '正在连接…' : '正在连接并识别型号…'}
+          </Text>
+        </View>
+        <Text variant="caption" color="muted2" align="center" style={styles.focusHint}>
+          请把手表放在手机旁边，保持蓝牙开启
+        </Text>
+      </Animated.View>
+    </View>
+  ) : null;
 
   return (
-    <Sheet visible={visible} onClose={close} heightRatio={0.78}>
+    <Sheet visible={visible} onClose={close} heightRatio={0.78} overlay={focusOverlay}>
       <View style={[styles.sheetBody, {paddingBottom: insets.bottom + space.l}]}>
           <View style={styles.top}>
             <Text variant="headline" weight="700">
@@ -221,22 +342,27 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
               </Text>
               {conn.known.slice(0, 1).map(k => {
                 const busy = conn.connectingId === k.id;
+                const iconKey = `known:${normalizeIdentity(k.id)}`;
+                const knownModel = Boolean(resolveDeviceModelCode({deviceName: k.name, modelNumber: k.modelNumber}));
                 return (
                   <Pressable
                     key={k.id}
                     scaleTo={0.98}
                     disabled={Boolean(conn.connectingId)}
-                    onPress={() => void connect({id: k.id, name: k.name}, k.modelNumber)}
+                    onPress={() => void connect({id: k.id, name: k.name}, k.modelNumber, iconKey)}
                     style={styles.row}>
-                    <View style={styles.deviceIcon}>
-                      <WatchModel size={52} deviceName={k.name} modelNumber={k.modelNumber} />
+                    <View
+                      ref={el => { deviceIconRefs.current[iconKey] = el; }}
+                      collapsable={false}
+                      style={styles.deviceIcon}>
+                      <WatchModel size={ROW_WATCH_SIZE} deviceName={k.name} modelNumber={k.modelNumber} />
                     </View>
                     <View style={styles.rowMeta}>
                       <Text variant="caption" weight="600" numberOfLines={1}>
                         {k.name || k.id}
                       </Text>
                       <Text variant="label" color="muted2" numberOfLines={1}>
-                        {busy ? '正在连接…' : '上次连过 · 直接连接'}
+                        {busy ? '正在连接…' : knownModel ? '上次连过 · 直接连接' : '上次连过 · 连接后识别型号'}
                       </Text>
                     </View>
                     <Icon name="chevronRight" size={16} color="muted2" />
@@ -248,37 +374,42 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
 
           {!conn.connected && !mismatch ? (
             <View style={styles.list}>
-              {listed.map(d => (
-                <Pressable
-                  key={d.id}
-                  scaleTo={0.98}
-                  disabled={Boolean(conn.connectingId)}
-                  onPress={() => void connect(d)}
-                  style={styles.row}>
-                  <View style={styles.deviceIcon}>
-                    <WatchModel
-                      size={52}
-                      deviceName={d.name}
-                      modelNumber={conn.known.find(k => normalizeIdentity(k.id) === normalizeIdentity(d.id))?.modelNumber}
+              {listed.map(d => {
+                const iconKey = `scan:${normalizeIdentity(d.id)}`;
+                const modelNumber = conn.known.find(k => normalizeIdentity(k.id) === normalizeIdentity(d.id))?.modelNumber;
+                const modelKnown = Boolean(resolveDeviceModelCode({deviceName: d.name, modelNumber}));
+                return (
+                  <Pressable
+                    key={d.id}
+                    scaleTo={0.98}
+                    disabled={Boolean(conn.connectingId)}
+                    onPress={() => void connect(d, modelNumber, iconKey)}
+                    style={styles.row}>
+                    <View
+                      ref={el => { deviceIconRefs.current[iconKey] = el; }}
+                      collapsable={false}
+                      style={styles.deviceIcon}>
+                      <WatchModel size={ROW_WATCH_SIZE} deviceName={d.name} modelNumber={modelNumber} />
+                    </View>
+                    <View style={styles.rowMeta}>
+                      <Text variant="caption" weight="700" numberOfLines={1}>
+                        {scannedLabelOf(d.id, d.name)}
+                      </Text>
+                      <Text variant="label" color="muted2" numberOfLines={1}>
+                        {d.rssi !== null ? `${d.rssi} dBm` : '信号未知'}
+                        {modelKnown ? '' : ' · 连接后识别型号'}
+                      </Text>
+                    </View>
+                    <Button
+                      label={conn.connectingId === d.id ? '连接中…' : '连接'}
+                      variant="secondary"
+                      size="small"
+                      loading={conn.connectingId === d.id}
+                      onPress={() => void connect(d, modelNumber, iconKey)}
                     />
-                  </View>
-                  <View style={styles.rowMeta}>
-                    <Text variant="caption" weight="700" numberOfLines={1}>
-                      {scannedLabelOf(d.id, d.name)}
-                    </Text>
-                    <Text variant="label" color="muted2">
-                      {d.rssi !== null ? `${d.rssi} dBm` : '信号未知'}
-                    </Text>
-                  </View>
-                  <Button
-                    label={conn.connectingId === d.id ? '连接中…' : '连接'}
-                    variant="secondary"
-                    size="small"
-                    loading={conn.connectingId === d.id}
-                    onPress={() => void connect(d)}
-                  />
-                </Pressable>
-              ))}
+                  </Pressable>
+                );
+              })}
               {!listed.length ? (
                 <Text variant="caption" color="muted2" align="center" style={styles.hint}>
                   {conn.scanning
@@ -299,26 +430,16 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                   style={styles.rescan}
                 />
               ) : null}
+              {listed.length ? (
+                <Text variant="label" color="muted2" align="center" style={styles.unknownHint}>
+                  认不出型号的手表会先显示通用占位，连上读到型号后自动换成真实机模。
+                </Text>
+              ) : null}
             </View>
           ) : conn.connected ? (
             <Button label="完成" full onPress={close} style={styles.doneBtn} />
           ) : null}
           </ScrollView>
-
-          {focus ? (
-            <View style={styles.focusOverlay} pointerEvents="auto">
-              <Animated.View style={[styles.focusCard, focusStyle]}>
-                <WatchModel size={188} deviceName={focus.name} modelNumber={focus.modelNumber} />
-                <Text variant="caption" weight="700" numberOfLines={1} style={styles.focusName}>
-                  {scannedLabelOf(focus.id, focus.name)}
-                </Text>
-                <View style={styles.focusStatus}>
-                  <ActivityIndicator size="small" color={colors.accent} />
-                  <Text variant="label" color="muted">正在连接…</Text>
-                </View>
-              </Animated.View>
-            </View>
-          ) : null}
       </View>
     </Sheet>
   );
@@ -332,12 +453,15 @@ function ScanPulse({delay}: {delay: number}) {
   }));
   useEffect(() => {
     p.value = withDelay(delay, withRepeat(withTiming(1, {duration: dur.scanPulse}), -1, false));
+    return () => {
+      cancelAnimation(p);
+    };
   }, [delay, p]);
   return <Animated.View pointerEvents="none" style={[styles.pulse, style]} />;
 }
 
 const styles = StyleSheet.create({
-  sheetBody: {flex: 1, paddingHorizontal: space.l, paddingTop: space.s},
+  sheetBody: {flex: 1, position: 'relative', paddingHorizontal: space.l, paddingTop: space.s},
   top: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
   scroll: {flexShrink: 1},
   body: {paddingBottom: space.s},
@@ -402,22 +526,68 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: colors.panel2,
   },
-  focusOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    zIndex: 30,
+  connectingRoot: {flex: 1, alignItems: 'center', justifyContent: 'center'},
+  connectingBackdrop: {...StyleSheet.absoluteFillObject},
+  connectingTint: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(255,248,239,0.42)'},
+  connectingTintAndroid: {backgroundColor: 'rgba(255,248,239,0.9)'},
+  focusHalo: {
+    position: 'absolute',
+    left: '50%',
+    top: '50%',
+    width: 288,
+    height: 288,
+    marginLeft: -144,
+    marginTop: -144,
+    borderRadius: 144,
+    backgroundColor: 'rgba(255,90,31,0.07)',
+    borderWidth: 1,
+    borderColor: colors.accentPill,
+  },
+  focusHaloCore: {
+    position: 'absolute',
+    left: '50%',
+    top: '50%',
+    width: 232,
+    height: 232,
+    marginLeft: -116,
+    marginTop: -116,
+    borderRadius: 116,
+    backgroundColor: 'rgba(255,255,255,0.55)',
+  },
+  /* FX-2688：机模从被点的列表行图标位置/大小（52px）弹性飞到全屏中心（188px）。 */
+  focusModelStage: {
+    position: 'absolute',
+    left: '50%',
+    top: '50%',
+    width: FOCUS_WATCH_SIZE,
+    height: FOCUS_WATCH_SIZE,
+    marginLeft: -FOCUS_WATCH_SIZE / 2,
+    marginTop: -FOCUS_WATCH_SIZE / 2,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.overlay,
-    borderRadius: radius.xl,
-    elevation: 6,
   },
-  focusCard: {
+  focusDetails: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: '50%',
+    marginTop: FOCUS_WATCH_SIZE / 2 + space.l,
     alignItems: 'center',
-    paddingHorizontal: space.xl,
-    paddingVertical: space.l,
+    paddingHorizontal: space.l,
   },
-  focusName: {marginTop: space.xs, maxWidth: 260, textAlign: 'center'},
-  focusStatus: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.xs},
+  focusName: {maxWidth: 300, textAlign: 'center'},
+  focusStatus: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.s,
+    marginTop: space.s,
+    paddingHorizontal: space.l,
+    paddingVertical: space.s,
+    borderRadius: radius.pill,
+    backgroundColor: 'rgba(255,255,255,0.78)',
+  },
+  focusHint: {marginTop: space.m},
+  unknownHint: {marginTop: space.s, lineHeight: 17},
   rowMeta: {flex: 1, minWidth: 0},
   filterRow: {flexDirection: 'row', gap: space.s, marginTop: space.m},
   chip: {

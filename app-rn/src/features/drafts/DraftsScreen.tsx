@@ -21,6 +21,10 @@ import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import contract from '../../shared/ui-contract';
 import {bleSession} from '../../ble/session';
 import {ensureInstallPackage} from '../install/installPackage';
+import {getDraft} from '../../data/local/drafts';
+import {draftIdForPublishedWork, unlinkPublishedWork} from '../../data/local/publishedLinks';
+import {openDraftInEditor} from '../editor/openAsEditor';
+import {ResubmitDraftSheet, type ResubmitTarget} from './ResubmitDraftSheet';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -90,6 +94,7 @@ export function DraftsScreen() {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [resubmitTarget, setResubmitTarget] = useState<ResubmitTarget | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -163,6 +168,9 @@ export function DraftsScreen() {
           throw new Error(String(res.body?.message || '没有成功，稍后再试。'));
         }
         toast.show(String(res.body?.message || '已保存'), 'ok');
+        if (work.sourceKind === 'binwork' && action === 'delete') {
+          void unlinkPublishedWork(work.appKey || work.key).catch(() => {});
+        }
         await load();
       } catch (e) {
         toast.show(e instanceof Error ? e.message : confirmText || '没有成功，稍后再试。', 'err');
@@ -200,6 +208,21 @@ export function DraftsScreen() {
     setDescription(String(work.publish?.description || ''));
     setSubmitFor(work);
   };
+
+  /* FX-2688：App 投稿改稿重提 —— 优先打开本机关联草稿；没有关联就弹出草稿选择表。 */
+  const resubmit = useCallback(async (work: Work) => {
+    const workKey = String(work.appKey || work.key || '').trim();
+    if (!workKey) return;
+    const linkedId = await draftIdForPublishedWork(workKey).catch(() => '');
+    if (linkedId) {
+      const draft = await getDraft(linkedId).catch(() => null);
+      if (draft?.design) {
+        openDraftInEditor(nav, linkedId, draft.design, false, {resubmitWorkKey: workKey});
+        return;
+      }
+    }
+    setResubmitTarget({key: workKey, name: work.name});
+  }, [nav]);
 
   /* FX-2685：待审核 / 已驳回的 App 投稿也能作者本人安装到自己手表：
      走账号包端点取 ZIP → 本机生成安装包 → 进安装屏（不上架公开目录）。 */
@@ -388,9 +411,10 @@ export function DraftsScreen() {
                     ) : listedNow ? (
                       <Action label="停用" onPress={() => askAction(w, 'hide')} disabled={busyKey === w.key} />
                     ) : null)}
-                    {!isAppWork ? (
-                      <Action label="删除" danger onPress={() => askAction(w, 'delete')} disabled={busyKey === w.key} />
+                    {isAppWork ? (
+                      <Action label="改稿重提" onPress={() => void resubmit(w)} disabled={busyKey === w.key} />
                     ) : null}
+                    <Action label="删除" danger onPress={() => askAction(w, 'delete')} disabled={busyKey === w.key} />
                   </View>
                 </View>
               </FadeUp>
@@ -426,6 +450,7 @@ export function DraftsScreen() {
           <Button label={submitting ? '正在提交…' : '提交审核'} loading={submitting} disabled={submitting} onPress={() => void submit()} full />
         </View>
       </Sheet>
+      <ResubmitDraftSheet target={resubmitTarget} onClose={() => setResubmitTarget(null)} />
     </View>
   );
 }

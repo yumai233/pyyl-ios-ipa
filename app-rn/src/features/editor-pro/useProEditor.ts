@@ -45,6 +45,59 @@ import {arrangeDataValues} from '../../../../src/watchfaces/editor/EditorLayout.
 import {framesFromDataUrls, glyphBlockSize, readOfficialFontFrames, type GlyphFrame} from '../../data/remote/officialFonts';
 import type {Draft} from '../../domain/types';
 
+/** FX-2688（完整编辑器 parity 审计）：实时数据菜单/旧稿里的短名统一成 DESIGN_METRICS 的规范名。
+ *  以前「添加 → 卡路里/睡眠评分/今日跑步…」写的是 kcal/sleepScore/todayRun，
+ *  而渲染器/编译链只认 calories/sleep_score/today_run，结果预览空、发布丢组件。 */
+const LIVE_METRIC_ALIASES: Record<string, string> = {
+  kcal: 'calories',
+  sleepScore: 'sleep_score',
+  todayRun: 'today_run',
+  todayBike: 'today_bike',
+  todaySwim: 'today_swim',
+  todayElev: 'today_elev',
+  weekRun: 'week_run',
+  weekBike: 'week_bike',
+};
+export function normalizeLiveMetricId(metric: unknown): string {
+  const m = String(metric ?? '').trim();
+  return LIVE_METRIC_ALIASES[m] || m;
+}
+const LIVE_METRIC_LABELS: Record<string, string> = {
+  heartRate: '心率', steps: '步数', calories: '卡路里', exercise: '锻炼时长',
+  stress: '压力', stamina: '体能', sleep_score: '睡眠评分',
+  today_run: '今日跑步', today_bike: '今日骑行', today_swim: '今日游泳', today_elev: '今日爬升',
+  week_run: '本周跑步', week_bike: '本周骑行', date_year: '年份',
+};
+function normalizeDesignLiveMetricAliases(design: any): any {
+  if (!design || typeof design !== 'object') return design;
+  let changed = false;
+  const fixList = (list: any) => {
+    if (!Array.isArray(list)) return list;
+    let listChanged = false;
+    const out = list.map((c: any) => {
+      const raw = c?.binding?.metric;
+      const part = c?.binding?.part;
+      const metricNext = typeof raw === 'string' && LIVE_METRIC_ALIASES[raw] ? LIVE_METRIC_ALIASES[raw] : raw;
+      const partNext = c?.type === 'date' && part === 'week' ? 'weekday' : part;
+      if (metricNext === raw && partNext === part) return c;
+      listChanged = true;
+      return {...c, binding: {...(c.binding || {}), ...(metricNext !== raw ? {metric: metricNext} : null), ...(partNext !== part ? {part: partNext} : null)}};
+    });
+    if (listChanged) changed = true;
+    return listChanged ? out : list;
+  };
+  const components = fixList(design.components);
+  const aodComponents = fixList(design.modeOverrides?.aod?.components);
+  if (!changed) return design;
+  return {
+    ...design,
+    ...(components !== design.components ? {components} : null),
+    ...(aodComponents !== design.modeOverrides?.aod?.components
+      ? {modeOverrides: {...(design.modeOverrides || {}), aod: {...(design.modeOverrides?.aod || {}), components: aodComponents}}}
+      : null),
+  };
+}
+
 export type ProPanelId =
   | 'watch'
   | 'layers'
@@ -228,7 +281,8 @@ export function useProEditor(options: Options = {}) {
           }
           if (!alive) return;
           mark('editorpro:load:pending');
-          replaceProject(pendingProject);
+          const pendingDesign = normalizeDesignLiveMetricAliases(pendingProject.design);
+          replaceProject(pendingDesign === pendingProject.design ? pendingProject : {...pendingProject, design: pendingDesign});
           loadedRef.current = true;
           setLoadError('');
           mark('editorpro:project-set');
@@ -251,7 +305,7 @@ export function useProEditor(options: Options = {}) {
             path: entry.path || entry.name,
             data: entry.data,
           }));
-          const next = createProject({entries, design: stored.design, manifest: stored.manifest, name: stored.name});
+          const next = createProject({entries, design: normalizeDesignLiveMetricAliases(stored.design), manifest: stored.manifest, name: stored.name});
           for (const saved of stored.configs) {
             const doc = next.configs.get(saved.path);
             if (!doc) continue;
@@ -267,7 +321,7 @@ export function useProEditor(options: Options = {}) {
             path: entry.path || entry.name,
             data: entry.data,
           }));
-          replaceProject(createProject({design: draft.design as any, name: draft.name, entries}));
+          replaceProject(createProject({design: normalizeDesignLiveMetricAliases(draft.design), name: draft.name, entries}));
           loadedRef.current = true;
           setLoadError('');
         } else {
@@ -515,22 +569,39 @@ export function useProEditor(options: Options = {}) {
         newId = `c_time_${n}`;
       }
       let styleCmds = buildClockStyleCommands(design, timeTarget.id, style as any, {newId});
+      let splitCmds: any[] = [];
       if (!styleCmds || !styleCmds.length) {
-        /* 单层时间（starter 默认）先按 C-LINK 做法拆成时/分，再套版式。 */
+        /* 单层时间（starter 默认）先按 C-LINK 做法拆成时/分，再套版式。
+           FX-2688：样式命令在同一份「拆分后的设计副本」上用同一个 newId 计算，
+           不再回读旧的 project.design（旧路径既看不到刚拆出的分钟层，也会多记一次撤销）。 */
         const split = buildSplitTimeCommands(design, timeTarget.id, {newId}) as any[] | null;
         if (!split || !split.length) {
           say('这个版式需要时间层：先用「＋ 时间」加一个。');
           return {ok: false as const};
         }
-        if (!commit('拆分时/分', ({applyCommands}) => applyCommands(split).ok).ok) return {ok: false as const};
-        styleCmds = buildClockStyleCommands(project.design, timeTarget.id, style as any, {newId});
+        const postSplit = JSON.parse(JSON.stringify(design));
+        for (const cmd of split) {
+          if (cmd?.op === 'update_component' && cmd.id) {
+            const idx = Array.isArray(postSplit.components) ? postSplit.components.findIndex((c: any) => String(c?.id || '') === String(cmd.id)) : -1;
+            if (idx >= 0) postSplit.components[idx] = {...postSplit.components[idx], ...(cmd.patch || {})};
+          } else if (cmd?.op === 'add_component' && cmd.component) {
+            if (!Array.isArray(postSplit.components)) postSplit.components = [];
+            postSplit.components.push(JSON.parse(JSON.stringify(cmd.component)));
+          }
+        }
+        styleCmds = buildClockStyleCommands(postSplit, timeTarget.id, style as any, {newId});
+        if (!styleCmds || !styleCmds.length) {
+          say('这个版式暂时套不上（缺时/分两层）。');
+          return {ok: false as const};
+        }
+        splitCmds = split;
       }
       if (!styleCmds || !styleCmds.length) {
         say('这个版式暂时套不上（缺时/分两层）。');
         return {ok: false as const};
       }
       const finalStyleCmds = styleCmds as any[];
-      return commit(`时钟版式：${style}`, ({applyCommands}) => applyCommands([...hideAnalog, ...finalStyleCmds] as any[]).ok);
+      return commit(`时钟版式：${style}`, ({applyCommands}) => applyCommands([...hideAnalog, ...splitCmds, ...finalStyleCmds] as any[]).ok);
     },
     [project, commit, command, say, setSelection],
   );
@@ -908,7 +979,8 @@ export function useProEditor(options: Options = {}) {
 
   /** 实时数据：心率用 heartRate 组件，其它指标用 number + binding.metric。 */
   const addLiveMetric = useCallback(
-    (metric: string) => {
+    (metricInput: string) => {
+      const metric = normalizeLiveMetricId(metricInput);
       const existing = (project.design.components ?? []).filter((component: any) =>
         component.type === 'heartRate' || component.type === 'number',
       ).length;
@@ -920,7 +992,7 @@ export function useProEditor(options: Options = {}) {
       if (!component) return {ok: false as const};
       component.style = {...(component.style ?? {}), fontSource: 'custom'};
       component.binding = {...(component.binding ?? {}), metric};
-      const result = command(`添加 ${{heartRate: '心率', steps: '步数', kcal: '卡路里', exercise: '锻炼时长', stress: '压力', stamina: '体能', sleepScore: '睡眠评分', todayRun: '今日跑步', todayBike: '今日骑行', todaySwim: '今日游泳', todayElev: '今日爬升', weekRun: '本周跑步', weekBike: '本周骑行'}[metric] ?? metric}`, [
+      const result = command(`添加 ${LIVE_METRIC_LABELS[metric] ?? metric}`, [
         {op: 'add_component', component},
       ]);
       if (result.ok) setSelection(component.id);
@@ -931,12 +1003,13 @@ export function useProEditor(options: Options = {}) {
 
   /** 改**已选中**的实时数据指标（不再只能新增）。 */
   const setLiveMetric = useCallback(
-    (id: string, metric: string) => {
+    (id: string, metricInput: string) => {
       const found = findLayer(project, id);
       if (!found) return {ok: false as const};
+      const metric = normalizeLiveMetricId(metricInput);
       const type = metric === 'heartRate' ? 'heartRate' : 'number';
       const binding = {...(found.component.binding ?? {}), metric};
-      return command(`改为 ${{heartRate: '心率', steps: '步数', kcal: '卡路里', exercise: '锻炼时长', stress: '压力', stamina: '体能', sleepScore: '睡眠评分', todayRun: '今日跑步', todayBike: '今日骑行', todaySwim: '今日游泳', todayElev: '今日爬升', weekRun: '本周跑步', weekBike: '本周骑行'}[metric] ?? metric}`, [
+      return command(`改为 ${LIVE_METRIC_LABELS[metric] ?? metric}`, [
         {op: 'update_component', id, patch: {type, binding}},
       ]);
     },

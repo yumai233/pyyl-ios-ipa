@@ -16,6 +16,7 @@ import {compileSimpleDesign, compileFullProject} from '../../features/publish/co
 import {getDraft} from './drafts';
 import {loadStoredProject} from './proProject';
 import {enqueueOutbox, readOutbox, removeOutboxItem, updateOutbox} from './outbox';
+import {linkPublishedDraft} from './publishedLinks';
 import type {OutboxItem} from '../../domain/types';
 
 export type PublishFailurePayload = {
@@ -25,6 +26,8 @@ export type PublishFailurePayload = {
   author: string;
   description: string;
   targetId: string;
+  /** FX-2688：改稿重提失败入队时保留原投稿 key，重试走同一 key 覆盖。 */
+  workKey?: string;
 };
 
 function coverDataUrlOf(value: unknown): string | undefined {
@@ -99,7 +102,13 @@ export async function retryOutboxItem(item: OutboxItem): Promise<{ok: boolean; m
       targetId,
       zip,
       coverDataUrl,
+      ...(String(payload?.workKey || '').trim() ? {workKey: String(payload?.workKey || '').trim()} : null),
     });
+    if (String(payload?.workKey || '').trim()) {
+      try {
+        await linkPublishedDraft(String(payload?.workKey || '').trim(), draftId);
+      } catch { /* 关联失败不影响上传结果 */ }
+    }
     await removeOutboxItem(item.id);
     return {ok: true, message: out.message || '已重新上传，等待后台上架。'};
   } catch (error) {

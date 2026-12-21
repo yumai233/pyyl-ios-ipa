@@ -1,6 +1,6 @@
 import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useState} from 'react';
-import {ScrollView, StyleSheet, View} from 'react-native';
+import {Alert, ScrollView, StyleSheet, View} from 'react-native';
 import {useFocusEffect} from '@react-navigation/native';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -10,15 +10,21 @@ import {Pressable} from '../../ui/Pressable';
 import {Icon} from '../../ui/Icon';
 import {Skeleton} from '../../ui/Skeleton';
 import {EmptyState} from '../../ui/EmptyState';
+import {useToast} from '../../ui/Toast';
 import {accountCall} from '../../web/account/client';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {openLoginPrompt} from '../../app/loginPrompt';
+import {getDraft} from '../../data/local/drafts';
+import {draftIdForPublishedWork, unlinkPublishedWork} from '../../data/local/publishedLinks';
+import {openDraftInEditor} from '../editor/openAsEditor';
+import {ResubmitDraftSheet, type ResubmitTarget} from '../drafts/ResubmitDraftSheet';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 type Submission = {
   id: string;
+  appKey?: string;
   title: string;
   status: string;
   sourceKind: string;
@@ -56,9 +62,11 @@ export function SubmissionsScreen() {
   const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const account = useAccount();
+  const toast = useToast();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [items, setItems] = useState<Submission[]>([]);
+  const [resubmitTarget, setResubmitTarget] = useState<ResubmitTarget | null>(null);
 
   const load = useCallback(async () => {
     if (!account.user) {
@@ -86,6 +94,47 @@ export function SubmissionsScreen() {
     }, [load]),
   );
 
+  const resubmit = useCallback(async (item: Submission) => {
+    const workKey = String(item.appKey || String(item.id || '').replace(/^binwork:/, '') || '').trim();
+    if (!workKey) return;
+    const linkedId = await draftIdForPublishedWork(workKey).catch(() => '');
+    if (linkedId) {
+      const draft = await getDraft(linkedId).catch(() => null);
+      if (draft?.design) {
+        openDraftInEditor(nav, linkedId, draft.design, false, {resubmitWorkKey: workKey});
+        return;
+      }
+    }
+    setResubmitTarget({key: workKey, name: item.title});
+  }, [nav]);
+
+  const askDelete = useCallback((item: Submission) => {
+    const workKey = String(item.appKey || String(item.id || '').replace(/^binwork:/, '') || '').trim();
+    if (!workKey) return;
+    Alert.alert('删除这条 App 投稿？', `「${item.title || '未命名投稿'}」删除后不能自己恢复。`, [
+      {text: '取消', style: 'cancel'},
+      {
+        text: '删除',
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            try {
+              const res = await accountCall('POST', '/api/account/works', {key: workKey, action: 'delete', confirm: true}, 30000);
+              if (res.status !== 200 || res.body?.ok !== true) {
+                throw new Error(String(res.body?.message || '删除失败'));
+              }
+              await unlinkPublishedWork(workKey).catch(() => {});
+              toast.show(String(res.body?.message || '已删除'), 'ok');
+              await load();
+            } catch (e) {
+              toast.show(e instanceof Error ? e.message : '删除失败', 'err');
+            }
+          })();
+        },
+      },
+    ]);
+  }, [load, toast]);
+
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
       <PageHeader title="我的投稿" onBack={() => nav.goBack()} />
@@ -112,60 +161,72 @@ export function SubmissionsScreen() {
           {items.map(item => {
             const tone = statusTone(item.status);
             const listed = (item.status === 'approved' || item.status === 'imported') && !!item.designKey;
+            const isApp = item.sourceKind === 'app' || String(item.id || '').startsWith('binwork:');
             return (
-              <Pressable
-                key={item.id}
-                scaleTo={0.99}
-                onPress={() => {
-                  /* 2026-12-14：已上架 → 作品详情；未上架 → 投稿详情页（写明「还未通过」），
-                     不再出现「点了没反应」的卡片。 */
-                  if (listed && item.designKey) {
-                    nav.navigate('Detail', {designId: item.designKey});
-                    return;
-                  }
-                  nav.navigate('SubmissionDetail', {
-                    id: item.id,
-                    title: item.title,
-                    status: item.status,
-                    reviewNote: item.reviewNote,
-                    createdAt: item.createdAt,
-                    sourceKind: item.sourceKind,
-                    bytes: item.bytes,
-                  });
-                }}
-                style={styles.card}>
-                <View style={styles.cardHead}>
-                  <Text variant="secondary" weight="700" numberOfLines={2} style={styles.title}>
-                    {item.title || '未命名投稿'}
-                  </Text>
-                  <View style={[styles.pill, tone === 'ok' ? styles.pillOk : tone === 'err' ? styles.pillErr : styles.pillWarn]}>
-                    <Text variant="label" weight="700" color={tone === 'ok' ? 'ok' : tone === 'err' ? 'err' : 'warn'}>
-                      {STATUS_LABEL[item.status] || item.status || '未知'}
+              <View key={item.id} style={styles.card}>
+                <Pressable
+                  scaleTo={0.99}
+                  onPress={() => {
+                    /* 2026-12-14：已上架 → 作品详情；未上架 → 投稿详情页（写明「还未通过」），
+                       不再出现「点了没反应」的卡片。 */
+                    if (listed && item.designKey) {
+                      nav.navigate('Detail', {designId: item.designKey});
+                      return;
+                    }
+                    nav.navigate('SubmissionDetail', {
+                      id: item.id,
+                      title: item.title,
+                      status: item.status,
+                      reviewNote: item.reviewNote,
+                      createdAt: item.createdAt,
+                      sourceKind: item.sourceKind,
+                      bytes: item.bytes,
+                    });
+                  }}>
+                  <View style={styles.cardHead}>
+                    <Text variant="secondary" weight="700" numberOfLines={2} style={styles.title}>
+                      {item.title || '未命名投稿'}
                     </Text>
+                    <View style={[styles.pill, tone === 'ok' ? styles.pillOk : tone === 'err' ? styles.pillErr : styles.pillWarn]}>
+                      <Text variant="label" weight="700" color={tone === 'ok' ? 'ok' : tone === 'err' ? 'err' : 'warn'}>
+                        {STATUS_LABEL[item.status] || item.status || '未知'}
+                      </Text>
+                    </View>
                   </View>
-                </View>
-                <Text variant="label" color="muted2" style={styles.meta}>
-                  {fmtDate(item.createdAt)}
-                  {item.bytes ? ` · ${Math.max(1, Math.round(item.bytes / 1024))} KB` : ''}
-                  {item.sourceKind ? ` · ${item.platformLabel || (item.sourceKind === 'app' ? 'APP投稿' : item.sourceKind)}` : ''}
-                </Text>
-                {item.reviewNote ? (
-                  <Text variant="label" color={tone === 'err' ? 'err' : 'muted'} style={styles.note}>
-                    {tone === 'err' ? '退回原因：' : '审核备注：'}
-                    {item.reviewNote}
+                  <Text variant="label" color="muted2" style={styles.meta}>
+                    {fmtDate(item.createdAt)}
+                    {item.bytes ? ` · ${Math.max(1, Math.round(item.bytes / 1024))} KB` : ''}
+                    {item.sourceKind ? ` · ${item.platformLabel || (item.sourceKind === 'app' ? 'APP投稿' : item.sourceKind)}` : ''}
                   </Text>
+                  {item.reviewNote ? (
+                    <Text variant="label" color={tone === 'err' ? 'err' : 'muted'} style={styles.note}>
+                      {tone === 'err' ? '退回原因：' : '审核备注：'}
+                      {item.reviewNote}
+                    </Text>
+                  ) : null}
+                  <View style={styles.footer}>
+                    <Text variant="label" color="accent" weight="600">
+                      {listed ? '查看作品' : '查看投稿状态'}
+                    </Text>
+                    <Icon name="chevronRight" size={15} color="accent" />
+                  </View>
+                </Pressable>
+                {isApp ? (
+                  <View style={styles.appActions}>
+                    <Pressable onPress={() => void resubmit(item)} style={styles.appAction} scaleTo={0.96}>
+                      <Text variant="label" weight="600" color="accent">改稿重提</Text>
+                    </Pressable>
+                    <Pressable onPress={() => askDelete(item)} style={styles.appAction} scaleTo={0.96}>
+                      <Text variant="label" weight="600" color="err">删除</Text>
+                    </Pressable>
+                  </View>
                 ) : null}
-                <View style={styles.footer}>
-                  <Text variant="label" color="accent" weight="600">
-                    {listed ? '查看作品' : '查看投稿状态'}
-                  </Text>
-                  <Icon name="chevronRight" size={15} color="accent" />
-                </View>
-              </Pressable>
+              </View>
             );
           })}
         </ScrollView>
       )}
+      <ResubmitDraftSheet target={resubmitTarget} onClose={() => setResubmitTarget(null)} />
     </View>
   );
 }
@@ -191,4 +252,6 @@ const styles = StyleSheet.create({
   meta: {marginTop: space.s},
   note: {marginTop: space.xs, lineHeight: 17},
   footer: {flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2, marginTop: space.m},
+  appActions: {flexDirection: 'row', gap: space.s, marginTop: space.m, paddingTop: space.m, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.line},
+  appAction: {paddingHorizontal: space.m, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: colors.panel2},
 });

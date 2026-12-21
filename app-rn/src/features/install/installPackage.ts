@@ -24,6 +24,7 @@ import {getDraft, listDrafts, saveDraft} from '../../data/local/drafts';
 import {saveProProject} from '../../data/local/proProject';
 import {saveSourceSnapshot} from '../../data/local/sourceSnapshot';
 import {createProject} from '../../editor-core';
+import {migratePublishedDesignDefaultSizes} from '../../../../src/watchfaces/editor/PublishedDefaultSizeMigration.mjs';
 import {trackInstallStep} from '../../app/appStats';
 import {
   IMPORT_DRAFT_META_KEY,
@@ -111,6 +112,16 @@ export async function ensureInstallPackage(input: EnsureInstallPackageInput): Pr
         parsedPackage = await parseDesignPackage(sourceZip);
       } catch {
         parsedPackage = null;
+      }
+      /* FX-2688：已发布的 App 旧稿 design.json 里仍是旧默认字号（时间 72 / 日期 26 / 数据 36）。
+         发布出去的包只有 components、没有草稿层上的版本标记；安装链在交给 compileFullProject
+         之后统一迁移一次，旧作品不用作者重新发布也能按官方同量级装到手表上。 */
+      if (parsedPackage && parsedPackage.kind === 'design' && parsedPackage.design && typeof parsedPackage.design === 'object') {
+        const migrated = migratePublishedDesignDefaultSizes(parsedPackage.design as Record<string, any>);
+        if (migrated.changed) {
+          parsedPackage = {...parsedPackage, design: migrated.design as any};
+          track('size_migrate_ok', {ok: true, message: `design=${key}`});
+        }
       }
       const designComponents = parsedPackage && parsedPackage.kind === 'design'
         && Array.isArray(parsedPackage.design?.components)

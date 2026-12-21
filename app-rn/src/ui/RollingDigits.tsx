@@ -1,146 +1,88 @@
 /**
- * RollingDigits.tsx — 数字滚轮（详情页安装/点赞数、安装屏进度共用）
+ * RollingDigits.tsx — 渐进式模糊数字滚动（Progressive Blur Number Rolling Animation）
  *
- * 2026-12-21 站长：「数字不要纯的跳，希望能上下滚动，然后带渐进式模糊。」
- *   · 每个数字位是一列 0–9 的滚轮，数值变化时用 withTiming 上下滑动（不是瞬间换字）；
- *   · 上下边缘用分段渐隐 + iOS 轻透 BlurView 做「渐进式模糊」；
- *     Android 不用 BlurView（FX-2191 实测会花屏），用分段透明带做柔化；
- *   · 非数字字符（% / , / 空格）原样静态显示。
+ * FX-2689（站长：旧版上下有一圈阴影叠层，很糟；换成 Apple 式极简数字滚动）：
+ *   · 每一位数字独立成一列；只有数值变化的那一位参与滚动，没变的位保持静止清晰；
+ *   · 旧数字向上滚出：逐步模糊（锐利层 → 高斯模糊层交叉过渡）+ 不透明度降低；
+ *   · 新数字从下方滚入：逐步清晰（模糊 → 锐利）+ 不透明度提高；
+ *   · 模糊强度与数字离行中心的距离动态关联：越靠近中心越清晰，越靠上下边缘越模糊；
+ *   · 整列再罩一层纵向渐变遮罩（顶部/底部透明、中心实心），边缘自然消隐；
+ *   · 百分号 / 逗号等非数字字符由调用方静态渲染，这里只动画数字本身；
+ *   · 不画进度条 / 圆环 / 发光 / 阴影叠层；数字列固定等宽，避免跳动。
  */
-import React, {useEffect} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {StyleSheet, Text, View, type TextStyle, type StyleProp, type ViewStyle} from 'react-native';
-import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
-import {BlurView} from '@react-native-community/blur';
-import {isIOS} from '../design/platform';
+import Animated, {
+  useAnimatedProps,
+  useSharedValue,
+  withTiming,
+  type SharedValue,
+} from 'react-native-reanimated';
+import Svg, {
+  Defs,
+  FeGaussianBlur,
+  Filter,
+  G,
+  LinearGradient,
+  Mask,
+  Rect,
+  Stop,
+  Text as SvgText,
+} from 'react-native-svg';
 import {dur, easing} from '../design/motion';
 
 type Props = {
   value: number | string;
-  /** 数字字号；行高 = fontSize * 1.16（滚轮一格高度）。 */
+  /** 数字字号；行高 = fontSize * 1.16。 */
   fontSize?: number;
   color?: string;
   weight?: TextStyle['fontWeight'];
   style?: StyleProp<TextStyle>;
   /** 容器对齐方式（默认居中）。 */
   containerStyle?: StyleProp<ViewStyle>;
-  /** 渐隐/模糊边缘的底色；详情页用页面底色，安装屏可传深色。传 null 只用 iOS 模糊。 */
-  edgeColor?: string | null;
-  /** 边缘渐隐最大不透明度（默认 0.92；叠在封面图上时可降到 0.55 与遮罩同浓度）。 */
-  edgeMaxAlpha?: number;
-  /** 大号进度数字的柔和主色光晕（安装屏使用）。 */
-  glow?: boolean;
   /** 滚动时长（ms）。 */
   duration?: number;
+  /**
+   * 固定保留的数字位数（例如安装百分比用 3 位：000%）。
+   * 百分号在组件外保持静止，位数不足时由空位占宽，避免 9% → 10% 时百分号左右跳动。
+   */
+  reserveDigits?: number;
+  /** @deprecated FX-2689：不再叠底色边缘条；保留字段兼容旧调用但不产生任何阴影层。 */
+  edgeColor?: string | null;
+  /** @deprecated 同上。 */
+  edgeMaxAlpha?: number;
+  /** @deprecated FX-2689：不再加主色光晕/阴影。 */
+  glow?: boolean;
 };
 
-const EDGE_STRIPS = 4;
+const AnimatedSvgText = Animated.createAnimatedComponent(SvgText);
+let rollingIdSeq = 0;
 
-function EdgeFade({color, height, maxAlpha}: {color: string | null; height: number; maxAlpha: number}) {
-  if (!color) return null;
-  const stripH = Math.max(3, height * 0.22);
-  const layers = Array.from({length: EDGE_STRIPS}, (_, index) => {
-    const u = index / EDGE_STRIPS;
-    const alpha = maxAlpha * (1 - u) * (1 - u);
-    return {alpha, offset: index * (stripH / EDGE_STRIPS)};
-  });
-  const hexToRgba = (hex: string, alpha: number) => {
-    const m = /^#([0-9a-f]{6})$/i.exec(hex);
-    if (!m) return `rgba(255,248,239,${alpha})`;
-    const v = parseInt(m[1], 16);
-    return `rgba(${(v >> 16) & 255},${(v >> 8) & 255},${v & 255},${alpha})`;
-  };
-  return (
-    <>
-      {layers.map(layer => (
-        <View
-          key={`t${layer.offset}`}
-          pointerEvents="none"
-          style={[
-            styles.edgeStrip,
-            {top: layer.offset, height: stripH / EDGE_STRIPS + 0.5, backgroundColor: hexToRgba(color, layer.alpha)},
-          ]}
-        />
-      ))}
-      {layers.map(layer => (
-        <View
-          key={`b${layer.offset}`}
-          pointerEvents="none"
-          style={[
-            styles.edgeStrip,
-            {bottom: layer.offset, height: stripH / EDGE_STRIPS + 0.5, backgroundColor: hexToRgba(color, layer.alpha)},
-          ]}
-        />
-      ))}
-    </>
-  );
-}
+type Cell = {
+  key: string;
+  char: string;
+  kind: 'digit' | 'static';
+};
 
-function DigitWheel({
-  digit,
-  fontSize,
-  color,
-  weight,
-  duration,
-  edgeColor,
-  edgeMaxAlpha,
-  glow,
-}: {
-  digit: string;
-  fontSize: number;
-  color: string;
-  weight: TextStyle['fontWeight'];
-  duration: number;
-  edgeColor: string | null;
-  edgeMaxAlpha: number;
-  glow: boolean;
-}) {
-  const lineH = Math.max(fontSize + 2, Math.round(fontSize * 1.16));
-  const width = Math.max(4, Math.round(fontSize * 0.64));
-  const target = Number(digit);
-  const pos = useSharedValue(target);
-  useEffect(() => {
-    pos.value = withTiming(target, {duration, easing: easing.decel});
-  }, [target, duration, pos]);
-  const wheelStyle = useAnimatedStyle(() => ({
-    transform: [{translateY: -pos.value * lineH}],
-  }));
-  return (
-    <View style={[styles.viewport, {width, height: lineH}]}>
-      <Animated.View style={wheelStyle}>
-        {Array.from({length: 10}, (_, n) => (
-          <Text
-            key={n}
-            allowFontScaling={false}
-            style={[
-              styles.digit,
-              {fontSize, lineHeight: lineH, height: lineH, color, fontWeight: weight, width},
-              glow && styles.glow,
-            ]}>
-            {String(n)}
-          </Text>
-        ))}
-      </Animated.View>
-      {isIOS ? (
-        <>
-          <BlurView
-            pointerEvents="none"
-            style={[styles.edgeBlur, {top: 0, height: lineH * 0.3}]}
-            blurType="ultraThinMaterialLight"
-            blurAmount={6}
-            reducedTransparencyFallbackColor="transparent"
-          />
-          <BlurView
-            pointerEvents="none"
-            style={[styles.edgeBlur, {bottom: 0, height: lineH * 0.3}]}
-            blurType="ultraThinMaterialLight"
-            blurAmount={6}
-            reducedTransparencyFallbackColor="transparent"
-          />
-        </>
-      ) : null}
-      <EdgeFade color={edgeColor} height={lineH} maxAlpha={edgeMaxAlpha} />
-    </View>
-  );
+function buildCells(text: string, reserveDigits?: number): Cell[] {
+  const chars = Array.from(text);
+  const cells: Cell[] = [];
+  let place = 0;
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const ch = chars[i];
+    if (/[0-9]/.test(ch)) {
+      cells.unshift({key: `d-${place}`, char: ch, kind: 'digit'});
+      place += 1;
+    } else {
+      cells.unshift({key: `s-${i}-${ch}`, char: ch, kind: 'static'});
+    }
+  }
+  const minDigits = Math.max(0, Number(reserveDigits) || 0);
+  while (place < minDigits) {
+    cells.unshift({key: `d-${place}`, char: '', kind: 'digit'});
+    place += 1;
+  }
+  return cells;
 }
 
 export function RollingDigits({
@@ -150,37 +92,42 @@ export function RollingDigits({
   weight = '700',
   style,
   containerStyle,
-  edgeColor = null,
-  edgeMaxAlpha = 0.92,
-  glow = false,
   duration = dur.transition,
+  reserveDigits,
 }: Props) {
   const text = String(value ?? '');
-  const chars = Array.from(text);
+  const cells = buildCells(text, reserveDigits);
+  const lineH = Math.max(fontSize + 2, Math.round(fontSize * 1.16));
   return (
-    <View style={[styles.row, containerStyle]}>
-      {chars.map((ch, index) => {
-        if (!/[0-9]/.test(ch)) {
+    <View
+      style={[styles.row, containerStyle]}
+      accessible
+      accessibilityRole="text"
+      accessibilityLabel={text}>
+      {cells.map(cell => {
+        if (cell.kind === 'static') {
           return (
             <Text
-              key={`s-${index}`}
+              key={cell.key}
               allowFontScaling={false}
-              style={[styles.digit, {fontSize, lineHeight: Math.round(fontSize * 1.16), color, fontWeight: weight}, style]}>
-              {ch}
+              style={[
+                styles.staticChar,
+                {fontSize, lineHeight: lineH, color, fontWeight: weight},
+                style,
+              ]}>
+              {cell.char}
             </Text>
           );
         }
         return (
-          <DigitWheel
-            key={`d-${index}`}
-            digit={ch}
+          <RollingDigit
+            key={cell.key}
+            digit={cell.char}
             fontSize={fontSize}
             color={color}
             weight={weight}
             duration={duration}
-            edgeColor={edgeColor}
-            edgeMaxAlpha={edgeMaxAlpha}
-            glow={glow}
+            lineH={lineH}
           />
         );
       })}
@@ -188,13 +135,157 @@ export function RollingDigits({
   );
 }
 
+function RollingDigit({
+  digit,
+  fontSize,
+  color,
+  weight,
+  duration,
+  lineH,
+}: {
+  digit: string;
+  fontSize: number;
+  color: string;
+  weight: TextStyle['fontWeight'];
+  duration: number;
+  lineH: number;
+}) {
+  const [uid] = useState(() => `rd${++rollingIdSeq}`);
+  const [from, setFrom] = useState(digit);
+  const [to, setTo] = useState(digit);
+  const previous = useRef(digit);
+  const p = useSharedValue(1);
+
+  useEffect(() => {
+    if (digit === previous.current) return;
+    const old = previous.current;
+    previous.current = digit;
+    setFrom(old);
+    setTo(digit);
+    p.value = 0;
+    p.value = withTiming(1, {duration: Math.max(80, duration), easing: easing.decel});
+  }, [digit, duration, p]);
+
+  const width = Math.max(4, Math.round(fontSize * 0.64));
+  const lift = lineH * 0.72;
+  const baseline = lineH / 2 + fontSize * 0.34;
+  const blurStd = Math.max(0.5, fontSize * 0.055);
+
+  const oldSharpProps = useAnimatedProps(() => ({
+    y: baseline - lift * p.value,
+    opacity: (1 - p.value) * (1 - p.value),
+  }));
+  const oldBlurProps = useAnimatedProps(() => ({
+    y: baseline - lift * p.value,
+    opacity: p.value * (1 - p.value),
+  }));
+  const newSharpProps = useAnimatedProps(() => ({
+    y: baseline + lift * (1 - p.value),
+    opacity: p.value * p.value,
+  }));
+  const newBlurProps = useAnimatedProps(() => ({
+    y: baseline + lift * (1 - p.value),
+    opacity: p.value * (1 - p.value),
+  }));
+
+  const animating = from !== to;
+  const fadeId = `fade-${uid}`;
+  const maskId = `mask-${uid}`;
+  const blurId = `blur-${uid}`;
+  const textProps = {
+    x: width / 2,
+    fontSize,
+    fill: color,
+    fontWeight: weight as string,
+    textAnchor: 'middle' as const,
+    allowFontScaling: false,
+  };
+
+  return (
+    <View style={[styles.viewport, {width, height: lineH}]}>
+      <Svg width={width} height={lineH}>
+        <Defs>
+          <LinearGradient
+            id={fadeId}
+            gradientUnits="userSpaceOnUse"
+            x1="0"
+            y1="0"
+            x2="0"
+            y2={lineH}>
+            <Stop offset="0" stopColor="#FFFFFF" stopOpacity="0" />
+            <Stop offset="0.12" stopColor="#FFFFFF" stopOpacity="1" />
+            <Stop offset="0.88" stopColor="#FFFFFF" stopOpacity="1" />
+            <Stop offset="1" stopColor="#FFFFFF" stopOpacity="0" />
+          </LinearGradient>
+          <Mask
+            id={maskId}
+            maskUnits="userSpaceOnUse"
+            maskContentUnits="userSpaceOnUse"
+            x="0"
+            y="0"
+            width={width}
+            height={lineH}>
+            <Rect x="0" y="0" width={width} height={lineH} fill={`url(#${fadeId})`} />
+          </Mask>
+          <Filter
+            id={blurId}
+            filterUnits="userSpaceOnUse"
+            x={-width}
+            y={-lineH}
+            width={width * 3}
+            height={lineH * 3}>
+            <FeGaussianBlur stdDeviation={[blurStd, blurStd]} edgeMode="duplicate" />
+          </Filter>
+        </Defs>
+        <G mask={`url(#${maskId})`}>
+          {!animating ? (
+            to ? <SvgText {...textProps} y={baseline}>{to}</SvgText> : null
+          ) : (
+            <>
+              {from ? (
+                <>
+                  <AnimatedSvgText
+                    {...textProps}
+                    animatedProps={oldSharpProps as any}
+                  >
+                    {from}
+                  </AnimatedSvgText>
+                  <AnimatedSvgText
+                    {...textProps}
+                    animatedProps={oldBlurProps as any}
+                    filter={`url(#${blurId})`}>
+                    {from}
+                  </AnimatedSvgText>
+                </>
+              ) : null}
+              {to ? (
+                <>
+                  <AnimatedSvgText
+                    {...textProps}
+                    animatedProps={newSharpProps as any}
+                  >
+                    {to}
+                  </AnimatedSvgText>
+                  <AnimatedSvgText
+                    {...textProps}
+                    animatedProps={newBlurProps as any}
+                    filter={`url(#${blurId})`}>
+                    {to}
+                  </AnimatedSvgText>
+                </>
+              ) : null}
+            </>
+          )}
+        </G>
+      </Svg>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   row: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
-  viewport: {overflow: 'hidden', alignItems: 'center', justifyContent: 'flex-start'},
-  digit: {textAlign: 'center', padding: 0, includeFontPadding: false, fontVariant: ['tabular-nums']},
-  glow: {textShadowColor: 'rgba(255,90,31,0.32)', textShadowRadius: 14, textShadowOffset: {width: 0, height: 0}},
-  edgeStrip: {position: 'absolute', left: 0, right: 0, zIndex: 3},
-  edgeBlur: {position: 'absolute', left: 0, right: 0, zIndex: 2},
+  viewport: {overflow: 'hidden'},
+  staticChar: {textAlign: 'center', padding: 0, includeFontPadding: false, fontVariant: ['tabular-nums']},
 });
 
 RollingDigits.displayName = 'RollingDigits';

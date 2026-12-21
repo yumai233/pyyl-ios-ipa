@@ -522,6 +522,30 @@ export function normalizeSimpleDateFormat(value) {
 }
 
 /**
+ * FX-2691：判断一个引擎组件 id 是否属于某个简易图层。
+ * 除同名组件外，简易日期会拆成 `<layerId>-month` / `-day` / `-weekday` / `-litN`
+ * （见 componentsOfLayer / isolateDesignLayer）。拖动「挖掉选中层」的底图必须把这些
+ * 派生组件一起隐藏，否则底图里还烤着旧位置的日期，拖动时会出现「框走了、元素留在原地」。
+ */
+export function componentBelongsToLayer(componentId, layerId) {
+  const cid = String(componentId ?? '');
+  const rawId = String(layerId ?? '').trim();
+  if (!cid || !rawId) return false;
+  if (cid === rawId) return true;
+  const safe = rawId.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80);
+  const bases = [rawId, safe];
+  const short = safe.slice(0, 60);
+  if (short && short !== safe) bases.push(short);
+  for (const base of bases) {
+    if (!base) continue;
+    if (cid === base) return true;
+    if (!cid.startsWith(base)) continue;
+    if (/^-(month|day|weekday|lit\d+)$/.test(cid.slice(base.length))) return true;
+  }
+  return false;
+}
+
+/**
  * FX-2631：一个简易图层 → 引擎组件（通常 1 个；简易编辑器带格式的日期会拆成
  * 月/日/星期 + 分隔符 / 等静态字面层，因为固件日期只有 month / day / week 三组键，
  * 不能在一个 date 组件里同时输出「12/07 周日」）。

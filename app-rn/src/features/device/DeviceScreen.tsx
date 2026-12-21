@@ -15,6 +15,8 @@ import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {WatchIcon} from '../../ui/WatchIcon';
 import {WatchModel} from '../../ui/WatchModel';
+import {WatchModelVariantPicker} from '../../ui/WatchModelVariantPicker';
+import {resolveDeviceModelCode} from '../../assets/deviceModels';
 import {Confetti} from '../onboarding/Confetti';
 import {bleSession} from '../../ble/session';
 import {useWatchConnection} from '../../ble/useWatchConnection';
@@ -185,8 +187,12 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       setSlots(ids);
       setSlotsUnknown(false);
       setSlotsError('');
+      /* FX-2689：槽位清单一到就先上屏，本地封面/服务端预览图在后台补，不再阻塞「正在读取…」。 */
+      setSlotsLoading(false);
       void loadSlotFaces(ids);
-      setSavedFaces(await listSlotFaces(bleSession.connected?.id || '').catch(() => ({})));
+      void listSlotFaces(bleSession.connected?.id || '')
+        .then(faces => setSavedFaces(faces))
+        .catch(() => {});
     } catch (e) {
       const msg = e instanceof Error ? e.message : '读不到手表上的表盘';
       const code = (e as {code?: string})?.code || '';
@@ -374,6 +380,22 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               {slots ? ` · 已使用 ${slots.filter(id => id > 0 && (id >>> 0) !== 0xffffffff).length} / ${slots.length} 个槽位` : ''}
             </Text>
           ) : null}
+          {hasWatch ? (
+            <WatchModelVariantPicker
+              modelNumber={connected?.info?.modelNumber}
+              deviceName={connected?.name || connectedName}
+              targetHardware={connected?.target?.hardware}
+            />
+          ) : null}
+          {hasWatch && !resolveDeviceModelCode({
+            modelNumber: connected?.info?.modelNumber,
+            deviceName: connected?.name || connectedName,
+            targetHardware: connected?.target?.hardware,
+          }) ? (
+            <Text variant="label" color="muted2" align="center" style={styles.modelUnknownHint}>
+              还没读到具体型号：先显示通用手表图标，连接稳定后会自动换成真实机模。
+            </Text>
+          ) : null}
         </View>
 
         {/* 2026-12-15：连接失败原因 + 下一步。以前只在 WatchConnectSheet 里一闪而过，
@@ -528,8 +550,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               <Pressable
                 onPress={() => {
                   setMenuOpen(false);
-                  /* 先收起小菜单，再让统一 Sheet 上滑（两个 Modal 不要同一帧切换，iOS 会吞掉第二个）。 */
-                  setTimeout(() => setScanVisible(true), 220);
+                  /* 先收起小菜单，等关闭动画走完再让统一 Sheet 上滑（两个 Modal 不要叠着切换，iOS 会吞/卡住第二个）。 */
+                  setTimeout(() => setScanVisible(true), 360);
                 }}
                 style={styles.menuAction}>
                 <View style={styles.menuActionIcon}><Icon name="refresh" size={18} color="text" /></View>
@@ -617,7 +639,8 @@ const styles = StyleSheet.create({
   connErrorActions: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.m},
   watchRing: {width: 226, height: 226, alignItems: 'center', justifyContent: 'center', marginTop: space.xs},
   confettiWrap: {position: 'absolute', top: -20, left: 0, right: 0, alignItems: 'center', zIndex: 2},
-  batteryLabel: {marginTop: space.s},
+  batteryLabel: {marginTop: space.s, textAlign: 'center'},
+  modelUnknownHint: {marginTop: space.xs, textAlign: 'center', lineHeight: 17},
   cardMenuBtn: {position: 'absolute', top: 12, right: 12, width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', zIndex: 3},
   menuStage: {flex: 1, backgroundColor: 'rgba(23,19,17,0.16)'},
   menuCard: {position: 'absolute', top: 70, right: 12, backgroundColor: colors.surface, borderRadius: 18, padding: 8, ...shadow.card},

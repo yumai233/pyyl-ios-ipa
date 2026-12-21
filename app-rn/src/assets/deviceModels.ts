@@ -4,7 +4,8 @@
  * 每个型号两张透明底 WebP：
  *   · bg   —— 2040×2040 真实机身/表带，中间是透明圆形屏孔；
  *   · face —— 820×820 默认表盘，叠在屏孔后面。
- * 这里只打包 21 套基础款（颜色变体不靠蓝牙型号区分，先不塞进包里）。
+ * FX-2688：已打包官方 49 套（21 套基础款 + 28 套同型号颜色/外观变体）。
+ * 蓝牙/型号只报基础代号，颜色变体由用户在界面上手动选（DEVICE_MODEL_FAMILIES）。
  */
 import type {ImageSourcePropType} from 'react-native';
 
@@ -66,13 +67,81 @@ export const DEVICE_MODEL_ART: Record<string, DeviceModelArt> = {
     bg: require('../../assets/device-models/coros_r4/bg.webp'),
     face: require('../../assets/device-models/coros_r4/face.webp'),
   },
+  r4_a: {
+    bg: require('../../assets/device-models/coros_r4_a/bg.webp'),
+    face: require('../../assets/device-models/coros_r4_a/face.webp'),
+  },
+  r4_b: {
+    bg: require('../../assets/device-models/coros_r4_b/bg.webp'),
+    face: require('../../assets/device-models/coros_r4_b/face.webp'),
+  },
   w331: {
     bg: require('../../assets/device-models/coros_w331/bg.webp'),
     face: require('../../assets/device-models/coros_w331/face.webp'),
   },
+  w331_a: {
+    bg: require('../../assets/device-models/coros_w331_a/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_a/face.webp'),
+  },
+  w331_b: {
+    bg: require('../../assets/device-models/coros_w331_b/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_b/face.webp'),
+  },
+  w331_c: {
+    bg: require('../../assets/device-models/coros_w331_c/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_c/face.webp'),
+  },
+  w331_d: {
+    bg: require('../../assets/device-models/coros_w331_d/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_d/face.webp'),
+  },
+  w331_e: {
+    bg: require('../../assets/device-models/coros_w331_e/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_e/face.webp'),
+  },
+  w331_f: {
+    bg: require('../../assets/device-models/coros_w331_f/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_f/face.webp'),
+  },
+  w331_g: {
+    bg: require('../../assets/device-models/coros_w331_g/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_g/face.webp'),
+  },
+  w331_h: {
+    bg: require('../../assets/device-models/coros_w331_h/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_h/face.webp'),
+  },
+  w331_j: {
+    bg: require('../../assets/device-models/coros_w331_j/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_j/face.webp'),
+  },
+  w331_k: {
+    bg: require('../../assets/device-models/coros_w331_k/bg.webp'),
+    face: require('../../assets/device-models/coros_w331_k/face.webp'),
+  },
   w332: {
     bg: require('../../assets/device-models/coros_w332/bg.webp'),
     face: require('../../assets/device-models/coros_w332/face.webp'),
+  },
+  w332_a: {
+    bg: require('../../assets/device-models/coros_w332_a/bg.webp'),
+    face: require('../../assets/device-models/coros_w332_a/face.webp'),
+  },
+  w332_b: {
+    bg: require('../../assets/device-models/coros_w332_b/bg.webp'),
+    face: require('../../assets/device-models/coros_w332_b/face.webp'),
+  },
+  w332_c: {
+    bg: require('../../assets/device-models/coros_w332_c/bg.webp'),
+    face: require('../../assets/device-models/coros_w332_c/face.webp'),
+  },
+  w332_d: {
+    bg: require('../../assets/device-models/coros_w332_d/bg.webp'),
+    face: require('../../assets/device-models/coros_w332_d/face.webp'),
+  },
+  w332_e: {
+    bg: require('../../assets/device-models/coros_w332_e/bg.webp'),
+    face: require('../../assets/device-models/coros_w332_e/face.webp'),
   },
   w336: {
     bg: require('../../assets/device-models/coros_w336/bg.webp'),
@@ -82,29 +151,77 @@ export const DEVICE_MODEL_ART: Record<string, DeviceModelArt> = {
     bg: require('../../assets/device-models/coros_w337/bg.webp'),
     face: require('../../assets/device-models/coros_w337/face.webp'),
   },
+  w337_a: {
+    bg: require('../../assets/device-models/coros_w337_a/bg.webp'),
+    face: require('../../assets/device-models/coros_w337_a/face.webp'),
+  },
+  w337_b: {
+    bg: require('../../assets/device-models/coros_w337_b/bg.webp'),
+    face: require('../../assets/device-models/coros_w337_b/face.webp'),
+  },
   w541: {
     bg: require('../../assets/device-models/coros_w541/bg.webp'),
     face: require('../../assets/device-models/coros_w541/face.webp'),
+  },
+  w541_a: {
+    bg: require('../../assets/device-models/coros_w541_a/bg.webp'),
+    face: require('../../assets/device-models/coros_w541_a/face.webp'),
+  },
+  w541_b: {
+    bg: require('../../assets/device-models/coros_w541_b/bg.webp'),
+    face: require('../../assets/device-models/coros_w541_b/face.webp'),
   },
   w542: {
     bg: require('../../assets/device-models/coros_w542/bg.webp'),
     face: require('../../assets/device-models/coros_w542/face.webp'),
   },
+  w542_a: {
+    bg: require('../../assets/device-models/coros_w542_a/bg.webp'),
+    face: require('../../assets/device-models/coros_w542_a/face.webp'),
+  },
+  w542_b: {
+    bg: require('../../assets/device-models/coros_w542_b/bg.webp'),
+    face: require('../../assets/device-models/coros_w542_b/face.webp'),
+  },
   w706: {
     bg: require('../../assets/device-models/coros_w706/bg.webp'),
     face: require('../../assets/device-models/coros_w706/face.webp'),
+  },
+  w706_a: {
+    bg: require('../../assets/device-models/coros_w706_a/bg.webp'),
+    face: require('../../assets/device-models/coros_w706_a/face.webp'),
+  },
+  w706_b: {
+    bg: require('../../assets/device-models/coros_w706_b/bg.webp'),
+    face: require('../../assets/device-models/coros_w706_b/face.webp'),
   },
   w942: {
     bg: require('../../assets/device-models/coros_w942/bg.webp'),
     face: require('../../assets/device-models/coros_w942/face.webp'),
   },
+  w942_a: {
+    bg: require('../../assets/device-models/coros_w942_a/bg.webp'),
+    face: require('../../assets/device-models/coros_w942_a/face.webp'),
+  },
+  w942_b: {
+    bg: require('../../assets/device-models/coros_w942_b/bg.webp'),
+    face: require('../../assets/device-models/coros_w942_b/face.webp'),
+  },
+  w942_c: {
+    bg: require('../../assets/device-models/coros_w942_c/bg.webp'),
+    face: require('../../assets/device-models/coros_w942_c/face.webp'),
+  },
 };
+
 
 /** 按最长优先排序，避免 B19 抢先匹配 B19S、B15 抢先匹配 B15D。 */
 const MODEL_CODES = [
-  'w336', 'w337', 'w706', 'w942', 'w541', 'w542', 'w335', 'w332', 'w331',
+  'w331_a', 'w331_b', 'w331_c', 'w331_d', 'w331_e', 'w331_f', 'w331_g', 'w331_h', 'w331_j', 'w331_k',
+  'w332_a', 'w332_b', 'w332_c', 'w332_d', 'w332_e', 'w337_a', 'w337_b',
+  'w541_a', 'w541_b', 'w542_a', 'w542_b', 'w706_a', 'w706_b', 'w942_a', 'w942_b', 'w942_c',
+  'w335', 'w336', 'w337', 'w706', 'w942', 'w541', 'w542', 'w332', 'w331',
   'b15d', 'b19s', 'b13', 'b15', 'b16', 'b17', 'b18', 'b19', 'b20', 'b21',
-  'm1d', 'm1', 'r4',
+  'm1d', 'm1', 'r4_a', 'r4_b', 'r4',
 ];
 const CODE_RE = new RegExp(`(^|[^A-Z0-9])(${MODEL_CODES.join('|')})([^A-Z0-9]|$)`, 'i');
 
@@ -184,14 +301,72 @@ export function resolveDeviceModelCode(lookup: DeviceModelLookup): string {
   return byName && DEVICE_MODEL_ART[byName] ? byName : '';
 }
 
-export function modelArtForCode(code: string | null | undefined): DeviceModelArt | null {
+/** FX-2688：每个基础代号对应的外观/配色变体（来自官方 APK manifest；用户可手动选）。 */
+export type DeviceModelVariant = {code: string; label: string};
+export type DeviceModelFamily = {productName: string; variants: DeviceModelVariant[]};
+export const DEVICE_MODEL_FAMILIES: Record<string, DeviceModelFamily> = {
+  b13: {productName: 'COROS APEX 42mm', variants: [{code:'b13', label:'标准款'}]},
+  b15: {productName: 'COROS APEX 46mm', variants: [{code:'b15', label:'标准款'}]},
+  b15d: {productName: 'Decathlon GPS 900', variants: [{code:'b15d', label:'标准款'}]},
+  b16: {productName: 'COROS VERTIX', variants: [{code:'b16', label:'标准款'}]},
+  b17: {productName: 'COROS APEX Pro', variants: [{code:'b17', label:'标准款'}]},
+  b18: {productName: 'COROS PACE 2', variants: [{code:'b18', label:'标准款'}]},
+  b19: {productName: 'COROS VERTIX 2', variants: [{code:'b19', label:'标准款'}]},
+  b19s: {productName: 'COROS VERTIX 2S', variants: [{code:'b19s', label:'标准款'}]},
+  b20: {productName: 'COROS APEX 2 Pro', variants: [{code:'b20', label:'标准款'}]},
+  b21: {productName: 'COROS APEX 2', variants: [{code:'b21', label:'标准款'}]},
+  m1: {productName: 'COROS PACE', variants: [{code:'m1', label:'标准款'}]},
+  m1d: {productName: 'Kiprun GPS 500', variants: [{code:'m1d', label:'标准款'}]},
+  r4: {productName: 'COROS PACE 4', variants: [{code:'r4', label:'标准款'}, {code:'r4_a', label:'配色 A'}, {code:'r4_b', label:'配色 B'}]},
+  w331: {productName: 'COROS PACE 3', variants: [{code:'w331', label:'标准款'}, {code:'w331_a', label:'配色 A'}, {code:'w331_b', label:'配色 B'}, {code:'w331_c', label:'配色 C'}, {code:'w331_d', label:'配色 D'}, {code:'w331_e', label:'配色 E'}, {code:'w331_f', label:'配色 F'}, {code:'w331_g', label:'配色 G'}, {code:'w331_h', label:'配色 H'}, {code:'w331_j', label:'配色 J'}, {code:'w331_k', label:'配色 K'}]},
+  w332: {productName: 'COROS PACE Pro', variants: [{code:'w332', label:'标准款'}, {code:'w332_a', label:'配色 A'}, {code:'w332_b', label:'配色 B'}, {code:'w332_c', label:'配色 C'}, {code:'w332_d', label:'配色 D'}, {code:'w332_e', label:'配色 E'}]},
+  w336: {productName: 'COROS PACE 4', variants: [{code:'w336', label:'标准款'}]},
+  w337: {productName: 'COROS PACE 4 Pro', variants: [{code:'w337', label:'标准款'}, {code:'w337_a', label:'配色 A'}, {code:'w337_b', label:'配色 B'}]},
+  w541: {productName: 'COROS APEX 4 46mm', variants: [{code:'w541', label:'标准款'}, {code:'w541_a', label:'配色 A'}, {code:'w541_b', label:'配色 B'}]},
+  w542: {productName: 'COROS APEX 4 42mm', variants: [{code:'w542', label:'标准款'}, {code:'w542_a', label:'配色 A'}, {code:'w542_b', label:'配色 B'}]},
+  w706: {productName: 'COROS VERTIX 4', variants: [{code:'w706', label:'标准款'}, {code:'w706_a', label:'配色 A'}, {code:'w706_b', label:'配色 B'}]},
+  w942: {productName: 'COROS NOMAD', variants: [{code:'w942', label:'标准款'}, {code:'w942_a', label:'配色 A'}, {code:'w942_b', label:'配色 B'}, {code:'w942_c', label:'配色 C'}]},
+};
+
+export function modelVariantsForCode(code: string | null | undefined): DeviceModelVariant[] {
   const key = normalizeDeviceModelCode(code);
-  return key ? DEVICE_MODEL_ART[key] ?? null : null;
+  if (!key) return [];
+  const family = DEVICE_MODEL_FAMILIES[key] ? key : familyOfVariantCode(key);
+  return family ? DEVICE_MODEL_FAMILIES[family]?.variants || [] : [];
 }
 
-export function modelArtForDevice(lookup: DeviceModelLookup): DeviceModelArt | null {
+function familyOfVariantCode(code: string): string {
+  for (const [family, info] of Object.entries(DEVICE_MODEL_FAMILIES)) {
+    if (info.variants.some(v => v.code === code)) return family;
+  }
+  return '';
+}
+
+/** 取基础代号（variant 代号归并回 familyCode；未知返回空）。 */
+export function baseDeviceModelCode(code: string | null | undefined): string {
+  const key = normalizeDeviceModelCode(code);
+  if (!key) return '';
+  if (DEVICE_MODEL_FAMILIES[key]) return key;
+  return familyOfVariantCode(key) || key;
+}
+
+/** 解析实际展示的机模：base code + 手动选中的 variant（不合法就回退基础款）。 */
+export function modelArtForCode(code: string | null | undefined, variant?: string | null): DeviceModelArt | null {
+  const key = normalizeDeviceModelCode(code);
+  if (!key) return null;
+  const family = baseDeviceModelCode(key);
+  const picked = normalizeDeviceModelCode(variant || '');
+  if (picked && DEVICE_MODEL_FAMILIES[family]?.variants.some(v => v.code === picked)) {
+    return DEVICE_MODEL_ART[picked] || DEVICE_MODEL_ART[family] || null;
+  }
+  if (DEVICE_MODEL_ART[key]) return DEVICE_MODEL_ART[key];
+  return DEVICE_MODEL_ART[family] || DEVICE_MODEL_ART[familyOfVariantCode(key)] || null;
+}
+
+/** 按设备证据 + 可选手动配色取机模。 */
+export function modelArtForDevice(lookup: DeviceModelLookup, variant?: string | null): DeviceModelArt | null {
   const code = resolveDeviceModelCode(lookup);
-  return code ? DEVICE_MODEL_ART[code] ?? null : null;
+  return code ? modelArtForCode(code, variant) : null;
 }
 
 export function deviceModelCodeForDevice(lookup: DeviceModelLookup): string {

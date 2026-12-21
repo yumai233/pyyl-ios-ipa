@@ -85,37 +85,8 @@ export type ConnectionSnapshot = {
 type Listener = () => void;
 
 const SCAN_WINDOW_MS = 12_000;
-const DISCONNECT_CAP_MS = 4_000;
 /** FX-2667：静默自动重连的冷却窗口（启动 / 回前台 / 进设备页不重复轰炸蓝牙）。 */
 const SILENT_COOLDOWN_MS = 60_000;
-
-function timeout<T>(task: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    let done = false;
-    const timer = setTimeout(() => {
-      if (done) return;
-      done = true;
-      try {
-        onTimeout?.();
-      } catch {}
-      reject(new Error(`超时（${Math.round(ms / 1000)} 秒）`));
-    }, ms);
-    task.then(
-      value => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        resolve(value);
-      },
-      error => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
-}
 
 class WatchConnection {
   private snapshot: ConnectionSnapshot = {
@@ -137,6 +108,8 @@ class WatchConnection {
   private scanFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastScanTap = 0;
   private lastSilentAt = 0;
+  /** FX-2689：连接/扫描互斥令牌 —— 开始扫描或手动断开会让正在进行的连接立刻作废，防止两套 BLE 操作并发卡死。 */
+  private connectSeq = 0;
 
   constructor() {
     bleSession.subscribe(() => this.patch({connected: bleSession.connected}));
@@ -211,11 +184,20 @@ class WatchConnection {
     this.patch({permissionDenied: !ok});
     if (!ok) return false;
 
-    /* 已连接时手表不会广播：先把旧连接断掉，但**绝不 await** ——
-       Android 上 disconnect 的回调可能很慢，旧代码就卡在这里，扫描永远不开始。 */
-    if (bleSession.connected) {
-      void timeout(bleSession.disconnect(), DISCONNECT_CAP_MS).catch(() => {});
+    /* FX-2689：扫描/连接互斥。进设备页的静默自动连接可能还在飞，这里先把令牌作废并清掉
+       connectingId/autoConnecting，再断开旧链 —— 否则 connectToDevice 和 startDeviceScan
+       会同时压在原生 BLE 栈上，页面就像卡死一样。 */
+    this.connectSeq += 1;
+    this.patch({connectingId: null, autoConnecting: false});
+    /* 已连接时手表不会广播：先断旧链，最多等一个短窗口再扫。
+       旧实现完全不等（disconnect 与 scan 同时打在原生 BLE 栈上，部分机型会卡住整页）；
+       现在有上限（900ms），正常断开几十毫秒就继续，超时也绝不把扫描拖死。 */
+    if (bleSession.connected || bleSession.transport.isConnected || this.snapshot.connected) {
       this.patch({connected: null});
+      await Promise.race([
+        bleSession.disconnect().catch(() => {}),
+        new Promise<void>(resolve => setTimeout(resolve, 900)),
+      ]);
     } else {
       /* 启动时的自动连接可能还挂着（connectToDevice 最长 15 秒）：扫描前先取消它，
          否则原生层会把新的 scan 请求丢掉。 */
@@ -313,6 +295,8 @@ class WatchConnection {
     options: {confirmIdentity?: boolean; mode?: 'user' | 'background'} = {},
   ): Promise<ConnectedWatch | null> {
     if (this.snapshot.connectingId) return null;
+    const seq = ++this.connectSeq;
+    const stale = () => seq !== this.connectSeq;
     const mode = options.mode ?? 'user';
     const confirm = options.confirmIdentity === true;
     this.stopScan();
@@ -323,6 +307,7 @@ class WatchConnection {
     });
     try {
       const known = await this.refreshKnown();
+      if (stale()) return null;
       const decision = decideIdentity(known, device, confirm);
       if (decision.action === 'refuse') {
         const remembered = known.find(k => k.id === decision.rememberedId) ?? known[0];
@@ -348,6 +333,10 @@ class WatchConnection {
       }
 
       const info = await bleSession.connect(device.id, device.name);
+      if (stale()) {
+        await bleSession.disconnect().catch(() => {});
+        return null;
+      }
       /* 地址轮换候选：必须序列号一致才算上次那只（Link pinnedSerial 同口径）。 */
       if (decision.action === 'connect-rotated' && !rotatedSerialMatches(decision.expectedSerial, info.info?.serialNumber)) {
         await bleSession.disconnect().catch(() => {});
@@ -381,12 +370,20 @@ class WatchConnection {
         });
         await this.refreshKnown();
       }
+      if (stale()) {
+        await bleSession.disconnect().catch(() => {});
+        return null;
+      }
       /* 对齐 Link：身份校验通过后立即做 SystemBind + 对时，再保持这条已认证会话。
          没登录高驰账号时保持物理连接（界面会引导登录，登录后同一连接可继续认证）；
          认证被表拒绝（密钥/账号不对）则立即断链，不留半认证状态。 */
       try {
         await bleSession.authenticateNow();
       } catch (authError) {
+        if (stale()) {
+          await bleSession.disconnect().catch(() => {});
+          return null;
+        }
         const needLogin = isCorosLoginRequiredError(authError);
         if (!needLogin) {
           await bleSession.disconnect().catch(() => {});
@@ -399,9 +396,14 @@ class WatchConnection {
           return null;
         }
       }
+      if (stale()) {
+        await bleSession.disconnect().catch(() => {});
+        return null;
+      }
       this.patch({connectingId: null, connected: info, identityMismatch: null, error: ''});
       return info;
     } catch (e) {
+      if (stale()) return null;
       this.patch({
         connectingId: null,
         ...(mode === 'user' ? {identityMismatch: null} : null),
@@ -424,8 +426,11 @@ class WatchConnection {
 
   async disconnect(): Promise<void> {
     this.stopScan();
-    /* FX-2667：用户主动断开后进入冷却，避免马上被「回前台 / 进设备页」又自动连回来。 */
+    /* FX-2667：用户主动断开后进入冷却，避免马上被「回前台 / 进设备页」又自动连回来。
+       FX-2689：同时作废正在进行的连接，避免连接结果回来后又把状态改回已连接。 */
     this.lastSilentAt = Date.now();
+    this.connectSeq += 1;
+    this.patch({connectingId: null, autoConnecting: false});
     try {
       await bleSession.disconnect();
     } finally {

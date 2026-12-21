@@ -43,12 +43,16 @@ export type PublishPackageInput = {
   coverDataUrl?: string;
   /** 可选：一次多包（C-LINK 同形，每个包各自 models），不传就用 targetId 单包。 */
   packages?: {targetId?: string; models?: string[]; zip: Uint8Array; name?: string}[];
+  /** FX-2688：作者改稿重提 —— 传已有 App 投稿 key，原地覆盖设计包并重新进审核。 */
+  workKey?: string;
 };
 
 export type PublishPackageResult = {
   id: string;
   key?: string;
   status: string;
+  /** FX-2688：改稿重提（替换已有投稿）时为 true。 */
+  updated?: boolean;
   packageCount: number;
   models: {targetId: string; label?: string}[];
   message: string;
@@ -84,6 +88,7 @@ export async function publishPackage(input: PublishPackageInput): Promise<Publis
     sourcePlatform: 'app',
     sourceDevice: APP_DEVICE_NAME,
     targetId: input.targetId,
+    ...(input.workKey ? {workKey: input.workKey} : null),
   };
   const res = await accountCall('POST', '/api/editor/publish-package', body, 180000);
   if (res.status !== 200 || res.body?.ok !== true) {
@@ -94,6 +99,7 @@ export async function publishPackage(input: PublishPackageInput): Promise<Publis
     id: String(res.body.key ?? item?.key ?? ''),
     key: String(res.body.key ?? item?.key ?? ''),
     status: String(res.body.status ?? 'pending'),
+    updated: res.body.updated === true,
     packageCount: Number(res.body.packageCount) || packages.length,
     models: Array.isArray(res.body.models) ? res.body.models as {targetId: string; label?: string}[] : [],
     message: String(res.body.message ?? '设计包已收到，等待后台上架。'),

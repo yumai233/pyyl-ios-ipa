@@ -106,8 +106,9 @@ class BleSession {
       if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
       if (!auth.isLoggedIn()) throw new Error('COROS_LOGIN_REQUIRED');
       await authenticateWatch(tr, watchInfo.deviceName, () => {}, watchInfo.modelNumber);
-      /* 对齐 Link：SystemBind 通过后立即对时（保留手表自己的 12/24 小时制）；对时失败不断链。 */
-      await tr.syncClock().catch(() => false);
+      /* 2026-12-21：认证/连接/装表盘只做 SystemBind，不再顺带写手表系统设置（SYNC_TIME 会带时间/时区/12-24 制）。
+         对时只保留 transport.syncClock() 这个严格入口：必须命中已核对机型且从 0xA7 setting 0 bit13
+         读到手表自己的制式才发 0x8C；authHandler 不再自动调用它，避免装表盘/读槽位路径改手表设置。 */
     });
     /* 2026-12-15（对齐 Link：传输失败后 Link 会断开链路）：装表失败/被手表断开时，
        同步层也要立刻把连接状态清掉，避免界面还显示已连接、用户接着往半截包上重试。 */
