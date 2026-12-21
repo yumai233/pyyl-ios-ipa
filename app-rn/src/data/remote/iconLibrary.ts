@@ -105,17 +105,18 @@ export async function fetchIconsByIds(ids: string[]): Promise<LibraryIcon[]> {
     }));
 }
 
-export async function fetchOfficialIcons(options: {screen?: number; q?: string; limit?: number} = {}): Promise<OfficialIcon[]> {
+export async function fetchOfficialIconsPage(options: {screen?: number; q?: string; limit?: number; offset?: number} = {}): Promise<{items: OfficialIcon[]; total: number; hasMore: boolean}> {
   const params = [
     'for=editor',
     `limit=${encodeURIComponent(String(options.limit || 200))}`,
     options.screen ? `screen=${encodeURIComponent(String(options.screen))}` : '',
+    `offset=${encodeURIComponent(String(Math.max(0, Number(options.offset) || 0)))}`,
     options.q ? `q=${encodeURIComponent(options.q)}` : '',
   ]
     .filter(Boolean)
     .join('&');
   const body = await json(`${API_BASE}/api/editor/official-icons?${params.toString()}`);
-  return (Array.isArray(body.assets) ? body.assets : [])
+  const items = (Array.isArray(body.assets) ? body.assets : [])
     .filter((item: any) => item && item.id && Array.isArray(item.frames) && item.frames.length && item.frames[0]?.file)
     .map((item: any) => ({
       id: String(item.id),
@@ -125,6 +126,14 @@ export async function fetchOfficialIcons(options: {screen?: number; q?: string; 
       height: Number(item.height) || 0,
       frames: item.frames.map((frame: any) => ({file: String(frame.file), width: Number(frame.width) || 0, height: Number(frame.height) || 0})),
     }));
+  const total = Math.max(0, Number(body.total) || items.length);
+  const offset = Math.max(0, Number(options.offset) || 0);
+  return {items, total, hasMore: offset + (Array.isArray(body.assets) ? body.assets.length : 0) < total};
+}
+
+export async function fetchOfficialIcons(options: {screen?: number; q?: string; limit?: number; offset?: number} = {}): Promise<OfficialIcon[]> {
+  const page = await fetchOfficialIconsPage(options);
+  return page.items;
 }
 
 /** 官方图标帧的站内路径（与网页 assetLibraryFileUrl 同一条）。 */

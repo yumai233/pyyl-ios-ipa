@@ -933,14 +933,29 @@ export function buildHybridDesignFromSource(design) {
   /* FX-2677：用户新加的控件槽 / 电量层（没有 sourceRef、id 也不是源组件）要**替换**源稿里同类的
      控件槽 / 电量组件，而不是叠成两份 —— 固件同一时刻只显示一个控件槽、一套电量键，
      叠在一起还会让预览里旧组件压住新组件（看起来换了图标/字体完全没变）。 */
-  const hasNewSlot = layers.some((layer) => layer && layer.kind === 'slot' && layer.iconOnly !== true && !layer.sourceRef && !sourceIds.has(String(layer.id || '')));
-  const hasNewBattery = layers.some((layer) => layer && layer.kind === 'battery' && layer.iconOnly !== true && !layer.sourceRef && !sourceIds.has(String(layer.id || '')));
+  const isNewSimpleDataLayer = (layer, kind) => Boolean(layer)
+    && layer.kind === kind && layer.iconOnly !== true
+    && !layer.sourceRef && !sourceIds.has(String(layer.id || ''));
+  const hasNewSlot = layers.some((layer) => isNewSimpleDataLayer(layer, 'slot'));
+  const hasNewBattery = layers.some((layer) => isNewSimpleDataLayer(layer, 'battery'));
+  /* FX-2681（站长：控件槽/步数/心率装上表缩小非常多，官方字模时钟/分钟正常）：
+     在导入的官方模板上**新加**的步数 / 卡路里 / 心率层以前只往 hybrid 里追加，源稿里同指标的
+     旧组件（例如模板自带 17×28 小字模的 c_number_4）还留着 —— 预绘画两套、编译写配置时
+     源组件先占住 `step_*` / `heartreate_level_*` 键，新层的 rect/字模（f_steps/f_heart）根本
+     没进 config；表上显示的是源稿那套小字。这里与控件槽/电量同一口径：用户新加的数据层
+     替换源稿里同类指标的旧组件。只认「新加的层」（无 sourceRef、id 不在源稿），编辑源层不受影响。 */
+  const hasNewSteps = layers.some((layer) => isNewSimpleDataLayer(layer, 'steps'));
+  const hasNewCalories = layers.some((layer) => isNewSimpleDataLayer(layer, 'calories'));
+  const hasNewHeart = layers.some((layer) => isNewSimpleDataLayer(layer, 'heart'));
   const replacedBySimple = (comp) => {
     if (!comp || typeof comp !== 'object') return false;
     const type = String(comp.type || '');
     const metric = String(comp.binding?.metric || '');
     if (hasNewSlot && (type === 'complication' || (type === 'number' && metric === 'complication'))) return true;
     if (hasNewBattery && type === 'battery') return true;
+    if (type === 'number' && metric === 'steps' && hasNewSteps) return true;
+    if (type === 'number' && metric === 'calories' && hasNewCalories) return true;
+    if (type === 'heartRate' && hasNewHeart) return true;
     return false;
   };
   const layerBySourceKey = new Map();

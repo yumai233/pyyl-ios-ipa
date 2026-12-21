@@ -94,6 +94,8 @@ export function OfficialFontPicker({
   /* 服务端 screens 桶到达前先请求「全部」；之后只有确实存在该机型的专属桶才传 screen 过滤。 */
   const screensRef = useRef<{screen: number; count: number}[]>([]);
   const loadSeq = useRef(0);
+  /* FX-2681：列表滚动自动补页 —— 用 ref 防同一帧内多次 onScroll 重复发请求。 */
+  const loadingRef = useRef(false);
   const prevQueryRef = useRef(query);
   const modelOptions = MODEL_OPTIONS;
   const hasOwnBucket = screen === 0 || screens.some(item => item.screen === screen);
@@ -118,6 +120,7 @@ export function OfficialFontPicker({
 
   const load = useCallback(async (nextOffset: number, reset: boolean): Promise<void> => {
     const seq = ++loadSeq.current;
+    loadingRef.current = true;
     setLoading(true);
     setError('');
     setNeedLogin(false);
@@ -157,6 +160,7 @@ export function OfficialFontPicker({
         }
         setError(result.message);
         setNeedLogin(result.needLogin);
+        loadingRef.current = false;
         setLoading(false);
         return;
       }
@@ -167,6 +171,7 @@ export function OfficialFontPicker({
       setTotal(loaded.total);
       setHasMore(loaded.hasMore);
       setRoles(loaded.roles);
+      loadingRef.current = false;
       setLoading(false);
     } catch (e) {
       if (seq !== loadSeq.current) return;
@@ -176,9 +181,24 @@ export function OfficialFontPicker({
         setHasMore(false);
       }
       setError(String((e as Error)?.message || '官方字体没读出来'));
+      loadingRef.current = false;
       setLoading(false);
     }
   }, [favOnly, favs, kind, query, role, screen, view]);
+
+  /* FX-2681：滚动到接近底部自动加载下一页（不再只能靠底部按钮；按钮仍保留兜底）。 */
+  const loadMore = useCallback(() => {
+    if (loadingRef.current || !hasMore) return;
+    const next = offset + PAGE;
+    setOffset(next);
+    void load(next, false);
+  }, [hasMore, load, offset]);
+
+  const onListScroll = useCallback((event: {nativeEvent: {contentOffset: {y: number}; layoutMeasurement: {height: number}; contentSize: {height: number}}}) => {
+    const {contentOffset, layoutMeasurement, contentSize} = event.nativeEvent || ({} as any);
+    if (!contentOffset || !layoutMeasurement || !contentSize) return;
+    if (contentOffset.y + layoutMeasurement.height >= contentSize.height - 160) loadMore();
+  }, [loadMore]);
 
   /* 打开 / 切机型：默认回到当前设计的机型桶（与网页一致）。 */
   useEffect(() => {
@@ -327,7 +347,12 @@ export function OfficialFontPicker({
             </View>
           </View>
         ) : items.length ? (
-          <ScrollView style={styles.list} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            style={styles.list}
+            contentContainerStyle={styles.grid}
+            showsVerticalScrollIndicator={false}
+            scrollEventThrottle={100}
+            onScroll={onListScroll}>
             {fontRows.map((row, rowIndex) => (
               <View key={rowIndex} style={styles.fontRow}>
                 {row.map(font => (
@@ -383,12 +408,10 @@ export function OfficialFontPicker({
                 label={loading ? '加载中…' : '加载更多'}
                 variant="secondary"
                 disabled={loading}
-                onPress={() => {
-                  const next = offset + PAGE;
-                  setOffset(next);
-                  void load(next, false);
-                }}
+                onPress={loadMore}
               />
+            ) : items.length > PAGE ? (
+              <Text variant="label" color="muted2" align="center">已加载全部</Text>
             ) : null}
           </ScrollView>
         ) : loading ? (

@@ -586,6 +586,15 @@ export function WizardScreen() {
   const brightPreviewRef = useRef<{key: string; uri: string} | null>(null);
   const previewKeyRef = useRef('');
   const leavingRef = useRef(false);
+  /* FX-2681（站长：装完表盘点返回回到编辑器后，左上角返回没反应、整个软件卡死）：
+     以前安装成功在同一个同步调用里 `setPublishOpen(false)` + `nav.navigate('Install')`。
+     发布页是个原生全屏 Modal —— 它还在退场动画里时新页面已经被推入，Modal 的原生
+     presentation 会留下/错位，回到编辑器后触摸被这层看不见的 Modal 吃掉。
+     现在统一改成：先关 Modal，等 `onDismiss`（Android 偶发不回调时 420ms 兜底）再导航。 */
+  const publishNavRef = useRef<{timer: ReturnType<typeof setTimeout> | null; action: (() => void) | null}>({
+    timer: null,
+    action: null,
+  });
   /* 封面与画布使用同一引擎输出；失败时只保留上一张真实帧，不再用自绘假内容兜底。 */
 
   /* FX-2237bd：第一帧真正上屏之后再记一步 ——
@@ -892,8 +901,14 @@ export function WizardScreen() {
   const leaveEditor = useCallback(async () => {
     leavingRef.current = true;
     void persistDraft(false, true).catch(() => {});
-    if (route.params?.fromCreate) nav.navigate('Tabs', {screen: 'Create'});
-    else nav.goBack();
+    try {
+      /* FX-2681：goBack 被吞 / 栈已不在可退位置时兜底回创作中心，绝不让返回键看起来没反应。 */
+      if (!route.params?.fromCreate && nav.canGoBack && nav.canGoBack()) {
+        nav.goBack();
+        return;
+      }
+    } catch { /* 导航对象异常时走下面的兜底 */ }
+    nav.navigate('Tabs', {screen: 'Create'});
   }, [persistDraft, nav, route.params]);
 
   /* 任何返回路径（含 iOS 侧滑/手势）都立刻离开；落盘在后台继续，不再被封面渲染卡住。 */
@@ -905,7 +920,14 @@ export function WizardScreen() {
       void persistDraft(false, true).catch(() => {});
       nav.dispatch(event.data.action);
     });
-    return () => { try { unsub(); } catch { /* 老导航版本无返回值 */ } };
+    /* FX-2681：返回/取消返回后重新聚焦（例如从安装页回编辑器）恢复草稿落盘与封面刷新。 */
+    const unsubFocus = (nav as any).addListener('focus', () => {
+      leavingRef.current = false;
+    });
+    return () => {
+      try { unsub(); } catch { /* 老导航版本无返回值 */ }
+      try { unsubFocus(); } catch { /* 老导航版本无返回值 */ }
+    };
   }, [nav, persistDraft]);
 
   /* ---------------- 编辑：统一走这一份数据 ---------------- */
@@ -1179,7 +1201,27 @@ export function WizardScreen() {
     for (const kind of SPLIT_METRIC_KINDS) {
       const dataAdded = added.find(l => l.kind === kind && !l.iconOnly);
       const iconAdded = added.find(l => l.kind === kind && l.iconOnly === true);
-      if (dataAdded && iconAdded) layers = layoutSplitMetricPair(layers, dataAdded.id, iconAdded.id, kind);
+      if (dataAdded && iconAdded) {
+        layers = layoutSplitMetricPair(layers, dataAdded.id, iconAdded.id, kind);
+        /* FX-2681（站长）：拆分后的数据层与图标层默认必须同色 ——
+           以前图标层带着固定 meta.color（不参与自动对比色），深色壁纸下数据层被
+           withAutoContrast 改成白色、图标仍是深色，看起来就是两个颜色。
+           这里把图标层的颜色/阴影/自动对比标记同步成数据层的最终值（之后换壁纸也一起变）。 */
+        const dataNow = layers.find(l => l.id === dataAdded.id);
+        if (dataNow) {
+          layers = layers.map(l => (l.id === iconAdded.id ? {
+            ...l,
+            color: dataNow.color,
+            ...(dataNow.autoContrast ? {
+              autoContrast: true,
+              shadowColor: dataNow.shadowColor,
+              shadowBlur: dataNow.shadowBlur,
+              shadowAlpha: dataNow.shadowAlpha,
+              glowAlpha: dataNow.glowAlpha,
+            } : null),
+          } : l));
+        }
+      }
     }
     if (scope === 'aod') {
       commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
@@ -1293,6 +1335,34 @@ export function WizardScreen() {
     }
     setPublishOpen(false);
   }, [busy, cancelPublishRun, toast]);
+  /* FX-2681：等发布 Modal 真正关闭后再导航（避免 Modal 退场与 push 新页竞态把返回触摸锁死）。 */
+  const runPendingPublishNav = useCallback(() => {
+    const pending = publishNavRef.current;
+    if (pending.timer) {
+      clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    const action = pending.action;
+    pending.action = null;
+    if (!action) return;
+    try {
+      action();
+    } catch { /* 目标页面异常不影响编辑器返回 */ }
+  }, []);
+  const closePublishThen = useCallback((action: () => void) => {
+    const pending = publishNavRef.current;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.action = action;
+    setPublishOpen(false);
+    /* Android 某些机型 Modal 关闭不回调 onDismiss：420ms 兜底只跑一次（runPendingPublishNav 取走 action）。 */
+    pending.timer = setTimeout(runPendingPublishNav, 420);
+  }, [runPendingPublishNav]);
+  useEffect(() => () => {
+    const pending = publishNavRef.current;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = null;
+    pending.action = null;
+  }, []);
   useEffect(() => {
     busyRef.current = busy;
   }, [busy]);
@@ -1847,16 +1917,18 @@ export function WizardScreen() {
       const cover = await captureCover();
       if (runId !== installRunRef.current) return;
       track('wizard_cover_ok', true, `ms=${Date.now() - startedAt}`);
-      setPublishOpen(false);
-      nav.navigate('Install', {
-        designId: design.id,
-        name: design.name,
-        coverUrl: cover ? `data:image/png;base64,${cover}` : undefined,
-        /* 2026-12-18（站长）：安装别人的表盘（导入/官方模板/改编）不显示改名框，直接用原名；
-           只有自己做的原创稿才允许在安装页改名。 */
-        allowRename: rights.ok !== false,
+      /* FX-2681：先关发布 Modal，等它真正 dismiss 后再推安装页（不再同一 tick 里 Modal 关闭 + 导航）。 */
+      closePublishThen(() => {
+        nav.navigate('Install', {
+          designId: design.id,
+          name: design.name,
+          coverUrl: cover ? `data:image/png;base64,${cover}` : undefined,
+          /* 2026-12-18（站长）：安装别人的表盘（导入/官方模板/改编）不显示改名框，直接用原名；
+             只有自己做的原创稿才允许在安装页改名。 */
+          allowRename: rights.ok !== false,
+        });
+        track('wizard_nav_install', true, `ms=${Date.now() - startedAt}`);
       });
-      track('wizard_nav_install', true, `ms=${Date.now() - startedAt}`);
     } catch (e) {
       if (runId !== installRunRef.current) return;
       const message = e instanceof Error ? e.message : String(e ?? '安装失败');
@@ -3153,7 +3225,8 @@ export function WizardScreen() {
         visible={publishOpen}
         animationType="slide"
         presentationStyle="fullScreen"
-        onRequestClose={closePublishModal}>
+        onRequestClose={closePublishModal}
+        onDismiss={runPendingPublishNav}>
         <View style={[styles.publishScreen, {paddingTop: Math.max(insets.top, 8)}]}>
           <View style={styles.publishHead}>
             <BackButton onPress={closePublishModal} />
@@ -3234,8 +3307,7 @@ export function WizardScreen() {
                 setShareOpen(true);
               }}
               onOpenMyFaces={() => {
-                setPublishOpen(false);
-                nav.navigate('Drafts');
+                closePublishThen(() => nav.navigate('Drafts'));
               }}
             />
           </ScrollView>

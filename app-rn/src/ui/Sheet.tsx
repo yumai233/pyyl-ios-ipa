@@ -1,5 +1,5 @@
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Modal, PanResponder, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {Modal, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector, GestureHandlerRootView} from 'react-native-gesture-handler';
 import {colors, radius, space} from '../design/tokens';
@@ -34,8 +34,8 @@ type Props = {
  * 所以退回自绘抽屉：高度可控、可拖拽关闭、层叠也稳。
  *
  * FX-2676（站长：点加号进创作中心卡死）：创作中心一次挂了 8 个默认关闭的 Sheet。
- * 以前每个 Sheet 无论开没开都会创建 Reanimated sharedValue / useAnimatedStyle / Gesture.Pan /
- * PanResponder，再叠上 React 协调，打开浮层时 JS 线程被同步占住好几秒。
+ * 以前每个 Sheet 无论开没开都会创建 Reanimated sharedValue / useAnimatedStyle / Gesture.Pan，
+ * 再叠上 React 协调，打开浮层时 JS 线程被同步占住好几秒。
  * 现在外层 Sheet 只做「开关 + 卸载时机」，真正的手势/动画节点在 SheetHost 里，
  * 只有打开（或退场动画期间）才挂载 —— 关着的抽屉零开销。
  */
@@ -206,55 +206,10 @@ function SheetHost({
 
   const grabGesture = Gesture.Race(expandPan, grabTap);
 
-  /* 2026-12-15（站长）：热区不加在横条那一小块上 ——
-     顶部横条热区放大到整行 44~48px 高、整宽都能按住往上推；同时抽屉空白处
-     （没有可点按钮 / 没被 ScrollView 接管的区域）向上滑也能把半弹窗推到全屏。
-     · 用 RN PanResponder 只做「移动时接管」：按钮/列表/输入框等子级先成为响应者时不抢，
-       所以不会把长列表的上下滚动或输入框点击吃掉；
-     · 拖动中复用同一个 expandHeight 值，松手阈值与横条手势一致（上滑速度/过半即全屏，
-       下滑超过 18% 或快速下滑关闭）。 */
-  const blankPan = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => false,
-        onStartShouldSetPanResponderCapture: () => false,
-        onMoveShouldSetPanResponder: (_evt, g) =>
-          expandable && Math.abs(g.dy) > 8 && Math.abs(g.dy) > Math.abs(g.dx) * 1.2,
-        onMoveShouldSetPanResponderCapture: () => false,
-        onPanResponderTerminationRequest: () => true,
-        onPanResponderGrant: () => {
-          dragStart.value = expandHeight.value;
-        },
-        onPanResponderMove: (_evt, g) => {
-          const next = Math.max(sheetHeight, Math.min(fullHeight, dragStart.value - g.dy));
-          expandHeight.value = next;
-        },
-        onPanResponderRelease: (_evt, g) => {
-          const current = expandHeight.value;
-          const mid = (sheetHeight + fullHeight) / 2;
-          if (g.vy > 0.9 || current < sheetHeight * 0.82) {
-            expandHeight.value = withTiming(sheetHeight, {duration: tNormal, easing: easing.decel});
-            onClose();
-            return;
-          }
-          const goFull = g.vy < -0.45 || (g.vy <= 0.45 && current > mid);
-          expandHeight.value = withTiming(goFull ? fullHeight : sheetHeight, {
-            duration: tDetail,
-            easing: easing.spring,
-          });
-        },
-        onPanResponderTerminate: () => {
-          const current = expandHeight.value;
-          const mid = (sheetHeight + fullHeight) / 2;
-          const goFull = current > mid;
-          expandHeight.value = withTiming(goFull ? fullHeight : sheetHeight, {
-            duration: tDetail,
-            easing: easing.spring,
-          });
-        },
-      }),
-    [expandable, sheetHeight, fullHeight, tNormal, tDetail, onClose, dragStart, expandHeight],
-  );
+  /* FX-2681（站长：官方图标 / 官方字体 / 官方字模清单往下滑到一半滑不动、也看不到加载更多）：
+     以前在整张抽屉上挂了一个空白区手势接管器（`blankPan`），移动超过 8px 就接管纵向手势 ——
+     长列表滑到中段时手势被抽屉抢去，ScrollView 直接停住。抽屉的展开/收起已经有顶部整行
+     48px 热区（expandPan + grabTap），列表区域的手势必须完整留给 ScrollView 自己。 */
 
   const pan = Gesture.Pan()
     .enabled(panEnabled && !expandable)
@@ -297,9 +252,7 @@ function SheetHost({
             <RNPressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭面板" />
           </Animated.View>
           <GestureDetector gesture={pan}>
-            <Animated.View
-              style={[styles.sheet, animStyle]}
-              {...(expandable ? blankPan.panHandlers : null)}>
+            <Animated.View style={[styles.sheet, animStyle]}>
               {grabber ? (
                 expandable ? (
                   <GestureDetector gesture={grabGesture}>

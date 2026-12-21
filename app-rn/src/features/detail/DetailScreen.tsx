@@ -766,16 +766,11 @@ export function DetailScreen() {
 
           {design.legacyArch ? <LegacyArchNotice onPressContact={openLegacyContact} /> : null}
 
-          {/* FX-2678：安装次数 + 累计获赞（与作者页同一口径，安装量来自公开聚合口）。 */}
+          {/* FX-2678：安装次数（安装量来自公开聚合口）。FX-2680：撤销重复的点赞数——下方点赞按钮已经带数字。 */}
           <View style={styles.statRow}>
             <View style={styles.statItem}>
               <Text variant="secondary" weight="800">{installs.toLocaleString('zh-CN')}</Text>
               <Text variant="label" color="muted2">安装次数</Text>
-            </View>
-            <View style={styles.statDivider} />
-            <View style={styles.statItem}>
-              <Text variant="secondary" weight="800">{likes.toLocaleString('zh-CN')}</Text>
-              <Text variant="label" color="muted2">累计获赞</Text>
             </View>
           </View>
 
@@ -1114,7 +1109,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
   },
   statItem: {flex: 1, alignItems: 'center', gap: 2},
-  statDivider: {width: StyleSheet.hairlineWidth, height: 24, backgroundColor: colors.line},
   divider: {marginVertical: space.l},
   summary: {fontSize: 15, lineHeight: 24},
   expand: {paddingVertical: space.s},

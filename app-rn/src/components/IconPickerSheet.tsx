@@ -26,7 +26,7 @@ import {
   fetchIconManifest,
   fetchIconPage,
   fetchIconsByIds,
-  fetchOfficialIcons,
+  fetchOfficialIconsPage,
   fetchOfficialIconBytes,
   type LibraryIcon,
   type OfficialIcon,
@@ -56,6 +56,8 @@ type SourceTab = 'builtin' | 'open' | 'official' | 'photo';
 type BuiltinItem = {id: string; label?: string; zh?: string; name?: string; paint?: any};
 
 const OPEN_PAGE = 120;
+/* FX-2681：官方图标也分页（一页 120）—— 以前一次要 500 条，全集超过 500 时后面根本看不到。 */
+const OFFICIAL_PAGE = 120;
 
 export function IconPickerSheet({visible, onClose, onPick, title = '换图标', screen = 466}: Props) {
   const [tab, setTab] = useState<SourceTab>('builtin');
@@ -85,13 +87,18 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
   const [openLoading, setOpenLoading] = useState(false);
   const [openError, setOpenError] = useState('');
   const openSeq = useRef(0);
+  const openLoadingRef = useRef(false);
 
   /* 官方图标 */
   const [officialIcons, setOfficialIcons] = useState<OfficialIcon[]>([]);
+  const [officialTotal, setOfficialTotal] = useState(0);
+  const [officialHasMore, setOfficialHasMore] = useState(false);
   const [officialLoading, setOfficialLoading] = useState(false);
   const [officialLoaded, setOfficialLoaded] = useState(false);
   const [officialError, setOfficialError] = useState('');
   const [officialRetry, setOfficialRetry] = useState(0);
+  const officialSeq = useRef(0);
+  const officialLoadingRef = useRef(false);
 
   const loadOpenManifest = useCallback(async () => {
     if (sources.length) return;
@@ -106,6 +113,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
   const loadOpenPage = useCallback(
     async (offset: number, append: boolean) => {
       const seq = ++openSeq.current;
+      openLoadingRef.current = true;
       setOpenLoading(true);
       setOpenError('');
       try {
@@ -123,14 +131,20 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
         setOpenError(String((e as Error)?.message || '图标库加载失败'));
         if (!append) setOpenIcons([]);
       } finally {
-        if (seq === openSeq.current) setOpenLoading(false);
+        if (seq === openSeq.current) {
+          openLoadingRef.current = false;
+          setOpenLoading(false);
+        }
       }
     },
     [query, sourceId],
   );
 
-  const loadOfficial = useCallback(async () => {
-    if (officialLoaded || officialLoading) return;
+  const loadOfficial = useCallback(async (append = false, force = false) => {
+    if (officialLoadingRef.current) return;
+    if (!append && officialLoaded && !force) return;
+    const seq = ++officialSeq.current;
+    officialLoadingRef.current = true;
     setOfficialLoading(true);
     setOfficialError('');
     try {
@@ -138,19 +152,48 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
          不再发 500 个必然 401 的请求、格子全空白。 */
       const token = await getAccountToken();
       if (!token) {
-        setOfficialIcons([]);
-        setOfficialError('官方图标需要登录引力号后查看（先点「去登录」，再点「重试」）');
+        if (seq === officialSeq.current) {
+          setOfficialIcons([]);
+          setOfficialTotal(0);
+          setOfficialHasMore(false);
+          setOfficialError('官方图标需要登录引力号后查看（先点「去登录」，再点「重试」）');
+        }
         return;
       }
-      const list = await fetchOfficialIcons({screen, limit: 500});
-      setOfficialIcons(list);
+      const offset = append ? officialIcons.length : 0;
+      const page = await fetchOfficialIconsPage({screen, limit: OFFICIAL_PAGE, offset});
+      if (seq !== officialSeq.current) return;
+      setOfficialIcons(prev => (append ? [...prev, ...page.items] : page.items));
+      setOfficialTotal(page.total);
+      setOfficialHasMore(page.hasMore);
       setOfficialLoaded(true);
     } catch (e) {
-      setOfficialError(String((e as Error)?.message || '官方图标加载失败'));
+      if (seq === officialSeq.current) setOfficialError(String((e as Error)?.message || '官方图标加载失败'));
     } finally {
-      setOfficialLoading(false);
+      if (seq === officialSeq.current) {
+        officialLoadingRef.current = false;
+        setOfficialLoading(false);
+      }
     }
-  }, [officialLoaded, officialLoading, screen]);
+  }, [officialLoaded, officialIcons.length, screen]);
+
+  const loadOfficialMore = useCallback(() => {
+    if (officialLoadingRef.current || !officialHasMore) return;
+    void loadOfficial(true);
+  }, [loadOfficial, officialHasMore]);
+
+  const loadOpenMore = useCallback(() => {
+    if (openLoadingRef.current || !openHasMore) return;
+    void loadOpenPage(openIcons.length, true);
+  }, [loadOpenPage, openHasMore, openIcons.length]);
+
+  const onListScroll = useCallback((event: {nativeEvent: {contentOffset: {y: number}; layoutMeasurement: {height: number}; contentSize: {height: number}}}) => {
+    const {contentOffset, layoutMeasurement, contentSize} = event.nativeEvent || ({} as any);
+    if (!contentOffset || !layoutMeasurement || !contentSize) return;
+    if (contentOffset.y + layoutMeasurement.height < contentSize.height - 160) return;
+    if (tab === 'open') loadOpenMore();
+    else if (tab === 'official') loadOfficialMore();
+  }, [tab, loadOpenMore, loadOfficialMore]);
 
   useEffect(() => {
     if (!visible) return;
@@ -160,7 +203,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
       return () => clearTimeout(timer);
     }
     if (tab === 'official') {
-      void loadOfficial();
+      void loadOfficial(false);
     }
     return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -347,7 +390,12 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                 <Text variant="label" color="muted2">正在加载开源图标库…</Text>
               </View>
             ) : openIcons.length ? (
-              <ScrollView style={styles.gridScroll} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+              <ScrollView
+                style={styles.gridScroll}
+                contentContainerStyle={styles.grid}
+                showsVerticalScrollIndicator={false}
+                scrollEventThrottle={100}
+                onScroll={onListScroll}>
                 {openIcons.map(icon => {
                   const paint = icon.paint || getIconPaint(icon.id);
                   if (!paint) return null;
@@ -367,7 +415,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                 })}
                 {openHasMore ? (
                   <Pressable
-                    onPress={() => void loadOpenPage(openIcons.length, true)}
+                    onPress={loadOpenMore}
                     scaleTo={0.97}
                     disabled={openLoading}
                     containerStyle={styles.moreWrap}
@@ -376,6 +424,10 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                       {openLoading ? '加载中…' : `加载更多（已显示 ${openIcons.length} / ${openTotal || '…'}）`}
                     </Text>
                   </Pressable>
+                ) : openIcons.length > OPEN_PAGE ? (
+                  <Text variant="label" color="muted2" style={styles.moreWrap} align="center">
+                    已加载全部
+                  </Text>
                 ) : null}
               </ScrollView>
             ) : openFallback.length ? (
@@ -416,7 +468,12 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
               <Text variant="label" color="muted2">正在加载高驰官方图标…</Text>
             </View>
           ) : officialIcons.length ? (
-            <ScrollView style={styles.gridScroll} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
+            <ScrollView
+              style={styles.gridScroll}
+              contentContainerStyle={styles.grid}
+              showsVerticalScrollIndicator={false}
+              scrollEventThrottle={100}
+              onScroll={onListScroll}>
               {officialIcons
                 .filter(asset => {
                   const q = query.trim().toLowerCase();
@@ -463,6 +520,22 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
               {!officialIcons.some(asset => `${asset.key} ${asset.category}`.toLowerCase().includes(query.trim().toLowerCase())) ? (
                 <Text variant="label" color="muted2">没有匹配的官方图标。</Text>
               ) : null}
+              {officialHasMore ? (
+                <Pressable
+                  onPress={loadOfficialMore}
+                  scaleTo={0.97}
+                  disabled={officialLoading}
+                  containerStyle={styles.moreWrap}
+                  style={styles.moreBtn}>
+                  <Text variant="label" weight="700" color="accent">
+                    {officialLoading ? '加载中…' : `加载更多（已显示 ${officialIcons.length} / ${officialTotal || '…'}）`}
+                  </Text>
+                </Pressable>
+              ) : officialIcons.length > OFFICIAL_PAGE ? (
+                <Text variant="label" color="muted2" style={styles.moreWrap} align="center">
+                  已加载全部 {officialTotal || officialIcons.length} 个
+                </Text>
+              ) : null}
             </ScrollView>
           ) : (
             <View style={styles.emptyBox}>
@@ -480,7 +553,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                     </Pressable>
                   ) : null}
                   <Pressable
-                    onPress={() => { setOfficialLoaded(false); setOfficialError(''); void loadOfficial(); }}
+                    onPress={() => { setOfficialLoaded(false); setOfficialIcons([]); setOfficialError(''); void loadOfficial(false, true); }}
                     scaleTo={0.96}
                     style={styles.moreBtn}>
                     <Text variant="label" weight="700" color="accent">重试</Text>

@@ -7,7 +7,7 @@ import {Pressable} from '../../../ui/Pressable';
 import {Icon} from '../../../ui/Icon';
 import {Chip} from '../../../ui/Chip';
 import {StyleControls} from './StyleControls';
-import {targetById} from '../wizard/createDesign';
+import {SPLIT_METRIC_KINDS, targetById} from '../wizard/createDesign';
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
   UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -49,6 +49,11 @@ export function StyleStep({
   const splitIconOn = selected && selected.kind === 'slot' && selected.iconOnly !== true
     ? layers.some(l => l.kind === 'slot' && l.iconOnly === true && l.visible !== false)
     : false;
+  /* FX-2681：拆分指标的「数据层 ↔ 独立图标层」配对（供「统一颜色」一键同步两者颜色）。 */
+  const sibling = selected && SPLIT_METRIC_KINDS.includes(selected.kind)
+    ? (layers.find(l => l.id !== selected.id && l.kind === selected.kind
+        && (selected.iconOnly === true ? l.iconOnly !== true : l.iconOnly === true)) ?? null)
+    : null;
 
   return (
     <View style={styles.root}>
@@ -81,6 +86,8 @@ export function StyleStep({
         screen={targetById(design.targetId)?.width || 466}
         slotPreviewOverride={slotPreviewOverride}
         splitIconOn={splitIconOn}
+        sibling={sibling}
+        onPatchSibling={(id, patch) => onCommit(id, patch)}
       />
     </View>
   );

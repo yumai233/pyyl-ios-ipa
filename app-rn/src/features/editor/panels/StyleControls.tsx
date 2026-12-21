@@ -34,6 +34,10 @@ type Props = {
   slotPreviewOverride?: string;
   /** FX-2672：控件槽的独立图标层当前是否显示（「显示图标」开关回显）。 */
   splitIconOn?: boolean;
+  /** FX-2681：拆分指标的配对层（数据层 ↔ 独立图标层）；用于「统一颜色」一键同步。 */
+  sibling?: Layer | null;
+  /** FX-2681：给配对层提交颜色补丁（走同一条 onCommit/patchLayer 链）。 */
+  onPatchSibling?: (id: string, patch: Partial<Layer>) => void;
 };
 
 const TEXT_KINDS = new Set<Layer['kind']>([
@@ -150,6 +154,8 @@ export function StyleControls({
   screen = 466,
   slotPreviewOverride = '',
   splitIconOn = false,
+  sibling = null,
+  onPatchSibling,
 }: Props) {
   const [more, setMore] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
@@ -427,6 +433,16 @@ export function StyleControls({
           </Section>
           <Section title="颜色">
             <ColorField label="图标颜色" value={layer.color || '#FF5A1F'} onChange={c => onCommit({color: c})} />
+            {sibling && sibling.iconOnly !== true ? (
+              <Pressable
+                onPress={() => onCommit({color: sibling.color, autoContrast: sibling.autoContrast === true})}
+                scaleTo={0.98}
+                style={styles.linkRow}>
+                <Text variant="label" color="accent">
+                  统一颜色（跟随{isTextLike(sibling) ? '文字' : '数据'}颜色）
+                </Text>
+              </Pressable>
+            ) : null}
           </Section>
           {/* FX-2673：控件槽/指标图标可以自由放大缩小（也可直接在画布上拖四角）。 */}
           <Section title="图标大小">
@@ -459,6 +475,16 @@ export function StyleControls({
               <Pressable onPress={() => onCommit({iconColor: undefined})} scaleTo={0.98} style={styles.linkRow}>
                 <Text variant="label" color="accent">
                   图标跟随文字颜色
+                </Text>
+              </Pressable>
+            ) : null}
+            {sibling && sibling.iconOnly === true && onPatchSibling ? (
+              <Pressable
+                onPress={() => onPatchSibling(sibling.id, {color: layer.color, autoContrast: layer.autoContrast === true})}
+                scaleTo={0.98}
+                style={styles.linkRow}>
+                <Text variant="label" color="accent">
+                  统一颜色（图标跟随文字颜色）
                 </Text>
               </Pressable>
             ) : null}

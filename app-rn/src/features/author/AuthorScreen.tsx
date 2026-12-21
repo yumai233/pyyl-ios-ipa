@@ -34,6 +34,7 @@ import {ShareSheet} from '../../components/ShareSheet';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {fetchAuthorPage, authorPageUrl, type AuthorPageResult, type PublicAuthor, type AuthorStats} from '../../data/remote/authorPage';
 import {fetchInstallCounts} from '../../data/remote/RemoteMarketRepository';
+import {douyinConfigFromUrl, openFollowTarget} from '../../app/follow-links';
 import type {RootStackParamList} from '../../app/navigation/types';
 import type {Design} from '../../domain/types';
 
@@ -143,6 +144,23 @@ export function AuthorScreen() {
 
   const shareUrl = author ? authorPageUrl(author.slug) : '';
 
+  /* FX-2680：作者的外链也走统一跳转。抖音有数字 UID 时直接 snssdk1128:// 进 App 主页，
+     不再把 https 丢给 iOS 开 Safari（安卓之前已靠 App Links 直接进抖音，双端要一致）。 */
+  const openAuthorLink = async (link: {type: string; url: string}) => {
+    if (link.type === 'douyin') {
+      const cfg = douyinConfigFromUrl(link.url);
+      if (cfg) {
+        const res = await openFollowTarget('douyin', cfg);
+        if (res.ok) return;
+      }
+    }
+    try {
+      await Linking.openURL(link.url);
+    } catch {
+      toast.show('打不开这个链接', 'err');
+    }
+  };
+
   const openDesignRef = useRef(0);
   const openDesign = (d: Design) => {
     /* 2026-12-14：从「作者页」再点一款表盘，必须和首页一样有「从卡片长到详情」的动画。
@@ -220,7 +238,7 @@ export function AuthorScreen() {
                       {author.links.slice(0, 4).map((l, i) => (
                         <Pressable
                           key={`${l.type}-${i}`}
-                          onPress={() => void Linking.openURL(l.url).catch(() => toast.show('打不开这个链接', 'err'))}
+                          onPress={() => void openAuthorLink(l)}
                           scaleTo={0.96}
                           style={styles.linkChip}>
                           <Icon name="share" size={12} color="accent" />

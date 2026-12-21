@@ -426,6 +426,44 @@ function rectValue(box, screen, align = "center", pad = 0, alignV = "center", op
   return rectValueFlags(box, screen, `${a}|${v}`, grow, opts);
 }
 
+/* FX-2681（站长：控件槽/步数/心率数字装到手表上缩小非常多）：
+   实测 500 份官方/转换归档：所有动态读数 `*_rect` 的高度都**等于字模帧高**、宽度 = 最多位数 × 帧宽
+   （例：SUGAR ELITE 390 `control_step_rect` 105×30、字模帧 22×30；`step_rect` 78×29、帧 16×29）。
+   我们手绘稿的 rect 以前直接拿编辑器盒子（高≈1.3×字号，比帧高多出 50%+、宽又不够最大位数），
+   固件按 rect 排版/缩放时字就被压小。这里把「随包生成字库」的读数 rect 收成与官方同一套
+   帧格：高 = 帧高、宽 = 最大位数 × 帧宽；锚点（left/right/hcenter、top/vcenter/bottom）沿用原盒子，
+   所以预览里文字的落点不变。源包/模板透传的 rect（importSrc、非 studio 字库）一个字节不动。 */
+const NUMERIC_MAX_DIGITS = {
+  steps: 5, calories: 5, heartRate: 3, battery: 3, floors: 2, elevation: 5,
+  temperature: 3, exercise: 4, complication: 5,
+};
+export function fitStudioNumericRectBox(box, font, fontMetrics, screen, align = "center", alignV = "center", metric = "") {
+  if (!box || !font || !font.folderId || !(fontMetrics instanceof Map)) return box;
+  if (!Object.prototype.hasOwnProperty.call(NUMERIC_MAX_DIGITS, String(metric || ""))) return box;
+  const value = String(font.value || "");
+  if (!value.startsWith("studio\\")) return box;
+  const meter = fontMetrics.get(value) || fontMetrics.get(`studio\\${String(font.folderId || "")}`);
+  const frameW = Number(meter?.w) || 0;
+  const frameH = Number(meter?.h) || 0;
+  if (!(frameW > 0) || !(frameH > 0)) return box;
+  const px = Number(screen) > 0 ? Number(screen) / 800 : 1;
+  if (!(px > 0)) return box;
+  const fw = frameW / px;
+  const fh = frameH / px;
+  const digits = Math.max(1, Number(NUMERIC_MAX_DIGITS[metric]) || 1);
+  const w = fw * digits;
+  const h = fh;
+  const x = Number(box.x) || 0;
+  const y = Number(box.y) || 0;
+  const bw = Math.max(0, Number(box.w) || 0);
+  const bh = Math.max(0, Number(box.h) || 0);
+  const a = align === "left" ? "left" : align === "right" ? "right" : "hcenter";
+  const v = alignV === "top" ? "top" : alignV === "bottom" ? "bottom" : "vcenter";
+  const nx = a === "left" ? x : a === "right" ? x + bw - w : x + (bw - w) / 2;
+  const ny = v === "top" ? y : v === "bottom" ? y + bh - h : y + (bh - h) / 2;
+  return { ...box, x: nx, y: ny, w, h };
+}
+
 /* FX-1337（方案 A）：太阳页跟随源模板直通时，只带这些 chart_* 键；
    几何值按「目标屏 / 源模板屏」缩放，图标/颜色/字体目录原样保留。 */
 const SUN_CHART_KEYS = [
@@ -1944,7 +1982,11 @@ export function buildCorosConfig({
           emit(`control_${def.prefix}_minute_rect`, rectValue(shiftForIcon(minuteBox, id), s, activeParts?.minute?.align || (activeParts?.minute ? align : "left"), 0, activeParts?.minute?.alignV || alignV, activeParts?.minute ? slotRectOpts : null));
         }
       } else if (!iconOnly) {
-        emit(`control_${def.prefix}_rect`, rectValue(shiftForIcon(baseBox, id), s, align, 0, alignV, slotRectOpts));
+        /* FX-2681：随包生成字库的控件槽 rect 收成「最多位数 × 帧宽、高=帧高」；源包透传（slotRectOpts）不动。 */
+        const slotBox0 = shiftForIcon(baseBox, id);
+        /* 只有源包逐项矩形（slotRect）才原样保留；手绘新槽（即使稿子来自导入模板）照同一帧格收齐。 */
+        const slotBox = slotRect ? slotBox0 : fitStudioNumericRectBox(slotBox0, font, fontMetrics, s, align, alignV, def.id);
+        emit(`control_${def.prefix}_rect`, rectValue(slotBox, s, align, 0, alignV, slotRectOpts));
       }
       if (!iconOnly) {
         emit(`control_${def.prefix}_font`, font.value);
@@ -2284,7 +2326,9 @@ export function buildCorosConfig({
       component: c, binding: { ...(d.binding || {}), ...(c.binding || {}) }, style, metric,
     });
     const textBox = iconReserved ? textBoxAfterMetricIcon(box, style, s) : box;
-    const rect = rectValue(textBox, s, alignOf(style), 0, alignVOf(style));
+    /* FX-2681：步数/心率/卡路里等的随包生成字库，rect 高度对齐帧高、宽度 = 最多位数 × 帧宽（与官方模板一致）。 */
+    const rectBox = fitStudioNumericRectBox(textBox, font, fontMetrics, s, alignOf(style), alignVOf(style), metric);
+    const rect = rectValue(rectBox, s, alignOf(style), 0, alignVOf(style));
     if (String(metric).startsWith("weather_") && (c.binding?.showWeatherIcon === true || metric === "weather_temp" || metric === "weather_temp_min" || metric === "weather_temp_max")) {
       addWeatherIcon(c, style, box);
     }
