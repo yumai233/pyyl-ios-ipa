@@ -16,7 +16,7 @@ import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
-import {DEFAULT_PUBLISH_MODEL, PUBLISH_FAMILIES, PUBLISH_MODELS, type PublishModel} from '../../domain/publishModels';
+import {DEFAULT_PUBLISH_MODEL, type PublishModel} from '../../domain/publishModels';
 
 export type PublishMeta = {name: string; description: string; author: string; coverDataUrl?: string};
 export type PublishCompiled = {label: string; detail?: string} | null;
@@ -102,7 +102,11 @@ export function PublishActions({
   /* 2026-12-15（站长）：机型彻底去除 —— 不再让用户选机型；静默沿用已连接手表/初始/默认目标。 */
   /* 2026-12-15（站长）：恢复机型切换 —— 默认已连接手表/默认机型，可手动切到任意机型（按所选分辨率编译）。 */
   const [model, setModel] = useState<PublishModel>(initialModel ?? connectedModel ?? DEFAULT_PUBLISH_MODEL);
-  const [modelOpen, setModelOpen] = useState(false);
+  /* FX-2675（站长：用户连接什么如实显示什么）：连上的手表一变就跟着显示/使用它；没连才用设计目标。 */
+  useEffect(() => {
+    if (connectedModel) setModel(connectedModel);
+  }, [connectedModel?.targetId, connectedModel?.label]);
+  const activeModel = connectedModel ?? model;
   /* FX-2667：不再因为「连上的手表变了」就自动把默认机型改成连接的手表 ——
      表盘自己的目标机型是唯一默认（Link 同口径）；连接了别的表只显示提示和一个手动切换按钮。 */
   const [step, setStep] = useState<1 | 2>(1);
@@ -226,9 +230,6 @@ export function PublishActions({
             </React.Fragment>
           );
         })}
-        <Text variant="label" color="muted2" style={styles.stepLabel}>
-          {step === 1 ? '填写信息' : '安装'}
-        </Text>
       </View>
 
       {step === 1 ? (
@@ -256,89 +257,18 @@ export function PublishActions({
               </Text>
             ) : null}
           </View>
-          {/* FX-2667（站长：「机制我希望和 Link 一样」）：安装机型默认跟表盘自己的目标走，
-              不再因为没连手表/连了别的表就被改成默认或连接机型；已连接的手表只做提示和手动切换按钮。 */}
+          {/* FX-2675（站长：「安装到」只写机型名，不要 family/分辨率、连接状态文案和多余机型入口；
+              用户连接什么如实显示什么，点一下弹蓝牙连接窗口重新连接）。 */}
           <View style={styles.card}>
             <Text variant="caption" weight="700" color="muted" align="center">安装到</Text>
-            <View style={styles.modelCurrent}>
-              <Text variant="secondary" weight="700" color="text">{model.label}</Text>
-              <Text variant="label" color="muted2">
-                {model.family} · {model.resolution}px
-              </Text>
-              {connectedModel ? (
-                <Text variant="label" color={connectedModel.targetId === model.targetId ? 'ok' : 'warn'} align="center">
-                  {connectedModel.targetId === model.targetId
-                    ? '当前已连接的手表'
-                    : `已连接的是 ${connectedModel.label}`}
-                </Text>
-              ) : (
-                <Text variant="label" color="muted2">还没有连接手表</Text>
-              )}
-            </View>
-            {connectedModel ? (
-              <Button
-                label={connectedModel.targetId === model.targetId ? '已选中已连接设备' : `选择已连接设备（${connectedModel.label}）`}
-                variant={connectedModel.targetId === model.targetId ? 'ghost' : 'secondary'}
-                full
-                onPress={() => {
-                  setModel(connectedModel);
-                  setModelOpen(false);
-                }}
-              />
-            ) : null}
             <Pressable
-              onPress={() => setModelOpen(v => !v)}
+              onPress={() => onConnect?.()}
               scaleTo={0.98}
               accessibilityRole="button"
-              accessibilityLabel={modelOpen ? '收起机型列表' : '手动选择机型'}
-              style={styles.manualModel}>
-              <Text variant="label" weight="700" color="muted2">
-                {modelOpen ? '收起机型列表' : connectedModel ? '不是这只表？手动选机型' : '手动选机型'}
-              </Text>
+              accessibilityLabel={`安装到 ${activeModel.label}，点击连接手表`}
+              style={styles.modelCurrent}>
+              <Text variant="secondary" weight="700" color="text">{activeModel.label}</Text>
             </Pressable>
-            {modelOpen ? (
-              <View style={styles.modelList}>
-                {PUBLISH_FAMILIES.map(family => {
-                  const list = PUBLISH_MODELS.filter(item => item.family === family);
-                  if (!list.length) return null;
-                  return (
-                    <View key={family} style={styles.modelGroup}>
-                      <Text variant="label" color="muted2" style={styles.modelFamily}>{family}</Text>
-                      <View style={styles.modelWrap}>
-                        {list.map(item => {
-                          const on = item.label === model.label;
-                          return (
-                            <Pressable
-                              key={`${item.family}-${item.label}`}
-                              onPress={() => {
-                                setModel(item);
-                                setModelOpen(false);
-                              }}
-                              scaleTo={0.97}
-                              accessibilityRole="button"
-                              accessibilityLabel={`选择机型 ${item.label}`}
-                              accessibilityState={{selected: on}}
-                              style={[styles.modelChip, on && styles.modelChipOn]}>
-                              <Text variant="label" weight={700} color={on ? 'accent' : 'text'}>
-                                {item.label}
-                              </Text>
-                              <Text variant="label" color="muted2">
-                                {item.resolution}px
-                              </Text>
-                            </Pressable>
-                          );
-                        })}
-                      </View>
-                    </View>
-                  );
-                })}
-              </View>
-            ) : null}
-            {connectedModel && connectedModel.targetId !== model.targetId ? (
-              <Text variant="label" color="warn" align="center">
-                会按 {model.label} 编译，装到不匹配的手表可能显示异常。
-              </Text>
-            ) : null}
           </View>
         </>
       ) : null}
@@ -365,7 +295,7 @@ export function PublishActions({
                 onConnect?.();
                 return;
               }
-              onInstall(model);
+              onInstall(activeModel);
             }}
             disabled={compiling || installing || publishing}
             accessibilityRole="button"
@@ -441,7 +371,7 @@ export function PublishActions({
                 onConnect?.();
                 return;
               }
-              onInstall(model);
+              onInstall(activeModel);
             }}
           />
           {errors.length ? (
@@ -456,7 +386,7 @@ export function PublishActions({
             </Text>
           ) : null}
           <Text variant="label" color="muted2" align="center">
-            当前机型：{model.label} · {model.resolution}px
+            当前机型：{activeModel.label}
           </Text>
           {installed ? (
             <>
@@ -623,7 +553,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.lg,
     backgroundColor: colors.panel2,
   },
-  /* 「不是这只表？手动选机型」—— 弱化的次级入口，不抢「选择已连接设备」的主路径。 */
+  /* FX-2675：旧的手动机型卡样式保留给历史引用，界面不再渲染。 */
   manualModel: {paddingVertical: 6, paddingHorizontal: space.s},
   modelList: {paddingVertical: 4},
   modelGroup: {paddingTop: 6},

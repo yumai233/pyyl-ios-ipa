@@ -33,11 +33,14 @@ import {VerifiedBadge} from '../../ui/VerifiedBadge';
 import {ShareSheet} from '../../components/ShareSheet';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {fetchAuthorPage, authorPageUrl, type AuthorPageResult, type PublicAuthor, type AuthorStats} from '../../data/remote/authorPage';
+import {fetchInstallCounts} from '../../data/remote/RemoteMarketRepository';
 import type {RootStackParamList} from '../../app/navigation/types';
 import type {Design} from '../../domain/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 const PREVIEW = 8;
+/* FX-2675：作者主页内存缓存 —— 再次打开立即出内容，后台静默刷新（不再等网络才显示）。 */
+const authorPageCache = new Map<string, AuthorPageResult>();
 
 const LINK_LABEL: Record<string, string> = {
   coros: '高驰社区',
@@ -58,32 +61,61 @@ export function AuthorScreen() {
   const {isFavorite, toggle} = useFavorites();
   const slug = String(route.params?.slug || '');
 
-  const [loading, setLoading] = useState(true);
+  const cached = authorPageCache.get(slug);
+  const cachedOk = cached && cached.ok ? cached : null;
+  const [loading, setLoading] = useState(!cachedOk);
   const [error, setError] = useState('');
-  const [author, setAuthor] = useState<PublicAuthor | null>(null);
-  const [designs, setDesigns] = useState<Design[]>([]);
-  const [stats, setStats] = useState<AuthorStats | null>(null);
+  const [author, setAuthor] = useState<PublicAuthor | null>(cachedOk ? cachedOk.author : null);
+  const [designs, setDesigns] = useState<Design[]>(cachedOk ? cachedOk.designs : []);
+  const [stats, setStats] = useState<AuthorStats | null>(cachedOk ? cachedOk.stats : null);
   const [all, setAll] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  /* FX-2678：作者页也展示安装次数（公开安装量聚合口，按作品 key 求和）。 */
+  const [installCounts, setInstallCounts] = useState<Record<string, number>>({});
+  useEffect(() => {
+    let alive = true;
+    void fetchInstallCounts().then(counts => {
+      if (alive) setInstallCounts(counts || {});
+    });
+    return () => {
+      alive = false;
+    };
+  }, [slug]);
 
   const load = useCallback(async () => {
-    setLoading(true);
+    if (!authorPageCache.has(slug)) setLoading(true);
     setError('');
     const res: AuthorPageResult = await fetchAuthorPage(slug);
     if (res.ok) {
+      authorPageCache.set(slug, res);
       setAuthor(res.author);
       setDesigns(res.designs);
       setStats(res.stats);
     } else {
-      setAuthor(null);
-      setError(res.message);
+      if (!authorPageCache.has(slug)) {
+        setAuthor(null);
+        setError(res.message);
+      }
     }
     setLoading(false);
   }, [slug]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    const hit = authorPageCache.get(slug);
+    if (hit && hit.ok) {
+      setAuthor(hit.author);
+      setDesigns(hit.designs);
+      setStats(hit.stats);
+      setError('');
+      setLoading(false);
+    }
+    /* FX-2676（站长：点作者页要立即响应，数据加载后面再说）：
+       先把页面/骨架渲染出来（让导航转场当帧开始），下一拍再发请求解析数据。 */
+    const timer = setTimeout(() => {
+      void load();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [load, slug]);
 
   /* 布局：与首页 / 市场**同一套几何**（cardGeometry）。
      2026-12-14（站长）：「作者页瀑布流的卡片上下间隙跟首页不一样」——
@@ -93,6 +125,16 @@ export function AuthorScreen() {
   const cardWidth = gridCardWidth(width);
 
   const shown = useMemo(() => (all ? designs : designs.slice(0, PREVIEW)), [all, designs]);
+  const totalInstalls = useMemo(() => {
+    const inline = Number((stats as unknown as {installs?: number} | null)?.installs);
+    if (Number.isFinite(inline) && inline > 0) return inline;
+    return designs.reduce((sum, d) => {
+      const key = String(d.key || d.id || '');
+      const own = Number(d.stats?.installs);
+      const count = Number.isFinite(own) && own > 0 ? own : Number(installCounts[key] || 0);
+      return sum + (Number.isFinite(count) ? count : 0);
+    }, 0);
+  }, [designs, installCounts, stats]);
   const avatarUri = author?.avatarUrl
     ? /^https?:\/\//i.test(author.avatarUrl)
       ? author.avatarUrl
@@ -156,7 +198,7 @@ export function AuthorScreen() {
                 <SpinningAvatar name={author.name} uri={avatarUri} size={72} />
                 <View style={styles.heroMain}>
                   <View style={styles.nameRow}>
-                    <Text variant="title" weight="800" numberOfLines={1} style={styles.name}>
+                    <Text variant="secondary" weight="800" numberOfLines={1} style={styles.name}>
                       {author.name}
                     </Text>
                     {author.verified ? <VerifiedBadge note={author.verifiedNote} /> : null}
@@ -194,6 +236,8 @@ export function AuthorScreen() {
 
               <View style={styles.statsRow}>
                 <Stat label="累计获赞" value={stats?.likes ?? 0} />
+                <View style={styles.statDivider} />
+                <Stat label="安装次数" value={totalInstalls} />
                 <View style={styles.statDivider} />
                 <Stat label="已上架" value={stats?.listed ?? designs.length} />
               </View>
@@ -276,7 +320,8 @@ const styles = StyleSheet.create({
   },
   heroMain: {flex: 1, marginLeft: space.m, minWidth: 0, gap: 4},
   nameRow: {flexDirection: 'row', alignItems: 'center', gap: 6},
-  name: {flexShrink: 1},
+  /* FX-2678（站长：作者名字太大了）：从 title(28) 收到 secondary(17) + 800。 */
+  name: {flexShrink: 1, fontSize: 18, lineHeight: 24},
   bio: {lineHeight: 19, marginTop: 2},
   links: {flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6},
   linkChip: {

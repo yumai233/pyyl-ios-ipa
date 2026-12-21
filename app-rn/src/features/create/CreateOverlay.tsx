@@ -21,13 +21,18 @@ import {CreateTabScreen} from './CreateTabScreen';
  */
 export function CreateOverlay({visible, onClose}: {visible: boolean; onClose: () => void}) {
   const [mounted, setMounted] = React.useState(false);
+  /* FX-2676（站长：点加号/创作中心卡死）：先让浮层底色与动画当帧出现，内容下一拍再挂载；
+     即使创作中心内容较重，点击也立刻有视觉响应，不会像整屏卡死。 */
+  const [contentReady, setContentReady] = React.useState(false);
   const p = useSharedValue(0);
 
   React.useEffect(() => {
     if (visible) {
       setMounted(true);
-      return;
+      const timer = setTimeout(() => setContentReady(true), 0);
+      return () => clearTimeout(timer);
     }
+    setContentReady(false);
     if (!mounted) return;
     /* 关闭：等淡出走完再整棵卸载（不再常驻）。 */
     const timer = setTimeout(() => setMounted(false), motionEnabled() ? motionMs(dur.normal) + 80 : 0);
@@ -80,7 +85,9 @@ export function CreateOverlay({visible, onClose}: {visible: boolean; onClose: ()
           底下首页的骨架卡会透出来。现在底色立即可见（不透明），只让内容淡入/上浮。 */}
       <View style={styles.bg} />
       <Animated.View style={[styles.content, animStyle]}>
-        <CreateTabScreen embedded visible={visible} onClose={closeRef.current} />
+        {contentReady ? (
+          <CreateTabScreen embedded visible={visible} onClose={closeRef.current} />
+        ) : null}
       </Animated.View>
     </Animated.View>
   );

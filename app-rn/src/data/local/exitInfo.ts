@@ -8,8 +8,10 @@
  *
  * 只读本应用自己的记录，不联网；拿不到就返回空数组（绝不影响页面）。
  */
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {NativeModules, Platform} from 'react-native';
 import RNFS from 'react-native-fs';
+import {formatBeijingClock} from '../../app/beijingTime';
 
 export type ExitInfo = {
   /** 毫秒时间戳。 */
@@ -27,30 +29,56 @@ export type ExitInfo = {
 
 type Bridge = {list?: () => Promise<ExitInfo[]>};
 
+const EXIT_CLEARED_KEY = 'diag:exit:clearedAt';
+
 export async function readExitInfo(): Promise<ExitInfo[]> {
   if (Platform.OS !== 'android') return [];
   const bridge = (NativeModules as Record<string, Bridge | undefined>).PyylExitInfo;
   if (!bridge?.list) return [];
   try {
     const rows = await bridge.list();
-    return Array.isArray(rows) ? rows : [];
+    const list = Array.isArray(rows) ? rows : [];
+    /* FX-2678：系统退出记录本身不能删，清空时记下截止时间，早于它的不再展示。 */
+    const cutoff = Number(await AsyncStorage.getItem(EXIT_CLEARED_KEY).catch(() => '0')) || 0;
+    return cutoff > 0 ? list.filter(row => Number(row?.at) > cutoff) : list;
   } catch {
     return [];
   }
 }
 
-/** 「12:03:44 · 3 分钟前 · CRASH_NATIVE」。 */export function exitInfoTitle(row: ExitInfo): string {
-  const time = new Date(row.at);
-  const hh = String(time.getHours()).padStart(2, '0');
-  const mm = String(time.getMinutes()).padStart(2, '0');
-  const ss = String(time.getSeconds()).padStart(2, '0');
+/** FX-2678（站长：清空要真的全部清空）：记住清空截止点，旧退出记录不再出现。 */
+export async function clearExitInfo(): Promise<void> {
+  let maxAt = 0;
+  try {
+    const bridge = (NativeModules as Record<string, Bridge | undefined>).PyylExitInfo;
+    if (bridge?.list) {
+      const rows = await bridge.list().catch(() => []);
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const at = Number(row?.at) || 0;
+        if (at > maxAt) maxAt = at;
+      }
+    }
+  } catch {
+    /* 读不到旧记录也至少按当前时间截止 */
+  }
+  const cutoff = Math.max(Date.now(), maxAt + 1);
+  try {
+    await AsyncStorage.setItem(EXIT_CLEARED_KEY, String(cutoff));
+  } catch {
+    /* 忽略 */
+  }
+}
+
+/** 「12:03:44 · 3 分钟前 · CRASH_NATIVE」（时间固定北京时间）。 */
+export function exitInfoTitle(row: ExitInfo): string {
+  const hhmmss = formatBeijingClock(row.at);
   const ago =
     row.agoSec < 90
       ? `${Math.max(1, Math.round(row.agoSec))} 秒前`
       : row.agoSec < 5400
         ? `${Math.round(row.agoSec / 60)} 分钟前`
         : `${Math.round(row.agoSec / 3600)} 小时前`;
-  return `${hh}:${mm}:${ss} · ${ago} · ${row.reasonText || 'UNKNOWN'}`;
+  return `${hhmmss} · ${ago} · ${row.reasonText || 'UNKNOWN'}`;
 }
 
 const JAVA_CRASH_FILE = `${RNFS.DocumentDirectoryPath}/pyyl-java-crash.txt`;

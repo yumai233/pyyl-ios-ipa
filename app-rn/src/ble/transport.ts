@@ -111,6 +111,12 @@ const BLE_STATE_MESSAGE: Record<string, string> = {
 const BLOCK = 4096;
 const VERIFY_ATTEMPTS = 8;
 const VERIFY_INTERVAL = 500;
+/** FX-2677：8 次（约 4s）没等到槽位清单更新时，再给手表 8×250ms 的收尾窗口
+ *  再决定是否整单补发 —— 避免「验证很久后又从头跑一遍」。 */
+const VERIFY_GRACE_ATTEMPTS = 8;
+const VERIFY_GRACE_INTERVAL = 250;
+/** 手表拒绝码 2=busy / 0x14 / 0x2b / 0xfd=暂不接受：短退避重试同一块，不进入 3s+6s 长补发。 */
+const TRANSIENT_REFUSALS = new Set([2, 0x14, 0x2b, 0xfd]);
 const READY_TIMEOUT = 15000;
 const BLOCK_DONE_TIMEOUT = 20000;
 const RESEND_QUIET = 3000;
@@ -137,7 +143,10 @@ export type InstallTiming = {
 export const DEFAULT_INSTALL_TIMING: InstallTiming = {
   readyTimeoutMs: READY_TIMEOUT,
   blockDoneTimeoutMs: BLOCK_DONE_TIMEOUT,
-  verifyAttempts: VERIFY_ATTEMPTS,
+  /* FX-2678（站长：Link 没有最后那步校验）：默认传完即完成，不再 8×500ms 读槽位清单、
+     更不会在“没确认”后整单补发重跑（那会让手表退回默认表盘/进度条重置）。显式传
+     verifyAttempts 的测试/回放仍可走旧核对分支。 */
+  verifyAttempts: 0,
   verifyPauseMs: VERIFY_INTERVAL,
   resendQuietMs: RESEND_QUIET,
   resendCapMs: RESEND_CAP,
@@ -854,7 +863,7 @@ export class BleTransport {
     const ready = await this.waitCancelable(this.waitAck(timing.readyTimeoutMs), shouldCancel);
     if (!ready) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表没有应答（等待 ready）。');
     const readyRefusal = refusalStatus(ready);
-    if (readyRefusal !== null) throw new BleTransportError('BLE_BLOCK_REJECTED', `手表拒绝了这一块（状态 0x${readyRefusal.toString(16).padStart(2, '0')}）。`);
+    if (readyRefusal !== null) throw refusalError(`手表拒绝了这一块（状态 0x${readyRefusal.toString(16).padStart(2, '0')}）。`, readyRefusal);
     if (ackProblem(ready)) throw new BleTransportError('BLE_ACK_BAD', `ready ACK 不合法：${ackProblem(ready)}`);
     if (blocksDone(ready, fileIndex)) return;
     if (ready.length !== 9) throw new BleTransportError('BLE_ACK_BAD', 'ready 阶段要求 9 字节 ACK。');
@@ -886,7 +895,7 @@ export class BleTransport {
     const done = await this.waitCancelable(this.waitAck(timing.blockDoneTimeoutMs), shouldCancel);
     if (!done) throw new BleTransportError('BLE_ACK_TIMEOUT', '手表没有确认这一块。');
     const doneRefusal = refusalStatus(done);
-    if (doneRefusal !== null) throw new BleTransportError('BLE_BLOCK_REJECTED', `手表拒绝了这一块（状态 0x${doneRefusal.toString(16).padStart(2, '0')}）。`);
+    if (doneRefusal !== null) throw refusalError(`手表拒绝了这一块（状态 0x${doneRefusal.toString(16).padStart(2, '0')}）。`, doneRefusal);
     const problem = ackProblem(done);
     if (problem) throw new BleTransportError('BLE_ACK_BAD', `complete ACK 不合法：${problem}`);
     if (!blocksDone(done, fileIndex)) throw new BleTransportError('BLE_BLOCK_REJECTED', '手表拒绝了这一块数据。');
@@ -906,17 +915,20 @@ export class BleTransport {
     if (!this.isConnected) return false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let timedOut = false;
+    /* FX-2675：cap 超时后不再断链，但必须让上一次补发尽快停下（否则它会继续等 ACK、抢走下一次重试的回包）。 */
+    let abandoned = false;
+    const guardCancel = () => abandoned || Boolean(shouldCancel?.());
     const cap = new Promise<boolean>(resolve => {
       timer = setTimeout(() => {
         timedOut = true;
-        void this.closeAfterFailedTransfer();
+        abandoned = true;
         resolve(false);
       }, timing.resendCapMs);
     });
-    const sent = this.sendBlockOnce(header, block, FILE_INDEX, shouldCancel, timing).then(
+    const sent = this.sendBlockOnce(header, block, FILE_INDEX, guardCancel, timing).then(
       () => true,
       error => {
-        if (error instanceof BleTransportError && error.code === 'BLE_CANCELLED') throw error;
+        if (error instanceof BleTransportError && error.code === 'BLE_CANCELLED') return false;
         return false;
       },
     );
@@ -1083,25 +1095,47 @@ export class BleTransport {
         const blockIndex = Math.floor(offset / BLOCK);
         const piece = plan.blocks[blockIndex];
         if (!piece || piece.offset !== offset) throw new BleTransportError('BLE_WRITE_FAILED', '传输计划分块不一致，已停止。');
-        try {
-          await this.sendBlockOnce(piece.header, piece.block, FILE_INDEX, shouldCancel, timing);
-        } catch (error) {
-          if (
-            error instanceof BleTransportError &&
-            error.code === 'BLE_CANCELLED'
-          ) {
-            throw error;
+        let blockAttempts = 0;
+        for (;;) {
+          try {
+            await this.sendBlockOnce(piece.header, piece.block, FILE_INDEX, shouldCancel, timing);
+            break;
+          } catch (error) {
+            if (
+              error instanceof BleTransportError &&
+              error.code === 'BLE_CANCELLED'
+            ) {
+              throw error;
+            }
+            /* FX-2675（站长：卡在某个进度后恢复同步应继续上传）：补发 cap 超时不再立刻断链；
+               只要链路还在就继续重试同一块（最多 maxResends*2 轮），手表恢复应答后从当前 offset 继续。 */
+            /* FX-2677：手表回「忙 / 暂不接受」时短退避重试同一块（几百毫秒），
+               不再等 3s 静默 + 6s cap（站长实测卡在 4% 要等八九秒、手表还退回主界面）。 */
+            const refusal = Number((error as {refusal?: number} | null)?.refusal);
+            if (TRANSIENT_REFUSALS.has(refusal) && blockAttempts < 5) {
+              blockAttempts += 1;
+              await this.pause(Math.min(600, 80 * blockAttempts), shouldCancel);
+              continue;
+            }
+            blockAttempts += 1;
+            if (!this.isConnected) throw error;
+            if (recovered.length >= timing.maxResends || blockAttempts > timing.maxResends * 2) throw error;
+            if (!(await this.resendAfterFailure(piece.header, piece.block, shouldCancel, timing))) {
+              if (!this.isConnected) throw error;
+              continue;
+            }
+            recovered.push(blockIndex + 1);
+            break;
           }
-          if (recovered.length >= timing.maxResends || !(await this.resendAfterFailure(piece.header, piece.block, shouldCancel, timing))) {
-            throw error;
-          }
-          recovered.push(blockIndex + 1);
         }
         if (refilling) refilledBlocks.push(blockIndex + 1);
         offset += piece.length;
         onProgress(offset, file.length);
       }
 
+      /* FX-2678（站长：Link 发送完就结束，没有“正在验证安装结果”和重跑一遍）：
+         默认 verifyAttempts=0 直接返回传输完成；只有显式要求核对的回放/测试才走下面旧分支。 */
+      if (timing.verifyAttempts > 0) {
       onStage('verify');
       onPhase('正在验证安装结果…');
       for (let check = 0; check < timing.verifyAttempts; check++) {
@@ -1116,6 +1150,22 @@ export class BleTransport {
         }
         await this.pause(timing.verifyPauseMs, shouldCancel);
       }
+      /* FX-2677：再给一个短收尾窗口（8×250ms）等手表把槽位清单写完，
+         确认就正常返回，避免刚验证完就整单补发再跑一遍。 */
+      if (!refilling && timing.verifyAttempts >= VERIFY_ATTEMPTS) {
+        for (let extra = 0; extra < VERIFY_GRACE_ATTEMPTS; extra++) {
+          await this.pause(VERIFY_GRACE_INTERVAL, shouldCancel);
+          this.checkCancel(shouldCancel);
+          const ids = await this.waitCancelable(this.readSlotsNow(), shouldCancel);
+          if ((ids[slot] >>> 0) === (faceId >>> 0)) {
+            return {
+              verification: expectedFaceId === faceId ? INSTALL_VERIFICATION.TRANSFER_ONLY : INSTALL_VERIFICATION.INVENTORY,
+              resends: recovered.length,
+              refilledBlocks,
+            };
+          }
+        }
+      }
       if (refilling || !this.isConnected) {
         throw new BleTransportError(
           'BLE_NOT_CONFIRMED',
@@ -1127,6 +1177,13 @@ export class BleTransport {
       offset = 0;
       onStage('transfer');
       onPhase('正在补发表盘数据…');
+      continue;
+      }
+      return {
+        verification: INSTALL_VERIFICATION.TRANSFER_ONLY,
+        resends: recovered.length,
+        refilledBlocks,
+      };
     }
   }
 }
@@ -1142,6 +1199,12 @@ function refusalStatus(ack: Uint8Array): number | null {
   return ack && ack.length === 4 && (ack[1] & 0xff) === 0 && (ack[2] & 0xff) === (ack[3] & 0xff)
     ? (ack[2] & 0xff)
     : null;
+}
+
+function refusalError(message: string, refusal: number): BleTransportError {
+  const error = new BleTransportError('BLE_BLOCK_REJECTED', message) as BleTransportError & {refusal?: number};
+  error.refusal = refusal;
+  return error;
 }
 
 function ackProblem(ack: Uint8Array): string {

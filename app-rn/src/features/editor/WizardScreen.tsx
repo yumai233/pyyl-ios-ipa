@@ -105,7 +105,7 @@ import {
   withAutoContrast,
   type WallpaperTone,
 } from './wizard/wallpaperTone';
-import {aodFollowLightLayers, componentOfLayer, simpleAodBackgroundOverscan, simpleBackgroundOverscan, sourceDateAddConflict} from '../../editor-core/designFromEditor.mjs';
+import {aodFollowLightLayers, componentOfLayer, dedupeSingletonLayers, simpleAodBackgroundOverscan, simpleBackgroundOverscan, sourceDateAddConflict} from '../../editor-core/designFromEditor.mjs';
 import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
 import {
@@ -122,6 +122,26 @@ type Nav = NativeStackNavigationProp<RootStackParamList>;
 const HISTORY = 30;
 /* 2026-12-18：连续 2 次改动就立刻落盘（站长：做两步操作就该存一下）。 */
 const AUTOSAVE_EDITS = 2;
+
+/** FX-2675：息屏默认 follow（跟随亮屏）。第 6/7 步展示的是同一份亮屏层（排除前景图）；
+ *  真正对息屏做任何编辑前先物化一份 custom 层，之后才是独立息屏。 */
+function materializeAodDesign(design: EditorDesign): EditorDesign {
+  if (!design || design.aod.mode === 'custom') return design;
+  return {
+    ...design,
+    aod: {
+      ...design.aod,
+      mode: 'custom',
+      layers: (aodFollowLightLayers(design.layers) as Layer[]).map(layer => ({...layer})),
+    },
+  };
+}
+
+function effectiveAodLayers(design: EditorDesign | null): Layer[] {
+  if (!design) return [];
+  if (design.aod.mode === 'custom') return design.aod.layers;
+  return (aodFollowLightLayers(design.layers) as Layer[]).map(layer => ({...layer}));
+}
 
 function draftOf(design: EditorDesign, step: string): Draft {
   return {
@@ -610,12 +630,19 @@ export function WizardScreen() {
         aod: rawAod && Array.isArray(rawAod.layers)
           ? rawAod
           : {
-              mode: 'custom' as const,
+              mode: 'follow' as const,
               backgroundColor: rawAod?.backgroundColor || '#000000',
               layers: [],
             },
       };
       const migratedDesign = migrateSplitDateDesign(migrateSourceEditModel(base as any).design as EditorDesign);
+      /* FX-2677：旧稿/快速连点可能留下重复的控件槽或电量层（数据层+图标层各只该一份），
+         载入时统一去重，画布与表上不再叠两层。 */
+      migratedDesign.layers = dedupeSingletonLayers(migratedDesign.layers || []);
+      if (migratedDesign.aod?.layers) {
+        migratedDesign.aod = {...migratedDesign.aod, layers: dedupeSingletonLayers(migratedDesign.aod.layers)};
+      }
+      latest.current = {design: migratedDesign, step: latest.current.step};
       setDesign(migratedDesign);
       mark('wizard:load:ok');
       const wantedRaw = (route.params?.startStep || (pending ? 'style' : draft?.wizardStep) || 'model') as StepId;
@@ -679,8 +706,9 @@ export function WizardScreen() {
   useEffect(() => {
     if (!design) return;
     if (step !== 'aodStyle' && step !== 'aodElements') return;
-    if (selectedAod && design.aod.layers.some(l => l.id === selectedAod && l.visible !== false)) return;
-    const first = design.aod.layers.find(l => l.visible !== false);
+    const aodLayersNow = effectiveAodLayers(design);
+    if (selectedAod && aodLayersNow.some(l => l.id === selectedAod && l.visible !== false)) return;
+    const first = aodLayersNow.find(l => l.visible !== false);
     if (first) setSelectedAod(first.id);
     else if (selectedAod) setSelectedAod(null);
   }, [design, step, selectedAod]);
@@ -895,7 +923,11 @@ export function WizardScreen() {
         setHistory(h => [...h, design].slice(-HISTORY));
         setFuture([]);
       }
-      setDesign({...markEdited(withExplicitSourceDeletions(design, next)), updatedAt: new Date().toISOString()});
+      /* FX-2677：同步回写 latest —— 连续快速点「添加」时下一次调用拿到的是最新稿，
+         不会基于旧 state 再叠一层（以前会叠出两个控件槽 / 两套电量）。 */
+      const stamped = {...markEdited(withExplicitSourceDeletions(design, next)), updatedAt: new Date().toISOString()};
+      latest.current = {...latest.current, design: stamped};
+      setDesign(stamped);
     },
     [design],
   );
@@ -958,7 +990,9 @@ export function WizardScreen() {
         : patch;
       /* FX-2672：控件槽的图标是独立图层 —— 「显示图标」开关不再把图标重新绑回数据层：
          打开时显示/创建 sibling 图标层，关闭时隐藏它；改指标/预览页时同步给图标层。 */
-      const scopeLayers = scope === 'aod' ? cur.aod.layers : cur.layers;
+      /* FX-2675：息屏默认 follow —— 第 6/7 步操作的是物化后的 aod 层。 */
+      const curForScope = scope === 'aod' ? materializeAodDesign(cur) : cur;
+      const scopeLayers = scope === 'aod' ? curForScope.aod.layers : curForScope.layers;
       const curLayer = scopeLayers.find(l => l.id === id);
       let extraLayerOps: ((layers: Layer[]) => Layer[]) | null = null;
       if (curLayer && curLayer.kind === 'slot') {
@@ -1016,8 +1050,8 @@ export function WizardScreen() {
       const nextDesign = markEdited(
         scope === 'aod'
           /* V2-14：对息屏层做任何编辑（含拖动/改样式）都切到 custom —— follow 态下改层不能没生效。 */
-          ? {...cur, aod: {...cur.aod, mode: 'custom', layers: apply(cur.aod.layers)}}
-          : {...cur, layers: apply(cur.layers)},
+          ? {...curForScope, aod: {...curForScope.aod, mode: 'custom', layers: apply(curForScope.aod.layers)}}
+          : {...curForScope, layers: apply(curForScope.layers)},
       );
       const stamped = {...nextDesign, updatedAt: new Date().toISOString()};
       latest.current = {...latest.current, design: stamped};
@@ -1051,26 +1085,37 @@ export function WizardScreen() {
     setDesign(nextDesign);
   };
 
-  const addLayer = (kind: LayerKind, extra?: Partial<Layer>): Layer => {
-    const base: Layer = {...makeLayer(kind, design ? design.layers.length + 1 : 1), ...extra};
+  const addLayer = (kind: LayerKind, extra?: Partial<Layer>, scope: 'light' | 'aod' = 'light'): Layer => {
+    const cur = latest.current.design ?? design;
+    if (!cur) {
+      const base: Layer = {...makeLayer(kind, 1), ...extra};
+      return base;
+    }
+    const baseDesign = scope === 'aod' ? materializeAodDesign(cur) : cur;
+    const baseLayers = scope === 'aod' ? baseDesign.aod.layers : baseDesign.layers;
+    const base: Layer = {...makeLayer(kind, baseLayers.length + 1), ...extra};
     /* FX-2237：新组件按壁纸明暗自动给黑/白 + 阴影（网页 FX-1975 同一规则）；
        用户显式传了颜色时尊重用户。 */
     const toned = !extra?.color && !extra?.textGradient?.enabled ? withAutoContrast(base, wallpaperTone) : base;
     /* FX-2178 / FX-2237：自动避开已有元素 + 保证落在圆内。 */
-    const layer: Layer = design ? placeLayer(design.layers, toned) : toned;
-    if (!design) return layer;
-    if (SINGLETON_KINDS.includes(kind) && design.layers.some(l => l.kind === kind)) {
+    const layer: Layer = placeLayer(baseLayers, toned);
+    if (SINGLETON_KINDS.includes(kind) && baseLayers.some(l => l.kind === kind)) {
       toast.show('这个元素只能有一个', 'normal');
-      return design.layers.find(l => l.kind === kind) as Layer;
+      return baseLayers.find(l => l.kind === kind) as Layer;
     }
     /* FX-2634（拍案 8-A）：官方源模板已有全局日期键时，不再叠同组日期层（源稿配置优先会盖掉新层）。 */
-    const dateConflict = sourceDateAddConflict(design, kind, extra);
+    const dateConflict = sourceDateAddConflict(cur, kind, extra);
     if (dateConflict) {
       toast.show(`源模板已带${dateConflict}的全局日期键，再添加会被源稿配置覆盖；请直接编辑原有日期元素`, 'err');
-      return (design.layers.find(l => l.kind === kind) || design.layers[0] || base) as Layer;
+      return (baseLayers.find(l => l.kind === kind) || baseLayers[0] || base) as Layer;
     }
-    commit({...design, layers: [...design.layers, layer]});
-    setSelectedLight(layer.id);
+    if (scope === 'aod') {
+      commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers: [...baseLayers, layer]}});
+      setSelectedAod(layer.id);
+    } else {
+      commit({...baseDesign, layers: [...baseLayers, layer]});
+      setSelectedLight(layer.id);
+    }
     if (kind === 'time') {
       toast.show('时间加好了，下一步能改样式', 'normal');
     } else if (kind === 'date') {
@@ -1085,9 +1130,11 @@ export function WizardScreen() {
    * 结果只剩冒号；再点一次又把上一块冒号留在画面里（看起来像被烘焙）。
    * 这里同一笔 commit 全部写入；已存在的同类（时/分/秒）跳过，冒号复用已有的那块。
    */
-  const addLayers = (entries: {kind: LayerKind; extra?: Partial<Layer>}[]) => {
-    if (!design || !entries.length) return;
-    let layers = design.layers;
+  const addLayers = (entries: {kind: LayerKind; extra?: Partial<Layer>}[], scope: 'light' | 'aod' = 'light') => {
+    const cur = latest.current.design ?? design;
+    if (!cur || !entries.length) return;
+    const baseDesign = scope === 'aod' ? materializeAodDesign(cur) : cur;
+    let layers = scope === 'aod' ? baseDesign.aod.layers : baseDesign.layers;
     /* 拆分布局时把旧的"整段时间"层移除，避免整段 + 拆分两份叠在一起。 */
     if (entries.some(e => e.kind === 'hours')) layers = layers.filter(l => l.kind !== 'time');
     const added: Layer[] = [];
@@ -1111,7 +1158,7 @@ export function WizardScreen() {
       const kind = entry.kind;
       if (kind !== 'text' && layers.some(l => sameRole(l, kind, entry.extra))) continue;
       if (kind === 'text' && entry.extra?.textLocked && layers.some(l => l.textLocked && l.text === entry.extra?.text)) continue;
-      const dateConflict = sourceDateAddConflict(design, kind, entry.extra);
+      const dateConflict = sourceDateAddConflict(cur, kind, entry.extra);
       if (dateConflict) {
         toast.show(`源模板已带${dateConflict}的全局日期键，再添加会被源稿配置覆盖；请直接编辑原有日期元素`, 'err');
         continue;
@@ -1134,7 +1181,18 @@ export function WizardScreen() {
       const iconAdded = added.find(l => l.kind === kind && l.iconOnly === true);
       if (dataAdded && iconAdded) layers = layoutSplitMetricPair(layers, dataAdded.id, iconAdded.id, kind);
     }
-    commit({...design, layers});
+    if (scope === 'aod') {
+      commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
+      setSelectedAod(
+        splitTime
+          ? (added.find(l => l.kind === 'hours')?.id ?? added[0].id)
+          : splitDate
+            ? (added.find(l => l.datePart === 'month')?.id ?? added[0].id)
+            : (added.find(l => !l.iconOnly)?.id ?? added[added.length - 1].id),
+      );
+      return;
+    }
+    commit({...baseDesign, layers});
     setSelectedLight(
       splitTime
         ? (added.find(l => l.kind === 'hours')?.id ?? added[0].id)
@@ -1146,7 +1204,8 @@ export function WizardScreen() {
 
   const removeLayer = (scope: 'light' | 'aod', id: string) => {
     if (!design) return;
-    const source = scope === 'aod' ? design.aod.layers : design.layers;
+    const base = scope === 'aod' ? materializeAodDesign(design) : design;
+    const source = scope === 'aod' ? base.aod.layers : base.layers;
     const one = source.find(l => l.id === id);
     if (one?.locked) {
       toast.show('先解锁再删除', 'normal');
@@ -1154,32 +1213,33 @@ export function WizardScreen() {
     }
     if (scope === 'aod') {
       if (selectedAod === id) setSelectedAod(null);
-      commit({...design, aod: {...design.aod, mode: 'custom', layers: design.aod.layers.filter(l => l.id !== id)}});
+      commit({...base, aod: {...base.aod, mode: 'custom', layers: base.aod.layers.filter(l => l.id !== id)}});
     } else {
       if (selectedLight === id) setSelectedLight(null);
       /* 删亮屏元素时把同 id 的息屏覆盖一起删 —— 否则它会以「息屏专属组件」的身份复活。 */
-      const aod = design.aod.mode === 'custom'
-        ? {...design.aod, layers: design.aod.layers.filter(l => l.id !== id)}
-        : design.aod;
-      commit({...design, layers: design.layers.filter(l => l.id !== id), aod});
+      const aod = base.aod.mode === 'custom'
+        ? {...base.aod, layers: base.aod.layers.filter(l => l.id !== id)}
+        : base.aod;
+      commit({...base, layers: base.layers.filter(l => l.id !== id), aod});
     }
   };
 
   const moveLayer = (scope: 'light' | 'aod', id: string, dir: -1 | 1) => {
     if (!design) return;
-    const source = scope === 'aod' ? design.aod.layers : design.layers;
+    const base = scope === 'aod' ? materializeAodDesign(design) : design;
+    const source = scope === 'aod' ? base.aod.layers : base.layers;
     const i = source.findIndex(l => l.id === id);
     const j = i + dir;
     if (i < 0 || j < 0 || j >= source.length) return;
     const list = source.slice();
     [list[i], list[j]] = [list[j], list[i]];
-    if (scope === 'aod') commit({...design, aod: {...design.aod, mode: 'custom', layers: list}});
-    else commit({...design, layers: list});
+    if (scope === 'aod') commit({...base, aod: {...base.aod, mode: 'custom', layers: list}});
+    else commit({...base, layers: list});
   };
 
   const toggleVisible = (scope: 'light' | 'aod', id: string) => {
     if (!design) return;
-    const source = scope === 'aod' ? design.aod.layers : design.layers;
+    const source = scope === 'aod' ? effectiveAodLayers(design) : design.layers;
     const one = source.find(l => l.id === id);
     if (!one) return;
     patchLayer(id, {visible: !one.visible}, scope, true);
@@ -1328,7 +1388,7 @@ export function WizardScreen() {
     });
     if (id === 'style' && design && !selectedLight) setSelectedLight(design.layers[0]?.id ?? null);
     if (id === 'aodStyle' && design && !selectedAod) {
-      const firstAod = design.aod.layers.find(l => l.visible !== false);
+      const firstAod = effectiveAodLayers(design).find(l => l.visible !== false);
       setSelectedAod(firstAod?.id ?? null);
     }
   };
@@ -2169,6 +2229,7 @@ export function WizardScreen() {
   const dragUriKeys = useRef<{base: string; sprite: string}>({base: '', sprite: ''});
   const dragCache = useRef<{id: string; key: string; uri: string} | null>(null);
   const dragLayerCache = useRef<{id: string; key: string; uri: string} | null>(null);
+  const dragPreheatRef = useRef<{id: string; key: string} | null>(null);
   const dragScope: 'light' | 'aod' = step === 'aodElements' || step === 'aodStyle' ? 'aod' : 'light';
   const dragKeyFor = useCallback((id: string) => dragFrameKeyOf({
     updatedAt: design?.updatedAt ?? '',
@@ -2245,6 +2306,14 @@ export function WizardScreen() {
        两张引擎图，和主预览抢同一个 WebView，连续点图标的 −/+ 时越点越慢。 */
     const timer = setTimeout(() => {
       const gen = dragGate.begin(dragBaseKey);
+      let pending = (baseReady ? 0 : 1) + (layerReady ? 0 : 1);
+      if (pending > 0) dragPreheatRef.current = {id, key: dragBaseKey};
+      const doneOne = () => {
+        pending -= 1;
+        if (pending <= 0 && dragPreheatRef.current?.id === id && dragPreheatRef.current?.key === dragBaseKey) {
+          dragPreheatRef.current = null;
+        }
+      };
       /* 预渲染完成也写进 state：画布上隐藏挂载的 Image 立刻开始解码，
          真正起手拖动时底图/切片已经解码完成，不会换 URI 才去加载而闪一下。 */
       if (!baseReady) {
@@ -2254,7 +2323,8 @@ export function WizardScreen() {
               setDragBaseUri(uri);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(doneOne);
       }
       if (!layerReady) {
         void renderDragLayer(id, gen)
@@ -2263,9 +2333,10 @@ export function WizardScreen() {
               setDragSpriteUri(uri);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(doneOne);
       }
-    }, 280);
+    }, 120);
     return () => clearTimeout(timer);
   }, [editingLayer, dragging, settleDrag, dragBaseKey, renderDragBase, renderDragLayer, dragGate]);
 
@@ -2291,8 +2362,9 @@ export function WizardScreen() {
       sprite: spriteUsable ? keyAtStart : '',
     };
     /* 同一拖动代次共享给底图与切片。分别 begin 会让后一个请求作废前一个。 */
-    const gen = (!baseUsable || !spriteUsable) ? dragGate.begin(keyAtStart) : null;
-    if (!baseUsable && gen !== null) {
+    const preheating = dragPreheatRef.current?.id === id && dragPreheatRef.current?.key === keyAtStart;
+    const gen = (!preheating && (!baseUsable || !spriteUsable)) ? dragGate.begin(keyAtStart) : null;
+    if (!preheating && !baseUsable && gen !== null) {
       void renderDragBase(id, gen, keyAtStart)
         .then(uri => {
           if (uri && dragGate.isCurrent(gen, keyAtStart) && dragIdRef.current === id && dragBaseKeyRef.current === keyAtStart) {
@@ -2302,7 +2374,7 @@ export function WizardScreen() {
         })
         .catch(() => {});
     }
-    if (!spriteUsable && gen !== null) {
+    if (!preheating && !spriteUsable && gen !== null) {
       void renderDragLayer(id, gen, keyAtStart)
         .then(uri => {
           if (uri && dragGate.isCurrent(gen, keyAtStart) && dragIdRef.current === id && dragBaseKeyRef.current === keyAtStart) {
@@ -2648,6 +2720,20 @@ export function WizardScreen() {
             ) : null}
           </View>
           <View style={styles.stageRow}>
+          {/* FX-2675（站长：网格/对齐不要叠在表盘画面上，移到两侧去）：两侧独立按钮列。 */}
+          {isEditingStep && !previewOverride ? (
+            <View style={styles.stageSide}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="网格"
+                accessibilityState={{selected: gridOn}}
+                onPress={() => setGridOn(v => !v)}
+                style={[styles.stageToolPill, gridOn && styles.stageToolPillOn]}>
+                <Icon name="shape" size={14} color={gridOn ? 'accent' : 'muted'} />
+                <Text variant="label" weight="600" color={gridOn ? 'accent' : 'muted'}>网格</Text>
+              </Pressable>
+            </View>
+          ) : <View style={styles.stageSide} />}
           <View style={styles.canvasSlot}>
             <View style={{width: canvasSize, height: canvasSize}}>
               <GestureDetector gesture={photoGesture}>
@@ -2769,31 +2855,6 @@ export function WizardScreen() {
               ) : null}
                 </View>
               </GestureDetector>
-              {/* FX-2658：工具左上角网格 / 右上角对齐（对齐开启后拖动与改尺寸都吸附边缘/中心/同尺寸）。 */}
-              {isEditingStep && !previewOverride ? (
-                <>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="网格"
-                    accessibilityState={{selected: gridOn}}
-                    onPress={() => setGridOn(v => !v)}
-                    containerStyle={styles.stageToolTL}
-                    style={[styles.stageToolPill, gridOn && styles.stageToolPillOn]}>
-                    <Icon name="shape" size={14} color={gridOn ? 'accent' : 'muted'} />
-                    <Text variant="label" weight="600" color={gridOn ? 'accent' : 'muted'}>网格</Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="对齐"
-                    accessibilityState={{selected: snapOn}}
-                    onPress={() => setSnapOn(v => !v)}
-                    containerStyle={styles.stageToolTR}
-                    style={[styles.stageToolPill, snapOn && styles.stageToolPillOn]}>
-                    <Icon name="sliders" size={14} color={snapOn ? 'accent' : 'muted'} />
-                    <Text variant="label" weight="600" color={snapOn ? 'accent' : 'muted'}>对齐</Text>
-                  </Pressable>
-                </>
-              ) : null}
               {/* FX-2656：控件槽多页时右下角显示「下一页」，点一下切下一页，一次只画当前那一页。
                   FX-2669：外观改为两编辑器共用的 StageNextButton（Link 风格悬浮按钮，不再画拟真表键）。 */}
               {controlPagesInfo.pages.length > 1 && !stageAod && !previewOverride ? (
@@ -2801,6 +2862,19 @@ export function WizardScreen() {
               ) : null}
             </View>
           </View>
+          {isEditingStep && !previewOverride ? (
+            <View style={styles.stageSide}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="对齐"
+                accessibilityState={{selected: snapOn}}
+                onPress={() => setSnapOn(v => !v)}
+                style={[styles.stageToolPill, snapOn && styles.stageToolPillOn]}>
+                <Icon name="sliders" size={14} color={snapOn ? 'accent' : 'muted'} />
+                <Text variant="label" weight="600" color={snapOn ? 'accent' : 'muted'}>对齐</Text>
+              </Pressable>
+            </View>
+          ) : <View style={styles.stageSide} />}
           </View>
           {/* 2026-12-15（站长）：亮屏/息屏开关固定左下、删除固定右下；
               始终占同样的高度，切换模式时表盘不会上下跳。 */}
@@ -2952,19 +3026,33 @@ export function WizardScreen() {
           />
         ) : null}
         {step === 'aodElements' ? (
-          <AodStep
-            design={design}
-            selectedId={selectedAod}
-            onAddAodLayer={addAodLayer}
-            onSelect={setSelectedAod}
-            onFollowLight={followLightInAod}
-            mip={mip}
-          />
+          <>
+            {mip ? (
+              <Text variant="label" color="warn" style={styles.aodMipNote}>
+                你当前选择的是 M 屏（MIP）：可以继续编辑息屏，但装到你的手表上不会显示；这些内容可用于以后上架网页供 A 屏用户下载。
+              </Text>
+            ) : null}
+            {/* FX-2675（站长：第 6 步能添加的元素界面应与第 3 步亮屏添加元素一致；息屏默认跟随亮屏）：
+                直接复用 ElementsStep，数据源是「当前生效的息屏层」（follow 时就是亮屏层，编辑即物化）。 */}
+            <ElementsStep
+              design={{...design, layers: effectiveAodLayers(design)}}
+              selectedId={selectedAod}
+              onAdd={(kind, extra) => addLayer(kind, extra, 'aod')}
+              onAddMany={entries => addLayers(entries, 'aod')}
+              onSelect={setSelectedAod}
+              onDelete={id => removeLayer('aod', id)}
+              onPatch={(id, patch) => patchLayer(id, patch, 'aod', true)}
+            />
+          </>
         ) : null}
         {step === 'aodStyle' ? (
-          design.aod.layers.length ? (
+          effectiveAodLayers(design).length ? (
             <StyleStep
-              design={design}
+              design={{
+                ...design,
+                layers: effectiveAodLayers(design),
+                aod: {...design.aod, mode: 'custom', layers: effectiveAodLayers(design)},
+              }}
               scope="aod"
               selectedId={selectedAod}
               onSelect={setSelectedAod}
@@ -2980,7 +3068,7 @@ export function WizardScreen() {
           ) : (
             <View style={styles.aodEmpty}>
               <Text variant="caption" color="muted">
-                息屏元素还是空的。回到第 6 步点「跟随亮屏」把亮屏元素搬过来，或在那里直接加息屏元素。
+                息屏元素还是空的。回到第 6 步添加元素。
               </Text>
             </View>
           )
@@ -3510,7 +3598,7 @@ const styles = StyleSheet.create({
   hint: {paddingHorizontal: space.screenPadding, marginTop: space.xs},
   stage: {alignItems: 'center', paddingTop: 4, backgroundColor: colors.panel2},
   stageTopRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 26, gap: 6, paddingHorizontal: space.m, marginBottom: 2},
-  stageRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.s},
+  stageRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
   stageActionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3541,19 +3629,17 @@ const styles = StyleSheet.create({
   captionRow: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.s, marginBottom: space.m},
   captionDot: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.ok},
   canvasWrap: {alignItems: 'center', marginTop: 0},
-  /* FX-2658：画布角落的网格 / 对齐按钮。 */
-  stageToolTL: {position: 'absolute', left: 6, top: 6, zIndex: 6},
-  stageToolTR: {position: 'absolute', right: 6, top: 6, zIndex: 6},
-  /* FX-2664：与下方 stageActionBtn 同一形态（36 高 / 18 圆角 / line 描边 / panel 底 / 600 字重），不再自成一款小胶囊。 */
+  /* FX-2675：网格 / 对齐按钮移到画布两侧（不再叠在表盘画面上）。 */
+  stageSide: {width: 40, alignItems: 'center', justifyContent: 'center'},
   stageToolPill: {
-    flexDirection: 'row',
+    flexDirection: 'column',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
-    minWidth: 72,
-    height: 36,
-    paddingHorizontal: 12,
-    borderRadius: 18,
+    gap: 2,
+    width: 38,
+    height: 44,
+    paddingHorizontal: 0,
+    borderRadius: 14,
     backgroundColor: colors.panel,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
@@ -3563,6 +3649,7 @@ const styles = StyleSheet.create({
   gridLineH: {position: 'absolute', left: 0, right: 0, height: 1, backgroundColor: 'rgba(255,90,31,0.24)'},
   /* FX-2669：旧拟真表键三件套已删（唯一形态 = components/StageNextButton）。 */
   aodEmpty: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
+  aodMipNote: {paddingHorizontal: 12, paddingTop: 8, lineHeight: 17},
   publish: {paddingHorizontal: space.screenPadding, paddingTop: space.l, gap: space.s},
   summary: {marginBottom: space.s, lineHeight: 18},
   simHint: {marginTop: space.s},
@@ -3675,7 +3762,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: space.m,
   },
-  publishBack: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
+  publishBack: {width: 72, height: 36, alignItems: 'center', justifyContent: 'center'},
   publishTitle: {flex: 1, textAlign: 'center'},
   publishErrorBox: {
     flexDirection: 'row',

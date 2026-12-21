@@ -18,6 +18,7 @@ import {Button} from '../ui/Button';
 import {Pressable} from '../ui/Pressable';
 import {Sheet} from '../ui/Sheet';
 import {markAppStart, readLastCrashSinceStart, type CrashEntry} from './crashLog';
+import {formatBeijingTime} from './beijingTime';
 
 const KIND_LABEL: Record<CrashEntry['kind'], string> = {
   error: '未捕获异常',
@@ -54,7 +55,7 @@ export function CrashNotice() {
   const share = () => {
     if (!entry) return;
     const text = [
-      `时间：${entry.at}`,
+      `时间：${formatBeijingTime(entry.at)}（北京时间）`,
       `类型：${KIND_LABEL[entry.kind] ?? entry.kind}`,
       entry.route ? `最后页面：${entry.route}` : '',
       `错误：${entry.message}`,
@@ -98,7 +99,7 @@ export function CrashNotice() {
           {entry ? (
             <ScrollView style={styles.log} showsVerticalScrollIndicator={false}>
               <Text variant="label" color="muted2">
-                {entry.at}
+                {formatBeijingTime(entry.at)}
                 {entry.route ? ` · 最后页面 ${entry.route}` : ''}
               </Text>
               <Text variant="caption" weight="700" color="err" style={styles.kind}>

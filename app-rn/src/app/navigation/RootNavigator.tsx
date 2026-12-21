@@ -19,6 +19,7 @@ import {MarketScreen} from '../../features/market/MarketScreen';
 import {EngageScreen} from '../../features/engage/EngageScreen';
 import {DetailScreen} from '../../features/detail/DetailScreen';
 import {TabFade} from '../../ui/TabFade';
+import {TabIconBounce} from '../../ui/TabIconBounce';
 import {AuthorScreen} from '../../features/author/AuthorScreen';
 import {EditorProScreen} from '../../features/editor-pro/EditorProScreen';
 import {LoginPromptHost} from '../LoginPromptHost';
@@ -111,6 +112,7 @@ const FLOATING_BAR_HEIGHT = nav.height;
 function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpenCreate: () => void}) {
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
+  const [tabPulse, setTabPulse] = React.useState(0);
   const barWidth = Math.min(width - 32, 520);
   /* FX-2237i：iOS 底部安全区比安卓大，再叠 +8 会把胶囊推得太高；这里只保留一部分安全区。 */
   const ios = Platform.OS === 'ios';
@@ -137,6 +139,7 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
         accessibilityLabel={meta.label}
         accessibilityState={{selected: focused}}
         onPress={() => {
+          setTabPulse(v => v + 1);
           const event = navigation.emit({type: 'tabPress', target: route.key, canPreventDefault: true});
           if (!focused && !event.defaultPrevented) {
             navigation.navigate(route.name as never);
@@ -144,10 +147,12 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
         }}
         style={({pressed}) => [styles.barItem, pressed && styles.barItemPressed]}>
         <View style={styles.barItemInner}>
-          <View style={[styles.barIconRing, focused && styles.barIconRingOn, focused && glow && styles.barIconRingGlow]}>
-            {focused && glow ? <View pointerEvents="none" style={styles.barGlowIos} /> : null}
-            <Icon name={meta.icon} size={21} color={focused ? 'accent' : 'muted'} filled={focused} />
-          </View>
+          <TabIconBounce focused={focused} pulse={tabPulse}>
+            <View style={[styles.barIconRing, focused && styles.barIconRingOn, focused && glow && styles.barIconRingGlow]}>
+              {focused && glow ? <View pointerEvents="none" style={styles.barGlowIos} /> : null}
+              <Icon name={meta.icon} size={21} color={focused ? 'accent' : 'muted'} filled={focused} />
+            </View>
+          </TabIconBounce>
           <Text
             variant="label"
             weight={focused ? '800' : '600'}
@@ -236,9 +241,12 @@ function SettingsScreenWithVersion() {
   return <SettingsScreen version={currentAppVersion} />;
 }
 
-function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {  const [launch, setLaunch] = React.useState(false);
+/* FX-2676（站长：点加号 / 创作中心卡死）：底栏导航器与加号浮层状态彻底拆开。
+   以前 launch 状态放在 Tabs 里，点加号 setLaunch 会让 Tabs 重渲染 ⇒ Tab.Navigator 的
+   tabBar / screenOptions 全部换新引用 ⇒ 所有常驻 tab 页跟着重渲染，首页大列表同步阻塞 JS 3~4 秒。
+   现在 TabShell 用 React.memo + 稳定回调，launch 变化只渲染 CreateOverlay，不动任何 tab 页。 */
+const TabShell = React.memo(function TabShell({initialTab, onOpenCreate}: {initialTab?: keyof TabParamList; onOpenCreate: () => void}) {
   return (
-    <>
       <Tab.Navigator
         initialRouteName={initialTab}
         screenOptions={{
@@ -251,7 +259,7 @@ function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {  const [launch,
           lazy: false,
           freezeOnBlur: false,
         }}
-        tabBar={props => <AppTabBar {...props} onOpenCreate={() => setLaunch(true)} />}>
+        tabBar={props => <AppTabBar {...props} onOpenCreate={onOpenCreate} />}>
         <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
         <Tab.Screen name="Engage" component={EngageTab} options={{title: '社区'}} />
         <Tab.Screen
@@ -264,13 +272,31 @@ function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {  const [launch,
         <Tab.Screen name="Device" component={DeviceTab} options={{title: '设备'}} />
         <Tab.Screen name="Profile" component={ProfileTab} options={{title: '我的'}} />
       </Tab.Navigator>
-      <CreateOverlay visible={launch} onClose={() => setLaunch(false)} />
+  );
+});
+
+function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {
+  const [launch, setLaunch] = React.useState(false);
+  const openCreate = React.useCallback(() => setLaunch(true), []);
+  const closeCreate = React.useCallback(() => setLaunch(false), []);
+  return (
+    <>
+      <TabShell initialTab={initialTab} onOpenCreate={openCreate} />
+      <CreateOverlay visible={launch} onClose={closeCreate} />
     </>
   );
 }
 
+/* FX-2676：Tabs 屏幕组件必须是模块级常量 —— 以前写成内联 render 回调，
+   RootNavigator 因任何原因重渲染都会生成新组件类型，整棵底栏/首页被卸载重挂。 */
+let rootInitialTab: keyof TabParamList | undefined;
+function TabsScreen() {
+  return <Tabs initialTab={rootInitialTab} />;
+}
+
 export function RootNavigator({appVersion, initialTab}: {appVersion: string; initialTab?: keyof TabParamList}) {
   currentAppVersion = appVersion;
+  rootInitialTab = initialTab;
   setAppVersion(appVersion);
   setStatsAppVersion(appVersion);
   return (
@@ -286,27 +312,28 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
           gestureEnabled: true,
           contentStyle: {backgroundColor: colors.bg},
         }}>
-      <Stack.Screen name="Tabs">
-        {() => <Tabs initialTab={initialTab} />}
-      </Stack.Screen>
+      <Stack.Screen name="Tabs" component={TabsScreen} />
       <Stack.Screen
         name="Detail"
         component={DetailWithBoundary}
         options={{
-          /* FX-2237cm：透明模态不播放系统整页转场；DetailScreen 只让卡片封面从来源位置飞入，
-             页面内容轻淡入。无来源矩形（收藏/作者入口）时退化为普通淡入。 */
-          presentation: 'transparentModal',
-          contentStyle: {backgroundColor: 'transparent'},
-          animation: 'none',
-          gestureEnabled: false,
+          /* FX-2678（站长：安卓点开表盘/作者没有过渡动画）：Android 也走原生右滑推入，
+             与 iOS 的 push 观感一致；不再用几乎看不出来的淡入。 */
+          presentation: 'card',
+          contentStyle: {backgroundColor: colors.bg},
+          animation: Platform.OS === 'ios' ? 'default' : 'slide_from_right',
+          animationDuration: Platform.OS === 'ios' ? 220 : 240,
+          gestureEnabled: true,
         }}
       />
       <Stack.Screen
         name="Author"
         options={{
+          /* FX-2678：作者页同样走右滑推入（Android 之前是淡入，像没动画）。 */
           presentation: 'card',
           contentStyle: {backgroundColor: colors.bg},
           animation: Platform.OS === 'ios' ? 'default' : 'slide_from_right',
+          animationDuration: Platform.OS === 'ios' ? 220 : 240,
           gestureEnabled: true,
           gestureDirection: 'horizontal',
         }}
@@ -316,8 +343,8 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
         name="Market"
         component={MarketScreen}
         options={{
-          /* iOS 用系统原生 push；Android 保留淡入。 */
-          animation: Platform.OS === 'ios' ? 'default' : 'fade',
+          /* iOS 用系统原生 push；Android 同样右滑推入。 */
+          animation: Platform.OS === 'ios' ? 'default' : 'slide_from_right',
           animationDuration: Platform.OS === 'ios' ? 220 : 240,
           gestureEnabled: true,
           contentStyle: {backgroundColor: colors.bg},

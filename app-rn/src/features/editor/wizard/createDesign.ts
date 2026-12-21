@@ -53,7 +53,7 @@ const KIND_META: Record<LayerKind, {name: string; fontSize: number; color: strin
   bgImage: {name: '后景图', fontSize: 22, color: '#90897C'},
 };
 
-export const SINGLETON_KINDS: LayerKind[] = ['time', 'date', 'steps', 'heart', 'battery', 'slot'];
+export const SINGLETON_KINDS: LayerKind[] = ['time', 'date', 'steps', 'calories', 'heart', 'battery', 'slot', 'progress'];
 
 /** FX-2672（站长：控件槽数据与前面图标的间隙要和 Link 完全一致）：
  *  Link `nativeDataParts` 默认 icon 36×48、value x=40 ⇒ 图标右缘到数字左缘 = 4 母版 px。
@@ -103,7 +103,7 @@ export function splitMetricEntries(kind: LayerKind): {kind: LayerKind; extra?: P
     color: meta.color,
     fontSize: meta.fontSize,
     ...(kind === 'battery' ? {batteryShowIcon: true, batteryShowPercent: false} : null),
-    ...(kind === 'slot' ? {slotShowIcon: true, slotIcons: {}, visible: false} : null),
+    ...(kind === 'slot' ? {slotShowIcon: true, slotIcons: {}} : null),
   };
   return [{kind, extra: dataExtra}, {kind, extra: iconExtra}];
 }
@@ -200,7 +200,7 @@ export function layoutSplitDateRow(layers: Layer[], ids?: Set<string>, centerX =
 
 /**
  * FX-2672：旧草稿里「一整块简易日期层」在载入时拆成 月 / 斜杠 / 日 / 星期 独立层，
- * 让老稿也能分别改周日与斜杠的字体/样式、分别拖动（保留原中心与字号）。
+ * 让老稿也能分别改星期与斜杠的字体/样式、分别拖动（保留原中心与字号）。
  * 官方导入稿（added!==true）或已有 datePart 的层不动。
  */
 export function splitLegacyDateLayers(layers: Layer[]): Layer[] {
@@ -226,7 +226,7 @@ export function splitLegacyDateLayers(layers: Layer[]): Layer[] {
       fontSize: layer.fontSize, color: layer.color, align: layer.align,
       strokeWidth: layer.strokeWidth, fontWeight: layer.fontWeight,
       fontSource: layer.fontSource, fontFamily: layer.fontFamily,
-      dateLanguage: layer.dateLanguage || 'chinese',
+      dateLanguage: layer.dateLanguage || 'english',
     };
     const parts: Layer[] = [];
     if (fmt === 'weekday') {
@@ -389,7 +389,7 @@ export function makeLayer(kind: LayerKind, index: number): Layer {
     iconOffsetY: 0,
     fontSource: 'open',
     /* FX-2631：简易编辑器日期用中文「周X / X月X日」；导入官方稿的日期语言由 bridge 单独带回。 */
-    ...(kind === 'date' || kind === 'weekday' ? {dateLanguage: 'chinese'} : null),
+    ...(kind === 'date' || kind === 'weekday' ? {dateLanguage: 'english'} : null),
     timeFormat: '24',
     timeGrouped: false,
     showSeconds: false,
@@ -400,10 +400,9 @@ export function makeLayer(kind: LayerKind, index: number): Layer {
       ? {
           slotMetrics: ['steps', 'heartRate', 'calories'],
           slotPreview: 'steps',
-          /* FX-2671（站长：Link 不会给新加的控件槽默认塞一个步数图标）：
-             新建控件槽默认**不显示图标**（用户要图标可在样式面板打开「显示图标」）。
-             以前默认 true + 默认字形 ⇒ 表上永远多一枚步数图标并压住数字。 */
-          slotShowIcon: false,
+          /* FX-2675（站长：控件槽默认前面就应该有一个图标才合理）：新建控件槽默认显示图标；
+             用户仍可在样式面板关闭。 */
+          slotShowIcon: true,
           slotIcons: {},
         }
       : null),
@@ -434,7 +433,9 @@ export function createBlankDesign(targetId = 'pace-4'): EditorDesign {
     /* FX-2237aq（站长 2026-12-13）：「一进去就有默认时间」不合理 ——
        空白稿就是空的，时间 / 日期 / 数据全部由用户自己加（时、分、冒号也能分开加）。 */
     layers: [],
-    aod: {mode: 'custom', backgroundColor: '#000000', layers: []},
+    /* FX-2675（站长：第 6 步息屏默认直接跟随亮屏，不需要用户点「跟随亮屏」）：
+       新稿默认 follow；用户一旦在息屏里添加/删除/改样式再切 custom。 */
+    aod: {mode: 'follow', backgroundColor: '#000000', layers: []},
     updatedAt: new Date().toISOString(),
   };
 }

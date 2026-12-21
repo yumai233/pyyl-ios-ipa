@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {Image, StyleSheet, View} from 'react-native';
 import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {colors} from '../design/tokens';
@@ -60,8 +60,10 @@ type SpinProps = Props & {
 
 /**
  * 可点击转圈的头像（2026-12-16 站长：作者主页头像点一下转一圈）。
- * 复用唯一 Avatar 形态，只在外面加一层旋转动画；点一次 +360°，
- * 连点会在当前角度上继续转，不会跳回 0；关闭动效时不转。
+ * FX-2678（站长：头像永远保持水平，点击转一圈，多点越来越快）：
+ *   · 目标角度永远对齐到 360° 的整数倍（不会再停在半路斜着）；
+ *   · 连点只加速完成下一整圈（时长递减），停手后一定回到水平；
+ *   · 关闭动效时不转。
  */
 export function SpinningAvatar({name, size = 36, uri, label = '点击头像转一圈'}: SpinProps) {
   const spin = useSharedValue(0);
@@ -72,10 +74,21 @@ export function SpinningAvatar({name, size = 36, uri, label = '点击头像转�
       return {};
     }
   });
+  const tapsRef = useRef(0);
+  const lastTapRef = useRef(0);
   const spinOnce = () => {
     if (!motionEnabled()) return;
-    spin.value = withTiming(spin.value + 360, {
-      duration: motionMs(dur.sheet),
+    const now = Date.now();
+    if (now - lastTapRef.current > 900) tapsRef.current = 0;
+    tapsRef.current = Math.min(8, tapsRef.current + 1);
+    lastTapRef.current = now;
+    const current = Number(spin.value) || 0;
+    /* 下一个 360 的整数倍：哪怕上一次动画被打断在半圈，也一定转到水平位。 */
+    const target = Math.ceil((current + 0.001) / 360) * 360;
+    const base = motionMs(dur.sheet);
+    const duration = Math.max(160, Math.round(base * (1 - Math.min(0.62, (tapsRef.current - 1) * 0.12))));
+    spin.value = withTiming(target, {
+      duration,
       easing: easing.decel,
     });
   };

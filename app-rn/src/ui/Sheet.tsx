@@ -1,4 +1,4 @@
-import React, {useEffect, useMemo, useRef} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Modal, PanResponder, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector, GestureHandlerRootView} from 'react-native-gesture-handler';
@@ -32,8 +32,64 @@ type Props = {
  * 内容只有三行时也弹一整屏；而且**从抽屉里再开一个抽屉**（新建表盘 → 简易模式 → 模板库）
  * 时，第二个原生 Modal 会被第一个的 dismiss 吞掉 —— 表现就是「点了没反应」。
  * 所以退回自绘抽屉：高度可控、可拖拽关闭、层叠也稳。
+ *
+ * FX-2676（站长：点加号进创作中心卡死）：创作中心一次挂了 8 个默认关闭的 Sheet。
+ * 以前每个 Sheet 无论开没开都会创建 Reanimated sharedValue / useAnimatedStyle / Gesture.Pan /
+ * PanResponder，再叠上 React 协调，打开浮层时 JS 线程被同步占住好几秒。
+ * 现在外层 Sheet 只做「开关 + 卸载时机」，真正的手势/动画节点在 SheetHost 里，
+ * 只有打开（或退场动画期间）才挂载 —— 关着的抽屉零开销。
  */
-export function Sheet({visible, onClose, onClosed, children, heightRatio = 0.5, grabber = true, panEnabled = true, expandable = true, expandedRatio = 0.96}: Props) {
+export function Sheet(props: Props) {
+  const {visible, onClosed} = props;
+  const [mounted, setMounted] = useState(visible);
+  const wasVisibleRef = useRef(false);
+  const onClosedRef = useRef(onClosed);
+  onClosedRef.current = onClosed;
+
+  useEffect(() => {
+    if (visible) {
+      setMounted(true);
+      wasVisibleRef.current = true;
+      return;
+    }
+    if (!mounted) return;
+    /* 退场兜底：动画回调在 Android 上偶尔不回来，最多 520ms 强制卸载。 */
+    const timer = setTimeout(() => setMounted(false), 520);
+    return () => clearTimeout(timer);
+  }, [visible, mounted]);
+
+  useEffect(() => {
+    if (visible) {
+      wasVisibleRef.current = true;
+      return;
+    }
+    if (!wasVisibleRef.current || mounted) return;
+    wasVisibleRef.current = false;
+    try {
+      onClosedRef.current?.();
+    } catch {
+      /* 回调失败不影响抽屉退场 */
+    }
+  }, [visible, mounted]);
+
+  const hide = useCallback(() => setMounted(false), []);
+  if (!visible && !mounted) return null;
+  return <SheetHost {...props} onHidden={hide} />;
+}
+
+type HostProps = Props & {onHidden: () => void};
+
+function SheetHost({
+  visible,
+  onClose,
+  children,
+  heightRatio = 0.5,
+  grabber = true,
+  panEnabled = true,
+  expandable = true,
+  expandedRatio = 0.96,
+  onHidden,
+}: HostProps) {
   const {height} = useWindowDimensions();
   const sheetHeight = Math.round(height * heightRatio);
   const fullHeight = Math.max(sheetHeight, Math.min(Math.round(height * expandedRatio), height - 32));
@@ -50,18 +106,15 @@ export function Sheet({visible, onClose, onClosed, children, heightRatio = 0.5, 
   /* 可拉伸的「当前高度」：半屏 ↔ 全屏。 */
   const expandHeight = useSharedValue<number>(sheetHeight);
   const dragStart = useSharedValue<number>(sheetHeight);
-  const [mounted, setMounted] = React.useState(visible);
 
   useEffect(() => {
     if (!motionEnabled()) {
       translateY.value = 0;
       opacity.value = 1;
       backdrop.value = 1;
-      setMounted(visible);
       return;
     }
     if (visible) {
-      setMounted(true);
       translateY.value = distance.sheet;
       opacity.value = 0;
       backdrop.value = 0;
@@ -72,36 +125,10 @@ export function Sheet({visible, onClose, onClosed, children, heightRatio = 0.5, 
       translateY.value = withTiming(distance.sheet, {duration: motionMs(dur.normal), easing: easing.decel});
       opacity.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel});
       backdrop.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.standard}, finished => {
-        if (finished) runOnJS(setMounted)(false);
+        if (finished) runOnJS(onHidden)();
       });
     }
-  }, [visible, sheetHeight, translateY, opacity, backdrop]);
-
-  useEffect(() => {
-    if (visible) return;
-    /* FX-2179：退场动画的回调在 Android 上偶尔不回来，Modal 留在屏上会把整页触摸全吃掉。
-       这里加一道兜底：最多 520ms 后强制卸载。 */
-    const timer = setTimeout(() => setMounted(false), 520);
-    return () => clearTimeout(timer);
-  }, [visible]);
-
-  /* FX-2661：退场真正结束（动画完成或兜底卸载）才通知 onClosed。 */
-  const onClosedRef = useRef(onClosed);
-  onClosedRef.current = onClosed;
-  const wasVisibleRef = useRef(false);
-  useEffect(() => {
-    if (visible) {
-      wasVisibleRef.current = true;
-      return;
-    }
-    if (!wasVisibleRef.current || mounted) return;
-    wasVisibleRef.current = false;
-    try {
-      onClosedRef.current?.();
-    } catch {
-      /* 回调失败不影响抽屉退场 */
-    }
-  }, [visible, mounted]);
+  }, [visible, sheetHeight, translateY, opacity, backdrop, tNormal, tDetail, onHidden]);
 
   useEffect(() => {
     if (visible) expandHeight.value = sheetHeight;
@@ -231,8 +258,6 @@ export function Sheet({visible, onClose, onClosed, children, heightRatio = 0.5, 
       return {};
     }
   });
-
-  if (!visible && !mounted) return null;
 
   return (
     <Modal visible transparent animationType="none" onRequestClose={onClose} statusBarTranslucent>

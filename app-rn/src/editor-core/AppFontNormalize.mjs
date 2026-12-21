@@ -16,9 +16,11 @@
  */
 import {officialKindFor} from '../../../src/watchfaces/editor/DesignFontExport.mjs';
 
-/* 不含 battery：源稿的电池 12 帧图标由电池专用链路带来（collectFullCompileExtras），
-   手改 fontSource 会顶掉源电池帧；电池数字不在站长这次反馈的「时间/星期/步数」范围。 */
-const DYNAMIC_TEXT_TYPES = new Set(['time', 'number', 'heartRate', 'date']);
+/* FX-2677：电量**数字层**也要按自定义字体现栅格（站长：电池的字体不正确）。
+   以前整个 battery 被排除：导入/源稿上的电量数字层 fontSource 仍是 template/open，
+   withFontIds 给 fontId=null ⇒ 表上退回内置 df_02 小字模。电量**图标层**（iconOnly）
+   仍不碰（12 帧图标/静态图标由电池专用链路带来），只在上面统一跳过 iconOnly。 */
+const DYNAMIC_TEXT_TYPES = new Set(['time', 'number', 'heartRate', 'date', 'battery']);
 
 export function normalizeAppTemplateDefaultFonts(design) {
   if (!design || typeof design !== 'object') return design;
@@ -26,7 +28,7 @@ export function normalizeAppTemplateDefaultFonts(design) {
     if (!Array.isArray(list)) return;
     for (const component of list) {
       if (!component || typeof component !== 'object') continue;
-      if (component.binding?.iconOnly === true && component.type !== 'battery') continue;
+      if (component.binding?.iconOnly === true) continue;
       if (!DYNAMIC_TEXT_TYPES.has(String(component.type || ''))) continue;
       const style = component.style && typeof component.style === 'object' ? component.style : null;
       if (!style) continue;

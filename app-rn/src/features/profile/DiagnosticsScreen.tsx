@@ -11,9 +11,10 @@ import {Button} from '../../ui/Button';
 import {EmptyState} from '../../ui/EmptyState';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {clearCrashLog, readCrashLog, type CrashEntry} from '../../app/crashLog';
-import {readCrumbs} from '../../app/breadcrumb';
+import {clearCrumbs, readCrumbs} from '../../app/breadcrumb';
 import {getAppVersion} from '../../app/appVersion';
-import {exitInfoTitle, readExitInfo, readJavaCrashFile, clearJavaCrashFile, type ExitInfo} from '../../data/local/exitInfo';
+import {exitInfoTitle, readExitInfo, readJavaCrashFile, clearJavaCrashFile, clearExitInfo, type ExitInfo} from '../../data/local/exitInfo';
+import {formatBeijingTime} from '../../app/beijingTime';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -53,13 +54,18 @@ export function DiagnosticsScreen() {
   useEffect(reload, [reload]);
 
   const clear = () => {
-    Alert.alert('清空诊断日志', '只会删掉本机这几条错误记录，不影响任何数据。', [
+    Alert.alert('清空诊断日志', '会清空面包屑、系统退出原因、原生崩溃堆栈和 JS 异常/卡死记录，不影响任何数据。', [
       {text: '取消', style: 'cancel'},
       {
         text: '清空',
         style: 'destructive',
         onPress: () => {
-          void clearCrashLog().then(reload);
+          void Promise.all([
+            clearCrashLog(),
+            clearCrumbs(),
+            clearExitInfo(),
+            clearJavaCrashFile(),
+          ]).finally(reload);
         },
       },
     ]);
@@ -74,7 +80,7 @@ export function DiagnosticsScreen() {
     const cap = (s: string, n = 20000) => (s.length > n ? `${s.slice(0, n)}\n…（已截断，原长 ${s.length}）` : s);
     const lines: string[] = [];
     lines.push('跑有引力 · 诊断日志');
-    lines.push(`导出时间：${new Date().toISOString()}`);
+    lines.push(`导出时间：${formatBeijingTime(new Date())}（北京时间）`);
     const v = getAppVersion();
     if (v) lines.push(`App 版本：${v}`);
     lines.push(`平台：${Platform.OS} ${String(Platform.Version ?? '')}`);
@@ -101,7 +107,7 @@ export function DiagnosticsScreen() {
     lines.push(`\n## JS 异常 / Promise / 卡死（${list.length}）`);
     if (list.length) {
       lines.push(cap(list.map((e, i) => [
-        `[${i + 1}] ${KIND_LABEL[e.kind] || e.kind} · ${e.at}`,
+        `[${i + 1}] ${KIND_LABEL[e.kind] || e.kind} · ${formatBeijingTime(e.at)}`,
         e.message,
         e.stack ? `---\n${e.stack}` : '',
       ].filter(Boolean).join('\n')).join('\n\n')));
@@ -124,8 +130,8 @@ export function DiagnosticsScreen() {
           只记本机的 JS 异常与未处理的 Promise，不上传。原生闪退（内存被杀等）要看 iOS 的 .ips 文件。
         </Text>
 
-        {!loading && !list.length ? (
-          <EmptyState title="还没有记录" body="如果 App 出过错，这里会出现最近 20 条。" />
+        {!loading && !hasAnything ? (
+          <EmptyState title="还没有记录" body="如果 App 出过错，这里会出现最近的异常、卡死与退出记录。" />
         ) : null}
 
         {hasAnything ? (
@@ -210,7 +216,7 @@ export function DiagnosticsScreen() {
                 {KIND_LABEL[e.kind] || e.kind}
               </Text>
               <Text variant="label" color="muted2">
-                {e.at.replace('T', ' ').slice(0, 19)}
+                {formatBeijingTime(e.at)}
               </Text>
             </View>
             <Text variant="secondary" style={styles.msg} selectable>
@@ -224,7 +230,7 @@ export function DiagnosticsScreen() {
           </View>
         ))}
 
-        {list.length ? (
+        {hasAnything ? (
           <View style={styles.actions}>
             <Button label="清空日志" variant="secondary" onPress={clear} />
           </View>

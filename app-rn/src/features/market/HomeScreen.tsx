@@ -403,7 +403,7 @@ export function HomeScreen() {
           ListHeaderComponent={
             <>
         {/* Banner 与网页一致：首页浏览区顶部的普通内容，跟着页面一起滚走（不是固定挂件）。 */}
-        <BannerCarousel banners={site.banners} width={width} onOpenWork={openDetail} onOpenDialog={setBannerDialog} />
+        <BannerCarousel banners={site.banners} loading={site.loading} width={width} onOpenWork={openDetail} onOpenDialog={setBannerDialog} />
 
         <ScrollView
           horizontal
@@ -732,19 +732,19 @@ function BrandMark() {
 
 function BannerCarousel({
   banners,
+  loading,
   width,
   onOpenWork,
   onOpenDialog,
 }: {
   banners: ReturnType<typeof useSiteConfig>['banners'];
+  loading?: boolean;
   width: number;
   onOpenWork: (designKey: string) => void;
   onOpenDialog: (dialog: BannerDialogModel) => void;
 }) {
   const scRef = useRef<ScrollView | null>(null);
   const [index, setIndex] = useState(0);
-  const [waiting, setWaiting] = useState(true);
-  useEffect(() => { const t = setTimeout(() => setWaiting(false), 1200); return () => clearTimeout(t); }, []);
   const list = banners.slice(0, 8);
   /* 2026-12-16（站长）：最后一页继续滑要能自然滑到第一页，不许倒拖回第一页。
      做法 = 首尾各复制一页夹住真实列表；滑到首尾副本后静默跳回真身。 */
@@ -777,7 +777,8 @@ function BannerCarousel({
   }, [list.length, pageWidth, bannerFocused]);
 
   if (!list.length) {
-    return waiting ? (
+    /* FX-2675（站长：Banner 上来就要有，不能等加载出来才让位）：配置没回来前一直占位。 */
+    return loading ? (
       <View style={styles.bannerBlock}>
         <View style={{marginHorizontal: space.screenPadding, height: cardHeight, borderRadius: radius.lg, overflow: 'hidden'}}>
           <Skeleton width="100%" height={cardHeight} borderRadius={radius.lg} />

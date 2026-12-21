@@ -322,12 +322,34 @@ export async function readDrafts(): Promise<Draft[]> {
 }
 
 /** 列表页只需要元数据 —— 不再把每份草稿的几 MB 设计读出来。
- *  FX-2661：读索引时顺带对账——正文已落盘但索引缺了的草稿会在这里补回来。 */
+ *  FX-2661：读索引时顺带对账——正文已落盘但索引缺了的草稿会在这里补回来。
+ *  FX-2676：对账要列目录 + 扫 KV 键，多个页面同时调用会反复压原生桥；
+ *  5 秒内只对账一次（索引为空时必对账，保证自愈）。 */
+let lastReconcileAt = 0;
+let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
 export async function listDrafts(): Promise<DraftMeta[]> {
   await migrateLegacy();
   const index = await readIndex();
-  const repaired = await reconcileIndexWithBodies(index).catch(() => index);
-  return repaired.slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const now = Date.now();
+  /* FX-2677（站长：草稿要隔很久才全部显示）：索引本身是轻量列表，先立刻返回让列表上屏；
+     扫 KV 键/列目录的对账放到 800ms 后的后台做（索引为空仍必须当场自愈，否则第一次
+     打开看不到任何草稿）。对账补回条目时 notifyDrafts 会触发列表刷新。 */
+  if (!index.length) {
+    lastReconcileAt = now;
+    const repaired = await reconcileIndexWithBodies(index).catch(() => index);
+    return repaired.slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  }
+  if (now - lastReconcileAt >= 5000) {
+    lastReconcileAt = now;
+    if (reconcileTimer) clearTimeout(reconcileTimer);
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = null;
+      void reconcileIndexWithBodies(index).then(repaired => {
+        if (repaired.length !== index.length) notifyDrafts('__reconcile__');
+      }).catch(() => {});
+    }, 800);
+  }
+  return index.slice().sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 
 export async function saveDraft(draft: Draft): Promise<Draft[]> {

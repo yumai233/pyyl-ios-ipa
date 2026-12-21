@@ -297,7 +297,6 @@ export function InstallScreen() {
         }
         if (warnings.length) setWarn(`手表已确认这个槽位，但本机${warnings.join('、')}没保存成功；不影响手表上的表盘。`);
         setStage('done');
-        await loadSlots();
       } catch (e) {
         const info = classifyInstallError(e);
         track(info.trackStep, {
@@ -369,25 +368,20 @@ export function InstallScreen() {
 
   const title = nameReady ? `安装 ${cleanName}` : '安装表盘';
   const sendingTitle =
-    sendPhase === 'verify'
-      ? '正在验证安装结果…'
-      : sendPhase === 'transfer'
-        ? `正在发送到槽位 ${selected + 1}`
-        : sendPhase === 'slot'
-          ? '正在读取手表槽位…'
-          : sendPhase === 'auth'
-            ? '正在确认手表授权…'
-            : '正在准备发送…';
-  const sendingHint =
-    sendPhase === 'verify'
-      ? '正在确认手表里的表盘，请稍候。'
-      : '请保持应用打开，不要退出。';
+    sendPhase === 'transfer'
+      ? `正在发送到槽位 ${selected + 1}`
+      : sendPhase === 'slot'
+        ? '正在读取手表槽位…'
+        : sendPhase === 'auth'
+          ? '正在确认手表授权…'
+          : '正在准备发送…';
+  const sendingHint = '请保持应用打开，不要退出。';
 
   if (stage === 'sending' || stage === 'done') {
     return (
       <View style={[styles.root, {paddingTop: insets.top + space.s}]}>
         <View style={styles.simpleHead}>
-          {stage === 'done' ? <BackButton onPress={() => nav.goBack()} /> : <View style={{width: 40}} />}
+          {stage === 'done' ? <BackButton onPress={() => nav.goBack()} /> : <View style={styles.backBtn} />}
           <Text variant="secondary" weight="700">
             {stage === 'done' ? '安装完成' : '正在发送'}
           </Text>
@@ -403,9 +397,7 @@ export function InstallScreen() {
                 已安装{nameReady ? `「${cleanName}」` : '表盘'}
               </Text>
               <Text variant="caption" color="muted" align="center" style={styles.sendingMeta}>
-                {verification === INSTALL_VERIFICATION.TRANSFER_ONLY
-                  ? '传输已确认（重装同款时槽位清单分不出新旧），请到手表上确认实际显示。'
-                  : '手表槽位清单已确认，请到手表上确认实际显示。'}
+                已发送完成，请到手表上确认实际显示。
               </Text>
               {warn ? (
                 <Text variant="caption" color="warn" align="center" style={styles.sendingMeta}>
@@ -678,7 +670,7 @@ function InstallDial({stage, pct, coverUrl}: {stage: Stage; pct: number; coverUr
     /* 进度按「当前值 → 新值」补间，连着上一段继续滑过去（不重置、不跳变），顺滑且显得更快。 */
     const target = stage === 'done' ? 1 : Math.max(0, Math.min(100, pct)) / 100;
     progress.value = withTiming(target, {
-      duration: motionMs(stage === 'done' ? 320 : 520),
+      duration: motionMs(stage === 'done' ? 280 : 320),
       easing: stage === 'done' ? easing.decel : easing.standard,
     });
   }, [pct, progress, stage]);
@@ -746,11 +738,11 @@ function Odometer({value}: {value: number}) {
   const bump = useSharedValue(0);
   const first = useRef(true);
   useEffect(() => {
-    shown.value = withTiming(target, {duration: motionMs(620), easing: easing.decel});
+    shown.value = withTiming(target, {duration: motionMs(320), easing: easing.decel});
     if (!first.current) {
       bump.value = 0;
       bump.value = withSequence(
-        withTiming(1, {duration: motionMs(110), easing: easing.standard}),
+        withTiming(1, {duration: motionMs(80), easing: easing.standard}),
         withSpring(0, {damping: 13, stiffness: 180, mass: 0.7}),
       );
     }
@@ -790,7 +782,8 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   headTitle: {flex: 1, textAlign: 'center', marginHorizontal: space.s},
-  backBtn: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
+  /* FX-2675：与左侧 BackButton（箭头+返回≈72px）等宽，标题「安装/安装完成」才真正居中。 */
+  backBtn: {width: 72, height: 36, alignItems: 'center', justifyContent: 'center'},
   lead: {marginTop: space.s, lineHeight: 20},
   nameCard: {
     marginTop: space.s,
@@ -878,17 +871,19 @@ const styles = StyleSheet.create({
   dialFallback: {alignItems: 'center', justifyContent: 'center'},
   dialScrim: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(251,248,242,0.55)'},
   dialNumber: {flexDirection: 'row', alignItems: 'center'},
-  percentSign: {fontSize: 34, lineHeight: 74, marginLeft: 2},
-  numberBox: {width: 132, height: 74, alignItems: 'center', justifyContent: 'center'},
+  /* FX-2675（站长：百分号离数字太远）：数字右对齐，百分号紧贴数字右侧。 */
+  percentSign: {fontSize: 34, lineHeight: 74, marginLeft: 4},
+  numberBox: {width: 112, height: 74, alignItems: 'center', justifyContent: 'center'},
   numberInput: {
-    width: 132,
+    width: 112,
     height: 74,
     padding: 0,
+    paddingRight: 4,
     margin: 0,
     fontSize: 56,
     lineHeight: 74,
     fontWeight: '800',
-    textAlign: 'center',
+    textAlign: 'right',
     color: colors.text,
     fontVariant: ['tabular-nums'],
     includeFontPadding: false,

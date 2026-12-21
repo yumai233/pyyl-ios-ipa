@@ -10,6 +10,7 @@
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import RNFS from 'react-native-fs';
+import {formatBeijingTime, normalizeBeijingCrumbLine} from './beijingTime';
 
 const KEY = 'diag:crumbs';
 const MAX = 40;
@@ -18,7 +19,8 @@ const FILE = `${RNFS.DocumentDirectoryPath}/pyyl-crumbs.log`;
 let buffer: string[] = [];
 
 function line(label: string): string {
-  return `${new Date().toISOString()} ${label}`.slice(0, 200);
+  /* FX-2676：面包屑时间统一写北京时间（不再写 UTC 的 toISOString Z）。 */
+  return `${formatBeijingTime(new Date(), {millis: true})} ${label}`.slice(0, 200);
 }
 
 /** 记一步（同步进内存，异步落盘；崩了也不影响主流程）。 */
@@ -45,13 +47,13 @@ export async function readCrumbs(): Promise<string[]> {
   try {
     const raw = await AsyncStorage.getItem(KEY);
     const saved = raw ? (JSON.parse(raw) as string[]) : [];
-    const list = Array.isArray(saved) ? saved : [];
+    const list = (Array.isArray(saved) ? saved : []).map(normalizeBeijingCrumbLine);
     /* 内存里的更新（同一次启动内崩溃前没落盘的也算）。 */
     const merged = [...list];
     for (const item of buffer) if (!merged.includes(item)) merged.push(item);
     return merged.slice(-MAX);
   } catch {
-    return buffer.slice(-MAX);
+    return buffer.map(normalizeBeijingCrumbLine).slice(-MAX);
   }
 }
 

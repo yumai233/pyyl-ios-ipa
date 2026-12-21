@@ -45,12 +45,13 @@ export const CONTROL_DATE_LANG_OPTIONS = ALL_LANG_PREFIXES.map((id) => ({
 /** 三个部件的固定宽度比例；预览 / 编译共用。 */
 export const CONTROL_DATE_SPLIT = Object.freeze({ week: 0.6, month: 0.2, day: 0.2 });
 
-/** 默认语言：组件自己选过就用它；否则站点是中文站 ⇒ 简体中文。 */
+/** 缺省语言与 Link 一致为 english；显式选择的中文/其他语言保持不变。
+    明确请求无真实包证据的语言时，仍沿用既有安全回退与告警。 */
 export function controlDateLanguageInfo(binding) {
   /* 控件槽自己选的语言优先；没有就沿用组件上的 `language`（日期组件/旧稿可能有）。 */
   const requested = String(binding?.controlDateLanguage || binding?.language || "").trim();
   if (CONTROL_DATE_LANGS.includes(requested)) return { lang: requested, requested, disabled: false };
-  if (!requested) return { lang: "chinese", requested: "", disabled: false };
+  if (!requested) return { lang: "english", requested: "", disabled: false };
   return { lang: "chinese", requested, disabled: true };
 }
 
@@ -89,7 +90,7 @@ export function controlDateBoxes(box) {
 const pad2 = (n) => String(Math.max(0, Number(n) || 0)).padStart(2, "0");
 
 /** 当前时刻在某种语言下的星期 / 月 / 日（预览与编译样例共用）。 */
-export function controlDatePartsAt(at, language = "chinese", labelStyle = "upper") {
+export function controlDatePartsAt(at, language = "english", labelStyle = "upper") {
   const date = at instanceof Date && Number.isFinite(at.getTime()) ? at : new Date();
   const lang = CONTROL_DATE_LANGS.includes(String(language)) ? String(language) : "chinese";
   const weekIndex = (date.getUTCDay() + 6) % 7;

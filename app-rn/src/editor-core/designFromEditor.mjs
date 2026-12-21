@@ -52,6 +52,37 @@ export function simpleAodBackgroundZoom(design) {
   return Math.round(base * simpleAodBackgroundOverscan(design) * 1000) / 1000;
 }
 
+const SINGLETON_LAYER_KINDS = new Set(['time', 'steps', 'calories', 'heart', 'battery', 'slot', 'progress']);
+const SPLIT_LAYER_KINDS = new Set(['steps', 'heart', 'calories', 'battery', 'slot']);
+
+/** FX-2677：同一种元素（含拆分后的数据层/图标层各算一份）只保留第一个。
+ *  以前快速连点「添加控件槽 / 电量」会在旧 state 上重复追加两层，画布/表上叠成两份；
+ *  载入旧稿、预览/编译入口统一过一遍，保证每类元素只有一份。 */
+export function dedupeSingletonLayers(layers) {
+  if (!Array.isArray(layers)) return layers;
+  const seen = new Set();
+  const out = [];
+  for (const layer of layers) {
+    if (!layer || typeof layer !== 'object') continue;
+    const kind = String(layer.kind || '');
+    /* 只去重「手绘新加的层」——源模板本来就可能合法地有多个同类组件（重复 ID / 多个数据层），
+       不能因为去重把源稿组件吃掉。 */
+    const isSimpleLayer = layer.added === true
+      || /^[A-Za-z][A-Za-z0-9]*-\d{13}-\d+$/.test(String(layer.id || ''));
+    let role = '';
+    if (SPLIT_LAYER_KINDS.has(kind)) role = `${kind}:${layer.iconOnly === true ? 'icon' : 'data'}`;
+    else if (kind === 'date') role = `date:${String(layer.datePart || '')}`;
+    else if (kind === 'weekday') role = `weekday:${String(layer.datePart || 'weekday')}`;
+    else if (SINGLETON_LAYER_KINDS.has(kind)) role = kind;
+    if (role && isSimpleLayer) {
+      if (seen.has(role)) continue;
+      seen.add(role);
+    }
+    out.push(layer);
+  }
+  return out.length === layers.length ? layers : out;
+}
+
 const clamp01 = (v, fallback = 0.5) => {
   const n = Number(v);
   return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : fallback;
@@ -92,6 +123,40 @@ export function isForegroundImageLayer(layer) {
 /** FX-2634：跟随亮屏 → 复制进 AOD 的图层（排除前景图组件）。 */
 export function aodFollowLightLayers(layers) {
   return (Array.isArray(layers) ? layers : []).filter(layer => layer && !isForegroundImageLayer(layer));
+}
+
+/** FX-2675：电量自定义帧统一成 12 帧（1 张 → 12 份相同帧；2–11 张 → 循环补齐；>12 截断）。 */
+export function normalizeBatteryFrames(frames) {
+  const list = (Array.isArray(frames) ? frames : [])
+    .map(url => String(url || '').trim())
+    .filter(url => url.startsWith('data:image/'));
+  if (!list.length) return [];
+  if (list.length === 1) return Array(12).fill(list[0]);
+  if (list.length >= 12) return list.slice(0, 12);
+  const out = [];
+  for (let i = 0; i < 12; i += 1) out.push(list[i % list.length]);
+  return out;
+}
+
+function simpleComponentIdOfLayer(layer, index) {
+  return String(layer?.id || `c${index}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80) || `c${index}`;
+}
+
+/** FX-2675：把简易稿里的自定义电量 12 帧按组件 id 收成一张表（预览/编译共用）。 */
+export function customBatteryFramesOfDesign(design) {
+  const map = new Map();
+  const scan = (layers) => {
+    if (!Array.isArray(layers)) return;
+    layers.forEach((layer, index) => {
+      if (!layer || layer.kind !== 'battery' || layer.iconOnly !== true) return;
+      const frames = normalizeBatteryFrames(layer.batteryFrames);
+      if (!frames.length) return;
+      map.set(simpleComponentIdOfLayer(layer, index), frames);
+    });
+  };
+  scan(design?.layers);
+  if (design?.aod?.mode === 'custom') scan(design.aod.layers);
+  return map;
 }
 
 /** FX-2634（拍案 8-A）：官方源模板已占用的全局日期键（month / day / week）。
@@ -214,17 +279,32 @@ export function componentOfLayer(layer, index) {
   if (kind === 'steps' || kind === 'heart' || kind === 'calories' || kind === 'battery') {
     const metricGlyph = String(layer.iconGlyph || '').trim();
     const metricHasImage = Boolean(layer.iconImage);
-    if (metricHasImage) {
+    const customBatteryFrames = kind === 'battery' && layer.iconOnly === true
+      && normalizeBatteryFrames(layer.batteryFrames).length > 0;
+    if (metricHasImage && !customBatteryFrames) {
       style.iconAssetId = metricIconAssetId(layer, index, kind);
       style.iconStyle = 'asset';
-    } else if (metricGlyph) {
+    } else if (metricGlyph && !customBatteryFrames) {
       style.iconGlyph = metricGlyph;
       style.iconStyle = 'library';
     }
     /* FX-2666：电量自选图标（图标库 / 本机图 / 官方帧）走引擎已有的「静态图标」通道：
        预览/烘焙按同一个图标槽画、百分比数字让位；没选自选图标时不写 iconMode，
-       仍用原来的 12 帧电量图标。 */
-    if (kind === 'battery' && (metricGlyph || metricHasImage)) binding.iconMode = 'static';
+       仍用原来的 12 帧电量图标。
+       FX-2675：自定义 12 帧（单图自动生成 / 12 张序列帧）走 binding.iconMode='frames'，
+       不再走静态图标；位置尺寸用 style.iconAt 精确落到图标层盒子（预览/编译同一份）。 */
+    if (kind === 'battery') {
+      if (customBatteryFrames) {
+        binding.iconMode = 'frames';
+        style.iconAt = {
+          x: Math.round((cx - w / 2) * 100) / 100,
+          y: Math.round((cy - h / 2) * 100) / 100,
+          size: Math.round(h * 100) / 100,
+        };
+      } else if (metricGlyph || metricHasImage) {
+        binding.iconMode = 'static';
+      }
+    }
   }
   if (Number(layer.skewX)) style.skewX = Number(layer.skewX);
   if (Number(layer.skewY)) style.skewY = Number(layer.skewY);
@@ -295,6 +375,12 @@ export function componentOfLayer(layer, index) {
     /* 电量 12 帧图标尺寸按层宽（默认 0.075 屏宽）；拖大/拖小图标层即同步缩放。 */
     const scale = Math.max(0.5, Math.min(8, (Number(layer.w) || 0.075) / 0.075));
     style.iconScale = Math.round(scale * 100) / 100;
+    /* FX-2675：自定义 12 帧已经有 iconAt 绝对盒子，清掉静态图标引用，避免误烘进背景。 */
+    if (normalizeBatteryFrames(layer.batteryFrames).length > 0) {
+      delete style.iconGlyph;
+      delete style.iconAssetId;
+      delete style.iconStyle;
+    }
   }
   if (type === 'image' && layer.imageId) binding.imageId = String(layer.imageId);
   if (type === 'image' && (layer.imageLayer || kind === 'bgImage')) {
@@ -333,18 +419,16 @@ export function componentOfLayer(layer, index) {
     if (part) binding.part = String(part);
     if (layer.monthFormat) binding.monthFormat = String(layer.monthFormat);
     if (layer.dateLanguage) binding.language = String(layer.dateLanguage);
-    else if (isSimpleAddedLayer(layer)) binding.language = 'chinese';
+    else if (isSimpleAddedLayer(layer)) binding.language = 'english';
     if (layer.dateFormat) binding.dateFormat = String(layer.dateFormat);
     if (layer.showWeekday && !combinedInline) binding.showWeekday = true;
   }
   if (type === 'number' && kind === 'slot') {
     binding.controlMetrics = Array.isArray(layer.slotMetrics) ? layer.slotMetrics.map(String) : ['steps', 'heartRate', 'calories'];
     binding.controlPreview = String(layer.slotPreview || 'steps');
-    /* FX-2671：手绘控件槽默认不显示图标（与 Link 一致：新建槽只有数字，没有默认步数图标）；
-       只有显式打开「显示图标」（slotShowIcon === true）才写 showIcon:true。
-       源稿导入的控件槽（带 slotSource.slots）保留源稿口径（旧草稿缺字段时仍按源稿显示）。 */
-    const hasSourceSlots = Boolean(layer.slotSource && Array.isArray(layer.slotSource.slots) && layer.slotSource.slots.length);
-    binding.showIcon = layer.slotShowIcon === true || (layer.slotShowIcon === undefined && hasSourceSlots);
+    /* FX-2675（站长：控件槽前面默认就应该有一个图标）：手绘控件槽默认显示图标；
+       只有显式关闭（slotShowIcon === false）才写 showIcon:false。源稿导入槽旧稿缺字段也按显示。 */
+    binding.showIcon = layer.slotShowIcon !== false;
     /* FX-2672：控件槽拆出的独立图标层只写图标键（control_*_icon / _pos），数字键由数据层写。 */
     if (layer.iconOnly === true) {
       binding.iconOnly = true;
@@ -478,7 +562,7 @@ export function componentsOfLayer(layer, index) {
   const cy = clamp01(layer.y, 0.5) * MASTER;
   let cursor = cx - totalW / 2;
   const baseId = String(layer.id || `date${index}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60);
-  const language = String(layer.dateLanguage || 'chinese');
+  const language = String(layer.dateLanguage || 'english');
   const out = [];
   let textSlot = 0;
   for (const u of units) {
@@ -549,7 +633,7 @@ export function designJsonFromEditor(design, options = {}) {
 
   const components = [];
   const imageIds = [];
-  design.layers.forEach((layer, index) => {
+  dedupeSingletonLayers(design.layers).forEach((layer, index) => {
     if (!layer || layer.visible === false) return;
     for (const built of componentsOfLayer(layer, index)) {
       if (!built) continue;
@@ -595,7 +679,7 @@ export function designJsonFromEditor(design, options = {}) {
   if (design.aod && design.aod.mode === 'custom' && Array.isArray(design.aod.layers)) {
     const known = new Set(components.map((c) => c.id));
     const aodComponents = [];
-    design.aod.layers.forEach((layer, index) => {
+    dedupeSingletonLayers(design.aod.layers).forEach((layer, index) => {
       if (!layer) return;
       const id = String(layer.id || `aod${index}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80) || `aod${index}`;
       const isKnown = known.has(id);
@@ -842,7 +926,23 @@ export function buildHybridDesignFromSource(design) {
   const deleted = new Set((Array.isArray(design?.sourceEditModel?.deleted) ? design.sourceEditModel.deleted : []).map(String));
   const hiddenAod = new Set((Array.isArray(design?.sourceEditModel?.hiddenAod) ? design.sourceEditModel.hiddenAod : []).map(String));
   const modeled = new Set((Array.isArray(design.sourceModeledIds) ? design.sourceModeledIds : []).map(String));
-  const layers = Array.isArray(design.layers) ? design.layers : [];
+  const layers = dedupeSingletonLayers(Array.isArray(design.layers) ? design.layers : []);
+  const raw = Array.isArray(design.rawComponents) ? design.rawComponents : [];
+  const rawIds = new Set(raw.map((c) => String(c?.id || '')));
+  const sourceIds = new Set((hybrid.components || []).map((c) => String(c?.id || '')));
+  /* FX-2677：用户新加的控件槽 / 电量层（没有 sourceRef、id 也不是源组件）要**替换**源稿里同类的
+     控件槽 / 电量组件，而不是叠成两份 —— 固件同一时刻只显示一个控件槽、一套电量键，
+     叠在一起还会让预览里旧组件压住新组件（看起来换了图标/字体完全没变）。 */
+  const hasNewSlot = layers.some((layer) => layer && layer.kind === 'slot' && layer.iconOnly !== true && !layer.sourceRef && !sourceIds.has(String(layer.id || '')));
+  const hasNewBattery = layers.some((layer) => layer && layer.kind === 'battery' && layer.iconOnly !== true && !layer.sourceRef && !sourceIds.has(String(layer.id || '')));
+  const replacedBySimple = (comp) => {
+    if (!comp || typeof comp !== 'object') return false;
+    const type = String(comp.type || '');
+    const metric = String(comp.binding?.metric || '');
+    if (hasNewSlot && (type === 'complication' || (type === 'number' && metric === 'complication'))) return true;
+    if (hasNewBattery && type === 'battery') return true;
+    return false;
+  };
   const layerBySourceKey = new Map();
   const layerById = new Map();
   for (const layer of layers) {
@@ -851,14 +951,11 @@ export function buildHybridDesignFromSource(design) {
     if (refKey && !layerBySourceKey.has(refKey)) layerBySourceKey.set(refKey, layer);
     layerById.set(String(layer.id), layer);
   }
-  const raw = Array.isArray(design.rawComponents) ? design.rawComponents : [];
-  const rawIds = new Set(raw.map((c) => String(c?.id || '')));
-  const sourceIds = new Set((hybrid.components || []).map((c) => String(c?.id || '')));
   const styleKeys = [
     'color', 'fontSize', 'align', 'alignV', 'fontWeight', 'fontFamily', 'fontFile', 'letterSpacing',
     'strokeWidth', 'strokeColor', 'shadowBlur', 'shadowAlpha', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY',
     'glow', 'glowAlpha', 'glowColor', 'italicAngle', 'skewX', 'skewY', 'iconColor', 'iconScale',
-    'iconOffsetX', 'iconOffsetY', 'iconGlyph', 'iconAssetId', 'iconStyle', 'gradient', 'iconGradient',
+    'iconOffsetX', 'iconOffsetY', 'iconGlyph', 'iconAssetId', 'iconStyle', 'iconAt', 'gradient', 'iconGradient',
     'fontSource', 'fontId',
   ];
   const out = [];
@@ -867,6 +964,7 @@ export function buildHybridDesignFromSource(design) {
     const id = String(comp?.id ?? '');
     const refKey = sourceRefKey('light', comp?.id, ci);
     if (deleted.has(refKey)) continue;
+    if (replacedBySimple(comp)) continue;
     const layer = layerBySourceKey.get(refKey) || (!hasV2 ? layerById.get(id) : null);
     if (layer) {
       const explicit = hasV2 && Boolean(layer.sourceRef) && Boolean(layer.sourceBaseline);
@@ -926,7 +1024,7 @@ export function buildHybridDesignFromSource(design) {
     const aodSourceIds = new Set(srcAodComps.map((c) => String(c?.id || '')));
     const aodLayerByKey = new Map();
     const aodLayerById = new Map();
-    for (const layer of design.aod.layers) {
+    for (const layer of dedupeSingletonLayers(design.aod.layers)) {
       if (!layer || !layer.id) continue;
       const refKey = sourceRefKeyOf(layer.sourceRef);
       if (refKey && !aodLayerByKey.has(refKey)) aodLayerByKey.set(refKey, layer);
@@ -996,7 +1094,7 @@ export function buildHybridDesignFromSource(design) {
         hiddenCovered.add(id);
       }
     }
-    for (const layer of design.aod.layers) {
+    for (const layer of dedupeSingletonLayers(design.aod.layers)) {
       const id = String(layer?.id || '');
       if (!id || aodSourceIds.has(id) || layer?.sourceRef?.mode === 'aod' || layer.visible === false) continue;
       for (const built of componentsOfLayer(layer, nextAod.length)) {

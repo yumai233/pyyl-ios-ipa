@@ -20,8 +20,8 @@
 import {useMemo} from 'react';
 import {useNavigation} from '@react-navigation/native';
 
-const SAME_TARGET_MS = 900;
-const PUSH_GAP_MS = 700;
+const SAME_TARGET_MS = 350;
+const PUSH_GAP_MS = 300;
 const BACK_GAP_MS = 350;
 
 type GuardState = {
@@ -34,7 +34,6 @@ type GuardState = {
 let states = new WeakMap<object, GuardState>();
 const FALLBACK_STATE: GuardState = {lastTarget: '', lastTargetAt: 0, lastPushAt: 0, lastBackAt: 0};
 /* 跨导航对象也要成立的全局节流：转场时 navigation 对象可能随 state 刷新，单靠 WeakMap 会漏。 */
-let globalLastPushAt = 0;
 let globalLastBackAt = 0;
 
 function stateOf(nav: any): GuardState {
@@ -100,13 +99,10 @@ export function useSafeNavigation<T = any>(): T {
           return;
         }
         if (key === guard.lastTarget && now - guard.lastTargetAt < SAME_TARGET_MS) return;
-        if (method === 'push' && (now - guard.lastPushAt < PUSH_GAP_MS || now - globalLastPushAt < PUSH_GAP_MS)) return;
+        if (method === 'push' && now - guard.lastPushAt < PUSH_GAP_MS) return;
         guard.lastTarget = key;
         guard.lastTargetAt = now;
-        if (method === 'push') {
-          guard.lastPushAt = now;
-          globalLastPushAt = now;
-        }
+        if (method === 'push') guard.lastPushAt = now;
         return typeof nav?.[method] === 'function' ? nav[method](name, params, ...rest) : undefined;
       };
 
@@ -121,7 +117,6 @@ export function useSafeNavigation<T = any>(): T {
       /* 返回上一层后清掉同目标/push 冷却：用户回到列表马上再点同一项应立刻响应。 */
       guard.lastTarget = '';
       guard.lastPushAt = 0;
-      globalLastPushAt = 0;
       if (typeof nav?.goBack === 'function') return nav.goBack();
     };
     /* 其余导航方法原样委托（绑定到原 nav，避免 Object.create 改变 this）。 */
@@ -139,6 +134,5 @@ export function __resetSafeNavigationForTests(): void {
   FALLBACK_STATE.lastTargetAt = 0;
   FALLBACK_STATE.lastPushAt = 0;
   FALLBACK_STATE.lastBackAt = 0;
-  globalLastPushAt = 0;
   globalLastBackAt = 0;
 }

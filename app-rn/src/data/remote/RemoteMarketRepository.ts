@@ -4,6 +4,38 @@ import {downloadBytesWithProgress} from '../local/downloadBytes';
 
 export const API_BASE = 'https://pyyl.club';
 
+/** FX-2678：安装次数公开聚合口（与首页排行榜同一份 /api/public/installcounts）。
+ *  详情页/作者页共用同一份缓存，避免每次打开都重复请求。 */
+let installCountsCache: {at: number; counts: Record<string, number>} | null = null;
+let installCountsInflight: Promise<Record<string, number>> | null = null;
+export async function fetchInstallCounts(force = false): Promise<Record<string, number>> {
+  if (!force && installCountsCache && Date.now() - installCountsCache.at < 60_000) {
+    return installCountsCache.counts;
+  }
+  if (!force && installCountsInflight) return installCountsInflight;
+  const run: Promise<Record<string, number>> = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/public/installcounts`, {headers: {accept: 'application/json'}});
+      if (!res.ok) throw new Error(`HTTP_${res.status}`);
+      const body = (await res.json()) as Json;
+      const raw = isObject(body?.counts) ? body.counts : {};
+      const counts: Record<string, number> = {};
+      for (const [key, value] of Object.entries(raw)) {
+        const n = Number(value);
+        if (key && Number.isFinite(n) && n > 0) counts[key] = n;
+      }
+      installCountsCache = {at: Date.now(), counts};
+      return counts;
+    } catch {
+      return installCountsCache?.counts ?? {};
+    } finally {
+      installCountsInflight = null;
+    }
+  })();
+  installCountsInflight = run;
+  return run;
+}
+
 type Json = Record<string, unknown>;
 
 const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);

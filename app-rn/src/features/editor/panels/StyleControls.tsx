@@ -13,6 +13,9 @@ import {ColorField} from './ColorField';
 import {photoDataUrl} from './photoData';
 import {componentOfLayer} from '../../../editor-core/designFromEditor.mjs';
 import {officialKindFor} from '../../../../../src/watchfaces/editor/DesignFontExport.mjs';
+import {getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
+import {renderIconPng} from '../../../engine/bridge';
+import {decodeBase64, encodeBase64} from '../../../data/local/base64';
 
 type Props = {
   layer: Layer | null;
@@ -185,6 +188,36 @@ export function StyleControls({
   const metricIconLabel = layer.kind === 'steps' ? '步数' : layer.kind === 'heart' ? '心率' : layer.kind === 'calories' ? '卡路里' : layer.kind === 'battery' ? '电量' : '';
   const canPickMetricIcon = Boolean(metricIconLabel)
     && (iconOnly || (layer.showIcon !== false && !(layer.kind === 'battery' && layer.batteryShowIcon === false)));
+  /* FX-2675：电量独立图标层支持自定义 12 帧（选一张图/图标自动生成 12 帧，或从相册选 12 张序列帧）。 */
+  const isBatteryIconLayer = iconOnly && layer.kind === 'battery';
+  const batteryHasCustomFrames = Boolean(Array.isArray(layer.batteryFrames) && layer.batteryFrames.length);
+  const pickBatteryFrameSet = () => {
+    void launchImageLibrary(
+      {mediaType: 'photo', selectionLimit: 12, includeBase64: true, maxWidth: 512, maxHeight: 512, quality: 0.9},
+      res => {
+        const assets = [...(res.assets || [])]
+          .filter(a => Boolean(a?.base64 || a?.uri))
+          .sort((a, b) => String(a.fileName || '').localeCompare(String(b.fileName || ''), undefined, {numeric: true}));
+        if (!assets.length) return;
+        void Promise.all(assets.map(a => photoDataUrl(a))).then(urls => {
+          const list = urls.filter((u): u is string => Boolean(u));
+          if (!list.length) return;
+          const next: string[] = [];
+          if (list.length === 1) {
+            next.push(list[0]);
+          } else {
+            for (let i = 0; i < 12; i += 1) next.push(list[i % Math.min(list.length, 12)]);
+          }
+          onCommit({
+            batteryFrames: next,
+            iconGlyph: undefined,
+            iconImage: undefined,
+            iconPaint: undefined,
+          });
+        });
+      },
+    );
+  };
   const shadowOn = (layer.shadowBlur ?? 0) > 0;
   const glowOn = (layer.glow ?? 0) > 0;
   const strokeOn = (layer.strokeWidth ?? 0) > 0;
@@ -199,7 +232,7 @@ export function StyleControls({
     ? slotPreviewOverride
     : (layer.slotPreview || slotMetrics[0] || 'steps');
   const slotIconTitle = `换图标（${SLOT_METRICS.find(m => m.id === slotPreview)?.label || slotPreview}）`;
-  const iconSheetTitle = isSlot ? slotIconTitle : `换图标（${metricIconLabel}）`;
+  const iconSheetTitle = isSlot ? slotIconTitle : isBatteryIconLayer ? '换图标（电量 · 自动生成 12 帧）' : `换图标（${metricIconLabel}）`;
 
   const setSlot = (patch: Partial<Layer>) => onCommit(patch);
 
@@ -330,10 +363,41 @@ export function StyleControls({
                 onPress={() => setIconOpen(true)}
                 full
               />
+            ) : isBatteryIconLayer ? (
+              <>
+                <Button
+                  label={batteryHasCustomFrames ? '换图标（重新生成 12 帧）' : '换图标（电量 · 自动生成 12 帧）'}
+                  onPress={() => setIconOpen(true)}
+                  full
+                />
+                <Button
+                  label="选择 12 帧（序列帧）"
+                  variant="secondary"
+                  onPress={pickBatteryFrameSet}
+                  full
+                  style={styles.iconAltBtn}
+                />
+                <Text variant="label" color="muted2" style={styles.batteryFrameHint}>
+                  {batteryHasCustomFrames
+                    ? (layer.batteryFrames?.length === 1 ? '已用一张图自动生成 12 帧电量图标' : `已选择 ${layer.batteryFrames?.length || 0} 帧电量图标`)
+                    : '默认使用内置 12 帧电量图标；换图标会自动生成 12 帧。'}
+                </Text>
+              </>
             ) : canPickMetricIcon ? (
               <Button label={`换图标（${metricIconLabel}）`} onPress={() => setIconOpen(true)} full />
             ) : null}
-            {(isSlot
+            {isBatteryIconLayer ? (
+              batteryHasCustomFrames ? (
+                <Pressable
+                  onPress={() => onCommit({batteryFrames: undefined, iconGlyph: undefined, iconImage: undefined, iconPaint: undefined})}
+                  scaleTo={0.98}
+                  style={styles.linkRow}>
+                  <Text variant="label" color="accent">
+                    恢复默认 12 帧
+                  </Text>
+                </Pressable>
+              ) : null
+            ) : (isSlot
               ? Boolean(layer.slotIcons?.[slotPreview]?.icon || layer.slotIcons?.[slotPreview]?.image)
               : Boolean(layer.iconGlyph || layer.iconImage)) ? (
               <Pressable
@@ -864,6 +928,56 @@ export function StyleControls({
         title={iconSheetTitle}
         screen={screen}
         onPick={(choice: IconPickChoice) => {
+          /* FX-2675（站长：电量点击「换图标」自动生成 12 帧）：选中的字形/图片先栅格成 PNG，
+             存成 1 张自定义帧（编译/预览时自动展开成 12 帧电量图标）。 */
+          if (isBatteryIconLayer) {
+            void (async () => {
+              const fallback = () => {
+                /* FX-2677：引擎栅格失败时不能静默什么都不做（站长：换了电池图标没变化）。
+                   退回静态图标通道（与完整编辑器同一条），至少图标一定跟着变。 */
+                if (choice.kind === 'glyph') {
+                  onCommit({iconGlyph: choice.id, ...(choice.paint ? {iconPaint: choice.paint} : null), iconImage: undefined, batteryFrames: undefined});
+                } else {
+                  onCommit({iconImage: choice.dataUrl, iconGlyph: undefined, iconPaint: undefined, batteryFrames: undefined});
+                }
+              };
+              try {
+                let bytes: Uint8Array | null = null;
+                if (choice.kind === 'image') {
+                  /* 图片（官方 PNG / 本机图）直接解 dataURL 字节，不再绕引擎 canvas。 */
+                  const comma = String(choice.dataUrl || '').indexOf(',');
+                  const raw = comma >= 0 ? String(choice.dataUrl).slice(comma + 1) : '';
+                  bytes = raw ? decodeBase64(raw) : null;
+                  if (!bytes?.length) bytes = await renderIconPng({imageDataUrl: choice.dataUrl, size: 128});
+                } else {
+                  const paint = choice.paint || getIconPaint(choice.id);
+                  if (!paint) {
+                    fallback();
+                    return;
+                  }
+                  bytes = await renderIconPng({
+                    paint: paint as any,
+                    color: String(layer.iconColor || layer.color || '#FFFFFF'),
+                    size: 128,
+                  });
+                }
+                if (!bytes?.length) {
+                  fallback();
+                  return;
+                }
+                onCommit({
+                  batteryFrames: [`data:image/png;base64,${encodeBase64(bytes)}`],
+                  iconGlyph: undefined,
+                  iconImage: undefined,
+                  iconPaint: undefined,
+                });
+              } catch {
+                /* 栅格失败不写坏图层：退回静态图标通道，保证用户能看到变化。 */
+                fallback();
+              }
+            })();
+            return;
+          }
           /* FX-2673：选了图片/照片就按图片本身尺寸映射进表盘（方形图标盒取最大边，等比不裁切），
              之后还能在「图标大小」滑杆或画布四角自由放大缩小。 */
           const imageSizePatch = (() => {
@@ -973,6 +1087,8 @@ const styles = StyleSheet.create({
   },
   note: {marginTop: space.xs, lineHeight: 18},
   linkRow: {paddingVertical: 6},
+  iconAltBtn: {marginTop: 8},
+  batteryFrameHint: {marginTop: 8, lineHeight: 17},
   fix: {
     marginTop: space.l,
     padding: space.m,

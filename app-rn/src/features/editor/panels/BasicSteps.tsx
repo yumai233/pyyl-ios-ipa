@@ -443,7 +443,7 @@ export function ElementsStep({
     const timeLayer = design.layers.find(l => l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'time');
     /* FX-2672：日期默认拆成月/斜杠/日/星期独立图层；只要有一块就算已添加。 */
     const dateLayer = design.layers.find(l => l.kind === 'date' || l.kind === 'weekday');
-    const once = kind === 'time' || kind === 'date' || kind === 'steps' || kind === 'heart' || kind === 'battery' || kind === 'slot';
+    const once = kind === 'time' || kind === 'date' || kind === 'steps' || kind === 'calories' || kind === 'heart' || kind === 'battery' || kind === 'slot' || kind === 'progress';
     if (kind === 'time' && timeLayer) {
       onSelect(timeLayer.id);
       return;
@@ -506,10 +506,8 @@ export function ElementsStep({
       ],
     },
   ];
-  /* FX-2666（站长：「添加年月日为什么后面加上月/日那种中文？逻辑完全跟 Link 一致」）：
-     Link 的日期样本只有数字月/日 + 斜杠 + 星期文字（12/07 / 周日 / 12/07 周日），
-     不在画面里加「月」「日」中文字面；按 Link 的样本口径提供这三个。
-     FX-2672（站长：「周日和斜杠跟 Link 不一样，改不了字体/样式；默认就要拆成完全独立的个体」）：
+  /* FX-2666 / FX-2679：Link 的日期样本只有数字月/日 + 斜杠 + 英文大写星期。
+     新建星期缺省是 MON–SUN（不是中文“周日”）；显式选择中文的旧稿仍保留中文。
      每个日期格式一次放成独立图层 —— 月 / 斜杠 / 日 / 星期 各自可选、可拖动、可改字体与样式。 */
   const dateMonth = {kind: 'date' as LayerKind, extra: {x: 0.4, y: 0.44, datePart: 'month', showWeekday: false, fontSize: 26}};
   const dateDay = {kind: 'date' as LayerKind, extra: {x: 0.6, y: 0.44, datePart: 'day', showWeekday: false, fontSize: 26}};
@@ -517,8 +515,8 @@ export function ElementsStep({
   const dateWeek = {kind: 'weekday' as LayerKind, extra: {x: 0.7, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', showWeekday: true, fontSize: 26}};
   const dateOptions: {label: string; parts: {kind: LayerKind; extra?: Partial<Layer>}[]}[] = [
     {label: '12/07', parts: [dateMonth, dateSlash, dateDay]},
-    {label: '周日', parts: [dateWeek]},
-    {label: '12/07 周日', parts: [dateMonth, dateSlash, dateDay, dateWeek]},
+    {label: 'SUN', parts: [dateWeek]},
+    {label: '12/07 SUN', parts: [dateMonth, dateSlash, dateDay, dateWeek]},
   ];
 
   return (

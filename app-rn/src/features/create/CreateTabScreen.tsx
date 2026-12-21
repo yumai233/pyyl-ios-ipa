@@ -119,6 +119,94 @@ const dateText = (iso: string) => {
   return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
 };
 
+/** FX-2677：草稿卡单独 memo —— 打开/关闭「开始创作」菜单、切换选择态时，
+ *  没变化的卡片不再整批重渲染（每张卡以前都带 2 个 Reanimated 节点 + SVG 图标）。
+ *  FX-2678（站长：Android 水波纹的遮罩很难看）：不再用原生水波纹，保留原来的按压缩放反馈。 */
+const DraftCard = React.memo(function DraftCard({
+  draft: d,
+  cardWidth,
+  previewSize,
+  selectMode,
+  selected,
+  onOpen,
+  onToggleSelect,
+  onLongPress,
+  openMenu,
+}: {
+  draft: DraftMeta;
+  cardWidth: number;
+  previewSize: number;
+  selectMode: boolean;
+  selected: boolean;
+  onOpen: (d: DraftMeta) => void;
+  onToggleSelect: (id: string) => void;
+  onLongPress: (id: string) => void;
+  openMenu: (d: DraftMeta) => void;
+}) {
+  const target = targetById(d.targetId);
+  /* FX-2237ay：列表只用索引元数据（不再把每份草稿几 MB 的设计读出来）；
+     预览用保存好的封面，没有封面就静态占位。 */
+  const advanced = d.editorMode === 'advanced';
+  const elementCount = d.elements ?? 0;
+  return (
+    <Pressable
+      onPress={() => {
+        if (selectMode) {
+          onToggleSelect(d.id);
+          return;
+        }
+        onOpen(d);
+      }}
+      onLongPress={() => onLongPress(d.id)}
+      scaleTo={0.985}
+      style={[styles.draftCard, {width: cardWidth}, selectMode && selected && {borderWidth: 2, borderColor: colors.accent}]}>
+      {selectMode ? (
+        <View style={[styles.selectMark, selected && styles.selectMarkOn]}>
+          {selected ? <Icon name="check" size={15} color="onAccent" /> : null}
+        </View>
+      ) : null}
+      <View style={styles.draftPreview}>
+        {d.coverUri ? (
+          <Image
+            source={{uri: d.coverUri}}
+            style={{width: previewSize, height: previewSize, borderRadius: previewSize / 2}}
+            resizeMode="cover"
+            fadeDuration={0}
+          />
+        ) : (
+          <View
+            style={{
+              width: previewSize,
+              height: previewSize,
+              borderRadius: previewSize / 2,
+              backgroundColor: colors.panel2,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}>
+            <Icon name={advanced ? 'sliders' : 'dial'} size={26} color="muted2" />
+          </View>
+        )}
+      </View>
+      <Pressable
+        onPress={() => openMenu(d)}
+        scaleTo={0.9}
+        style={styles.draftMore}
+        accessibilityLabel="草稿菜单：重命名 / 编辑 / 删除">
+        <Icon name="more" size={16} color="muted2" />
+      </Pressable>
+      <Text variant="secondary" weight="600" numberOfLines={1} style={styles.draftName}>
+        {d.name}
+      </Text>
+      <Text variant="label" color="muted2" numberOfLines={1}>
+        {advanced ? '完整编辑器' : '简易编辑器'} · {elementCount} 个元素
+      </Text>
+      <Text variant="label" color="muted2">
+        {dateText(d.updatedAt)} · {target.label}
+      </Text>
+    </Pressable>
+  );
+});
+
 export function CreateTabScreen({
   embedded = false,
   visible = true,
@@ -191,6 +279,10 @@ export function CreateTabScreen({
   const [loginHint, setLoginHint] = useState('请登录引力号后使用');
   const [importingKey, setImportingKey] = useState('');
   const [importingStage, setImportingStage] = useState<'download' | 'prepare'>('download');
+  /* FX-2678：下载完成后在转换/落盘/等抽屉退场期间盖一层「正在打开编辑器…」，
+     不把用户丢回创作中心（避免误点草稿再次变卡）。 */
+  const [openingEditor, setOpeningEditor] = useState(false);
+  const openingEditorRef = useRef(false);
   const galleryReq = useRef(0);
   /* 2026-12-15（站长）：恢复机型切换 —— 官方模板/官方表盘下载前可以切机型（默认已连接手表，没有用 PACE 4）。 */
   const [activeModelId, setActiveModelId] = useState(() => bleSession.connected?.target?.id || 'pace-4');
@@ -210,8 +302,11 @@ export function CreateTabScreen({
 
   useFocusEffect(
     useCallback(() => {
+      /* FX-2676：浮层自己会在 visible 变 true 时刷新一次，这里不再重复读索引/对账。 */
+      if (embedded) return undefined;
       void listDrafts().then(setDrafts);
-    }, []),
+      return undefined;
+    }, [embedded]),
   );
 
   /* 浮层常驻（CreateOverlay）：不再卸载后重挂，所以「再次打开」时自己刷新一次草稿索引。 */
@@ -380,7 +475,11 @@ export function CreateTabScreen({
 
   /** FX-2308：模板 / 官方表盘统一进简易编辑器第 1 步（不再先问完整/简易）。 */
   const openChoiceInSimpleEditor = useCallback((choice: EditorChoice) => {
+    openingEditorRef.current = true;
+    setOpeningEditor(true);
+    setImportingStage('prepare');
     void (async () => {
+      try {
       /* FX-2237u：真的进简易编辑器（Wizard）：把完整 design 转成 layers，
          同时把官方字模帧/背景图一起带过去。 */
       const converted = editorDesignFromPackage({}, choice.design, choice.targetId, choice.sourceFiles, {
@@ -395,6 +494,9 @@ export function CreateTabScreen({
       /* 一个元素都还原不出来时，别把用户丢进一张空白简易稿：直接进完整编辑器并说明原因。 */
       if (!simple.layers?.length) {
         toast.show('这款官方表盘的元素没法在简易编辑器里还原，已改用完整编辑器打开。', 'normal');
+        setGalleryOpen(false);
+        setModeOpen(false);
+        setEditorChoice(null);
         afterClose(() => {
           leaveOverlay();
           nav.navigate('EditorPro', {
@@ -402,6 +504,9 @@ export function CreateTabScreen({
             targetId: choice.targetId,
             fromCreate: true,
           });
+          setOpeningEditor(false);
+          openingEditorRef.current = false;
+          setImportingKey('');
         });
         return;
       }
@@ -422,10 +527,22 @@ export function CreateTabScreen({
       }).catch(e => {
         toast.show(e instanceof Error ? `草稿保存失败：${e.message}` : '草稿保存失败', 'err');
       });
+      setGalleryOpen(false);
+      setModeOpen(false);
+      setEditorChoice(null);
       afterClose(() => {
         leaveOverlay();
         nav.navigate('Wizard', {designId: choice.id, fromCreate: true, startStep: 'model'});
+        setOpeningEditor(false);
+        openingEditorRef.current = false;
+        setImportingKey('');
       });
+      } catch (e) {
+        setOpeningEditor(false);
+        openingEditorRef.current = false;
+        setImportingKey('');
+        toast.show(e instanceof Error ? `打开编辑器失败：${e.message}` : '打开编辑器失败', 'err');
+      }
     })();
   }, [afterClose, leaveOverlay, nav, toast]);
 
@@ -609,8 +726,6 @@ export function CreateTabScreen({
         if (flattened) {
           toast.show('这款官方表盘的位置信息无法完整还原，已按封面作为底图打开；可以继续添加元素。', 'normal');
         }
-        setGalleryOpen(false);
-        setModeOpen(false);
         const choice: EditorChoice = {
           id,
           targetId,
@@ -621,11 +736,18 @@ export function CreateTabScreen({
           aodBackgroundDataUrl: aodBgDataUrl,
           coverUri: savedCover || undefined,
         };
+        /* FX-2678：抽屉保持打开 + 卡片显示「正在解析…」，转换/落盘/进编辑器期间不露出创作中心。 */
+        openingEditorRef.current = true;
+        setOpeningEditor(true);
         afterClose(() => openChoiceInSimpleEditor(choice));
       } catch (e) {
+        setOpeningEditor(false);
+        openingEditorRef.current = false;
+        setImportingKey('');
         toast.show(e instanceof Error ? e.message : '导入失败', 'err');
       } finally {
-        setImportingKey('');
+        /* 正在打开编辑器时保留卡片遮罩，等导航后再清（避免中间闪回创作中心被误点）。 */
+        if (!openingEditorRef.current) setImportingKey('');
       }
     },
     [activeModelId, catalog, nav, targetLabel, toast, openChoiceInSimpleEditor],
@@ -920,6 +1042,36 @@ export function CreateTabScreen({
     toast.show('已重命名', 'ok');
   };
 
+  const openDraft = useCallback((d: DraftMeta) => {
+    const advanced = d.editorMode === 'advanced';
+    leaveOverlay();
+    mark(`nav:${advanced ? 'EditorPro' : 'Wizard'}:${d.id}`);
+    nav.navigate(advanced ? 'EditorPro' : 'Wizard', {designId: d.id, fromCreate: true});
+  }, [leaveOverlay, nav]);
+  const toggleSelectDraft = useCallback((id: string) => {
+    setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  }, []);
+  const longPressDraft = useCallback((id: string) => {
+    setSelectMode(true);
+    setSelected(prev => (prev.includes(id) ? prev : [...prev, id]));
+  }, []);
+  const openDraftMenu = useCallback((d: DraftMeta) => {
+    setMenuFor(d);
+  }, []);
+  const renderDraft = useCallback(({item}: {item: DraftMeta}) => (
+    <DraftCard
+      draft={item}
+      cardWidth={cardWidth}
+      previewSize={previewSize}
+      selectMode={selectMode}
+      selected={selected.includes(item.id)}
+      onOpen={openDraft}
+      onToggleSelect={toggleSelectDraft}
+      onLongPress={longPressDraft}
+      openMenu={openDraftMenu}
+    />
+  ), [cardWidth, previewSize, selectMode, selected, openDraft, toggleSelectDraft, longPressDraft, openDraftMenu]);
+
   const headH = 58;
   return (
     <Animated.View style={{flex: 1}}>
@@ -982,11 +1134,23 @@ export function CreateTabScreen({
             </View>
           )}
       </View>
-      <ScrollView
+      <FlatList
         style={styles.root}
+        data={list}
+        keyExtractor={d => d.id}
+        numColumns={2}
+        columnWrapperStyle={list.length ? styles.gridRow : undefined}
         contentContainerStyle={[styles.body, {paddingTop: insets.top + 8 + headH + space.s, paddingBottom: insets.bottom + (embedded ? 24 : 100)}]}
         showsVerticalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled">
+        keyboardShouldPersistTaps="handled"
+        initialNumToRender={8}
+        maxToRenderPerBatch={12}
+        updateCellsBatchingPeriod={16}
+        windowSize={7}
+        removeClippedSubviews
+        ListHeaderComponent={
+          <>
+
         <Pressable
           onPress={() => setModeOpen(true)}
           scaleTo={0.985}
@@ -1043,94 +1207,26 @@ export function CreateTabScreen({
           </Pressable>
         </View>
 
-        {list.length ? (
-          <View style={styles.grid}>
-            {list.map(d => {
-              const target = targetById(d.targetId);
-              /* FX-2237ay：列表只用索引元数据（不再把每份草稿几 MB 的设计读出来）；
-                 预览用保存好的封面，没有封面就静态占位。 */
-              const advanced = d.editorMode === 'advanced';
-              const elementCount = d.elements ?? 0;
-              return (
-                <Pressable
-                  key={d.id}
-                  onPress={() => {
-                    if (selectMode) {
-                      setSelected(prev => prev.includes(d.id) ? prev.filter(x => x !== d.id) : [...prev, d.id]);
-                      return;
-                    }
-                    leaveOverlay();
-                    mark(`nav:${advanced ? 'EditorPro' : 'Wizard'}:${d.id}`);
-                    nav.navigate(advanced ? 'EditorPro' : 'Wizard', {designId: d.id, fromCreate: true});
-                  }}
-                  onLongPress={() => {
-                    setSelectMode(true);
-                    setSelected(prev => prev.includes(d.id) ? prev : [...prev, d.id]);
-                  }}
-                  scaleTo={0.985}
-                  style={[styles.draftCard, {width: cardWidth}, selectMode && selected.includes(d.id) && {borderWidth: 2, borderColor: colors.accent}]}>
-                  {selectMode ? (
-                    <View style={[styles.selectMark, selected.includes(d.id) && styles.selectMarkOn]}>
-                      {selected.includes(d.id) ? <Icon name="check" size={15} color="onAccent" /> : null}
-                    </View>
-                  ) : null}
-                  <View style={styles.draftPreview}>
-                    {d.coverUri ? (
-                      <Image
-                        source={{uri: d.coverUri}}
-                        style={{width: previewSize, height: previewSize, borderRadius: previewSize / 2}}
-                        resizeMode="cover"
-                      />
-                    ) : (
-                      <View
-                        style={{
-                          width: previewSize,
-                          height: previewSize,
-                          borderRadius: previewSize / 2,
-                          backgroundColor: colors.panel2,
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                        }}>
-                        <Icon name={advanced ? 'sliders' : 'dial'} size={26} color="muted2" />
-                      </View>
-                    )}
-                  </View>
-                  <Pressable
-                    onPress={() => openMenu(d)}
-                    scaleTo={0.9}
-                    style={styles.draftMore}
-                    accessibilityLabel="草稿菜单：重命名 / 编辑 / 删除">
-                    <Icon name="more" size={16} color="muted2" />
-                  </Pressable>
-                  <Text variant="secondary" weight="600" numberOfLines={1} style={styles.draftName}>
-                    {d.name}
-                  </Text>
-                  <Text variant="label" color="muted2" numberOfLines={1}>
-                    {advanced ? '完整编辑器' : '简易编辑器'} · {elementCount} 个元素
-                  </Text>
-                  <Text variant="label" color="muted2">
-                    {dateText(d.updatedAt)} · {target.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : (
+          </>
+        }
+        ListEmptyComponent={
           <View style={styles.empty}>
             <Text variant="caption" color="muted2" align="center">
               {query ? '没有匹配的草稿。' : '还没有草稿。点上面的「开始创作」做第一块表。'}
             </Text>
             <Button label="开始创作" variant="secondary" onPress={() => setModeOpen(true)} />
           </View>
-        )}
-
-      </ScrollView>
+        }
+        renderItem={renderDraft}
+      />
 
       {/* 「新建表盘」只有两套编辑器：简易编辑器 / 完整编辑器。
           「从空白一步一步开始」「从模板开始」「修改官方表盘」这些说法全部去掉 ——
           模板与官方表盘是**素材来源**，放在下面的「从外部导入 → 官方模板与表盘」里，
           挑完再用「用哪个编辑器打开？」问一次，全 App 也只有那两套。 */}
       <Sheet visible={modeOpen} onClose={() => setModeOpen(false)} heightRatio={0.52}>
+        {modeOpen ? (
+          <>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">
             新建表盘
@@ -1197,11 +1293,16 @@ export function CreateTabScreen({
           </Pressable>
           <Button label="取消" variant="ghost" onPress={() => setModeOpen(false)} full style={styles.sheetGap} />
         </View>
+      
+          </>
+        ) : null}
       </Sheet>
 
       {/* 先问「从哪里开始」，再去编辑器 —— 不再先进工具再弹框。
           官方模板 / 官方表盘是素材来源，不是第三套编辑器；挑完统一问「用哪个编辑器打开？」。 */}
       <Sheet visible={importPickOpen} onClose={() => setImportPickOpen(false)} heightRatio={0.62}>
+        {importPickOpen ? (
+          <>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">
             从哪里开始
@@ -1289,10 +1390,15 @@ export function CreateTabScreen({
             <Button label="取消" variant="ghost" full onPress={() => setImportPickOpen(false)} />
           </View>
         </View>
+      
+          </>
+        ) : null}
       </Sheet>
 
       {/* 外部 ZIP：地址也在创作中心里输入，不在编辑器里再弹一次。 */}
       <Sheet visible={importZipOpen} onClose={() => setImportZipOpen(false)} heightRatio={0.45}>
+        {importZipOpen ? (
+          <>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">
             从外部 ZIP
@@ -1315,8 +1421,13 @@ export function CreateTabScreen({
             <Button label="取消" variant="ghost" full onPress={() => setImportZipOpen(false)} />
           </View>
         </View>
+      
+          </>
+        ) : null}
       </Sheet>
       <Sheet visible={importLinkOpen} onClose={() => setImportLinkOpen(false)} heightRatio={0.45}>
+        {importLinkOpen ? (
+          <>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">
             从外部链接导入
@@ -1337,12 +1448,17 @@ export function CreateTabScreen({
             <Button label="取消" variant="ghost" full onPress={() => setImportLinkOpen(false)} />
           </View>
         </View>
+      
+          </>
+        ) : null}
       </Sheet>
 
       {/* FX-2237l：官方模板 / 官方表盘改成整屏面板。
           以前 heightRatio=0.86，屏幕顶部会留一大条空白（站长截图圈出的那块）；
           现在铺满 + 顶部让出状态栏，列表从标题下面直接开始。 */}
       <Sheet visible={galleryOpen} onClose={() => setGalleryOpen(false)} heightRatio={1} panEnabled={false} grabber={false}>
+        {galleryOpen ? (
+          <>
         <View style={[styles.sheetBody, styles.galleryBody, {paddingTop: insets.top + space.s, paddingBottom: insets.bottom + space.s}]}>
           <View style={styles.galleryHead}>
             <View style={styles.galleryHeadText}>
@@ -1469,9 +1585,14 @@ export function CreateTabScreen({
             />
           )}
         </View>
+      
+          </>
+        ) : null}
       </Sheet>
       {/* FX-2237q / FX-2237u：导入完成后选完整 / 简易编辑器 —— 简易 = 8 步向导。 */}
       <Sheet visible={Boolean(editorChoice)} onClose={() => setEditorChoice(null)} heightRatio={0.44}>
+        {Boolean(editorChoice) ? (
+          <>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">用哪个编辑器打开？</Text>
           <Text variant="caption" color="muted" style={styles.sheetHint}>
@@ -1512,9 +1633,14 @@ export function CreateTabScreen({
           </Pressable>
           <Button label="取消" variant="ghost" onPress={() => setEditorChoice(null)} full style={styles.sheetGap} />
         </View>
+      
+          </>
+        ) : null}
       </Sheet>
       {/* 2026-12-14：草稿的 ⋯ 菜单（网页端同款操作） */}
       <Sheet visible={Boolean(menuFor)} onClose={() => setMenuFor(null)} heightRatio={0.4}>
+        {Boolean(menuFor) ? (
+          <>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700" numberOfLines={1}>
             {menuFor?.name || '草稿'}
@@ -1548,9 +1674,14 @@ export function CreateTabScreen({
             style={styles.sheetGap}
           />
         </View>
+      
+          </>
+        ) : null}
       </Sheet>
 
       <Sheet visible={Boolean(renameFor)} onClose={() => setRenameFor(null)} heightRatio={0.4}>
+        {Boolean(renameFor) ? (
+          <>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">重命名草稿</Text>
           <Text variant="caption" color="muted" style={styles.sheetHint}>只改本机草稿的名字，不影响已上架作品。</Text>
@@ -1568,6 +1699,9 @@ export function CreateTabScreen({
             <Button label="取消" variant="ghost" full onPress={() => setRenameFor(null)} />
           </View>
         </View>
+      
+          </>
+        ) : null}
       </Sheet>
       <AccountLoginSheet
         visible={loginOpen}
@@ -1578,12 +1712,34 @@ export function CreateTabScreen({
           void openGallery(catalog, activeModelId);
         }}
       />
+      {openingEditor ? (
+        <View style={styles.openingOverlay} pointerEvents="auto" accessibilityLabel="正在打开编辑器">
+          <ActivityIndicator size="large" color={colors.accent} />
+          <Text variant="secondary" weight="700" style={styles.openingTitle}>
+            正在打开编辑器…
+          </Text>
+          <Text variant="label" color="muted2" style={styles.openingHint}>
+            正在把模板转换成可编辑草稿
+          </Text>
+        </View>
+      ) : null}
     </Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+  openingOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 200,
+    elevation: 200,
+    backgroundColor: colors.bg,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: space.xl,
+  },
+  openingTitle: {marginTop: 12},
+  openingHint: {marginTop: 6},
   body: {paddingHorizontal: space.screenPadding, paddingTop: space.xxl, paddingBottom: 40},
   headRow: {flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between'},
   headOverlay: {position: 'absolute', left: 0, right: 0, top: 0, zIndex: 3, paddingHorizontal: space.screenPadding},
@@ -1698,6 +1854,7 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.m, marginTop: space.m},
+  gridRow: {flexDirection: 'row', gap: space.m, marginTop: space.m},
   draftCard: {
     backgroundColor: colors.panel,
     borderRadius: radius.xl,

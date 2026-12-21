@@ -69,14 +69,15 @@ export function filterAddItemsByCategory(items = [], category = "") {
   if (!wanted || wanted === "all") return Array.isArray(items) ? items.slice() : [];
   return (Array.isArray(items) ? items : []).filter((item) => clinkAddCategoryOf(item) === wanted);
 }
-/* 日期部件定义（官方 BuildAddedDateOverrides 同构：week/month/day 三部件） */
+/* 日期部件定义与 CorosLink WATCHFACE_DATE_PARTS 同构：缺省使用 english 槽。
+   显式中文语言仍由语言表写出，不能把新建星期默认锁成中文。 */
 export const DATE_PART_DEFS = {
-  week: { key: "week", label: "星期", rectKey: "chinese_date_week_rect", fontKey: "chinese_date_week_font" },
-  month: { key: "month", label: "月", rectKey: "chinese_date_month_rect", fontKey: "chinese_date_month_font" },
-  day: { key: "day", label: "日", rectKey: "chinese_date_day_rect", fontKey: "chinese_date_day_font" },
+  week: { key: "week", label: "星期", rectKey: "english_date_week_rect", fontKey: "english_date_week_font" },
+  month: { key: "month", label: "月", rectKey: "english_date_month_rect", fontKey: "english_date_month_font" },
+  day: { key: "day", label: "日", rectKey: "english_date_day_rect", fontKey: "english_date_day_font" },
 };
-/* 添加日期部件时同步写入的语言键（中文手表默认显示） */
-export const ADD_LANG_KEYS = ["chinese", "english"];
+/* 添加日期部件时同步写入语言键；顺序与 Link 一样以 english 为缺省。 */
+export const ADD_LANG_KEYS = ["english", "chinese"];
 
 /* 原生数据目录（CorosLink electron/watchfaceNativeCatalog.ts 同构，键名一致）。
    保持顺序稳定 —— 这是 Add 菜单在每个表盘上渲染顺序的唯一真源。 */

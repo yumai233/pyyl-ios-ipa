@@ -276,7 +276,9 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
           <View style={styles.photoPane}>
             <Text variant="secondary" weight="700">从相册选择一张图片作为图标</Text>
             <Text variant="caption" color="muted2" style={styles.photoHint}>
-              按图片本身尺寸放进表盘，选完还能在图标大小里自由放大缩小。
+              {/电量/.test(title)
+                ? '选一张图会自动生成 12 帧电量图标（固定外观）；要逐帧变化请用「选择 12 帧」。'
+                : '按图片本身尺寸放进表盘，选完还能在图标大小里自由放大缩小。'}
             </Text>
             <Button
               label={busyKey === 'photo' ? '正在读取图片…' : '从相册选择图片'}

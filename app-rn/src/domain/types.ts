@@ -196,6 +196,9 @@ export type Layer = {
   /** FX-2630：电量层显示口径（从官方源稿 binding 读回；旧稿缺省 = 图标 + 数字都显示）。 */
   batteryShowPercent?: boolean;
   batteryShowIcon?: boolean;
+  /** FX-2675（站长：电量图标像网页端一样可选 12 帧 / 一张图自动生成 12 帧）：
+   *  独立电量图标层的自定义帧（1 张 = 自动展开成 12 帧；12 张 = 序列帧）。 */
+  batteryFrames?: string[];
   /** 文字 / 图标 / 形状渐变（网页 style.gradient / style.iconGradient / binding.gradient）。 */
   textGradient?: {enabled: boolean; from: string; to: string; angle: number};
   iconGradient?: {enabled: boolean; from: string; to: string; angle: number};

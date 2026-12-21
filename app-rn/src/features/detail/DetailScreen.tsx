@@ -48,7 +48,7 @@ import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {accountCall} from '../../web/account/client';
-import {API_BASE} from '../../data/remote/RemoteMarketRepository';
+import {API_BASE, fetchInstallCounts} from '../../data/remote/RemoteMarketRepository';
 import {mark} from '../../app/breadcrumb';
 import {files} from '../../data/local/files';
 import {kv} from '../../data/local/kv';
@@ -87,7 +87,9 @@ export function DetailScreen() {
   const origin = useRef(getDetailOrigin()).current;
   /* iOS 稳定优先：共享元素飞行（worklet + measureInWindow + 透明模态）在 iOS 上曾整页 abort。
      iOS 只做页面淡入/淡出，不挂飞行图层；Android 保留「卡片封面 → 详情封面」。 */
-  const heroFlight = Boolean(origin) && Platform.OS !== 'ios';
+  /* FX-2675：点开表盘改用与搜索页相同的页面淡入（RootNavigator Detail/Market 同一转场），
+     不再播放自定义封面飞行层。 */
+  const heroFlight = false;
   const closing = useRef(false);
   const [heroRect, setHeroRect] = useState<{x: number; y: number; w: number; h: number} | null>(null);
   const heroVisible = useSharedValue(heroFlight ? 1 : 0);
@@ -171,6 +173,27 @@ export function DetailScreen() {
   const [forcedState, setForcedState] = useState<'auto' | InstallState>('auto');
   const [liked, setLiked] = useState(false);
   const [likes, setLikes] = useState(0);
+  /* FX-2678（站长：每个表盘的安装数非常重要）：从公开安装量聚合口取真实安装次数。 */
+  const [installs, setInstalls] = useState(0);
+  useEffect(() => {
+    const id = String(design?.key || design?.id || '');
+    const inline = Number(design?.stats?.installs);
+    if (Number.isFinite(inline) && inline > 0) {
+      setInstalls(inline);
+      return;
+    }
+    setInstalls(0);
+    if (!id) return;
+    let alive = true;
+    void fetchInstallCounts().then(counts => {
+      if (!alive) return;
+      const n = Number(counts[id] || 0);
+      if (Number.isFinite(n) && n > 0) setInstalls(n);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [design?.id, design?.key, design?.stats?.installs]);
   /* FX-2669（站长）：点赞 / 收藏 / 分享都要有轻微动画 —— 只弹图标本身，不抖整行布局。
      系统「减弱动效」开启时不播放（复用 Reanimated 统一判据），时长/曲线全部来自 design/motion。 */
   const reduceMotion = useReducedMotion();
@@ -733,6 +756,19 @@ export function DetailScreen() {
 
           {design.legacyArch ? <LegacyArchNotice onPressContact={openLegacyContact} /> : null}
 
+          {/* FX-2678：安装次数 + 累计获赞（与作者页同一口径，安装量来自公开聚合口）。 */}
+          <View style={styles.statRow}>
+            <View style={styles.statItem}>
+              <Text variant="secondary" weight="800">{installs.toLocaleString('zh-CN')}</Text>
+              <Text variant="label" color="muted2">安装次数</Text>
+            </View>
+            <View style={styles.statDivider} />
+            <View style={styles.statItem}>
+              <Text variant="secondary" weight="800">{likes.toLocaleString('zh-CN')}</Text>
+              <Text variant="label" color="muted2">累计获赞</Text>
+            </View>
+          </View>
+
           {/* 点赞 / 收藏 / 分享 / 更多：网页有的能力在 App 里补齐，不再只留一个心。 */}
           <View style={styles.actions}>
             <Pressable onPress={() => void toggleLike()} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="点赞">
@@ -1059,6 +1095,16 @@ const styles = StyleSheet.create({
   models: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.l},
   modelChip: {marginRight: space.s, marginTop: space.xs},
   stats: {marginTop: space.m},
+  statRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: space.m,
+    paddingVertical: space.s,
+    borderRadius: radius.lg,
+    backgroundColor: colors.surface,
+  },
+  statItem: {flex: 1, alignItems: 'center', gap: 2},
+  statDivider: {width: StyleSheet.hairlineWidth, height: 24, backgroundColor: colors.line},
   divider: {marginVertical: space.l},
   summary: {fontSize: 15, lineHeight: 24},
   expand: {paddingVertical: space.s},

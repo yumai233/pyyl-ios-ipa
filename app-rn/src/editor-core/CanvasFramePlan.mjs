@@ -95,6 +95,13 @@ export function digestSample(sample) {
 
 const RESOURCE_KEYS = /^(backgroundImage|sourceAodBackgroundDataUrl|image|imageData|imageUri|iconImage|iconPaint|iconUri|dataUri|uri|dataUrl|frames|fontFile|sourceEntries|entries)$/;
 
+/* FX-2678（站长：官方模板导入后拖动/改样式很卡）：resourceDigestOf 以前每次编辑
+   （新 design 对象）都重新遍历 sourceEntries 几百条 base64 并逐条哈希（STRING_HASH_CACHE
+   上限 160，源包条目一多就每帧全量重算）→ JS 线程被占满。源包快照/条目在一次编辑生命周期
+   内不会被改写，按对象身份缓存子树摘要即可。 */
+const RESOURCE_SOURCE_ENTRIES_CACHE = new WeakMap();
+const RESOURCE_SOURCE_DESIGN_CACHE = new WeakMap();
+
 function collectResourceParts(value, path, out, depth, seen) {
   if (value == null || depth > 9) return;
   if (typeof value === 'string') {
@@ -112,11 +119,33 @@ function collectResourceParts(value, path, out, depth, seen) {
     return;
   }
   if (Array.isArray(value)) {
+    if (path === 'sourceEntries') {
+      let cached = RESOURCE_SOURCE_ENTRIES_CACHE.get(value);
+      if (!cached) {
+        const sub = [];
+        const limit = Math.min(value.length, 2048);
+        for (let i = 0; i < limit; i += 1) {
+          const item = value[i];
+          if (item && typeof item === 'object') {
+            const name = String(item.name || item.path || '');
+            const data = item.dataUrl ?? item.data ?? item.bytes ?? '';
+            if (typeof data === 'string') sub.push(`entry:${name}:s:${data.length}:${cachedHashText(data)}`);
+            else if (data && typeof data === 'object' && typeof data.length === 'number') sub.push(`entry:${name}:b:${data.length}:${hashBytes(data)}`);
+            else sub.push(`entry:${name}:${digestValue(data)}`);
+          }
+        }
+        cached = hashText(sub.join('|'));
+        RESOURCE_SOURCE_ENTRIES_CACHE.set(value, cached);
+      }
+      out.push(`${path}=cached:${cached}`);
+      seen.delete(value);
+      return;
+    }
     const limit = Math.min(value.length, 2048);
     for (let i = 0; i < limit; i += 1) {
       const item = value[i];
       const childPath = path;
-      if (item && typeof item === 'object' && (path === 'sourceEntries' || path === 'entries')) {
+      if (item && typeof item === 'object' && path === 'entries') {
         const name = String(item.name || item.path || '');
         const data = item.dataUrl ?? item.data ?? item.bytes ?? '';
         if (typeof data === 'string') {
@@ -137,9 +166,18 @@ function collectResourceParts(value, path, out, depth, seen) {
     const child = value[key];
     if (key === 'sourceDesign' && child && typeof child === 'object') {
       /* sourceDesign 只摘资源相关字段，避免把整份设计文本再塞一次。 */
-      for (const k of ['background', 'backgroundImage', 'aod', 'components', 'modeOverrides', 'sourceAodBackgroundDataUrl']) {
-        if (child[k] !== undefined) collectResourceParts(child[k], k, out, depth + 1, seen);
+      const cached = RESOURCE_SOURCE_DESIGN_CACHE.get(child);
+      if (cached) {
+        out.push(`sourceDesign=cached:${cached}`);
+        continue;
       }
+      const sub = [];
+      for (const k of ['background', 'backgroundImage', 'aod', 'components', 'modeOverrides', 'sourceAodBackgroundDataUrl']) {
+        if (child[k] !== undefined) collectResourceParts(child[k], k, sub, depth + 1, seen);
+      }
+      const digest = hashText(sub.join('|'));
+      RESOURCE_SOURCE_DESIGN_CACHE.set(child, digest);
+      out.push(`sourceDesign=cached:${digest}`);
       continue;
     }
     if (RESOURCE_KEYS.test(key) || key === 'background' || key === 'layers' || key === 'aod' || key === 'components') {

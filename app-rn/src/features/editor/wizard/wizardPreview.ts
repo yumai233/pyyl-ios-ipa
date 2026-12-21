@@ -10,7 +10,7 @@
  * 失败一律返回 null（调用方回退到现在的自绘画布），绝不让画布变空。
  */
 import RNFS from 'react-native-fs';
-import {designJsonFromEditor, buildHybridDesignFromSource, metricIconAssetId, AOD_BG_IMAGE_ID} from '../../../editor-core/designFromEditor.mjs';
+import {designJsonFromEditor, buildHybridDesignFromSource, metricIconAssetId, AOD_BG_IMAGE_ID, customBatteryFramesOfDesign} from '../../../editor-core/designFromEditor.mjs';
 import {componentsOfLayer} from '../../../editor-core/designFromEditor.mjs';
 import {officialKindFor} from '../../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {previewValues} from '../../../../../src/watchfaces/editor/PreviewSamples.mjs';
@@ -266,18 +266,49 @@ function isSourceBackedDesign(design: EditorDesign): boolean {
   return Boolean(d && d.sourceDesign && Array.isArray(d.sourceEntries) && d.sourceEntries.length);
 }
 
-async function buildSourceBackedWizardPayload(
+type SourceBackedBase = {
+  d: Record<string, any>;
+  warnings: string[];
+  hybrid: Record<string, any>;
+  resolved: Record<string, any>;
+  resolvedDesign: Record<string, any>;
+  previewOfficialFonts: Record<string, any> | undefined;
+  sourceScreen: number;
+  pageInfo: any;
+  controlOptions: {masterWidth: number; sourceScreen: number; baseStyles: Record<string, any>};
+  activeControlPage: any;
+};
+
+/* FX-2678（站长：官方模板导入后拖动/改样式很卡）：同一份设计对象的混合稿/源素材解析
+   只算一次 —— 拖动底图、透明切片、主预览三次调用以前各自重克隆 sourceDesign 并重扫
+   300+ 源条目（resolveImportSourceAssets），JS 线程被占满。按 design 对象身份缓存，
+   每次编辑产生新 design 对象自然失效。 */
+const sourceBaseCache = new WeakMap<object, Map<string, Promise<SourceBackedBase>>>();
+
+function sourceBaseKeyOf(screen: number, options: SourceWizardOptions): string {
+  return [
+    screen,
+    options.controlPage || '',
+    options.dropBackground ? '1' : '0',
+    options.dropAodBackground ? '1' : '0',
+    options.transparentBackground ? '1' : '0',
+    options.backgroundOnly ? '1' : '0',
+    options.aodWallpaperOnly ? '1' : '0',
+  ].join('|');
+}
+
+async function buildSourceBackedBase(
   design: EditorDesign,
   screen: number,
   options: SourceWizardOptions,
-): Promise<WizardPreviewPayload | null> {
+): Promise<SourceBackedBase> {
   const warnings: string[] = [];
   const d = design as Record<string, any>;
   const bgDataUrl = d.backgroundImage ? await toDataUrl(String(d.backgroundImage)) : '';
   const aodBgDataUrl = d.sourceAodBackgroundDataUrl ? await toDataUrl(String(d.sourceAodBackgroundDataUrl)) : '';
   /* FX-2657：用户确认烧屏风险后自选的息屏壁纸（aod.backgroundImage）随 hybrid 背景带进去。 */
   const aodWallpaperDataUrl = d.aod?.backgroundImage ? await toDataUrl(String(d.aod.backgroundImage)) : '';
-  const hybrid = buildHybridDesignFromSource({
+  let hybrid = buildHybridDesignFromSource({
     ...d,
     ...(bgDataUrl ? {backgroundImage: bgDataUrl} : null),
     ...(aodWallpaperDataUrl ? {aod: {...(d.aod || {}), backgroundImage: aodWallpaperDataUrl}} : null),
@@ -285,8 +316,13 @@ async function buildSourceBackedWizardPayload(
   } as any) as Record<string, any> | null;
   if (!hybrid) {
     warnings.push('HYBRID_SOURCE_MISSING');
-    return null;
+    return {
+      d, warnings, hybrid: {}, resolved: {}, resolvedDesign: {}, previewOfficialFonts: undefined,
+      sourceScreen: 466, pageInfo: {pages: []}, controlOptions: {masterWidth: 800, sourceScreen: 466, baseStyles: {}},
+      activeControlPage: null,
+    };
   }
+  hybrid = {...hybrid};
   /* FX-2658：息屏壁纸步骤由 RN 叠加照片手势层（与第 2 步亮屏壁纸同一交互），
      引擎底只出黑底，否则静止/拖动时会叠出两张壁纸。 */
   if (options.dropAodBackground && hybrid.modeOverrides?.aod) {
@@ -339,14 +375,6 @@ async function buildSourceBackedWizardPayload(
     hybrid.components = [];
     if (hybrid.modeOverrides?.aod) hybrid.modeOverrides = {...hybrid.modeOverrides, aod: {...hybrid.modeOverrides.aod, components: []}};
   }
-  const excludeId = options.excludeLayerId ? String(options.excludeLayerId) : '';
-  if (excludeId) {
-    const hide = (list: any[]) => (Array.isArray(list) ? list.map((c) => String(c?.id || '') === excludeId ? {...c, visible: false} : c) : list);
-    hybrid.components = hide(hybrid.components || []);
-    if (hybrid.modeOverrides?.aod) {
-      hybrid.modeOverrides = {...hybrid.modeOverrides, aod: {...hybrid.modeOverrides.aod, components: hide(hybrid.modeOverrides.aod.components || [])}};
-    }
-  }
   const dir = String(d.importMeta?.sourceDir || d.importMeta?.sourceConfig?.dir || 'watchface_800x800').replace(/\/+$/, '');
   const entries: {path: string; dataUrl: string; width: number; height: number; mime?: string}[] = [];
   const seenPaths = new Set<string>();
@@ -398,7 +426,7 @@ async function buildSourceBackedWizardPayload(
     if (Object.keys(mergedOfficial).length) resolved.officialFonts = mergedOfficial;
     else delete resolved.officialFonts;
   }
-  /* FX-2662：同族组页（电量 / 日期）与槽指标页都不显示源包 `control_*_icon` 透传：
+  /* FX-2662：同族组页（电量 / 日期）与槽指标页都不显示源包 `control_*` 透传：
      槽指标页当前图标由组件 `paintIcon` 按该指标自己的绝对坐标画（与编译同一份），
      源包 `control_hr_icon` 等旧透传再贴一层会压在数值/同族日期上（FOCUS 实测）。 */
   if (activeControlPage && (activeControlPage.kind === 'group' || activeControlPage.kind === 'slot') && Array.isArray(resolved.passthrough)) {
@@ -411,6 +439,43 @@ async function buildSourceBackedWizardPayload(
   };
   const resolvedDesign = localizedPreview.design;
   const previewOfficialFonts = localizedPreview.officialFonts || resolved.officialFonts;
+  return {d, warnings, hybrid, resolved, resolvedDesign, previewOfficialFonts, sourceScreen, pageInfo, controlOptions, activeControlPage};
+}
+
+async function buildSourceBackedWizardPayload(
+  design: EditorDesign,
+  screen: number,
+  options: SourceWizardOptions,
+): Promise<WizardPreviewPayload | null> {
+  const cacheKey = sourceBaseKeyOf(screen, options);
+  let perDesign = sourceBaseCache.get(design as object);
+  if (!perDesign) {
+    perDesign = new Map();
+    sourceBaseCache.set(design as object, perDesign);
+  }
+  let pending = perDesign.get(cacheKey);
+  if (!pending) {
+    pending = buildSourceBackedBase(design, screen, options).catch(error => {
+      perDesign!.delete(cacheKey);
+      throw error;
+    });
+    perDesign.set(cacheKey, pending);
+  }
+  const base = await pending;
+  if (!base.hybrid || !Object.keys(base.hybrid).length) return null;
+  const {d, warnings, hybrid, resolved, previewOfficialFonts, sourceScreen, pageInfo, controlOptions} = base;
+  let resolvedDesign = base.resolvedDesign;
+  const excludeId = options.excludeLayerId ? String(options.excludeLayerId) : '';
+  if (excludeId) {
+    const hide = (list: any[]) => (Array.isArray(list) ? list.map((c) => String(c?.id || '') === excludeId ? {...c, visible: false} : c) : list);
+    resolvedDesign = {
+      ...resolvedDesign,
+      components: hide(resolvedDesign.components || []),
+      ...(resolvedDesign.modeOverrides?.aod
+        ? {modeOverrides: {...resolvedDesign.modeOverrides, aod: {...resolvedDesign.modeOverrides.aod, components: hide(resolvedDesign.modeOverrides.aod.components || [])}}}
+        : null),
+    };
+  }
   /* 2026-12-19：AOD 拖动切片也必须走 AOD 视图；transparent 只在 AOD 投影之后再清底/模式覆盖。 */
   let view: Record<string, any> = options.aod ? aodPreviewDesign(resolvedDesign) : resolvedDesign;
   if (options.transparentBackground) {
@@ -436,6 +501,8 @@ async function buildSourceBackedWizardPayload(
   }
   const batteryFrames: Record<string, string[]> = {};
   for (const [key, value] of resolved.batteryFrames || []) batteryFrames[String(key)] = value;
+  /* FX-2675：简易稿里自定义的电量 12 帧（单图生成 / 12 张序列帧）优先带进预览。 */
+  for (const [key, value] of customBatteryFramesOfDesign(d)) batteryFrames[String(key)] = value;
   /* FX-2630：独立数据层自选官方 PNG 图标 —— 按 designFromEditor 的同一素材 id 带给引擎。 */
   for (let i = 0; i < (Array.isArray(d.layers) ? d.layers.length : 0); i += 1) {
     const layer: any = d.layers[i];
@@ -754,6 +821,8 @@ export async function buildWizardPayload(
   const sourceScreen = Number((design as Record<string, any>).importMeta?.sourceConfig?.screen)
     || Number((design as Record<string, any>).importMeta?.sourceScreen)
     || 466;
+  const simpleBatteryFrames: Record<string, string[]> = {};
+  for (const [key, value] of customBatteryFramesOfDesign(design)) simpleBatteryFrames[String(key)] = value;
   const payload: RenderDesignPayload = {
     design: renderDesign,
     screen,
@@ -767,6 +836,7 @@ export async function buildWizardPayload(
     ...(Object.keys(assets).length ? {assets} : null),
     ...(Object.keys(officialFonts).length ? {officialFonts} : null),
     ...(Object.keys(fonts).length ? {fonts} : null),
+    ...(Object.keys(simpleBatteryFrames).length ? {batteryFrames: simpleBatteryFrames} : null),
     ...(options.at ? {at: options.at} : null),
     values: options.values ? {...previewValues(), ...options.values} : previewValues(),
   };

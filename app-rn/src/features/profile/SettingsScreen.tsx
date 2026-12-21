@@ -1,6 +1,6 @@
 import {PageHeader} from '../../ui/PageHeader';
-import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, Clipboard, Image, Modal, ScrollView, StyleSheet, Switch, View} from 'react-native';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {Alert, Clipboard, Image, Modal, ScrollView, StyleSheet, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -17,13 +17,10 @@ import {clearCache} from '../../data/local/cache';
 import {clearLibrary} from '../../data/local/library';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {bleSession} from '../../ble/session';
-import {auth, COROS_LOGIN_REGIONS, type CorosAccountSummary} from '../../ble/auth';
 import {OnboardingScreen} from '../onboarding/OnboardingScreen';
 import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../../app/follow-links';
 import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
 import {enforceCacheLimit, getCacheLimitMb} from '../../data/local/cachePolicy';
-import {corosUserStatus} from '../../data/remote/corosAccount';
-import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
 import {photoDataUrl} from '../editor/panels/photoData';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -39,11 +36,10 @@ export function SettingsScreen({version}: {version: string}) {
   const [limit, setLimit] = useState(300);
   const [usage, setUsage] = useState({files: 0, bytes: 0});
   const [devMode, setDevMode] = useState(false);
+  const [devOpen, setDevOpen] = useState(false);
+  const versionTapsRef = useRef(0);
+  const lastVersionTapRef = useRef(0);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
-  const [corosBound, setCorosBound] = useState<boolean | null>(null);
-  const [corosSummary, setCorosSummary] = useState<CorosAccountSummary | null>(null);
-  const [corosBusy, setCorosBusy] = useState(false);
-  const [corosOpen, setCorosOpen] = useState(false);
   const [guide, setGuide] = useState(false);
 
   useEffect(() => {
@@ -66,84 +62,18 @@ export function SettingsScreen({version}: {version: string}) {
     void getWechatOaQr().then(setWechatQr);
   }, []);
 
-  /* 高驰账号状态：本机密钥（离线可用）+ 云端会话（官方目录同步）分开显示。 */
-  useEffect(() => {
-    let alive = true;
-    void (async () => {
-      await auth.restore().catch(() => false);
-      const local = auth.getSummary();
-      if (!alive) return;
-      setCorosSummary(local);
-      const status = await corosUserStatus().catch(() => null);
-      if (!alive) return;
-      setCorosBound(Boolean(status?.loggedIn));
-      /* 被挤下线：服务器明确说这个用户的云端会话不在了，只丢云端会话；手表密钥仍保留。 */
-      if (status?.ok && !status.loggedIn && local.hasSession) {
-        await auth.dropCloudSession().catch(() => {});
-        if (alive) setCorosSummary(auth.getSummary());
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [corosOpen]);
-
-  const refreshCoros = useCallback(async () => {
-    await auth.restore().catch(() => false);
-    setCorosSummary(auth.getSummary());
-    const status = await corosUserStatus().catch(() => null);
-    setCorosBound(Boolean(status?.loggedIn));
-  }, []);
-
-  const confirmLogoutCoros = useCallback(() => {
-    Alert.alert(
-      '退出高驰账号',
-      '只退出云端会话；本机保存的手表认证密钥会保留，仍可蓝牙连接手表、读槽位和装表盘。之后要同步官方目录时再重新登录即可。',
-      [
-        {text: '取消', style: 'cancel'},
-        {
-          text: '退出云端会话',
-          style: 'destructive',
-          onPress: () => {
-            setCorosBusy(true);
-            void auth.logout().catch(() => {}).finally(async () => {
-              await refreshCoros();
-              setCorosBusy(false);
-            });
-          },
-        },
-      ],
-    );
-  }, [refreshCoros]);
-
-  const confirmForgetWatchKey = useCallback(() => {
-    Alert.alert(
-      '移除手表密钥',
-      '会删除本机保存的手表认证密钥（云端会话保留）。移除后蓝牙读槽位 / 装表盘前需要重新登录高驰账号；手表上已有的表盘不受影响。',
-      [
-        {text: '取消', style: 'cancel'},
-        {
-          text: '移除密钥',
-          style: 'destructive',
-          onPress: () => {
-            setCorosBusy(true);
-            void auth.forgetWatchKey().catch(() => {}).finally(async () => {
-              await refreshCoros();
-              setCorosBusy(false);
-            });
-          },
-        },
-      ],
-    );
-  }, [refreshCoros]);
-
-  const whenOf = (ms?: number): string => {
-    if (!ms || !Number.isFinite(ms)) return '—';
-    const d = new Date(ms);
-    const p = (n: number) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-  };
-  const regionLabel = COROS_LOGIN_REGIONS.find(r => r.id === corosSummary?.region)?.label || '中国';
+  const onVersionTap = useCallback(() => {
+    const now = Date.now();
+    if (now - lastVersionTapRef.current > 1200) versionTapsRef.current = 0;
+    lastVersionTapRef.current = now;
+    versionTapsRef.current += 1;
+    if (versionTapsRef.current >= 5) {
+      versionTapsRef.current = 0;
+      setDevMode(true);
+      void kv.set(DEV_KEY, true);
+      toast.show('开发者模式已开启', 'ok');
+    }
+  }, [toast]);
 
   const confirmClear = useCallback(() => {
     Alert.alert('清空缓存', `会释放约 ${mb} MB，已下载的表盘文件也会被删除。`, [
@@ -257,131 +187,69 @@ export function SettingsScreen({version}: {version: string}) {
 
         <View style={styles.card}>
           <Text variant="caption" weight="600" style={styles.cardTitle}>
-            账号与设备
+            关于
           </Text>
-          <View style={styles.corosHead}>
-            <View style={styles.corosHeadMeta}>
-              <Text variant="secondary" weight="600">高驰账号</Text>
-              <Text variant="label" color="muted2">
-                {corosSummary?.accountEmail || (corosSummary?.accountIdTail ? `账号 •••• ${corosSummary.accountIdTail}` : '未登录')}
-              </Text>
-            </View>
-            <Button
-              label={corosSummary?.hasWatchKey || corosSummary?.hasSession ? '重新登录 / 切换账号' : '登录高驰'}
-              size="small"
-              onPress={() => setCorosOpen(true)}
-            />
-          </View>
-
-          <View style={styles.corosRows}>
-            <View style={styles.corosRow}>
-              <Text variant="label" color="muted2">云端会话</Text>
-              <Text variant="label" weight="600" color={corosSummary?.hasSession ? 'ok' : 'muted2'}>
-                {corosSummary?.hasSession
-                  ? `已登录 · ${regionLabel}区 · ${whenOf(corosSummary.sessionSavedAt)}`
-                  : '未登录 / 已被挤下线（不影响蓝牙直连手表）'}
-              </Text>
-            </View>
-            <View style={styles.corosRow}>
-              <Text variant="label" color="muted2">手表认证密钥</Text>
-              <Text variant="label" weight="600" color={corosSummary?.hasWatchKey ? 'ok' : 'warn'}>
-                {corosSummary?.hasWatchKey
-                  ? `已保存 · 密钥 ID ${corosSummary.keyId || '—'} · ${whenOf(corosSummary.savedAt)}`
-                  : '未保存（读槽位 / 装表盘前需要登录高驰）'}
-              </Text>
-            </View>
-            {corosSummary?.hasWatchKey ? (
-              <View style={styles.corosRow}>
-                <Text variant="label" color="muted2">上次认证</Text>
-                <Text variant="label" weight="600">
-                  {corosSummary.lastUsed ? `${corosSummary.lastUsed.watch} · ${whenOf(corosSummary.lastUsed.at)}` : '还没有用它连过手表'}
-                </Text>
-              </View>
-            ) : null}
-            {corosSummary?.issuedAt ? (
-              <View style={styles.corosRow}>
-                <Text variant="label" color="muted2">密钥签发</Text>
-                <Text variant="label" color="muted2">{whenOf(corosSummary.issuedAt)}</Text>
-              </View>
-            ) : null}
-          </View>
-
-          {corosSummary?.problem ? (
-            <View style={styles.corosWarn}>
-              <Text variant="label" weight="700" color="warn">
-                {corosSummary.problem.result === 'mismatch'
-                  ? `手表里保存的是另一把密钥（手表 ${corosSummary.problem.watchKeyId || '—'}，本机 ${corosSummary.keyId || '—'}）。请重新登录这只表绑定的高驰账号获取当前密钥。`
-                  : '手表没有接受这把密钥。请先用 COROS App 连接一次手表，再回来重新登录高驰账号。'}
-              </Text>
-              <Text variant="label" color="muted2">
-                {corosSummary.problem.watch} · {whenOf(corosSummary.problem.at)}
-              </Text>
-            </View>
-          ) : corosSummary?.hasWatchKey ? (
-            <Text variant="label" color="muted2" style={styles.note}>
-              手表密钥保存在本机，不会过期；在 COROS App 里重新配对或重置手表后，需要重新登录获取新密钥。退出高驰账号不会删它。
+          <Row label="应用" value="引力表盘" />
+          {/* FX-2678：开发者模式不再留开关入口 —— 连点版本号 5 下才出现「开发者模式」入口，点一下进入。 */}
+          <Pressable onPress={onVersionTap} scaleTo={0.98} style={styles.row} accessibilityLabel="版本号">
+            <Text variant="caption" color="muted">
+              版本
             </Text>
+            <Text variant="caption">{version}</Text>
+          </Pressable>
+          <Text variant="label" color="muted2" style={styles.note}>
+            与网页端同一账号、同一套表盘。
+          </Text>
+          {devMode ? (
+            <>
+              <View style={styles.gap} />
+              <Pressable
+                onPress={() => setDevOpen(true)}
+                scaleTo={0.98}
+                style={styles.themeRow}
+                accessibilityRole="button"
+                accessibilityLabel="开发者模式">
+                <View style={styles.themeMeta}>
+                  <Text variant="secondary" weight="600">
+                    开发者模式
+                  </Text>
+                  <Text variant="label" color="muted2">
+                    点击进入
+                  </Text>
+                </View>
+                <Icon name="chevronRight" size={18} color="muted2" />
+              </Pressable>
+            </>
           ) : null}
-
-          <View style={styles.corosActions}>
-            {corosSummary?.hasSession ? (
-              <Button
-                label="退出高驰账号（保留密钥）"
-                variant="secondary"
-                size="small"
-                loading={corosBusy}
-                disabled={corosBusy}
-                onPress={confirmLogoutCoros}
-              />
-            ) : null}
-            {corosSummary?.hasWatchKey ? (
-              <Button
-                label="移除手表密钥"
-                variant="danger"
-                size="small"
-                loading={corosBusy}
-                disabled={corosBusy}
-                onPress={confirmForgetWatchKey}
-              />
-            ) : null}
-          </View>
         </View>
 
         <View style={styles.card}>
           <Text variant="caption" weight="600" style={styles.cardTitle}>
-            关于
+            诊断
           </Text>
-          <Row label="应用" value="引力表盘" />
-          <Row label="版本" value={version} />
+          <Pressable onPress={() => nav.navigate('Diagnostics')} scaleTo={0.98} style={styles.linkRow}>
+            <Text variant="caption" color="accent">
+              诊断日志
+            </Text>
+            <Icon name="chevronRight" size={16} color="muted2" />
+          </Pressable>
           <Text variant="label" color="muted2" style={styles.note}>
-            与网页端同一账号、同一套表盘。
+            账号信息只保存在这台手机上。
           </Text>
-          <View style={styles.gap} />
-          <View style={styles.themeRow}>
-            <View style={styles.themeMeta}>
-              <Text variant="secondary">开发者模式</Text>
-              <Text variant="label" color="muted2">
-                打开后可重走一次蓝牙引导
-              </Text>
-            </View>
-            <Switch
-              trackColor={{false: colors.sandDeep, true: colors.accent}}
-              thumbColor={colors.surface}
-              value={devMode}
-              onValueChange={v => {
-                setDevMode(v);
-                void kv.set(DEV_KEY, v);
-              }}
-            />
-          </View>
-          {devMode ? (
-            <>
+        </View>
+      </ScrollView>
+
+      <Modal visible={devOpen} animationType="slide" onRequestClose={() => setDevOpen(false)} statusBarTranslucent>
+        <View style={[styles.root, {paddingTop: insets.top}]}>
+          <PageHeader title="开发者模式" onBack={() => setDevOpen(false)} />
+          <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+            <View style={styles.card}>
               <Pressable
                 onPress={() => {
                   const options: {id: FollowTargetId; label: string}[] = [
                     {id: 'wechat', label: '打开微信' },
                     {id: 'wechat-oa', label: '微信公众号（引导关注）'},
-                    {id: 'douyin', label: '抖音主页' },
+                    {id: 'douyin', label: '抖音主页'},
                   ];
                   const copyName = {
                     text: '复制公众号名称',
@@ -425,6 +293,7 @@ export function SettingsScreen({version}: {version: string}) {
               <Pressable
                 onPress={() => {
                   void bleSession.disconnect().catch(() => {});
+                  setDevOpen(false);
                   setGuide(true);
                 }}
                 scaleTo={0.98}
@@ -456,34 +325,10 @@ export function SettingsScreen({version}: {version: string}) {
                 </View>
                 <Icon name="chevronRight" size={18} color="muted2" />
               </Pressable>
-            </>
-          ) : null}
+            </View>
+          </ScrollView>
         </View>
-
-        <View style={styles.card}>
-          <Text variant="caption" weight="600" style={styles.cardTitle}>
-            诊断
-          </Text>
-          <Pressable onPress={() => nav.navigate('Diagnostics')} scaleTo={0.98} style={styles.linkRow}>
-            <Text variant="caption" color="accent">
-              诊断日志
-            </Text>
-            <Icon name="chevronRight" size={16} color="muted2" />
-          </Pressable>
-          <Text variant="label" color="muted2" style={styles.note}>
-            账号信息只保存在这台手机上。
-          </Text>
-        </View>
-      </ScrollView>
-
-      <CorosLoginModal
-        visible={corosOpen}
-        onClose={() => setCorosOpen(false)}
-        onBound={() => {
-          setCorosBound(true);
-          void refreshCoros();
-        }}
-      />
+      </Modal>
 
       <Modal visible={guide} animationType="slide" onRequestClose={() => setGuide(false)} statusBarTranslucent>
         <OnboardingScreen onDone={() => setGuide(false)} />

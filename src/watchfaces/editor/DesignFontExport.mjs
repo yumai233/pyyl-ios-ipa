@@ -364,7 +364,7 @@ export function collectFontIds(design) {
  *        `officialFonts` = FX-1192 官方字体帧（component.id → 已归一化的 PNG 帧）。
  * @returns {{fonts:Array<{id:string, frames:Array<{name:string,dataUrl:string}>}>, warnings:string[], missing:string[]}}
  */
-export function renderDesignFontAssets(design, { screen = 800, officialFonts = null, iconSets = null } = {}) {
+export function renderDesignFontAssets(design, { screen = 800, officialFonts = null, iconSets = null, batteryFrames = null } = {}) {
   /* FX-1273：三类层里的文字/数字同样要出字模。 */
   design = withProjectedLayers(design);
   const fonts = [];
@@ -488,17 +488,27 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
         let frames;
         let shearPad = 0;
         if (kind === "battery") {
-          frames = renderBatteryFrames({
-            fontSize,
-            color: style.color,
-            box: k === 1 ? component.box : {
-              x: (Number(component.box?.x) || 0) * k, y: (Number(component.box?.y) || 0) * k,
-              w: (Number(component.box?.w) || 0) * k, h: (Number(component.box?.h) || 0) * k,
-            },
-            opacity: Number.isFinite(Number(component.opacity)) ? Number(component.opacity) : 1,
-            iconScale: Number(style.iconScale) || 1,
-            screen,
-          });
+          /* FX-2675：自定义电量 12 帧（单图自动生成 / 12 张序列帧）已由调用方按目标屏归一化好，
+             这里直接铺成 12 帧，与网页端「导入 12 帧 / 固定图标」同一条编译通道。 */
+          const customBattery = batteryFrames instanceof Map ? batteryFrames.get(String(component.id)) : null;
+          if (Array.isArray(customBattery) && customBattery.length) {
+            frames = customBattery.map((dataUrl, index) => ({
+              name: `${String(index).padStart(2, "0")}.png`,
+              dataUrl: String(dataUrl),
+            }));
+          } else {
+            frames = renderBatteryFrames({
+              fontSize,
+              color: style.color,
+              box: k === 1 ? component.box : {
+                x: (Number(component.box?.x) || 0) * k, y: (Number(component.box?.y) || 0) * k,
+                w: (Number(component.box?.w) || 0) * k, h: (Number(component.box?.h) || 0) * k,
+              },
+              opacity: Number.isFinite(Number(component.opacity)) ? Number(component.opacity) : 1,
+              iconScale: Number(style.iconScale) || 1,
+              screen,
+            });
+          }
         } else {
           const fontAngle = normalizeItalicAngle(style.italicAngle);
           const rendered = renderFrameSet(

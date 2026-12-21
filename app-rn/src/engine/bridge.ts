@@ -267,6 +267,8 @@ export type CompileBake = {
     screen: number;
     fallbackToCustom?: boolean;
     officialFonts: Record<string, {kind: string; dataUrls: string[]; w?: number; h?: number}>;
+    /** FX-2675：自定义电量 12 帧（组件 id → 已按目标屏归一化的 PNG dataURL）。 */
+    batteryFrames?: Record<string, string[]>;
   };
 };
 
@@ -796,6 +798,11 @@ export function editorDesignFromPackage(
     } else if (type === 'date') {
       const part = String(binding.part ?? (binding.showWeekday ? 'weekday' : 'monthDay'));
       kind = part === 'weekday' ? 'weekday' : 'date';
+    }
+    else if (type === 'complication') {
+      /* FX-2677：源包有时直接把控件槽写成 type:"complication"；以前没映射 ⇒ 简易编辑器
+         看不到已有槽，用户再点「控件槽」就多出一个，预览/表上两个叠在一起。 */
+      kind = 'slot';
     }
     else if (type === 'number') {
       /* 状态类（久坐 / 睡眠 HRV）是**图形**，不是数字：有原图就按图片层带进来。 */

@@ -51,15 +51,26 @@ export function controlGroupKeyOf(component) {
  */
 export function controlSlotPagesOf(components) {
   const list = Array.isArray(components) ? components : [];
-  const complication = list.find((item) => isControlSlotComponent(item)) || null;
+  const slotComponents = list.filter((item) => isControlSlotComponent(item));
+  /* FX-2677：拆分后的独立图标层（binding.iconOnly=true）也是 complication 组件，
+     它不是第二个控件槽 —— 只是主数据层的图标伴随层。主组件优先取非 iconOnly 的那一个，
+     所有指标页同时带上伴随层 id，避免预览把伴随层当重复槽叠在一起。 */
+  const complication = slotComponents.find((item) => item?.binding?.iconOnly !== true) || slotComponents[0] || null;
+  const companionIds = complication
+    ? slotComponents
+        .filter((item) => item && item !== complication && item.binding?.iconOnly === true)
+        .map((item) => String(item.id || ''))
+        .filter(Boolean)
+    : [];
   const pages = [];
   if (complication) {
     const raw = Array.isArray(complication.binding?.controlMetrics) ? complication.binding.controlMetrics : [];
     const metrics = [...new Set(raw.map(String).filter(Boolean))];
     const preview = String(complication.binding?.controlPreview || "");
     const listMetrics = metrics.length ? metrics : (preview ? [preview] : ["steps", "heartRate", "calories"]);
+    const primaryId = String(complication.id || "");
     for (const metric of listMetrics) {
-      pages.push({ id: `slot:${metric}`, kind: "slot", metric, componentIds: [String(complication.id || "")] });
+      pages.push({ id: `slot:${metric}`, kind: "slot", metric, componentIds: [primaryId, ...companionIds] });
     }
   }
   const groups = new Map();
@@ -157,7 +168,15 @@ export function applyControlSlotPageToComponents(components, pageId, options = {
   const list = Array.isArray(components) ? components : [];
   const { pages } = controlSlotPagesOf(list);
   if (!pages.length) return list;
-  const complication = list.find((item) => isControlSlotComponent(item)) || null;
+  const slotComponents = list.filter((item) => isControlSlotComponent(item));
+  const complication = slotComponents.find((item) => item?.binding?.iconOnly !== true) || slotComponents[0] || null;
+  const companionIds = new Set(
+    complication
+      ? slotComponents
+          .filter((item) => item && item !== complication && item.binding?.iconOnly === true)
+          .map((item) => String(item.id || ''))
+      : [],
+  );
   /* 日期同族组页按「语言」分 id（group:date:english / group:date:chinese）：
      预览本地化（FX-2632 按系统语言换日期字模）会把组件语言改掉，但站长点的还是
      同一个「日期页」⇒ 找不到精确 id 时按 date 族兜底，不能掉回默认槽指标页。 */
@@ -174,6 +193,20 @@ export function applyControlSlotPageToComponents(components, pageId, options = {
     const id = String(component?.id || "");
     if (isControlSlotComponent(component)) {
       if (wanted.kind !== "slot") return { ...component, visible: false };
+      const isPrimary = Boolean(complication) && id === String(complication.id || "");
+      if (!isPrimary && !companionIds.has(id)) {
+        /* FX-2677：重复的控件槽组件（源稿旧槽 + 手绘新槽）只画主组件，其余隐藏，
+           否则两个槽按同一几何叠在一起（手表同一时刻也只显示一个）。 */
+        return { ...component, visible: false };
+      }
+      if (companionIds.has(id)) {
+        /* 伴随图标层保留自己的图标盒子，只同步当前预览指标。 */
+        return {
+          ...component,
+          visible: true,
+          binding: { ...(component.binding || {}), controlPreview: wanted.metric },
+        };
+      }
       const baseStyle = options.baseStyles && typeof options.baseStyles === "object"
         ? options.baseStyles[id] || null
         : (options.baseStyle || null);

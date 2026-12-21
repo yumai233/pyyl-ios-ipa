@@ -18,7 +18,7 @@ import RNFS from 'react-native-fs';
 import {decodeBase64, encodeBase64} from '../../data/local/base64';
 import {PUBLISH_MODELS} from '../../domain/publishModels';
 import {buildProjectPackage} from '../../editor-core/package.mjs';
-import {componentOfLayer, componentsOfLayer, designJsonFromEditor, simpleBackgroundZoom, metricIconAssetBase, buildHybridDesignFromSource as buildHybridDesignFromSourceCore, AOD_BG_IMAGE_ID} from '../../editor-core/designFromEditor.mjs';
+import {componentOfLayer, componentsOfLayer, designJsonFromEditor, simpleBackgroundZoom, metricIconAssetBase, buildHybridDesignFromSource as buildHybridDesignFromSourceCore, AOD_BG_IMAGE_ID, customBatteryFramesOfDesign} from '../../editor-core/designFromEditor.mjs';
 import {sourceSnapshotRequirement} from '../../editor-core/SourceEditModel.mjs';
 import {normalizeAppTemplateDefaultFonts} from '../../editor-core/AppFontNormalize.mjs';
 import {slotIconKey, stableHash, mimeOfPath} from '../../../../src/watchfaces/editor/ResourceResolver.mjs';
@@ -233,10 +233,12 @@ export async function buildFontPlan(
   sources: FontSourceMap,
   targetScreen: number,
   fallbackToCustom = true,
+  customBatteryFrames?: Map<string, string[]>,
 ): Promise<{
   screen: number;
   fallbackToCustom: boolean;
   officialFonts: Record<string, {kind: string; dataUrls: string[]; w: number; h: number}>;
+  batteryFrames?: Record<string, string[]>;
 }> {
   /* 2026-12-15（站长：装到表上所有字体都缩小）：
      以前把 modeOverrides.aod 的覆盖项也塞进 byId 并覆盖同名组件 —— 很多官方稿的 AOD 覆盖
@@ -345,7 +347,29 @@ export async function buildFontPlan(
       /* 单套字模失败不拖垮整单：engine 侧会清掉对应 fontId（dropMissingFontRefs）。 */
     }
   }
-  return {screen: targetScreen, fallbackToCustom, officialFonts};
+  /* FX-2675：自定义电量 12 帧（单图生成 / 12 张序列帧）—— 按组件 iconAt 高度归一化成
+     目标屏像素帧，交给引擎 renderDesignFontAssets 写成 `<fontId>__battery`（与网页同一条）。 */
+  const batteryFrames: Record<string, string[]> = {};
+  if (customBatteryFrames && customBatteryFrames.size) {
+    for (const component of [...baseComponents, ...aodComponents] as any[]) {
+      if (!component || component.type !== 'battery') continue;
+      const id = String(component.id || '');
+      const frames = customBatteryFrames.get(id);
+      if (!id || !frames?.length) continue;
+      const style = component.style && typeof component.style === 'object' ? component.style : {};
+      const iconAtSize = Number(style.iconAt?.size) || 0;
+      const height = iconAtSize > 0
+        ? Math.max(1, Math.round(iconAtSize * k))
+        : Math.max(6, Math.round((Number(style.fontSize) || 40) * k * (Number(style.iconScale) || 1)));
+      try {
+        const norm = await normalizeOfficialFont(frames, height, {});
+        if (norm.dataUrls?.length) batteryFrames[id] = norm.dataUrls.slice(0, 12);
+      } catch {
+        /* 单套电量帧失败不拖垮整单；回退内置 12 帧。 */
+      }
+    }
+  }
+  return {screen: targetScreen, fallbackToCustom, officialFonts, ...(Object.keys(batteryFrames).length ? {batteryFrames} : null)};
 }
 
 /**
@@ -449,6 +473,9 @@ function collectSourcePngExtras(
     const m = /^watchface_\d{3,4}x\d{3,4}\/(.+)$/.exec(raw);
     const rel = m ? m[1] : raw;
     if (!/\.png$/i.test(rel) || rel.startsWith('assets/')) continue;
+    /* FX-2677：源包自己的 preview.png 不是固件素材 —— 以前它进 extraFiles 后
+       和 buildDesignPackage 生成的缩略图撞名，编译直接判 DESIGN_ZIP_DUPLICATE_ENTRY。 */
+    if (rel.toLowerCase() === 'preview.png') continue;
     if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,160}\.png$/i.test(rel) || rel.includes('..')) continue;
     if (seen.has(rel)) continue;
     total += bytes.length;
@@ -818,6 +845,7 @@ export async function compileSimpleDesign(
         publishMeta: (hybridDesign as any).publishMeta || null,
         slotIconImages: Object.fromEntries(slotImageByKey),
         extraFontSources,
+        customBatteryFrames: customBatteryFramesOfDesign(design),
         ...(hybridAssets.length ? {extraAssets: hybridAssets} : null),
       });
     }
@@ -868,7 +896,8 @@ export async function compileSimpleDesign(
   ).trim();
   const hasSourceTemplate = /^\d{1,20}$/.test(srcTemplateId);
   const fontSources = await collectSimpleFontSources(design);
-  const fontPlan = await buildFontPlan(built.design, fontSources, screen, !hasSourceTemplate);
+  const customBattery = customBatteryFramesOfDesign(design);
+  const fontPlan = await buildFontPlan(built.design, fontSources, screen, !hasSourceTemplate, customBattery);
   const configAssetsNative = await collectConfigAssetsNative(built.design as Record<string, any>, screen).catch(() => ({}));
 
   onProgress?.(null, '正在烘焙静态层…');
@@ -892,7 +921,7 @@ export async function compileSimpleDesign(
          设计用编译同款 authoring 800（built.design，已做 800→466→800 往返），
          不用 buildWizardPayload 里那份简化层直接映射的几何/字体引用。 */
       try {
-        const previewPlan = await buildFontPlan(built.design, fontSources, 800, !hasSourceTemplate);
+        const previewPlan = await buildFontPlan(built.design, fontSources, 800, !hasSourceTemplate, customBattery);
         const previewOfficial: Record<string, {kind: string; images: string[]; w: number; h: number; normalized?: boolean; baseWidth?: number}> = {};
         for (const [key, entry] of Object.entries(previewPlan.officialFonts || {})) {
           if (!entry?.dataUrls?.length) continue;
@@ -1515,6 +1544,8 @@ export async function compileFullProject(
     extraAssets?: {id: string; ext: string; bytes: Uint8Array}[];
     /** FX-2665：简易稿图层上用户选/换的官方字模帧（组件 id → dataURL 帧）。 */
     extraFontSources?: FontSourceMap;
+    /** FX-2675：简易稿自定义电量 12 帧（组件 id → 12 帧 dataURL）。 */
+    customBatteryFrames?: Map<string, string[]>;
   } = {},
 ): Promise<CompileOutcome> {
   const normalizedTarget = normalizeTargetId(targetId);
@@ -1573,7 +1604,7 @@ export async function compileFullProject(
       fontSources[key] = {kind: String(entry.kind || 'digits'), images: entry.images.map(String)};
     }
   }
-  const fontPlan = await buildFontPlan(clean, fontSources, screen, !hasSourceTemplate);
+  const fontPlan = await buildFontPlan(clean, fontSources, screen, !hasSourceTemplate, options.customBatteryFrames);
   const extras = await collectFullCompileExtras(clean, cleanProject, screen);
   const configAssetsNative = await collectConfigAssetsNative(clean, screen).catch(() => ({}));
   /* 2026-12-15：官方字模在 App 侧直接进设计包（不依赖引擎页版本认不认 fontPlan）。 */
@@ -1596,7 +1627,7 @@ export async function compileFullProject(
       {at: PUBLISH_PREVIEW_AT, values: {}},
     ) as any;
     try {
-      const previewPlan = await buildFontPlan(clean, fontSources, 800, !hasSourceTemplate);
+      const previewPlan = await buildFontPlan(clean, fontSources, 800, !hasSourceTemplate, options.customBatteryFrames);
       const previewOfficial: Record<string, {kind: string; images: string[]; w: number; h: number; normalized?: boolean; baseWidth?: number}> = {};
       for (const [key, entry] of Object.entries(previewPlan.officialFonts || {})) {
         if (!entry?.dataUrls?.length) continue;

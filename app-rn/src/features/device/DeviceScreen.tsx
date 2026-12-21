@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Alert, Image, Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
+import {ActivityIndicator, Alert, Image, Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
 import Animated, {FadeInDown} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
@@ -25,6 +25,7 @@ import {forgetDevice} from '../../ble/knownDevices';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import {listSlotFaces, type SlotFace} from '../../data/local/slotFaces';
 import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
+import {CorosAccountCard} from '../../components/CorosAccountCard';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 /**
@@ -288,13 +289,13 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             <Icon name={menuOpen ? 'close' : 'more'} size={18} color={colors.muted} />
           </Pressable>
           <View style={styles.watchRing}>
-            <Svg width={104} height={104} style={StyleSheet.absoluteFill}>
-              <Circle cx={52} cy={52} r={46} stroke={colors.panel2} strokeWidth={5} fill="none" />
+            <Svg width={124} height={124} style={StyleSheet.absoluteFill}>
+              <Circle cx={62} cy={62} r={56} stroke={colors.panel2} strokeWidth={5} fill="none" />
               {hasWatch ? (
                 <Circle
-                  cx={52}
-                  cy={52}
-                  r={46}
+                  cx={62}
+                  cy={62}
+                  r={56}
                   stroke={
                     connected?.battery == null
                       ? colors.muted2
@@ -307,9 +308,9 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                   strokeWidth={5}
                   fill="none"
                   strokeLinecap="round"
-                  strokeDasharray={`${2 * Math.PI * 46}`}
-                  strokeDashoffset={`${2 * Math.PI * 46 * (1 - Math.min(100, Math.max(0, connected?.battery ?? 0)) / 100)}`}
-                  transform="rotate(-90 52 52)"
+                  strokeDasharray={`${2 * Math.PI * 56}`}
+                  strokeDashoffset={`${2 * Math.PI * 56 * (1 - Math.min(100, Math.max(0, connected?.battery ?? 0)) / 100)}`}
+                  transform="rotate(-90 62 62)"
                 />
               ) : null}
             </Svg>
@@ -321,7 +322,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               <View style={[styles.watchIcon, hasWatch ? styles.watchIconOn : null]}>
                 {/* 表冠在右，图形重心比外框右偏约 2px；补偿后电量环看起来才是同心的。 */}
                 <View style={{transform: [{translateX: -2}]}}>
-                  <WatchIcon size={44} color={hasWatch ? colors.accent : colors.muted2} />
+                  <WatchIcon size={52} color={hasWatch ? colors.accent : colors.muted2} />
                 </View>
               </View>
             )}
@@ -428,6 +429,12 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             <Text variant="secondary" weight="700" style={styles.cardTitle}>
               手表上的表盘
             </Text>
+            {hasWatch && slotsLoading ? (
+              <View style={styles.slotLoadingRow} accessibilityLabel="正在读取手表上的表盘">
+                <ActivityIndicator size="small" color={colors.accent} />
+                <Text variant="label" color="muted2">正在读取…</Text>
+              </View>
+            ) : null}
           </View>
 
           {!hasWatch ? (
@@ -517,6 +524,9 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             ) : null}
           </View>
         ) : null}
+
+        {/* FX-2678（站长）：高驰账号卡从设置页移到设备页，放在设备信息下方；重新设计成简约卡片。 */}
+        <CorosAccountCard />
 
         {conn.permissionDenied ? (
           <View style={styles.permBox}>
@@ -626,7 +636,7 @@ const styles = StyleSheet.create({
   connErrorTitle: {flex: 1},
   connErrorText: {lineHeight: 20},
   connErrorActions: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.m},
-  watchRing: {width: 104, height: 104, alignItems: 'center', justifyContent: 'center'},
+  watchRing: {width: 124, height: 124, alignItems: 'center', justifyContent: 'center'},
   confettiWrap: {position: 'absolute', top: -20, left: 0, right: 0, alignItems: 'center', zIndex: 2},
   batteryLabel: {marginTop: space.s},
   cardMenuBtn: {position: 'absolute', top: 12, right: 12, width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', zIndex: 3},
@@ -648,15 +658,16 @@ const styles = StyleSheet.create({
   },
   watchIconOn: {backgroundColor: colors.accentSoft},
   heroFaceClip: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
+    width: 100,
+    height: 100,
+    borderRadius: 50,
     overflow: 'hidden',
     backgroundColor: colors.panel2,
     borderWidth: 2,
     borderColor: colors.surface,
   },
   heroFaceImg: {width: '100%', height: '100%'},
+  slotLoadingRow: {flexDirection: 'row', alignItems: 'center', gap: 6},
   heroFaceName: {marginTop: 2, textAlign: 'center', maxWidth: '80%'},
   watchName: {marginTop: space.m, textAlign: 'center'},
   statusRow: {flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: space.xs},
