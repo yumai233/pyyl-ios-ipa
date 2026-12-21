@@ -8,9 +8,11 @@
  *   · 非数字字符（% / , / 空格）原样静态显示。
  */
 import React, {useEffect} from 'react';
-import {Platform, StyleSheet, Text, View, type TextStyle, type StyleProp, type ViewStyle} from 'react-native';
-import Animated, {Easing, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
+import {StyleSheet, Text, View, type TextStyle, type StyleProp, type ViewStyle} from 'react-native';
+import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {BlurView} from '@react-native-community/blur';
+import {isIOS} from '../design/platform';
+import {dur, easing} from '../design/motion';
 
 type Props = {
   value: number | string;
@@ -97,7 +99,7 @@ function DigitWheel({
   const target = Number(digit);
   const pos = useSharedValue(target);
   useEffect(() => {
-    pos.value = withTiming(target, {duration, easing: Easing.out(Easing.cubic)});
+    pos.value = withTiming(target, {duration, easing: easing.decel});
   }, [target, duration, pos]);
   const wheelStyle = useAnimatedStyle(() => ({
     transform: [{translateY: -pos.value * lineH}],
@@ -118,7 +120,7 @@ function DigitWheel({
           </Text>
         ))}
       </Animated.View>
-      {Platform.OS === 'ios' ? (
+      {isIOS ? (
         <>
           <BlurView
             pointerEvents="none"
@@ -151,7 +153,7 @@ export function RollingDigits({
   edgeColor = null,
   edgeMaxAlpha = 0.92,
   glow = false,
-  duration = 420,
+  duration = dur.transition,
 }: Props) {
   const text = String(value ?? '');
   const chars = Array.from(text);
