@@ -47,6 +47,8 @@ type Props = {
   title?: string;
   /** 明确的「扫描附近手表」入口：打开就直接扫描（Link 的「Choose a watch」）；默认先看记住的手表，没记住才扫。 */
   scanOnOpen?: boolean;
+  /** 贴屏内渲染（不经原生 Modal）：设备页 / 引导页避免多 Modal 切换卡死。 */
+  inline?: boolean;
 };
 
 type FocusState = {
@@ -59,7 +61,7 @@ type FocusState = {
 const FOCUS_WATCH_SIZE = 188;
 const ROW_WATCH_SIZE = 52;
 
-export function WatchConnectSheet({visible, onClose, onConnected, title = '连接手表', scanOnOpen = false}: Props) {
+export function WatchConnectSheet({visible, onClose, onConnected, title = '连接手表', scanOnOpen = false, inline = false}: Props) {
   const insets = useSafeAreaInsets();
   const {width: windowWidth, height: windowHeight} = useWindowDimensions();
   const toast = useToast();
@@ -259,7 +261,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
   ) : null;
 
   return (
-    <Sheet visible={visible} onClose={close} heightRatio={0.78} overlay={focusOverlay}>
+    <Sheet inline={inline} visible={visible} onClose={close} heightRatio={0.78} overlay={focusOverlay}>
       <View style={[styles.sheetBody, {paddingBottom: insets.bottom + space.l}]}>
           <View style={styles.top}>
             <Text variant="headline" weight="700">

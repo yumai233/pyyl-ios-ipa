@@ -25,6 +25,8 @@ type Props = {
   expandedRatio?: number;
   /** FX-2692：全屏覆盖层（例如连接手表时弹出的高斯模糊/磨砂连接界面），渲染在抽屉与遮罩之上、Modal 根内。 */
   overlay?: React.ReactNode;
+  /** 贴屏内渲染（不新开原生 Modal）：设备页 / 引导页里避免多个 Modal 切换时卡死整页。 */
+  inline?: boolean;
 };
 
 /**
@@ -91,6 +93,7 @@ function SheetHost({
   expandable = true,
   expandedRatio = 0.96,
   overlay = null,
+  inline = false,
   onHidden,
 }: HostProps) {
   const {height} = useWindowDimensions();
@@ -243,44 +246,60 @@ function SheetHost({
     }
   });
 
+  const inner = (
+    /* FX-2237ap：退场动画期间（或回调没回来时）也不许再吃触摸 —— 全屏 Modal 留在屏上
+       会让整页「什么都点不了」，这是本仓库反复踩过的坑（FX-2179）。 */
+    <View style={styles.root} pointerEvents={visible ? 'auto' : 'none'}>
+      <Animated.View style={[styles.backdrop, backdropStyle]}>
+        <RNPressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭面板" />
+      </Animated.View>
+      <GestureDetector gesture={pan}>
+        <Animated.View style={[styles.sheet, animStyle]}>
+          {grabber ? (
+            expandable ? (
+              <GestureDetector gesture={grabGesture}>
+                <View
+                  style={styles.grabberWrap}
+                  hitSlop={{top: 14, bottom: 14, left: 0, right: 0}}
+                  accessibilityRole="button"
+                  accessibilityLabel="上拉全屏，下拉收起"
+                  accessibilityHint="向上拖动空白处或横条可全屏，点一下也能切换">
+                  <View style={styles.grabber} />
+                </View>
+              </GestureDetector>
+            ) : (
+              <View style={styles.grabber} />
+            )
+          ) : null}
+          {textChildren(children)}
+        </Animated.View>
+      </GestureDetector>
+      {overlay ? (
+        <View pointerEvents="auto" style={styles.overlayHost}>
+          {overlay}
+        </View>
+      ) : null}
+    </View>
+  );
+
+  /* FX-2695：设备页 / 引导页把连接面板直接渲染在页面根内（不再新开原生 Modal）。
+     原因：这些页面同时挂着菜单 / 确认 Sheet 等多个 Modal，关闭动画期间再开第二个
+     原生 Modal 会互相吞掉或残留一层看不见的全屏窗口，表现就是「点了查找手表后整页卡死」。
+     inline 模式仍复用同一份动画 / 手势 / 布局，只是外壳从 Modal 换成绝对定位容器。 */
+  if (inline) {
+    return (
+      <GestureHandlerRootView pointerEvents="box-none" style={styles.inlineHost}>
+        {inner}
+      </GestureHandlerRootView>
+    );
+  }
+
   return (
     <Modal visible transparent animationType="none" onRequestClose={onClose} statusBarTranslucent>
       {/* FX-2237cl（2026-12-14 修）：Modal 的内容不在 App 根视图树里，必须在这里再包一层
           GestureHandlerRootView，否则抽屉里的任何 gesture-handler 手势都不会触发。 */}
       <GestureHandlerRootView style={styles.modalRoot}>
-        {/* FX-2237ap：退场动画期间（或回调没回来时）也不许再吃触摸 —— 全屏 Modal 留在屏上
-            会让整页「什么都点不了」，这是本仓库反复踩过的坑（FX-2179）。 */}
-        <View style={styles.root} pointerEvents={visible ? 'auto' : 'none'}>
-          <Animated.View style={[styles.backdrop, backdropStyle]}>
-            <RNPressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭面板" />
-          </Animated.View>
-          <GestureDetector gesture={pan}>
-            <Animated.View style={[styles.sheet, animStyle]}>
-              {grabber ? (
-                expandable ? (
-                  <GestureDetector gesture={grabGesture}>
-                    <View
-                      style={styles.grabberWrap}
-                      hitSlop={{top: 14, bottom: 14, left: 0, right: 0}}
-                      accessibilityRole="button"
-                      accessibilityLabel="上拉全屏，下拉收起"
-                      accessibilityHint="向上拖动空白处或横条可全屏，点一下也能切换">
-                      <View style={styles.grabber} />
-                    </View>
-                  </GestureDetector>
-                ) : (
-                  <View style={styles.grabber} />
-                )
-              ) : null}
-              {textChildren(children)}
-            </Animated.View>
-          </GestureDetector>
-          {overlay ? (
-            <View pointerEvents="auto" style={styles.overlayHost}>
-              {overlay}
-            </View>
-          ) : null}
-        </View>
+        {inner}
       </GestureHandlerRootView>
     </Modal>
   );
@@ -288,6 +307,7 @@ function SheetHost({
 
 const styles = StyleSheet.create({
   modalRoot: {flex: 1},
+  inlineHost: {...StyleSheet.absoluteFillObject, zIndex: 80, elevation: 24},
   root: {flex: 1, justifyContent: 'flex-end'},
   backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: colors.overlay},
   overlayHost: {...StyleSheet.absoluteFillObject, zIndex: 30},

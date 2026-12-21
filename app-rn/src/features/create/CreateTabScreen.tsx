@@ -1,4 +1,4 @@
-import React, {useCallback, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActivityIndicator, Alert, FlatList, Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
 import Animated, {Easing, useAnimatedStyle, useSharedValue, withRepeat, withTiming} from 'react-native-reanimated';
 import {useFocusEffect} from '@react-navigation/native';
@@ -286,6 +286,11 @@ export function CreateTabScreen({
   const galleryReq = useRef(0);
   /* 2026-12-15（站长）：恢复机型切换 —— 官方模板/官方表盘下载前可以切机型（默认已连接手表，没有用 PACE 4）。 */
   const [activeModelId, setActiveModelId] = useState(() => bleSession.connected?.target?.id || 'pace-4');
+  /* FX-2695：用户在创作中心期间连上了手表，选机 / 新建稿直接切到这只已连接的手表（没有连接则保持 PACE 4）。 */
+  const connectedTargetId = bleSession.connected?.target?.id || '';
+  useEffect(() => {
+    if (connectedTargetId) setActiveModelId(connectedTargetId);
+  }, [connectedTargetId]);
   const targetLabel = targetById(activeModelId)?.label || 'PACE 4';
   /* 同分辨率组只留一条（PACE 3 / PACE 2 编译产物完全相同；仍展示组内代表机型）。 */
   const galleryModels = useMemo(
@@ -1241,7 +1246,7 @@ export function CreateTabScreen({
               afterClose(() => {
                 leaveOverlay();
                 /* FX-2667：新建空白简易稿也带上当前选的机型（发布默认机型跟表盘自己的目标走）。 */
-                nav.navigate('Wizard', {fromCreate: true, targetId: activeModelId});
+                nav.navigate('Wizard', {fromCreate: true, targetId: bleSession.connected?.target?.id || activeModelId});
               });
             }}
             scaleTo={0.98}
@@ -1270,7 +1275,7 @@ export function CreateTabScreen({
               afterClose(() => {
                 leaveOverlay();
                 /* FX-2667：把当前选的机型带进完整编辑器（发布默认机型跟表盘自己的目标走）。 */
-                nav.navigate('EditorPro', {fromCreate: true, targetId: activeModelId});
+                nav.navigate('EditorPro', {fromCreate: true, targetId: bleSession.connected?.target?.id || activeModelId});
               });
             }}
             scaleTo={0.98}

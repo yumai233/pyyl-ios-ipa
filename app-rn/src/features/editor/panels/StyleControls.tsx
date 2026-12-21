@@ -568,6 +568,9 @@ export function StyleControls({
                     onPress={() => onOpenFonts(kind)}
                     scaleTo={0.97}
                     accessibilityLabel={label}
+                    /* FX-2695：flex:1 必须在 containerStyle（Pressable 内层 style 拿不到 row 的 flex，
+                       三个按钮会缩成文字宽、右侧多出大片空白）。 */
+                    containerStyle={styles.fontBtnWrap}
                     style={styles.fontBtn}>
                     <Icon name={icon} size={18} color="accent" />
                     <Text
@@ -1117,9 +1120,9 @@ const styles = StyleSheet.create({
   },
   toggleOn: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
   fontRow: {flexDirection: 'row', gap: space.s, marginBottom: space.m},
+  fontBtnWrap: {flex: 1, minWidth: 0},
   fontBtn: {
-    flex: 1,
-    minWidth: 0,
+    width: '100%',
     height: 58,
     borderRadius: radius.md,
     backgroundColor: colors.panel2,

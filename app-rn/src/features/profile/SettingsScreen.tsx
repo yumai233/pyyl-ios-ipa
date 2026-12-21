@@ -1,6 +1,6 @@
 import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Alert, Clipboard, Image, Modal, ScrollView, StyleSheet, View} from 'react-native';
+import {Alert, BackHandler, Clipboard, Image, ScrollView, StyleSheet, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -62,6 +62,16 @@ export function SettingsScreen({version}: {version: string}) {
     void getWechatOaQr().then(setWechatQr);
   }, []);
 
+  /* FX-2695：开发者模式的「重走蓝牙引导」不再用原生 Modal，手机返回键要能回到设置页。 */
+  useEffect(() => {
+    if (!guide) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setGuide(false);
+      return true;
+    });
+    return () => sub.remove();
+  }, [guide]);
+
   const onVersionTap = useCallback(() => {
     const now = Date.now();
     if (now - lastVersionTapRef.current > 1200) versionTapsRef.current = 0;
@@ -116,6 +126,105 @@ export function SettingsScreen({version}: {version: string}) {
       Alert.alert('导入失败', String((error as Error)?.message || error || '请重试'));
     }
   }, []);
+
+  /* FX-2695：开发者模式与蓝牙引导改成同一页面内切换（不再套原生 Modal）。
+     以前 devOpen Modal 关闭与 guide Modal 打开同 tick 切换，且引导页里又开连接 Sheet Modal，
+     多个原生 Modal 叠着切换会互相吞掉 / 残留全屏遮罩 → 表现为点「重走蓝牙引导」后整页卡死。 */
+  if (guide) {
+    return <OnboardingScreen onDone={() => setGuide(false)} />;
+  }
+  if (devOpen) {
+    return (
+      <View style={[styles.root, {paddingTop: insets.top}]}>
+        <PageHeader title="开发者模式" onBack={() => setDevOpen(false)} />
+        <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+          <View style={styles.card}>
+            <Pressable
+              onPress={() => {
+                const options: {id: FollowTargetId; label: string}[] = [
+                  {id: 'wechat', label: '打开微信' },
+                  {id: 'wechat-oa', label: '微信公众号（引导关注）'},
+                  {id: 'douyin', label: '抖音主页'},
+                ];
+                const copyName = {
+                  text: '复制公众号名称',
+                  onPress: () => {
+                    copyWechatName();
+                  },
+                };
+                Alert.alert(
+                  '测试关注跳转',
+                  '选择一个目标：会按 App 深链 → 通用 scheme → 网页 依次尝试，并显示每一步能不能打开。',
+                  [
+                    copyName,
+                    ...options.map(option => ({
+                      text: option.label,
+                      onPress: () => {
+                        void openFollowTarget(option.id, DEFAULT_FOLLOW_CONFIG).then(result => {
+                          const lines = result.attempts
+                            .map(item => `${item.opened ? '✅' : item.canOpen ? '⚠️' : '❌'} ${item.url}`)
+                            .join('\n');
+                          Alert.alert(result.ok ? '已跳转' : '没有跳转成功', `${lines}\n\n${result.hint}`);
+                        });
+                      },
+                    })),
+                    {text: '取消', style: 'cancel'},
+                  ],
+                );
+              }}
+              scaleTo={0.98}
+              style={styles.themeRow}>
+              <View style={styles.themeMeta}>
+                <Text variant="secondary" weight="600">
+                  测试关注跳转
+                </Text>
+                <Text variant="label" color="muted2">
+                  微信 / 公众号 / 抖音：看能不能打开，不能打开会给出降级原因
+                </Text>
+              </View>
+              <Icon name="chevronRight" size={18} color="muted2" />
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
+                void bleSession.disconnect().catch(() => {});
+                setDevOpen(false);
+                setGuide(true);
+              }}
+              scaleTo={0.98}
+              style={styles.themeRow}>
+              <View style={styles.themeMeta}>
+                <Text variant="secondary" weight="600">
+                  重走蓝牙引导
+                </Text>
+                <Text variant="label" color="muted2">
+                  断开当前手表并重新扫描，用来验收引导流程
+                </Text>
+              </View>
+              <Icon name="chevronRight" size={18} color="muted2" />
+            </Pressable>
+
+            <Pressable
+              onPress={() => void importWechatQr()}
+              scaleTo={0.98}
+              style={styles.themeRow}
+              accessibilityRole="button"
+              accessibilityLabel="导入公众号二维码">
+              <View style={styles.themeMeta}>
+                <Text variant="secondary" weight="600">
+                  导入公众号二维码
+                </Text>
+                <Text variant="label" color="muted2">
+                  从相册选一张二维码，只保存在这台手机上
+                </Text>
+              </View>
+              <Icon name="chevronRight" size={18} color="muted2" />
+            </Pressable>
+          </View>
+        </ScrollView>
+      </View>
+    );
+  }
 
   return (
     <View style={[styles.root, {paddingTop: insets.top}]}>
@@ -238,101 +347,6 @@ export function SettingsScreen({version}: {version: string}) {
           </Text>
         </View>
       </ScrollView>
-
-      <Modal visible={devOpen} animationType="slide" onRequestClose={() => setDevOpen(false)} statusBarTranslucent>
-        <View style={[styles.root, {paddingTop: insets.top}]}>
-          <PageHeader title="开发者模式" onBack={() => setDevOpen(false)} />
-          <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
-            <View style={styles.card}>
-              <Pressable
-                onPress={() => {
-                  const options: {id: FollowTargetId; label: string}[] = [
-                    {id: 'wechat', label: '打开微信' },
-                    {id: 'wechat-oa', label: '微信公众号（引导关注）'},
-                    {id: 'douyin', label: '抖音主页'},
-                  ];
-                  const copyName = {
-                    text: '复制公众号名称',
-                    onPress: () => {
-                      copyWechatName();
-                    },
-                  };
-                  Alert.alert(
-                    '测试关注跳转',
-                    '选择一个目标：会按 App 深链 → 通用 scheme → 网页 依次尝试，并显示每一步能不能打开。',
-                    [
-                      copyName,
-                      ...options.map(option => ({
-                        text: option.label,
-                        onPress: () => {
-                          void openFollowTarget(option.id, DEFAULT_FOLLOW_CONFIG).then(result => {
-                            const lines = result.attempts
-                              .map(item => `${item.opened ? '✅' : item.canOpen ? '⚠️' : '❌'} ${item.url}`)
-                              .join('\n');
-                            Alert.alert(result.ok ? '已跳转' : '没有跳转成功', `${lines}\n\n${result.hint}`);
-                          });
-                        },
-                      })),
-                      {text: '取消', style: 'cancel'},
-                    ],
-                  );
-                }}
-                scaleTo={0.98}
-                style={styles.themeRow}>
-                <View style={styles.themeMeta}>
-                  <Text variant="secondary" weight="600">
-                    测试关注跳转
-                  </Text>
-                  <Text variant="label" color="muted2">
-                    微信 / 公众号 / 抖音：看能不能打开，不能打开会给出降级原因
-                  </Text>
-                </View>
-                <Icon name="chevronRight" size={18} color="muted2" />
-              </Pressable>
-
-              <Pressable
-                onPress={() => {
-                  void bleSession.disconnect().catch(() => {});
-                  setDevOpen(false);
-                  setGuide(true);
-                }}
-                scaleTo={0.98}
-                style={styles.themeRow}>
-                <View style={styles.themeMeta}>
-                  <Text variant="secondary" weight="600">
-                    重走蓝牙引导
-                  </Text>
-                  <Text variant="label" color="muted2">
-                    断开当前手表并重新扫描，用来验收引导流程
-                  </Text>
-                </View>
-                <Icon name="chevronRight" size={18} color="muted2" />
-              </Pressable>
-
-              <Pressable
-                onPress={() => void importWechatQr()}
-                scaleTo={0.98}
-                style={styles.themeRow}
-                accessibilityRole="button"
-                accessibilityLabel="导入公众号二维码">
-                <View style={styles.themeMeta}>
-                  <Text variant="secondary" weight="600">
-                    导入公众号二维码
-                  </Text>
-                  <Text variant="label" color="muted2">
-                    从相册选一张二维码，只保存在这台手机上
-                  </Text>
-                </View>
-                <Icon name="chevronRight" size={18} color="muted2" />
-              </Pressable>
-            </View>
-          </ScrollView>
-        </View>
-      </Modal>
-
-      <Modal visible={guide} animationType="slide" onRequestClose={() => setGuide(false)} statusBarTranslucent>
-        <OnboardingScreen onDone={() => setGuide(false)} />
-      </Modal>
     </View>
   );
 }

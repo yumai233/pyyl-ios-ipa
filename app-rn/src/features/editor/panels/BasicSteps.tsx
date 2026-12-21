@@ -17,6 +17,7 @@ import {launchImageLibrary} from 'react-native-image-picker';
 import {photoDataUrl} from './photoData';
 import type {Layer} from '../../../domain/types';
 import {accountCall} from '../../../web/account/client';
+import {bleSession} from '../../../ble/session';
 import {WALLPAPER_COLORS, LAYER_COLORS, SINGLETON_KINDS, SPLIT_METRIC_KINDS, SIMPLE_DATE_DEFAULT_FONT_SIZE, targetById, splitMetricEntries} from '../wizard/createDesign';
 
 type ModelRow = {id: string; label: string; family: string};
@@ -83,6 +84,7 @@ export function ModelStep({
     g => g.items.length,
   );
   const mip = Boolean(targetById(design.targetId)?.mip);
+  const connectedTargetId = normalizeTargetId(bleSession.connected?.target?.id || '');
 
   return (
     <View style={styles.step}>
@@ -107,12 +109,15 @@ export function ModelStep({
                   key={t.id}
                   onPress={() => onChange({targetId: normalizeTargetId(t.id)})}
                   scaleTo={0.97}
-                  accessibilityLabel={t.label}
+                  accessibilityLabel={`${t.label}${normalizeTargetId(t.id) === connectedTargetId ? '（已连接的手表）' : ''}`}
                   accessibilityState={{selected: active}}
                   style={[styles.modelChip, {width: chipWidth}, active && styles.modelChipActive]}>
-                  <Text variant="caption" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'} numberOfLines={1}>
-                    {t.label}
-                  </Text>
+                  <View style={styles.modelChipRow}>
+                    {normalizeTargetId(t.id) === connectedTargetId ? <View style={styles.connectedDot} /> : null}
+                    <Text variant="caption" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'} numberOfLines={1}>
+                      {t.label}
+                    </Text>
+                  </View>
                 </Pressable>
               );
             })}
@@ -471,9 +476,21 @@ export function ElementsStep({
   /* 2026-12-14（站长）：不再有「整段时间」和「分开调」两种模式 —— 任何格式都直接放
      时 / 分（/ 秒）/ 冒号 独立图层，永远可以分别选中、分别调。 */
   const colon = (x: number) => ({kind: 'text' as LayerKind, extra: {x, y: 0.44, text: ':', name: '冒号', fontSize: 44, textLocked: true}});
-  const timeOptions: {label: string; parts: {kind: LayerKind; extra?: Partial<Layer>}[]}[] = [
+  type FormatOption = {
+    label: string;
+    sample?: string;
+    suffix?: string;
+    note?: string;
+    parts: {kind: LayerKind; extra?: Partial<Layer>}[];
+  };
+  /* FX-2695：24 / 12 小时各自带真实预览卡片（而不是只有一行文字）。
+     12 小时把 timeFormat='12' 与 AM/PM 标记写进时间层：预览引擎按 12 小时取模并显示上下/下午，
+     编译走固件原生 am_icon / pm_icon；固件的小时制式仍跟随手表系统设置。 */
+  const timeOptions: FormatOption[] = [
     {
       label: '24 小时 · 时:分',
+      sample: '21:08',
+      note: '24 小时制',
       parts: [
         {kind: 'hours', extra: {x: 0.36, y: 0.44, timeFormat: '24'}},
         colon(0.5),
@@ -482,6 +499,8 @@ export function ElementsStep({
     },
     {
       label: '24 小时 · 时 分',
+      sample: '21 08',
+      note: '24 小时制 · 不带冒号',
       parts: [
         {kind: 'hours', extra: {x: 0.4, y: 0.44, timeFormat: '24'}},
         {kind: 'minutes', extra: {x: 0.6, y: 0.44, timeFormat: '24'}},
@@ -489,14 +508,19 @@ export function ElementsStep({
     },
     {
       label: '12 小时 · 时:分',
+      sample: '9:08',
+      suffix: 'PM',
+      note: '12 小时制 · 显示上午 / 下午',
       parts: [
-        {kind: 'hours', extra: {x: 0.36, y: 0.44, timeFormat: '12'}},
+        {kind: 'hours', extra: {x: 0.34, y: 0.44, timeFormat: '12', showAmPmIcon: true}},
         colon(0.5),
         {kind: 'minutes', extra: {x: 0.64, y: 0.44, timeFormat: '12'}},
       ],
     },
     {
       label: '带秒 · 时:分:秒',
+      sample: '21:08:36',
+      note: '24 小时制 · 带秒',
       parts: [
         {kind: 'hours', extra: {x: 0.32, y: 0.44, timeFormat: '24'}},
         colon(0.44),
@@ -513,7 +537,7 @@ export function ElementsStep({
   const dateDay = {kind: 'date' as LayerKind, extra: {x: 0.6, y: 0.44, datePart: 'day', showWeekday: false, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
   const dateSlash = {kind: 'text' as LayerKind, extra: {x: 0.5, y: 0.44, text: '/', name: '斜杠', fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE, textLocked: true}};
   const dateWeek = {kind: 'weekday' as LayerKind, extra: {x: 0.7, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', showWeekday: true, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
-  const dateOptions: {label: string; parts: {kind: LayerKind; extra?: Partial<Layer>}[]}[] = [
+  const dateOptions: FormatOption[] = [
     {label: '12/07', parts: [dateMonth, dateSlash, dateDay]},
     {label: 'SUN', parts: [dateWeek]},
     {label: '12/07 SUN', parts: [dateMonth, dateSlash, dateDay, dateWeek]},
@@ -592,7 +616,7 @@ export function ElementsStep({
         />
       ) : null}
 
-      <Sheet visible={formatKind !== null} onClose={() => setFormatKind(null)} heightRatio={0.5}>
+      <Sheet visible={formatKind !== null} onClose={() => setFormatKind(null)} heightRatio={0.6}>
         <View style={styles.formatSheet}>
           <Text variant="headline" weight="700">
             {formatKind === 'time' ? '时间怎么显示？' : '日期怎么显示？'}
@@ -608,10 +632,32 @@ export function ElementsStep({
                 onAddMany?.(opt.parts);
               }}
               scaleTo={0.98}
+              accessibilityLabel={opt.label}
               style={styles.formatRow}>
-              <Text variant="secondary" weight="600">
-                {opt.label}
-              </Text>
+              {opt.sample ? (
+                <View style={styles.formatPreview} accessibilityLabel={`预览：${opt.sample}${opt.suffix ? ` ${opt.suffix}` : ''}`}>
+                  <View style={styles.formatPreviewRing}>
+                    <Text style={styles.formatPreviewText} numberOfLines={1} allowFontScaling={false}>
+                      {opt.sample}
+                    </Text>
+                    {opt.suffix ? (
+                      <Text style={styles.formatPreviewSuffix} numberOfLines={1} allowFontScaling={false}>
+                        {opt.suffix}
+                      </Text>
+                    ) : null}
+                  </View>
+                </View>
+              ) : null}
+              <View style={styles.formatMeta}>
+                <Text variant="secondary" weight="600" numberOfLines={1}>
+                  {opt.label}
+                </Text>
+                {opt.note ? (
+                  <Text variant="label" color="muted2" numberOfLines={1}>
+                    {opt.note}
+                  </Text>
+                ) : null}
+              </View>
               <Icon name="chevronRight" size={16} color="muted2" />
             </Pressable>
           ))}
@@ -650,6 +696,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   modelChipActive: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  modelChipRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5},
+  connectedDot: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.ok},
   note: {marginTop: space.l, marginBottom: space.m},
   swatches: {flexDirection: 'row', flexWrap: 'wrap', gap: space.m, marginBottom: space.l},
   swatchWrap: {padding: 3, borderRadius: radius.pill, borderWidth: 2, borderColor: 'transparent'},
@@ -714,10 +762,27 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: space.m,
+    paddingVertical: space.s,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.line,
+    gap: space.s,
   },
+  formatPreview: {width: 58, alignItems: 'center', justifyContent: 'center'},
+  formatPreviewRing: {
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    backgroundColor: '#111111',
+    borderWidth: 1,
+    borderColor: colors.line2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexDirection: 'row',
+    paddingHorizontal: 3,
+  },
+  formatPreviewText: {color: '#FFFFFF', fontSize: 13, fontWeight: '700', letterSpacing: -0.2},
+  formatPreviewSuffix: {color: colors.accent, fontSize: 9, fontWeight: '800', marginLeft: 1},
+  formatMeta: {flex: 1, minWidth: 0, gap: 2},
   formatCancel: {marginTop: space.m},
   addBar: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginBottom: space.l},
   addChip: {

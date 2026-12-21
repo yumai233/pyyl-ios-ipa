@@ -242,6 +242,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
       <WatchConnectSheet
         visible={scanVisible}
         scanOnOpen
+        inline
         onClose={() => setScanVisible(false)}
         onConnected={() => setScanVisible(false)}
       />

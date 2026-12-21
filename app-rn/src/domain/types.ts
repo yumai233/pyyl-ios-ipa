@@ -218,6 +218,8 @@ export type Layer = {
   slotSource?: {slots?: unknown[]; showIcon?: boolean; box?: {x: number; y: number; w: number; h: number}};
   /** 时间 / 日期格式（网页 binding.timeFormat / dateFormat / showWeekday）。 */
   timeFormat?: '24' | '12';
+  /** 12 小时制显示上午/下午图标（网页 binding.showAmPmIcon，固件原生 AM/PM 精灵）。 */
+  showAmPmIcon?: boolean;
   timeGrouped?: boolean;
   dateFormat?: string;
   showWeekday?: boolean;

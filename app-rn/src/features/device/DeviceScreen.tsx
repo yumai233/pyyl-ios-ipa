@@ -1,13 +1,11 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActivityIndicator, Alert, Image, Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
-import Animated, {FadeInDown} from 'react-native-reanimated';
+import {ActivityIndicator, Alert, Image, Linking, ScrollView, StyleSheet, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
-import {colors, radius, shadow, space} from '../../design/tokens';
+import {colors, radius, space} from '../../design/tokens';
 import {Text} from '../../ui/Text';
-import {dur, easing, motionMs} from '../../design/motion';
 import {PageHeader} from '../../ui/PageHeader';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Button} from '../../ui/Button';
@@ -52,6 +50,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   /* 槽位名/预览图来自 COROS 账号目录（BLE 只回 faceId）。 */
   const [slotMeta, setSlotMeta] = useState<Record<number, {name: string | null; previewUrl: string | null}>>({});
   const [slotPreview, setSlotPreview] = useState<Record<number, string>>({});
+  /* FX-2695：槽位清单先上屏，服务端预览图后台补 —— 这段期间顶部表盘图给轻量加载动画。 */
+  const [slotPreviewLoading, setSlotPreviewLoading] = useState(false);
   const [slotMetaNote, setSlotMetaNote] = useState('');
   /* 2026-12-15（站长）：读槽位需要高驰账号认证 —— 没登录/认证失败直接弹登录框，不再显示错位的占位图。 */
   const [corosLoginOpen, setCorosLoginOpen] = useState(false);
@@ -134,6 +134,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
     if (!wanted.length) {
       setSlotMeta({});
       setSlotPreview({});
+      setSlotPreviewLoading(false);
       return;
     }
     const model = bleSession.connected?.target?.id || 'pace-4';
@@ -151,37 +152,44 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       } else {
         setSlotMetaNote('');
       }
+      setSlotPreviewLoading(false);
       return;
     }
-    setSlotMetaNote('');
-    const items = Array.isArray(res.body.items) ? (res.body.items as Record<string, unknown>[]) : [];
-    const meta: Record<number, {name: string | null; previewUrl: string | null}> = {};
-    for (const it of items) {
-      const faceId = Number(it.faceId);
-      if (!Number.isFinite(faceId)) continue;
-      meta[faceId] = {
-        name: it.name ? String(it.name) : null,
-        previewUrl: it.previewUrl ? String(it.previewUrl) : null,
-      };
+    try {
+      setSlotMetaNote('');
+      const items = Array.isArray(res.body.items) ? (res.body.items as Record<string, unknown>[]) : [];
+      const meta: Record<number, {name: string | null; previewUrl: string | null}> = {};
+      for (const it of items) {
+        const faceId = Number(it.faceId);
+        if (!Number.isFinite(faceId)) continue;
+        meta[faceId] = {
+          name: it.name ? String(it.name) : null,
+          previewUrl: it.previewUrl ? String(it.previewUrl) : null,
+        };
+      }
+      setSlotMeta(meta);
+      const withPreview = items.filter(it => it.previewUrl);
+      const pairs = await Promise.all(
+        withPreview.map(async it => {
+          const id = Number(it.faceId);
+          const data = await accountGetDataUrl(String(it.previewUrl));
+          return [id, data] as const;
+        }),
+      );
+      const previews: Record<number, string> = {};
+      for (const [id, data] of pairs) if (data) previews[id] = data;
+      setSlotPreview(previews);
+    } finally {
+      setSlotPreviewLoading(false);
     }
-    setSlotMeta(meta);
-    const withPreview = items.filter(it => it.previewUrl);
-    const pairs = await Promise.all(
-      withPreview.map(async it => {
-        const id = Number(it.faceId);
-        const data = await accountGetDataUrl(String(it.previewUrl));
-        return [id, data] as const;
-      }),
-    );
-    const previews: Record<number, string> = {};
-    for (const [id, data] of pairs) if (data) previews[id] = data;
-    setSlotPreview(previews);
   }, []);
 
   const loadSlots = useCallback(async () => {
     if (!bleSession.connected) return;
     setSlotsLoading(true);
+    setSlotPreviewLoading(true);
     setSlotsError('');
+    let faceLoadingHandedOff = false;
     try {
       const ids = await transport.readSlots();
       setSlots(ids);
@@ -189,6 +197,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       setSlotsError('');
       /* FX-2689：槽位清单一到就先上屏，本地封面/服务端预览图在后台补，不再阻塞「正在读取…」。 */
       setSlotsLoading(false);
+      faceLoadingHandedOff = true;
       void loadSlotFaces(ids);
       void listSlotFaces(bleSession.connected?.id || '')
         .then(faces => setSavedFaces(faces))
@@ -202,6 +211,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       setSlotsUnknown(true);
       setSlotMeta({});
       setSlotPreview({});
+      setSlotPreviewLoading(false);
       if (needCoros) {
         setSlotsError('');
         setCorosLoginOpen(true);
@@ -210,6 +220,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       }
     } finally {
       setSlotsLoading(false);
+      if (!faceLoadingHandedOff) setSlotPreviewLoading(false);
     }
   }, [loadSlotFaces, transport]);
 
@@ -271,9 +282,10 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   }, [hasWatch, savedFaces, slotMeta, slotPreview, slots]);
 
   const occupied = (slots || []).filter(id => (id >>> 0) !== 0xffffffff).length;
+  const heroFaceLoading = hasWatch && !heroFace && (slotsLoading || slotPreviewLoading || slots === null);
 
   return (
-    <Animated.View style={styles.root}>
+    <View style={styles.root}>
       <TopBarBackdrop height={insets.top + 52} />
       <View style={[styles.headerOverlay, {paddingTop: insets.top}]}>
         <PageHeader
@@ -291,6 +303,14 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         showsVerticalScrollIndicator={false}>
         {/* 连接状态：唯一的大卡，不放账号、不放电量统计。 */}
         <View style={styles.heroCard}>
+          {hasWatch ? (
+            <View style={styles.heroStatusBadge}>
+              <Icon name="check" size={13} color="ok" strokeWidth={2.4} />
+              <Text variant="label" weight="700" color="text">
+                已连接
+              </Text>
+            </View>
+          ) : null}
           <Pressable onPress={() => setMenuOpen(true)} containerStyle={styles.cardMenuBtn} accessibilityLabel={menuOpen ? '关闭更多操作' : '更多操作'}>
             <Icon name={menuOpen ? 'close' : 'more'} size={18} color={colors.muted} />
           </Pressable>
@@ -311,6 +331,11 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 </View>
               </View>
             )}
+            {heroFaceLoading ? (
+              <View pointerEvents="none" style={styles.heroFaceLoading} accessibilityLabel="正在加载表盘画面">
+                <ActivityIndicator size="small" color={colors.accent} />
+              </View>
+            ) : null}
           </View>
           {confetti ? (
             <View pointerEvents="none" style={styles.confettiWrap}>
@@ -320,20 +345,16 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           <Text variant="headline" weight="700" style={styles.watchName}>
             {hasWatch ? connected?.target?.label || connectedName : '未连接手表'}
           </Text>
-          {hasWatch && heroFace?.name ? (
+          {(hasWatch && heroFace?.name) ? (
             <Text variant="caption" color="muted2" style={styles.heroFaceName} numberOfLines={1}>
               表盘 · {heroFace.name}
             </Text>
+          ) : hasWatch && heroFaceLoading ? (
+            <Text variant="caption" color="muted2" style={styles.heroFaceName} numberOfLines={1}>
+              正在加载表盘图…
+            </Text>
           ) : null}
-          {hasWatch ? (
-            <View style={styles.statusRow}>
-              <Icon name="check" size={15} color="ok" strokeWidth={2.4} />
-              <Text variant="caption" color="text" weight="600">
-                已连接
-              </Text>
-
-            </View>
-          ) : (
+          {!hasWatch ? (
             <>
               <Text variant="caption" color="muted" align="center" style={styles.pairHint}>
                 {conn.known[0]
@@ -372,7 +393,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 />
               )}
             </>
-          )}
+          ) : null}
 
           {hasWatch ? (
             <Text variant="label" color="muted2" style={styles.batteryLabel}>
@@ -539,48 +560,45 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         ) : null}
       </ScrollView>
 
-      {/* 扫描：只列 COROS 手表。 */}
-      <Modal transparent visible={menuOpen} animationType="fade" onRequestClose={() => setMenuOpen(false)}>
+      {/* 菜单：与高驰账号卡「更多」同一套居中卡片 + MenuRow；贴屏内渲染，避免与连接面板的 Modal 互相卡死。 */}
+      {menuOpen ? (
         <View style={styles.menuStage}>
-          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={() => setMenuOpen(false)} />
-          <Animated.View
-            entering={FadeInDown.duration(motionMs(dur.normal)).easing(easing.standard)}
-            style={styles.menuCard}>
-            <View style={styles.menuActions}>
-              <Pressable
+          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={() => setMenuOpen(false)} accessibilityLabel="关闭设备菜单" />
+          <View style={styles.menuCard} accessibilityRole="menu">
+            <Text variant="label" color="muted2" style={styles.menuTitle}>设备</Text>
+            <MenuRow
+              label="扫描附近设备"
+              onPress={() => {
+                setMenuOpen(false);
+                setTimeout(() => setScanVisible(true), 360);
+              }}
+            />
+            {hasWatch ? (
+              <MenuRow
+                label="断开连接"
+                danger
                 onPress={() => {
                   setMenuOpen(false);
-                  /* 先收起小菜单，等关闭动画走完再让统一 Sheet 上滑（两个 Modal 不要叠着切换，iOS 会吞/卡住第二个）。 */
-                  setTimeout(() => setScanVisible(true), 360);
-                }}
-                style={styles.menuAction}>
-                <View style={styles.menuActionIcon}><Icon name="refresh" size={18} color="text" /></View>
-                <Text variant="label" weight="600">扫描附近设备</Text>
-              </Pressable>
-              {hasWatch ? (
-                <Pressable
-                  onPress={async () => {
-                    setMenuOpen(false);
+                  void (async () => {
                     await watchConnection.disconnect();
                     setSlots(null);
                     setSlotsUnknown(false);
                     setSlotMeta({});
                     setSlotPreview({});
-                  }}
-                  style={styles.menuAction}>
-                  <View style={[styles.menuActionIcon, styles.menuActionDanger]}><Icon name="bluetooth" size={18} color="err" /></View>
-                  <Text variant="label" weight="600" color="err">断开连接</Text>
-                </Pressable>
-              ) : null}
-            </View>
-          </Animated.View>
+                  })();
+                }}
+              />
+            ) : null}
+            <MenuRow label="取消" onPress={() => setMenuOpen(false)} />
+          </View>
         </View>
-      </Modal>
+      ) : null}
 
       {/* FX-2171：扫描/连接只有这一张面板（与编辑器装机共用）。 */}
       <WatchConnectSheet
         visible={scanVisible}
         scanOnOpen
+        inline
         onClose={() => setScanVisible(false)}
         onConnected={() => {
           setConfetti(true);
@@ -600,9 +618,32 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         }}
       />
 
-    </Animated.View>
+    </View>
   );
 
+}
+
+function MenuRow({
+  label,
+  onPress,
+  danger = false,
+}: {
+  label: string;
+  onPress: () => void;
+  danger?: boolean;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      scaleTo={0.98}
+      style={styles.menuRow}
+      accessibilityRole="menuitem"
+      accessibilityLabel={label}>
+      <Text variant="secondary" weight="600" color={danger ? 'err' : 'text'}>
+        {label}
+      </Text>
+    </Pressable>
+  );
 }
 
 const styles = StyleSheet.create({
@@ -617,12 +658,36 @@ const styles = StyleSheet.create({
   },
   backBtn: {width: 40, height: 40, alignItems: 'center', justifyContent: 'center'},
   heroCard: {
+    position: 'relative',
     marginHorizontal: space.screenPadding,
     marginTop: space.s,
     backgroundColor: colors.surface,
     borderRadius: radius.xl,
     padding: space.l,
     alignItems: 'center',
+  },
+  heroStatusBadge: {
+    position: 'absolute',
+    top: 14,
+    left: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: radius.pill,
+    backgroundColor: colors.accentSoft,
+    zIndex: 3,
+  },
+  heroFaceLoading: {
+    position: 'absolute',
+    width: 54,
+    height: 54,
+    borderRadius: 27,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+    opacity: 0.94,
   },
   connErrorCard: {
     marginHorizontal: space.screenPadding,
@@ -642,13 +707,30 @@ const styles = StyleSheet.create({
   batteryLabel: {marginTop: space.s, textAlign: 'center'},
   modelUnknownHint: {marginTop: space.xs, textAlign: 'center', lineHeight: 17},
   cardMenuBtn: {position: 'absolute', top: 12, right: 12, width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', zIndex: 3},
-  menuStage: {flex: 1, backgroundColor: 'rgba(23,19,17,0.16)'},
-  menuCard: {position: 'absolute', top: 70, right: 12, backgroundColor: colors.surface, borderRadius: 18, padding: 8, ...shadow.card},
+  /* FX-2695：与 CorosAccountCard「更多」菜单同一套样式（居中卡片 + MenuRow）。 */
+  menuStage: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 90,
+    elevation: 24,
+    backgroundColor: colors.overlay,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: space.xl,
+  },
+  menuCard: {
+    width: '100%',
+    maxWidth: 340,
+    borderRadius: radius.xl,
+    backgroundColor: colors.panel,
+    paddingVertical: space.s,
+    overflow: 'hidden',
+  },
+  menuTitle: {paddingHorizontal: space.l, paddingVertical: space.s},
+  menuRow: {paddingHorizontal: space.l, paddingVertical: 15, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.line},
   menuActions: {flexDirection: 'row', gap: 6},
   menuAction: {alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 8},
   menuActionIcon: {width: 38, height: 38, borderRadius: 19, backgroundColor: colors.panel2, alignItems: 'center', justifyContent: 'center'},
   menuActionDanger: {backgroundColor: '#FBE9E5'},
-  menuRow: {paddingHorizontal: 16, paddingVertical: 12},
   menuRowInner: {flexDirection: 'row', alignItems: 'center', gap: 10},
   watchIcon: {
     width: 96,

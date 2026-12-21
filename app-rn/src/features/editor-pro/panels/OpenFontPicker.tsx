@@ -17,6 +17,11 @@ import {Icon} from '../../../ui/Icon';
 import {colors, radius, space} from '../../../design/tokens';
 import {kv} from '../../../data/local/kv';
 import {fetchFontManifest, listFontPage, previewFontFamily, type FontEntry, type FontManifest} from '../../../data/local/fonts';
+import {
+  recommendOpenFonts,
+  openFontRecommendReason,
+  type FontRecommendContext,
+} from '../../editor/wizard/fontRecommend';
 
 const PAGE = 24;
 const FAV_KEY = 'open-fonts:fav';
@@ -30,6 +35,7 @@ export function OpenFontPicker({
   onPreview,
   progress,
   applying,
+  recommendContext,
 }: {
   visible: boolean;
   onClose: () => void;
@@ -38,6 +44,8 @@ export function OpenFontPicker({
   /** 由调用方注入的下载进度（0–1）与正在应用的字体 id（和网页一样，进度就在卡片下面）。 */
   progress?: Record<string, number | null>;
   applying?: string;
+  /** FX-2695：按当前背景 / 元素用途做轻量推荐（只看已加载的元数据，不额外下载、不猜风格）。 */
+  recommendContext?: FontRecommendContext;
 }) {
   const [manifest, setManifest] = useState<FontManifest | null>(null);
   const [query, setQuery] = useState('');
@@ -55,6 +63,7 @@ export function OpenFontPicker({
   const [recentMode, setRecentMode] = useState(false);
   const [previewId, setPreviewId] = useState('');
   const [previewFont, setPreviewFont] = useState<FontEntry | null>(null);
+  const [recoPool, setRecoPool] = useState<FontEntry[]>([]);
 
   useEffect(() => {
     void kv.get<string[]>(FAV_KEY).then(value => setFavs(Array.isArray(value) ? value.map(String) : []));
@@ -101,6 +110,17 @@ export function OpenFontPicker({
           return;
         }
         const page = await listFontPage({q: query.trim(), category, coverage, offset: nextOffset, limit: PAGE});
+        if (
+          nextOffset === 0
+          && !mode.fav
+          && !mode.recent
+          && !query.trim()
+          && !category
+          && !coverage
+        ) {
+          /* 推荐池只留第一页的 12 条元数据（不下载字体字节），下次打开仍按最新背景重排。 */
+          setRecoPool(page.families.slice(0, 12));
+        }
         setItems(current => (nextOffset === 0 ? page.families : [...current, ...page.families]));
         setTotal(page.total);
         setHasMore(page.hasMore);
@@ -143,6 +163,14 @@ export function OpenFontPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
 
+  const recoCtx = recommendContext || {tone: 'dark' as const};
+  const reco = useMemo(
+    () => recommendOpenFonts(recoPool, recoCtx, 3),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [recoPool, recoCtx.tone, recoCtx.needsCjk, recoCtx.hasPhoto, recoCtx.role],
+  );
+  const showReco = !favMode && !recentMode && !query.trim() && !category && !coverage && reco.length > 0;
+  const recoReason = openFontRecommendReason(recoCtx);
   const catItems = useMemo(() => {
     const list = [{id: '', label: '全部', count: manifest?.total || total}];
     for (const item of manifest?.categories ?? []) list.push({id: item.id, label: item.id, count: item.count});
@@ -219,6 +247,38 @@ export function OpenFontPicker({
       ) : null}
 
       <ScrollView style={{flex: 1}} contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled">
+        {showReco ? (
+          <View style={styles.recoBox}>
+            <Text variant="label" color="muted2" style={styles.recoHint}>
+              智能推荐 · {recoReason}
+            </Text>
+            <View style={styles.recoRow}>
+              {reco.map(({item: font}) => (
+                <Pressable
+                  key={`reco-${font.id}`}
+                  containerStyle={styles.recoCellWrap}
+                  onPress={() => {
+                    if (applying) return;
+                    pushRecent(font.id);
+                    void onPick(font);
+                  }}
+                  style={styles.recoCell}
+                  accessibilityRole="button"
+                  accessibilityLabel={`推荐字体 ${font.nameZh || font.family}`}>
+                  <Text variant="label" weight="700" numberOfLines={1}>
+                    {font.nameZh || font.family}
+                  </Text>
+                  <Text variant="label" color="muted2" numberOfLines={1}>
+                    {(font.categories || []).slice(0, 2).join(' / ') || (font.cjk ? '中文' : '拉丁')}
+                  </Text>
+                  <Text variant="label" weight="700" color="accent">
+                    {applying === font.id ? '下载中…' : '使用'}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+        ) : null}
         {items.map(font => {
           const name = font.nameZh && font.nameZh !== font.id ? `${font.nameZh} · ${font.id}` : font.id;
           const liked = favs.includes(font.id);
@@ -341,6 +401,11 @@ const styles = StyleSheet.create({
   previewLine: {fontSize: 22, color: colors.text},
   previewClose: {alignSelf: 'flex-end'},
   list: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 10, paddingHorizontal: space.l, paddingTop: 6, paddingBottom: 16},
+  recoBox: {width: '100%', marginBottom: 4, padding: 8, borderRadius: radius.md, backgroundColor: colors.panel2, gap: 6},
+  recoHint: {paddingHorizontal: 2},
+  recoRow: {flexDirection: 'row', gap: 8},
+  recoCellWrap: {flex: 1, minWidth: 0},
+  recoCell: {padding: 8, borderRadius: radius.md, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line, gap: 2, minHeight: 64},
   card: {width: '48.5%', padding: 12, borderRadius: radius.lg, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, gap: 8},
   cardHead: {flexDirection: 'row', alignItems: 'center', gap: 6},
   sample: {fontSize: 18, lineHeight: 24, color: colors.text, paddingVertical: 4},

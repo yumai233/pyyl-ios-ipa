@@ -401,6 +401,7 @@ export function componentOfLayer(layer, index) {
   }
   if (type === 'time') {
     if (layer.showSeconds) binding.showSeconds = true;
+    if (layer.showAmPmIcon === true) binding.showAmPmIcon = true;
     binding.timeFormat = layer.timeFormat === '12' ? '12' : '24';
   }
   if (type === 'date') {
@@ -908,7 +909,7 @@ function mergeLegacyInto(comp, layer, index, styleKeys) {
   }
   if (simp.binding && typeof simp.binding === 'object') {
     merged.binding = {...(comp.binding || {})};
-    for (const key of ['showSeconds', 'timeFormat', 'dateFormat', 'showWeekday', 'showPercent', 'showIcon', 'controlMetrics', 'controlPreview', 'controlIcons', 'part', 'monthFormat', 'language']) {
+    for (const key of ['showSeconds', 'showAmPmIcon', 'timeFormat', 'dateFormat', 'showWeekday', 'showPercent', 'showIcon', 'controlMetrics', 'controlPreview', 'controlIcons', 'part', 'monthFormat', 'language']) {
       if (!(key in simp.binding)) continue;
       merged.binding[key] = simp.binding[key];
     }

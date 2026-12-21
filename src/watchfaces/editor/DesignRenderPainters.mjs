@@ -1343,7 +1343,9 @@ export const RENDER_PAINTERS = {
     const digits = raw.replace(/[^\d]/g, "");
     const part = b.part === "hours" || b.part === "minutes" || b.part === "seconds" ? b.part : "hourMinute";
     const slots = part === "hourMinute" ? (b.showSeconds ? 6 : 4) : 2;
-    const suffix = b.showAmPmIcon ? (/\b(AM|PM)\b/i.exec(raw)?.[1] || "") : "";
+    const suffix = (b.showAmPmIcon || (b.timeFormat === "12" && (part === "hours" || part === "hourMinute")))
+      ? (/\b(AM|PM)\b/i.exec(raw)?.[1] || "")
+      : "";
     const painted = paintFirmwareDigits(ctx, info, digits.slice(0, slots), {
       /* FX-1233：勾了「隐藏固件冒号」时预览也不画，避免和独立冒号层叠成两个。 */
       slots, colonAt: part === "hourMinute" && b.hideColon !== true ? 2 : -1, suffix, suffixAt: "block",

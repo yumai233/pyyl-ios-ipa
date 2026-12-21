@@ -20,6 +20,7 @@ const TEXT_KINDS: LayerKind[] = [
   'time',
   'hours',
   'minutes',
+  'seconds',
   'date',
   'weekday',
   'text',
@@ -113,7 +114,22 @@ export function withAutoContrast(layer: Layer, tone: WallpaperTone): Layer {
 export function recolorAutoLayers(design: EditorDesign, tone: WallpaperTone): EditorDesign {
   const patch = (layers: Layer[]) => {
     let changed = false;
-    const next = layers.map(layer => {
+    /* FX-2695：旧稿里「秒」层曾漏在自动对比之外（黑字落在黑底上看起来像一块黑背景）。
+       若同一组时间已有自动配色的时/分，秒层又没手改过颜色（autoContrast 未显式 false），
+       把它补进自动配色，和时/分同色。 */
+    const hasAutoTime = layers.some(layer => layer?.autoContrast && (layer.kind === 'hours' || layer.kind === 'minutes' || layer.kind === 'time'));
+    let seeded = false;
+    const seededLayers = layers.map(layer => {
+      const inheritSecond = hasAutoTime
+        && layer?.kind === 'seconds'
+        && layer.autoContrast !== true
+        && layer.autoContrast !== false
+        && String(layer.color || '').toUpperCase() === '#1A1A1A';
+      if (!inheritSecond) return layer;
+      seeded = true;
+      return {...layer, autoContrast: true};
+    });
+    const next = seededLayers.map(layer => {
       if (!layer?.autoContrast || !isTextLike(layer.kind)) return layer;
       const defaults = contrastDefaults(tone);
       if (
@@ -127,7 +143,7 @@ export function recolorAutoLayers(design: EditorDesign, tone: WallpaperTone): Ed
       changed = true;
       return {...layer, ...defaults};
     });
-    return changed ? next : layers;
+    return changed || seeded ? next : layers;
   };
   const layers = patch(design.layers);
   const aodLayers = patch(design.aod.layers);

@@ -117,7 +117,7 @@ export function CorosAccountCard() {
     <View style={styles.card}>
       <View style={styles.head}>
         <View style={styles.headIcon}>
-          <Icon name="profile" size={18} color="accent" />
+          <Icon name="profile" size={17} color="accent" />
         </View>
         <View style={styles.headMeta}>
           <Text variant="secondary" weight="700">高驰账号</Text>
@@ -249,14 +249,8 @@ const styles = StyleSheet.create({
     padding: space.l,
   },
   head: {flexDirection: 'row', alignItems: 'center', gap: space.s},
-  headIcon: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.accentSoft,
-  },
+  /* FX-2695：与设备页「手表上的表盘 / 设备信息」卡片同一套标题行：17px 线性图标直接放行首，不再加圆形底托。 */
+  headIcon: {width: 17, height: 17, alignItems: 'center', justifyContent: 'center'},
   headMeta: {flex: 1, minWidth: 0, gap: 1},
   moreBtn: {
     flexDirection: 'row',

@@ -16,6 +16,11 @@ import {listOfficialFonts, type OfficialFontItem} from '../data/remote/officialF
 import {WATCH_TARGETS} from '../domain/fixtures';
 import {kv} from '../data/local/kv';
 import {Icon} from '../ui/Icon';
+import {
+  recommendOfficialFonts,
+  officialFontRecommendReason,
+  type FontRecommendContext,
+} from '../features/editor/wizard/fontRecommend';
 
 export type OfficialFontKind = 'digits' | 'week' | 'month';
 
@@ -29,6 +34,8 @@ type Props = {
   /** 需要登录时的提示动作（跳「我的」/ 绑定高驰）。 */
   onLogin?: () => void;
   onBindCoros?: () => void;
+  /** FX-2695：按当前背景 / 元素用途做轻量推荐（只看已有元数据，不额外下载、不猜风格）。 */
+  recommendContext?: FontRecommendContext;
 };
 
 const KINDS: {id: OfficialFontKind; label: string}[] = [
@@ -72,6 +79,7 @@ export function OfficialFontPicker({
   initialScreen,
   onLogin,
   onBindCoros,
+  recommendContext,
 }: Props) {
   const [kind, setKind] = useState<OfficialFontKind>(initialKind);
   const [screen, setScreen] = useState<number>(Number(initialScreen) || 0);
@@ -242,6 +250,25 @@ export function OfficialFontPicker({
   const sortedFonts = [...items].sort((a, b) => Number(favs.includes(b.id)) - Number(favs.includes(a.id)));
   const fontRows: OfficialFontItem[][] = [];
   for (let i = 0; i < sortedFonts.length; i += 2) fontRows.push(sortedFonts.slice(i, i + 2));
+  const recoCtx = useMemo(
+    () => ({...(recommendContext || {tone: 'dark' as const}), officialKind: kind}),
+    [recommendContext, kind],
+  );
+  const reco = useMemo(
+    () => (favOnly || query.trim() ? [] : recommendOfficialFonts(items, recoCtx, 3)),
+    [favOnly, items, query, recoCtx],
+  );
+  const recoReason = reco.length ? officialFontRecommendReason(recoCtx) : '';
+  const pickOfficial = async (font: OfficialFontItem) => {
+    if (picking) return;
+    setPicking(font.id);
+    try {
+      await onPick(font);
+      onClose();
+    } finally {
+      setPicking('');
+    }
+  };
 
   return (
     <Sheet visible={visible} onClose={onClose} heightRatio={0.88} expandable>
@@ -353,6 +380,37 @@ export function OfficialFontPicker({
             showsVerticalScrollIndicator={false}
             scrollEventThrottle={100}
             onScroll={onListScroll}>
+            {reco.length ? (
+              <View style={styles.recoBox}>
+                <Text variant="label" color="muted2" style={styles.recoHint}>
+                  智能推荐 · {recoReason}
+                </Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.recoRow}>
+                  {reco.map(({item: font}) => (
+                    <Pressable
+                      key={`reco-${font.id}`}
+                      onPress={() => void pickOfficial(font)}
+                      style={styles.recoCard}
+                      accessibilityRole="button"
+                      accessibilityLabel={`推荐字模 ${font.name || font.roleLabel || font.id}`}>
+                      {font.previews && font.previews.length ? (
+                        <View style={styles.recoPreviewRow}>
+                          {font.previews.slice(0, 3).map((src, index) => (
+                            <Image key={`reco-${font.id}-${index}`} source={{uri: src}} style={styles.recoGlyph} resizeMode="contain" />
+                          ))}
+                        </View>
+                      ) : null}
+                      <Text variant="label" weight="700" numberOfLines={1}>
+                        {font.name || font.roleLabel || font.id}
+                      </Text>
+                      <Text variant="label" color="muted2" numberOfLines={1}>
+                        {font.kindLabel || font.kind}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+              </View>
+            ) : null}
             {fontRows.map((row, rowIndex) => (
               <View key={rowIndex} style={styles.fontRow}>
                 {row.map(font => (
@@ -360,14 +418,7 @@ export function OfficialFontPicker({
                   key={font.id}
                   containerStyle={styles.cardWrap}
                   onPress={async () => {
-                    if (picking) return;
-                    setPicking(font.id);
-                    try {
-                      await onPick(font);
-                      onClose();
-                    } finally {
-                      setPicking('');
-                    }
+                    await pickOfficial(font);
                   }}
                   style={[styles.card, picking === font.id && styles.cardOn]}>
                   {font.previews && font.previews.length ? (
@@ -490,4 +541,11 @@ const styles = StyleSheet.create({
   pickingBox: {gap: 4, paddingTop: 4},
   pickingTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, overflow: 'hidden'},
   pickingFill: {height: 4, width: '42%', borderRadius: 2, backgroundColor: colors.accent, opacity: 0.7},
+  /* FX-2695：轻量智能推荐（横向卡片，复用列表已加载的小预览）。 */
+  recoBox: {marginBottom: 8, paddingVertical: 8, paddingHorizontal: 8, borderRadius: radius.md, backgroundColor: colors.panel2, gap: 6},
+  recoHint: {paddingHorizontal: 2},
+  recoRow: {flexDirection: 'row', alignItems: 'stretch', gap: 8, paddingRight: 6},
+  recoCard: {width: 118, padding: 7, borderRadius: radius.md, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line, gap: 2},
+  recoPreviewRow: {flexDirection: 'row', gap: 2, alignItems: 'center', justifyContent: 'center', paddingBottom: 2},
+  recoGlyph: {flex: 1, height: 30, borderRadius: 5, backgroundColor: colors.sand},
 });

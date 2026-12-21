@@ -50,7 +50,8 @@ export type IconName =
   | 'play'
   | 'pause'
   | 'menu'
-  | 'dots';
+  | 'dots'
+  | 'maximize';
 
 type Props = {
   name: IconName;

@@ -1,16 +1,11 @@
 /**
  * panels/AodBackgroundStep.tsx —— 向导「选择息屏壁纸」步骤
  *
- * 2026-12-19（站长 FX-2657）：
- *   「确认之后，用户就可以去选择壁纸了，而不是说让用户就选那么几个颜色。
- *    未来反正就去掉那些几个颜色，只保留一个黑色。然后用户如果说硬要选壁纸的话，
- *    就弹一个强提醒。那个强提醒我觉得目前还不够强，不够醒目，不够让用户知道，那会烧屏。」
- *
- * 现在：
- *   · 默认且推荐的只有「纯黑」一张卡（不再给一排彩色/深色色点）；
- *   · 点「选择壁纸」先弹全屏级红黑烧屏强提醒（大字「会烧屏」+ 永久残影/频闪/耗电 + 红色危险按钮），
- *     用户明确点「我已了解会烧屏，仍要选择壁纸」后才打开相册选图；
- *   · 已选息屏壁纸时显示缩略图与一个「移除壁纸，恢复纯黑」的纠正入口。
+ * FX-2657：默认且推荐的只有「纯黑」一张卡（不再给一排彩色/深色色点）；
+ * 点「选择壁纸」先说明息屏常亮的显示机制（亮色色块越大越容易留残影、耗电与频闪），
+ * 用户确认壁纸没有过大面积亮色色块后，由用户自己决定是否继续选图。
+ * FX-2695（站长）：不要写得那么绝对（不写「更换就烧屏」），讲清机制与要求、让用户自己决定。
+ * 已选息屏壁纸时显示缩略图与一个「移除壁纸，恢复纯黑」的纠正入口。
  *
  * 息屏壁纸存 `design.aod.backgroundImage`（data URL）；
  * 预览/编译由 `designFromEditor` 写成 `modeOverrides.aod.background.imageId = aod_bg_photo`。
@@ -78,7 +73,7 @@ export function AodBackgroundStep({design, onChange, mip}: Props) {
             纯黑（默认 · 最安全）
           </Text>
           <Text variant="caption" color="muted2" style={styles.note}>
-            息屏常亮只建议纯黑：省电、不频闪、不会烧屏。
+            息屏常亮只点亮少量像素：省电，也最不容易留下残影。
           </Text>
         </View>
         {!currentImage && isBlack ? (
@@ -92,11 +87,11 @@ export function AodBackgroundStep({design, onChange, mip}: Props) {
         <View style={styles.photoBox}>
           <Image source={{uri: currentImage}} style={styles.photo} resizeMode="cover" />
           <View style={styles.photoSide}>
-            <Text variant="label" weight="700" color="err">
-              已选择息屏壁纸（有烧屏风险）
+            <Text variant="label" weight="700" color="text">
+              已选择息屏壁纸
             </Text>
             <Text variant="caption" color="muted2" style={styles.note}>
-              息屏常亮会长时间显示同一张图，可能留下永久残影。建议换回纯黑。
+              息屏常亮会持续显示这张图：如果图里有大面积亮色色块，长时间停留在同一画面可能留下残影、增加耗电。请确保壁纸没有过大面积亮色色块。
             </Text>
             <Text variant="label" weight="700" color="text" style={styles.note}>
               在表盘上拖动壁纸调整位置；双指可以放大缩小。
@@ -114,7 +109,7 @@ export function AodBackgroundStep({design, onChange, mip}: Props) {
       {legacyColor ? (
         <View style={styles.legacyBox}>
           <Text variant="caption" color="warn" style={styles.note}>
-            旧草稿的息屏底色：{legacyColor}（非纯黑有烧屏/频闪风险）
+            旧草稿的息屏底色：{legacyColor}（非纯黑亮度较高，长时间显示可能增加耗电与残影风险）
           </Text>
           <Button
             label="改为纯黑"
@@ -132,7 +127,7 @@ export function AodBackgroundStep({design, onChange, mip}: Props) {
         onPress={() => setConfirmOpen(true)}
       />
       <Text variant="caption" color="muted2" style={styles.hint}>
-        点「选择壁纸」会先弹出烧屏强提醒；确认后可从相册选择图片。
+        点「选择壁纸」会先说明息屏常亮的显示机制；确认壁纸没有过大面积亮色色块后，由你决定是否使用。
       </Text>
 
       <Modal
@@ -147,22 +142,22 @@ export function AodBackgroundStep({design, onChange, mip}: Props) {
               <View style={styles.modalIcon}>
                 <Text style={styles.modalIconText}>!</Text>
               </View>
-              <Text style={styles.modalTitle}>息屏壁纸会烧屏！</Text>
-              <Text style={styles.modalSub}>请认真看完再决定</Text>
+              <Text style={styles.modalTitle}>使用息屏壁纸前请确认</Text>
+              <Text style={styles.modalSub}>先了解息屏常亮的显示机制，再由你决定</Text>
             </View>
             <View style={styles.modalBody}>
-              <Text style={styles.modalDanger}>会烧屏 · 会频闪 · 更耗电</Text>
+              <Text style={styles.modalDanger}>亮色色块越大，越容易留下残影</Text>
               <Text style={styles.modalText}>
-                息屏常亮时，屏幕会长时间停在同一个画面上。亮色、彩色或大面积图片会让屏幕像素老化不均，留下
-                <Text style={styles.modalStrong}> 永久残影 / 烧屏 </Text>
-                ，一旦出现无法恢复。
+                息屏常亮时，屏幕会持续点亮显示当前画面。同一画面长时间停在原位，亮度高的区域老化会更快，可能出现
+                <Text style={styles.modalStrong}> 残影 </Text>
+                ，严重时留下不可恢复的痕迹。
               </Text>
               <View style={styles.modalBullets}>
-                <Text style={styles.modalBullet}>• 永久烧屏、残影（不可逆）</Text>
-                <Text style={styles.modalBullet}>• 屏幕频闪，伤眼</Text>
-                <Text style={styles.modalBullet}>• 耗电明显增加</Text>
+                <Text style={styles.modalBullet}>• 大面积亮色色块（白 / 黄 / 红等）最容易留下残影</Text>
+                <Text style={styles.modalBullet}>• 亮色越多，息屏耗电越高；部分机型还可能感到频闪</Text>
+                <Text style={styles.modalBullet}>• 少量暗色图案影响相对小</Text>
               </View>
-              <Text style={styles.modalAdvice}>强烈建议保持纯黑（默认，最安全）。</Text>
+              <Text style={styles.modalAdvice}>纯黑最稳妥。如果仍想用壁纸，请确保没有过大面积亮色色块；是否使用由你决定。</Text>
             </View>
             <View style={styles.modalActions}>
               <Pressable
@@ -178,15 +173,15 @@ export function AodBackgroundStep({design, onChange, mip}: Props) {
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="我已了解会烧屏，仍要选择壁纸"
+                accessibilityLabel="我确认壁纸没有大面积亮色，继续选择"
                 onPress={() => {
                   setConfirmOpen(false);
                   setTimeout(pickWallpaper, 280);
                 }}
                 scaleTo={0.98}
                 style={styles.modalDangerBtn}>
-                <Text variant="label" weight="800" color="err">
-                  我已了解会烧屏，仍要选择壁纸
+                <Text variant="label" weight="800" color="text">
+                  我确认壁纸没有大面积亮色，继续选择
                 </Text>
               </Pressable>
             </View>

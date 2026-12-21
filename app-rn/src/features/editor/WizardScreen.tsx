@@ -64,7 +64,6 @@ import {WatchConnectSheet} from '../../components/WatchConnectSheet';
 import {useWatchConnection} from '../../ble/useWatchConnection';
 import {publishRightsOf} from '../../../../src/watchfaces/editor/PublishRights.mjs';
 import {bleSession} from '../../ble/session';
-import {PublishActions} from '../publish/PublishActions';
 import {DEFAULT_PUBLISH_MODEL, PUBLISH_MODELS, type PublishModel} from '../../domain/publishModels';
 import {ModelStep, ElementsStep} from './panels/BasicSteps';
 import {ensureSlotIconPaints} from '../../components/IconPickerSheet';
@@ -215,7 +214,7 @@ function canvasSizeOfStep(stepId: StepId, width: number): number {
     width - space.screenPadding * 2 - space.m,
     /* 2026-12-19：元素/样式/息屏/第 8 步统一同一画布尺寸 —— 第 8 步与第 3/6 步同输入同尺寸，
        渲染出来的字模/布局才是同一张图。 */
-    ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle', 'publish'].includes(stepId) ? 236 : 280,
+    ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle', 'publish'].includes(stepId) ? 360 : 320,
   );
 }
 
@@ -348,7 +347,7 @@ export function WizardScreen() {
   const toast = useToast();
   const account = useAccount();
   const watchConn = useWatchConnection();
-  const {width} = useWindowDimensions();
+  const {width, height} = useWindowDimensions();
   /* FX-2658：安装前必须先连蓝牙（复用全局 WatchConnectSheet）；未连接不允许编译/发送，避免空连接直装闪退。 */
   const [connectOpen, setConnectOpen] = useState(false);
   const pendingInstallRef = useRef<PublishModel | null>(null);
@@ -459,13 +458,18 @@ export function WizardScreen() {
     const aodCanvasLayers = step === 'aodElements' || step === 'aodStyle'
       ? effectiveAodLayers(design)
       : (design.aod?.layers || []);
-    return {
+    const canvasDesignOut = {
       ...design,
       layers: (design.layers || []).map(viewLayer),
       ...(design.aod
         ? {aod: {...design.aod, layers: aodCanvasLayers.map(viewLayer)}}
         : null),
     };
+    /* FX-2695：第 5 步（息屏壁纸）有元素时也走同一份 effectiveAodLayers，点选热区才对得上画面。 */
+    if (step === 'aodBackground' && canvasDesignOut.aod) {
+      canvasDesignOut.aod = {...canvasDesignOut.aod, layers: effectiveAodLayers(design).map(viewLayer)};
+    }
+    return canvasDesignOut;
   }, [design, hiddenControlLayerIds, controlPagesInfo, currentControlPage, step]);
   /* 换页后若当前选中层正好被隐藏（例如从槽指标页切到电量/日期页），把选中挪到当前页那一层。 */
   useEffect(() => {
@@ -492,6 +496,9 @@ export function WizardScreen() {
   const [shareOpen, setShareOpen] = useState(false);
   /* FX-2237aq：最后一步先只做「模拟」，点右下角「发布」才切到发布页（同一屏两态）。 */
   const [publishOpen, setPublishOpen] = useState(false);
+  /* FX-2695：全屏摆位模式（表盘最大化、底部操作项，效果对齐网页端全屏模式）。 */
+  const [fullscreen, setFullscreen] = useState(false);
+  const [nudgeStep, setNudgeStep] = useState<1 | 10>(1);
   /* FX-2319（站长）：发布/安装整屏 Modal 会盖住根级 Toast —— 编译/安装报错必须显示在这个页面里。 */
   const [publishError, setPublishError] = useState('');
   const [feedbackOpen, setFeedbackOpen] = useState(false);
@@ -645,8 +652,9 @@ export function WizardScreen() {
         if (tooBig) toast.show(message, 'err');
         return;
       }
-      /* FX-2667：新建空白稿优先用入口选的机型（CreateTab 当前机型），没传才退回已连接手表/默认。 */
-      const baseRaw = pending ?? draft?.design ?? createBlankDesign(route.params?.targetId || bleSession.connected?.target?.id);
+      /* FX-2667 / FX-2695：新建空白稿优先用「用户当前已连接的手表」；没有连接时才退回入口选的机型 / PACE 4。 */
+      const connectedTargetId = bleSession.connected?.target?.id || '';
+      const baseRaw = pending ?? draft?.design ?? createBlankDesign(connectedTargetId || route.params?.targetId);
       /* 官方导入的草稿 targetId 可能是 W336 这类硬件码，先收敛成 App 的机型 id。 */
       const rawAod = baseRaw.aod;
       /* 如实保留草稿里的息屏模式与图层（follow/custom 不再在载入时被强制改写）。 */
@@ -1296,10 +1304,7 @@ export function WizardScreen() {
     const base = scope === 'aod' ? materializeAodDesign(design) : design;
     const source = scope === 'aod' ? base.aod.layers : base.layers;
     const one = source.find(l => l.id === id);
-    if (one?.locked) {
-      toast.show('先解锁再删除', 'normal');
-      return;
-    }
+    /* FX-2695：所有元素都可删除（简易编辑器不再因为 locked 拦住删除）。 */
     /* 2026-12-21：拆分指标的「数据层 + 独立图标层」是一个逻辑元素（如控件槽）。
        同 kind 的配对唯一时，删任一半一起删掉两半，避免删完只剩图标/只剩数字、看起来「删不掉」。 */
     let sibling: Layer | null = null;
@@ -1431,6 +1436,10 @@ export function WizardScreen() {
      （发布页 → 回到模拟；其它步骤 → 关闭编辑器回创作中心/上一页。） */
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (fullscreen) {
+        setFullscreen(false);
+        return true;
+      }
       if (publishOpen) {
         closePublishModal();
         return true;
@@ -1442,7 +1451,7 @@ export function WizardScreen() {
       return false;
     });
     return () => sub.remove();
-  }, [publishOpen, closePublishModal, nav, leaveEditor]);
+  }, [fullscreen, publishOpen, closePublishModal, nav, leaveEditor]);
 
   /* ---------------- 步骤与硬闸 ---------------- */
   const target = design ? targetById(design.targetId) : null;
@@ -1467,6 +1476,7 @@ export function WizardScreen() {
 
   const go = (id: StepId) => {
     setPublishOpen(false);
+    setFullscreen(false);
     /* FX-2322：换步骤当帧就把预览亮/息屏切换复位，不再先用上一步的切换态渲染一帧。 */
     setPreviewAod(null);
     if (id === 'publish') {
@@ -1518,16 +1528,32 @@ export function WizardScreen() {
     }
   };
 
+  /* FX-2695：AOD 第 5/6 步点画布元素 → 选中它并直接进入第 7 步样式（不再先被默认首层覆盖）。 */
+  const goAodStyleWithSelection = (id: string) => {
+    setSelectedAod(id);
+    setPublishOpen(false);
+    setFullscreen(false);
+    setPreviewAod(null);
+    setStep('aodStyle');
+    setReached(prevReached => {
+      if (prevReached.has('aodStyle')) return prevReached;
+      const nextSet = new Set(prevReached);
+      nextSet.add('aodStyle');
+      return nextSet;
+    });
+  };
+
   const next = nextStepId(step, mip, 1);
   const prev = nextStepId(step, mip, -1);
 
-  /* 画布边长：编辑步骤更小（给右侧动作按钮留位置）。只依赖宽度与步骤。
-     2026-12-14（站长）：「第 4 步调好样式、去第 5 步字体突然变大」——
-     第 5 步（息屏壁纸）以前不在这一档，画布从 236 跳到 280，整块预览连字号一起被放大。
-     现在息屏壁纸与样式步骤同一档。 */
+  /* FX-2695：预览更大 —— 把网格/对齐挪到画布左上/右上空白角后，画布不再被两侧按钮挤窄；
+     全屏模式时画布取「去掉底部操作栏后的最大正方形」，两侧贴手机边框（参考网页端 is-focus）。 */
+  const fullscreenCanvasSize = Math.max(160, Math.min(width, height - insets.top - insets.bottom - 236));
   const canvasSize = Math.min(
-    width - space.screenPadding * 2 - space.m,
-    ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle', 'publish'].includes(step) ? 236 : 280,
+    fullscreen ? width : width - 12,
+    fullscreen
+      ? fullscreenCanvasSize
+      : ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle', 'publish'].includes(step) ? 360 : 320,
   );
 
   /**
@@ -1548,6 +1574,8 @@ export function WizardScreen() {
      ref 被 worklet 捕获后又在渲染里改 `.current`，在 iOS 上是会跨 JSI 抛错的那类写法。
      改成共享值（在 effect 里同步），worklet 只读共享值。 */
   const canvasSizeSV = useSharedValue(236);
+  /* FX-2695：第 5 步（息屏壁纸）若已有息屏元素，也把元素画出来并允许直接点选（点了跳第 7 步样式）。 */
+  const aodShowElements = step === 'aodBackground' && Boolean(design && effectiveAodLayers(design).some(l => l.visible !== false));
   const photoEnabled = (step === 'background' && Boolean(design?.backgroundImage))
     || (step === 'aodBackground' && Boolean(design?.aod?.backgroundImage));
   /* FX-2322/2658：与第 3 步矢量画布、引擎预览、打包同一倍率（用户新选照片 1.15，导入官方壁纸保持源倍率）。 */
@@ -1972,17 +2000,16 @@ export function WizardScreen() {
       const cover = await captureCover();
       if (runId !== installRunRef.current) return;
       track('wizard_cover_ok', true, `ms=${Date.now() - startedAt}`);
-      /* FX-2681：先关发布 Modal，等它真正 dismiss 后再推安装页（不再同一 tick 里 Modal 关闭 + 导航）。 */
-      closePublishThen(() => {
-        nav.navigate('Install', {
-          designId: design.id,
-          name: design.name,
-          coverUrl: cover ? `data:image/png;base64,${cover}` : undefined,
-          /* 2026-12-18（站长）：安装别人的表盘（导入/官方模板/改编）不显示改名框，直接用原名；
-             只有自己做的原创稿才允许在安装页改名。 */
-          allowRename: rights.ok !== false,
-        });
-        track('wizard_nav_install', true, `ms=${Date.now() - startedAt}`);
+      /* FX-2695：简易编辑器不再经过 PublishActions 的「名称 / 机型」过渡页，编译并落盘封面后
+         直接进入最终安装页（InstallScreen）。这里已经没有任何发布 Modal，无需再等 Modal dismiss。 */
+      track('wizard_nav_install', true, `ms=${Date.now() - startedAt}`);
+      nav.navigate('Install', {
+        designId: design.id,
+        name: design.name,
+        coverUrl: cover ? `data:image/png;base64,${cover}` : undefined,
+        /* 2026-12-18（站长）：安装别人的表盘（导入/官方模板/改编）不显示改名框，直接用原名；
+           只有自己做的原创稿才允许在安装页改名。 */
+        allowRename: rights.ok !== false,
       });
     } catch (e) {
       if (runId !== installRunRef.current) return;
@@ -2026,6 +2053,21 @@ export function WizardScreen() {
       setBusyStage('');
       toast.show(message, 'err');
     });
+  };
+
+  /* FX-2695：简易编辑器「安装」直达最终安装页（InstallScreen）。
+     目标机型优先跟随已连接手表；没连接才用表盘自己的目标（新稿默认已选已连接手表 / PACE 4）。 */
+  const startDirectInstall = () => {
+    if (!design) return;
+    if (errors.length) {
+      toast.show(errors[0], 'err');
+      return;
+    }
+    const connectedTargetId = watchConn.connected?.target?.id || '';
+    const model = PUBLISH_MODELS.find(item => item.targetId === connectedTargetId)
+      ?? PUBLISH_MODELS.find(item => item.targetId === design.targetId)
+      ?? DEFAULT_PUBLISH_MODEL;
+    beginInstall(model);
   };
 
   const captureCover = async (): Promise<string | undefined> => {
@@ -2155,7 +2197,7 @@ export function WizardScreen() {
     pending: {alive: () => boolean; run: () => Promise<void>} | null;
   }>({busy: false, pending: null});
   const aodEditing = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle';
-  const isEditingStep = ['elements', 'style', 'aodElements', 'aodStyle'].includes(step);
+  const isEditingStep = ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle'].includes(step);
   /* FX-2633：第 8 步的亮/息屏只有一个状态源 simAod；以前同时让 previewAod 覆盖它，
      底部开关点过以后 PublishBody 的「亮屏/息屏预览」按钮就再也切不动（被 override 锁死）。 */
   const aodStep = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle' || (step === 'publish' && simAod);
@@ -2166,7 +2208,7 @@ export function WizardScreen() {
     ? null
     : step === 'style' || step === 'elements'
       ? selectedLight
-      : step === 'aodStyle' || step === 'aodElements'
+      : step === 'aodStyle' || step === 'aodElements' || step === 'aodBackground'
         ? selectedAod
         : null;
   /* 手机当前时间（每 30 秒对齐一次；秒不实时）。 */
@@ -2262,10 +2304,11 @@ export function WizardScreen() {
           dropBackground: step === 'background',
           aod: stageAod,
           /* 只有壁纸步骤只出纯壁纸；元素/样式步骤引擎出完整设计稿（元素像素由引擎给，叠加层不重画）。 */
-          backgroundOnly: step === 'background' || step === 'aodBackground',
-          /* 息屏壁纸步骤同理：只出息屏底，不出息屏元素；照片由 RN 叠加层拖动，引擎底不再画第二张。 */
-          aodWallpaperOnly: step === 'aodBackground',
-          dropAodBackground: step === 'aodBackground',
+          backgroundOnly: step === 'background' || step === 'aodBackground' && !aodShowElements,
+          /* 息屏壁纸步骤同理：只出息屏底，不出息屏元素；照片由 RN 叠加层拖动，引擎底不再画第二张。
+             FX-2695：已有息屏元素时改出完整息屏（含壁纸），这样元素可见、可点选直接进样式。 */
+          aodWallpaperOnly: step === 'aodBackground' && !aodShowElements,
+          dropAodBackground: step === 'aodBackground' && !aodShowElements,
           at: isoAtLocalMinutes(previewMinutes, simDayOffset),
           /* 测试步骤也走引擎渲染 —— 与前面几步/网页/编译同一条渲染链。 */
           values: engineValues,
@@ -2376,7 +2419,7 @@ export function WizardScreen() {
      下一次 render 把缓存键改挂到新 updatedAt 上，而不是逼引擎重新烘两张图。 */
   const lastMoveCommitRef = useRef<{id: string; scope: 'light' | 'aod'} | null>(null);
   const preheatDesignRevRef = useRef('');
-  const dragScope: 'light' | 'aod' = step === 'aodElements' || step === 'aodStyle' ? 'aod' : 'light';
+  const dragScope: 'light' | 'aod' = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle' ? 'aod' : 'light';
   const dragKeyFor = useCallback((id: string) => dragFrameKeyOf({
     updatedAt: design?.updatedAt ?? '',
     stageAod,
@@ -2706,9 +2749,9 @@ export function WizardScreen() {
               excludeLayerId: undefined,
               dropBackground: step === 'background',
               aod: stageAod,
-              backgroundOnly: step === 'background' || step === 'aodBackground',
-              aodWallpaperOnly: step === 'aodBackground',
-              dropAodBackground: step === 'aodBackground',
+              backgroundOnly: step === 'background' || step === 'aodBackground' && !aodShowElements,
+              aodWallpaperOnly: step === 'aodBackground' && !aodShowElements,
+              dropAodBackground: step === 'aodBackground' && !aodShowElements,
               at: isoAtLocalMinutes(previewMinutes, simDayOffset),
               values: engineValues,
               controlPage: pageId,
@@ -2809,6 +2852,23 @@ export function WizardScreen() {
      内容高度跟着变 ⇒ ScrollView 的偏移被重新夹取 ⇒ 又触发滚动回调（反馈环）。
      现在预览尺寸固定，滚动不再联动任何尺寸/缩放。 */
 
+  const fontRecoContext = useMemo(() => {
+    if (!design) return undefined;
+    const allLayers = [...(design.layers || []), ...(design.aod?.layers || [])];
+    const needsCjk = allLayers.some(
+      layer => layer.kind === 'text' && /[\u3400-\u9fff]/.test(String(layer.text || '')),
+    );
+    const targetId = fontScope === 'aod' ? selectedAod : selectedLight;
+    const layer = allLayers.find(item => item.id === targetId);
+    const role = layer?.kind === 'text' ? 'text' : String(layer?.kind || 'text');
+    return {
+      tone: wallpaperTone,
+      needsCjk,
+      hasPhoto: Boolean(design.backgroundImage),
+      role,
+    };
+  }, [design, fontScope, selectedAod, selectedLight, wallpaperTone]);
+
   if (!design || !current) {
     return (
       <View style={styles.root}>
@@ -2848,10 +2908,203 @@ export function WizardScreen() {
   /* 2026-12-14（站长）：删除按钮与「显示把手」都放到表盘预览右边；面板里的「删掉」已移除。 */
   const deleteTarget = step === 'style' || step === 'elements'
     ? selectedLight
-    : step === 'aodStyle' || step === 'aodElements'
+    : step === 'aodStyle' || step === 'aodElements' || step === 'aodBackground'
       ? selectedAod
       : null;
-  const deleteScope: 'light' | 'aod' = step === 'aodStyle' || step === 'aodElements' ? 'aod' : 'light';
+  const deleteScope: 'light' | 'aod' = step === 'aodBackground' || step === 'aodStyle' || step === 'aodElements' ? 'aod' : 'light';
+
+  /* FX-2695：全屏摆位（对齐网页端 focus pad）：读当前选中元素坐标/尺寸，微调方向与大小。 */
+  const fullscreenLayersNow = dragScope === 'aod' ? effectiveAodLayers(design) : design.layers;
+  const fullscreenLayer = editingLayer ? fullscreenLayersNow.find(layer => layer.id === editingLayer) || null : null;
+  const fullscreenReadout = fullscreenLayer
+    ? `X ${Math.round(Number(fullscreenLayer.x) * 800)} · Y ${Math.round(Number(fullscreenLayer.y) * 800)}${
+        fullscreenLayer.w ? ` · 宽 ${Math.round(Number(fullscreenLayer.w) * 800)}` : ''
+      }${fullscreenLayer.h ? ` · 高 ${Math.round(Number(fullscreenLayer.h) * 800)}` : ''}${
+        fullscreenLayer.fontSize ? ` · 字号 ${Math.round(Number(fullscreenLayer.fontSize))}` : ''
+      }`
+    : '先点一个元素';
+  const nudgeFullscreen = (dir: 'up' | 'down' | 'left' | 'right' | 'bigger' | 'smaller') => {
+    if (!editingLayer || !fullscreenLayer) {
+      toast.show('先点一个元素', 'normal');
+      return;
+    }
+    if (fullscreenLayer.locked) {
+      toast.show('这个元素已锁定，先点「解锁」', 'normal');
+      return;
+    }
+    if (dir === 'bigger' || dir === 'smaller') {
+      const factor = dir === 'bigger' ? 1.06 : 1 / 1.06;
+      const boxKind = fullscreenLayer.iconOnly === true || ['shape', 'image', 'bgImage'].includes(fullscreenLayer.kind);
+      const patch = boxKind
+        ? {
+            w: Math.max(0.01, Math.min(1, (Number(fullscreenLayer.w) || 0.2) * factor)),
+            h: Math.max(0.01, Math.min(1, (Number(fullscreenLayer.h) || 0.2) * factor)),
+          }
+        : {fontSize: Math.max(8, Math.min(400, Math.round((Number(fullscreenLayer.fontSize) || 24) * factor)))};
+      patchLayer(editingLayer, patch, dragScope, true);
+      return;
+    }
+    const delta = nudgeStep / 800;
+    const x = Number(fullscreenLayer.x) || 0;
+    const y = Number(fullscreenLayer.y) || 0;
+    const patch = dir === 'left' ? {x: Math.max(0, Math.min(1, x - delta))}
+      : dir === 'right' ? {x: Math.max(0, Math.min(1, x + delta))}
+        : dir === 'up' ? {y: Math.max(0, Math.min(1, y - delta))}
+          : {y: Math.max(0, Math.min(1, y + delta))};
+    patchLayer(editingLayer, patch, dragScope, true);
+  };
+  const centerFullscreen = () => {
+    if (!editingLayer || !fullscreenLayer) {
+      toast.show('先点一个元素', 'normal');
+      return;
+    }
+    if (fullscreenLayer.locked) {
+      toast.show('这个元素已锁定，先点「解锁」', 'normal');
+      return;
+    }
+    patchLayer(editingLayer, {x: 0.5, y: 0.5}, dragScope, true);
+  };
+  const toggleFullscreenLock = () => {
+    if (!editingLayer || !fullscreenLayer) {
+      toast.show('先点一个元素', 'normal');
+      return;
+    }
+    patchLayer(editingLayer, {locked: !fullscreenLayer.locked}, dragScope, true);
+    toast.show(fullscreenLayer.locked ? '已解锁' : '已锁定（全屏摆位与拖动都不会动它）', 'ok');
+  };
+
+  const renderDialCanvas = (canvasSize: number, fullscreenMode = false) => (
+    <View style={{width: canvasSize, height: canvasSize}}>
+      <GestureDetector gesture={photoGesture}>
+        <View
+          collapsable={step === 'publish'}
+          style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
+          {/* FX-2237bb：画布改成「分步挂载」——上次挂画布崩过就默认不自动挂（见 canvasStage.ts）。 */}
+          <CanvasStage size={canvasSize} resetKey={`${design.id}:${step}:${stageAod ? 'aod' : 'bright'}`}>
+            {/* 整帧：旧帧留到新帧解码完成才切换（StableImage），切步骤/改样式/松手都不闪空白。 */}
+            {previewDrawPlan.uri ? (
+              <StableImage
+                uri={previewDrawPlan.uri}
+                style={{borderRadius: canvasSize / 2}}
+                resizeMode="contain"
+                accessibilityLabel={`canvas-content:${dragActive ? (dragVisualReady ? dragPlan.provider : 'waiting-drag-slice') : previewDrawPlan.frameProvider}`}
+                onShownUri={setPaintedPreviewUri}
+              />
+            ) : initialCoverUri ? (
+              <StableImage
+                uri={initialCoverUri}
+                style={{borderRadius: canvasSize / 2}}
+                resizeMode="contain"
+                accessibilityLabel="canvas-content:saved-cover"
+                onShownUri={setPaintedPreviewUri}
+              />
+            ) : null}
+            {/* 拖动底图：选中层静置时就隐藏挂载解码；只有底图+切片都解码完成才同帧显示（盖住整帧）。 */}
+            <DecodedImage
+              uri={dragBaseUri}
+              active={dragVisualReady}
+              style={{borderRadius: canvasSize / 2}}
+              resizeMode="contain"
+              accessibilityLabel={dragVisualReady ? `canvas-drag-base:${dragPlan.provider}` : undefined}
+              onDecoded={setDragBaseDecodedUri}
+            />
+            {!previewOverride && isEditingStep ? (
+              <EditorCanvas
+                design={canvasDesign ?? design}
+                scope={dragScope}
+                size={canvasSize}
+                transparentBase
+                selectedId={editingLayer}
+                handles={handles}
+                contentProvider={previewDrawPlan.contentProvider}
+                dragSpriteUri={canvasSpriteUri}
+                dragSpriteActive={dragVisualReady}
+                settleActive={Boolean(settleDrag)}
+                snap={snapOn}
+                onSpriteDecoded={setSpriteDecodedUri}
+                onDragStart={startDrag}
+                onDragEnd={endDrag}
+                onDragCancel={cancelDrag}
+                onSelect={id => {
+                  if (dragScope === 'aod') setSelectedAod(id);
+                  else setSelectedLight(id);
+                  /* FX-2695：第 5/6 步（息屏壁纸 / 息屏元素）点任意画布元素直接进入第 7 步样式。
+                     2026-12-19：第 3 步点/拖元素只选中，不自动跳去第 4 步（拖动中途换步会让框和元素脱节）。 */
+                  if (dragScope === 'aod' && id && (step === 'aodElements' || step === 'aodBackground')) {
+                    goAodStyleWithSelection(id);
+                  }
+                }}
+                onChange={handleCanvasChange}
+              />
+            ) : null}
+            {photoEnabled && !aodShowElements && activePhotoUri ? (
+              <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
+                {(() => {
+                  const aspect = photoAspect && photoAspect > 0 ? photoAspect : 1;
+                  const baseW = canvasSize * Math.max(1, aspect);
+                  const baseH = canvasSize * Math.max(1, 1 / aspect);
+                  return (
+                    <Animated.Image
+                      source={{uri: activePhotoUri}}
+                      resizeMode="cover"
+                      onLoad={(e: {nativeEvent?: {source?: {width?: number; height?: number}}}) => {
+                        const src = e?.nativeEvent?.source;
+                        if (src?.width && src?.height && src.width > 0 && src.height > 0) {
+                          setPhotoAspect(src.width / src.height);
+                        }
+                      }}
+                      style={[
+                        {position: 'absolute', left: (canvasSize - baseW) / 2, top: (canvasSize - baseH) / 2, width: baseW, height: baseH},
+                        photoStyle,
+                      ]}
+                    />
+                  );
+                })()}
+              </View>
+            ) : null}
+            {!canvasRenderUri && canvasFrameWaiting ? (
+              /* 缺帧统一进等待态：保留上一张真实帧/草稿封面由上层兜底；这里不再盖转圈圈。 */
+              <View
+                pointerEvents="none"
+                accessibilityLabel="canvas-content:waiting"
+                style={[StyleSheet.absoluteFillObject, styles.previewWaiting]}
+              />
+            ) : null}
+            {previewError ? (
+              <View style={{position: 'absolute', left: 12, right: 12, bottom: 12, borderRadius: 12, padding: 10, backgroundColor: colors.panel2, alignItems: 'center'}}>
+                <Text variant="caption" color="err">{previewError}</Text>
+                <Pressable
+                  accessibilityLabel="重试生成表盘画面"
+                  onPress={() => setPreviewAttempt(value => value + 1)}
+                  style={{marginTop: 6, paddingHorizontal: 16, paddingVertical: 6}}>
+                  <Text variant="label" weight="700" color="accent">重试</Text>
+                </Pressable>
+              </View>
+            ) : null}
+          </CanvasStage>
+          {/* FX-2658：网格（只画在叠加层，不写设计稿；12 等分 + 中心线）。 */}
+          {gridOn && isEditingStep && !previewOverride ? (
+            <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
+              {Array.from({length: 11}, (_, i) => {
+                const at = `${Math.round(((i + 1) * 100) / 12)}%` as const;
+                return (
+                  <React.Fragment key={`g-${i}`}>
+                    <View style={[styles.gridLineV, {left: at}]} />
+                    <View style={[styles.gridLineH, {top: at}]} />
+                  </React.Fragment>
+                );
+              })}
+            </View>
+          ) : null}
+        </View>
+      </GestureDetector>
+      {/* FX-2656：控件槽多页时右下角显示「下一页」，点一下切下一页，一次只画当前那一页。
+          FX-2669：外观改为两编辑器共用的 StageNextButton（Link 风格悬浮按钮，不再画拟真表键）。 */}
+      {controlPagesInfo.pages.length > 1 && !stageAod && !previewOverride && !fullscreenMode ? (
+        <StageNextButton onPress={stepControlPage} />
+      ) : null}
+    </View>
+  );
 
   return (
     <View style={styles.root}>
@@ -2892,7 +3145,28 @@ export function WizardScreen() {
             反馈
           </Text>
         </Pressable>
+        {/* FX-2695：右上角「安装」直接编译并进入最终安装页（InstallScreen），不再经过 PublishActions 过渡页。 */}
+        <Pressable
+          onPress={startDirectInstall}
+          disabled={busy}
+          accessibilityLabel="安装到手表"
+          scaleTo={0.94}
+          style={[styles.headerPill, styles.headerPillAccent, busy && styles.headDisabled]}>
+          <Icon name="download" size={14} color="onAccent" />
+          <Text variant="label" weight="700" color="onAccent">
+            {busy ? '准备中' : '安装'}
+          </Text>
+        </Pressable>
       </View>
+
+      {publishError ? (
+        <View style={styles.publishErrorBox} accessibilityRole="alert">
+          <Icon name="info" size={16} color="err" />
+          <Text variant="caption" color="err" style={styles.publishErrorText}>
+            {publishError}
+          </Text>
+        </View>
+      ) : null}
 
       {showCanvas ? (
         <View style={styles.stage}>
@@ -2914,180 +3188,47 @@ export function WizardScreen() {
             ) : null}
           </View>
           <View style={styles.stageRow}>
-          {/* FX-2675（站长：网格/对齐不要叠在表盘画面上，移到两侧去）：两侧独立按钮列。 */}
-          {isEditingStep && !previewOverride ? (
-            <View style={styles.stageSide}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="网格"
-                accessibilityState={{selected: gridOn}}
-                onPress={() => setGridOn(v => !v)}
-                style={[styles.stageToolPill, gridOn && styles.stageToolPillOn]}>
-                <Icon name="shape" size={14} color={gridOn ? 'accent' : 'muted'} />
-                <Text variant="label" weight="600" color={gridOn ? 'accent' : 'muted'}>网格</Text>
-              </Pressable>
+            {/* FX-2695：网格 / 对齐挪到画布左上 / 右上空白角（圆外的方形角），两侧不再占列，表盘尽量放大。 */}
+            {isEditingStep && !previewOverride ? (
+              <View style={[styles.stageCorner, styles.stageCornerLeft]}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="网格"
+                  accessibilityState={{selected: gridOn}}
+                  onPress={() => setGridOn(v => !v)}
+                  style={[styles.stageToolPill, gridOn && styles.stageToolPillOn]}>
+                  <Icon name="shape" size={14} color={gridOn ? 'accent' : 'muted'} />
+                  <Text variant="label" weight="600" color={gridOn ? 'accent' : 'muted'}>网格</Text>
+                </Pressable>
+              </View>
+            ) : null}
+            <View style={styles.canvasSlot}>
+              {renderDialCanvas(canvasSize)}
             </View>
-          ) : <View style={styles.stageSide} />}
-          <View style={styles.canvasSlot}>
-            <View style={{width: canvasSize, height: canvasSize}}>
-              <GestureDetector gesture={photoGesture}>
-                <View
-                  collapsable={step === 'publish'}
-                  style={[styles.canvasWrap, {width: canvasSize, height: canvasSize, borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
-              {/* FX-2237bb：画布改成「分步挂载」——上次挂画布崩过就默认不自动挂（见 canvasStage.ts）。 */}
-              <CanvasStage size={canvasSize} resetKey={`${design.id}:${step}:${stageAod ? 'aod' : 'bright'}`}>
-              {/* 整帧：旧帧留到新帧解码完成才切换（StableImage），切步骤/改样式/松手都不闪空白。 */}
-              {previewDrawPlan.uri ? (
-                <StableImage
-                  uri={previewDrawPlan.uri}
-                  style={{borderRadius: canvasSize / 2}}
-                  resizeMode="contain"
-                  accessibilityLabel={`canvas-content:${dragActive ? (dragVisualReady ? dragPlan.provider : 'waiting-drag-slice') : previewDrawPlan.frameProvider}`}
-                  onShownUri={setPaintedPreviewUri}
-                />
-              ) : initialCoverUri ? (
-                <StableImage
-                  uri={initialCoverUri}
-                  style={{borderRadius: canvasSize / 2}}
-                  resizeMode="contain"
-                  accessibilityLabel="canvas-content:saved-cover"
-                  onShownUri={setPaintedPreviewUri}
-                />
-              ) : null}
-              {/* 拖动底图：选中层静置时就隐藏挂载解码；只有底图+切片都解码完成才同帧显示（盖住整帧）。 */}
-              <DecodedImage
-                uri={dragBaseUri}
-                active={dragVisualReady}
-                style={{borderRadius: canvasSize / 2}}
-                resizeMode="contain"
-                accessibilityLabel={dragVisualReady ? `canvas-drag-base:${dragPlan.provider}` : undefined}
-                onDecoded={setDragBaseDecodedUri}
-              />
-              {!previewOverride && isEditingStep ? (
-                <EditorCanvas
-                  design={canvasDesign ?? design}
-                  scope={dragScope}
-                  size={canvasSize}
-                  transparentBase
-                  selectedId={editingLayer}
-                  handles={handles}
-                  contentProvider={previewDrawPlan.contentProvider}
-                  dragSpriteUri={canvasSpriteUri}
-                  dragSpriteActive={dragVisualReady}
-                  settleActive={Boolean(settleDrag)}
-                  snap={snapOn}
-                  onSpriteDecoded={setSpriteDecodedUri}
-                  onDragStart={startDrag}
-                  onDragEnd={endDrag}
-                  onDragCancel={cancelDrag}
-                  onSelect={id => {
-                    if (dragScope === 'aod') setSelectedAod(id);
-                    else setSelectedLight(id);
-                    /* 2026-12-19：第 3 步点/拖元素只选中，不再自动跳去第 4 步（拖动中途换步会让框和元素脱节）。 */
-                  }}
-                  onChange={handleCanvasChange}
-                />
-              ) : null}
-              {photoEnabled && activePhotoUri ? (
-                <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
-                  {(() => {
-                    const aspect = photoAspect && photoAspect > 0 ? photoAspect : 1;
-                    const baseW = canvasSize * Math.max(1, aspect);
-                    const baseH = canvasSize * Math.max(1, 1 / aspect);
-                    return (
-                      <Animated.Image
-                        source={{uri: activePhotoUri}}
-                        resizeMode="cover"
-                        onLoad={(e: {nativeEvent?: {source?: {width?: number; height?: number}}}) => {
-                          const src = e?.nativeEvent?.source;
-                          if (src?.width && src?.height && src.width > 0 && src.height > 0) {
-                            setPhotoAspect(src.width / src.height);
-                          }
-                        }}
-                        style={[
-                          {position: 'absolute', left: (canvasSize - baseW) / 2, top: (canvasSize - baseH) / 2, width: baseW, height: baseH},
-                          photoStyle,
-                        ]}
-                      />
-                    );
-                  })()}
-                </View>
-              ) : null}
-              {!canvasRenderUri && canvasFrameWaiting ? (
-                /* 缺帧统一进等待态：保留上一张真实帧/草稿封面由上层兜底；这里不再盖转圈圈。 */
-                <View
-                  pointerEvents="none"
-                  accessibilityLabel="canvas-content:waiting"
-                  style={[StyleSheet.absoluteFillObject, styles.previewWaiting]}
-                />
-              ) : null}
-              {previewError ? (
-                <View style={{position: 'absolute', left: 12, right: 12, bottom: 12, borderRadius: 12, padding: 10, backgroundColor: colors.panel2, alignItems: 'center'}}>
-                  <Text variant="caption" color="err">{previewError}</Text>
-                  <Pressable
-                    accessibilityLabel="重试生成表盘画面"
-                    onPress={() => setPreviewAttempt(value => value + 1)}
-                    style={{marginTop: 6, paddingHorizontal: 16, paddingVertical: 6}}>
-                    <Text variant="label" weight="700" color="accent">重试</Text>
-                  </Pressable>
-                </View>
-              ) : null}
-              </CanvasStage>
-              {/* FX-2658：网格（只画在叠加层，不写设计稿；12 等分 + 中心线）。 */}
-              {gridOn && isEditingStep && !previewOverride ? (
-                <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
-                  {Array.from({length: 11}, (_, i) => {
-                    const at = `${Math.round(((i + 1) * 100) / 12)}%` as const;
-                    return (
-                      <React.Fragment key={`g-${i}`}>
-                        <View style={[styles.gridLineV, {left: at}]} />
-                        <View style={[styles.gridLineH, {top: at}]} />
-                      </React.Fragment>
-                    );
-                  })}
-                </View>
-              ) : null}
-                </View>
-              </GestureDetector>
-              {/* FX-2656：控件槽多页时右下角显示「下一页」，点一下切下一页，一次只画当前那一页。
-                  FX-2669：外观改为两编辑器共用的 StageNextButton（Link 风格悬浮按钮，不再画拟真表键）。 */}
-              {controlPagesInfo.pages.length > 1 && !stageAod && !previewOverride ? (
-                <StageNextButton onPress={stepControlPage} />
-              ) : null}
-            </View>
+            {isEditingStep && !previewOverride ? (
+              <View style={[styles.stageCorner, styles.stageCornerRight]}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="对齐"
+                  accessibilityState={{selected: snapOn}}
+                  onPress={() => setSnapOn(v => !v)}
+                  style={[styles.stageToolPill, snapOn && styles.stageToolPillOn]}>
+                  <Icon name="sliders" size={14} color={snapOn ? 'accent' : 'muted'} />
+                  <Text variant="label" weight="600" color={snapOn ? 'accent' : 'muted'}>对齐</Text>
+                </Pressable>
+              </View>
+            ) : null}
           </View>
-          {isEditingStep && !previewOverride ? (
-            <View style={styles.stageSide}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="对齐"
-                accessibilityState={{selected: snapOn}}
-                onPress={() => setSnapOn(v => !v)}
-                style={[styles.stageToolPill, snapOn && styles.stageToolPillOn]}>
-                <Icon name="sliders" size={14} color={snapOn ? 'accent' : 'muted'} />
-                <Text variant="label" weight="600" color={snapOn ? 'accent' : 'muted'}>对齐</Text>
-              </Pressable>
-            </View>
-          ) : <View style={styles.stageSide} />}
-          </View>
-          {/* 2026-12-15（站长）：亮屏/息屏开关固定左下、删除固定右下；
-              始终占同样的高度，切换模式时表盘不会上下跳。 */}
           <View style={styles.stageBottomRow}>
+            {/* FX-2695：左下角不再放亮屏/息屏切换（息屏步骤本身已明确当前模式，第 8 步顶部另有分段开关）。 */}
             <Pressable
-              onPress={() => {
-                if (step === 'publish') {
-                  setSimAod(!stageAod);
-                  setPreviewAod(null);
-                } else {
-                  setPreviewAod(stageAod ? false : true);
-                }
-              }}
-              accessibilityLabel={stageAod ? '切换到亮屏预览' : '切换到息屏预览'}
+              onPress={() => setFullscreen(true)}
+              accessibilityLabel="全屏"
               scaleTo={0.94}
               style={styles.stageActionBtn}>
-              <Icon name={stageAod ? 'eyeOff' : 'eye'} size={16} color={stageAod ? 'accent' : 'muted'} />
-              <Text variant="label" weight="600" color={stageAod ? 'accent' : 'muted'}>
-                {stageAod ? '息屏' : '亮屏'}
+              <Icon name="maximize" size={15} color="text" />
+              <Text variant="label" weight="600" color="text">
+                全屏
               </Text>
             </Pressable>
             <Pressable
@@ -3269,7 +3410,6 @@ export function WizardScreen() {
         ) : null}
         {step === 'publish' ? (
           <PublishBody
-            errors={errors}
             aod={simAod}
             setAod={(value: boolean) => {
               setSimAod(value);
@@ -3298,19 +3438,16 @@ export function WizardScreen() {
         <View style={styles.footGrow} />
         {step === 'publish' ? (
           <Button
-            label="安装"
+            label={busy ? '准备中…' : '安装'}
             size="small"
+            disabled={busy}
             onPress={() => {
               const verdict = check(step);
               if (!verdict.ok) {
                 toast.show(verdict.message, 'err');
                 return;
               }
-              setPublishError('');
-              setPublishOpen(true);
-              void captureCover().then(c => {
-                if (c) setPublishCover(`data:image/png;base64,${c}`);
-              });
+              startDirectInstall();
             }}
           />
         ) : next ? (
@@ -3329,104 +3466,9 @@ export function WizardScreen() {
         ) : null}
       </Animated.View>
 
-      {/* FX-2237ar（站长 2026-12-13）：「发布面板单独一个界面」——
-          模拟页点「发布」后整屏滑入这一页（不是挤在模拟下面的一坨控件）。 */}
-      <Modal
-        visible={publishOpen}
-        animationType="slide"
-        presentationStyle="fullScreen"
-        onRequestClose={closePublishModal}
-        onDismiss={runPendingPublishNav}>
-        <View style={[styles.publishScreen, {paddingTop: Math.max(insets.top, 8)}]}>
-          <View style={styles.publishHead}>
-            <BackButton onPress={closePublishModal} />
-            <Text variant="headline" weight="700" style={styles.publishTitle}>
-              安装
-            </Text>
-            <View style={styles.publishBack} />
-          </View>
-          {publishError ? (
-            <View style={styles.publishErrorBox} accessibilityRole="alert">
-              <Icon name="info" size={16} color="err" />
-              <Text variant="caption" color="err" style={styles.publishErrorText}>
-                {publishError}
-              </Text>
-            </View>
-          ) : null}
-          <ScrollView
-            contentContainerStyle={{paddingBottom: insets.bottom + 28}}
-            showsVerticalScrollIndicator={false}>
-            <PublishActions
-              /* FX-2667（站长：「创建的是 pacepro 表盘，最后一步却默认 p4pro；机制我希望和 Link 一样」）：
-                 默认机型跟表盘本身走（design.targetId），不跟连接状态/最高分辨率走；连接状态只用于
-                 提示「已连接的是哪只表」和给一个手动切换按钮（Link 的 Send 也是按表盘自己的目标编译）。 */
-              initialModel={PUBLISH_MODELS.find(item => item.targetId === design.targetId) ?? DEFAULT_PUBLISH_MODEL}
-              connectedModel={PUBLISH_MODELS.find(item => item.targetId === watchConn.connected?.target?.id) ?? null}
-              onConnect={() => setConnectOpen(true)}
-              compiled={compiledModel ? {label: '已编译'} : null}
-              installed={installed}
-              busy={busy ? 'compile' : publishing ? 'publish' : ''}
-              compileProgress={compilePercent}
-              message={busyStage}
-              canPublish={Boolean(account.user) && rights.ok !== false}
-              publishLabel={resubmitWorkKey ? '重新提交审核' : '上传到社区'}
-              defaultName={design.name}
-              onNameChange={nextName => {
-                const cur = latest.current.design;
-                if (!cur || cur.name === nextName) return;
-                setDesign({...cur, name: nextName});
-              }}
-              coverUri={publishCover || undefined}
-              onLogin={() => openLoginPrompt('上传到社区需要登录引力号')}
-              onCompile={model => {
-                if (errors.length) {
-                  setPublishError(errors[0]);
-                  toast.show(errors[0], 'err');
-                  return;
-                }
-                setPublishError('');
-                changeModel({targetId: model.targetId});
-                setCompiledModel(null);
-                const runId = ++installRunRef.current;
-                setBusy(true);
-                setBusyStage('正在准备…');
-                setCompilePercent(null);
-                void compileCurrent(model)
-                  .then(() => {
-                    if (runId === installRunRef.current) toast.show('编译完成', 'ok');
-                  })
-                  .catch(e => {
-                    if (runId !== installRunRef.current) return;
-                    const message = e instanceof Error ? `编译失败：${e.message}` : '编译失败';
-                    setPublishError(message);
-                    toast.show(message, 'err');
-                  })
-                  .finally(() => {
-                    if (runId !== installRunRef.current) return;
-                    setBusy(false);
-                    setBusyStage('');
-                  });
-              }}
-              onInstall={model => beginInstall(model)}
-              onPublish={(model, meta) => {
-                changeModel({targetId: model.targetId});
-                void publishAll(meta);
-              }}
-              publishedUrl={publishedUrl}
-              onShare={url => {
-                if (url) setPublishedUrl(url);
-                setShareOpen(true);
-              }}
-              onOpenMyFaces={() => {
-                closePublishThen(() => nav.navigate('Drafts'));
-              }}
-            />
-          </ScrollView>
-        </View>
-      </Modal>
-
       <WatchConnectSheet
         visible={connectOpen}
+        inline
         onClose={() => {
           setConnectOpen(false);
           pendingInstallRef.current = null;
@@ -3464,6 +3506,7 @@ export function WizardScreen() {
         onClose={() => setOfficialFontOpen(false)}
         onPick={applyOfficialFontToLayer}
         onLogin={() => openLoginPrompt('官方字模需要登录引力号')}
+        recommendContext={fontRecoContext}
       />
 
       <OpenFontPicker
@@ -3472,16 +3515,94 @@ export function WizardScreen() {
         onPick={font => void applyOpenFont(font, fontScope)}
         progress={fontProgress}
         applying={fontApplying}
+        recommendContext={fontRecoContext}
       />
 
       <FeedbackSheet visible={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
+
+      {/* FX-2695：全屏模式（参照网页端 is-focus 全屏预览）：表盘最大化、两侧贴手机边，
+          其余界面隐藏，底部保留摆位操作（方向微调 / 大小 / 步长 / 居中 / 锁定 / 手柄 / 退出）。 */}
+      {fullscreen ? (
+        <View style={[styles.fsRoot, {paddingTop: insets.top, paddingBottom: insets.bottom}]}>
+          <View style={styles.fsStage}>
+            {renderDialCanvas(fullscreenCanvasSize, true)}
+          </View>
+          <View style={styles.fsPad}>
+            <View style={styles.fsHead}>
+              <Text variant="label" weight="700" numberOfLines={1} style={styles.fsWhat}>
+                {fullscreenLayer ? `全屏摆位：${fullscreenLayer.name}` : '先点一个元素'}
+              </Text>
+              <Text variant="label" color="muted2" numberOfLines={1} style={styles.fsReadout}>
+                {fullscreenReadout}
+              </Text>
+            </View>
+            <View style={styles.fsBody}>
+              <View style={styles.fsGrid}>
+                {([
+                  ['smaller', '－'],
+                  ['up', '↑'],
+                  ['bigger', '＋'],
+                  ['left', '←'],
+                  ['down', '↓'],
+                  ['right', '→'],
+                ] as const).map(([dir, glyph]) => (
+                  <Pressable
+                    key={dir}
+                    onPress={() => nudgeFullscreen(dir)}
+                    scaleTo={0.92}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      dir === 'smaller' ? '缩小' : dir === 'bigger' ? '放大'
+                        : dir === 'up' ? '上移' : dir === 'down' ? '下移'
+                          : dir === 'left' ? '左移' : '右移'
+                    }
+                    style={styles.fsGridBtn}>
+                    <Text variant="secondary" weight="800" color="text">{glyph}</Text>
+                  </Pressable>
+                ))}
+              </View>
+              <View style={styles.fsActions}>
+                <View style={styles.fsRow}>
+                  <Pressable onPress={() => setNudgeStep(stepValue => (stepValue === 1 ? 10 : 1))} scaleTo={0.95} style={styles.fsActBtn}>
+                    <Text variant="label" weight="700" color="text">步长 {nudgeStep}px</Text>
+                  </Pressable>
+                  <Pressable onPress={centerFullscreen} scaleTo={0.95} style={styles.fsActBtn}>
+                    <Text variant="label" weight="700" color="text">居中</Text>
+                  </Pressable>
+                </View>
+                <View style={styles.fsRow}>
+                  <Pressable onPress={toggleFullscreenLock} scaleTo={0.95} style={[styles.fsActBtn, fullscreenLayer?.locked && styles.fsActBtnOn]}>
+                    <Text variant="label" weight="700" color={fullscreenLayer?.locked ? 'accent' : 'text'}>
+                      {fullscreenLayer?.locked ? '解锁' : '锁定'}
+                    </Text>
+                  </Pressable>
+                  <Pressable onPress={() => setHandles(v => !v)} scaleTo={0.95} style={[styles.fsActBtn, handles && styles.fsActBtnOn]}>
+                    <Text variant="label" weight="700" color={handles ? 'accent' : 'text'}>
+                      {handles ? '手柄开' : '手柄关'}
+                    </Text>
+                  </Pressable>
+                  <Pressable onPress={() => setFullscreen(false)} scaleTo={0.95} style={[styles.fsActBtn, styles.fsActBtnExit]}>
+                    <Text variant="label" weight="700" color="accent">退出</Text>
+                  </Pressable>
+                </View>
+                {deleteTarget ? (
+                  <View style={styles.fsRow}>
+                    <Pressable onPress={() => removeLayer(deleteScope, deleteTarget)} scaleTo={0.95} style={styles.fsActBtn}>
+                      <Text variant="label" weight="700" color="err">删除这个元素</Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          </View>
+        </View>
+      ) : null}
 
     </View>
   );
 }
 
 function PublishBody({
-  errors,
   aod,
   setAod,
   minutes,
@@ -3492,7 +3613,6 @@ function PublishBody({
   setSceneId,
   setRandomValues,
 }: {
-  errors: string[];
   aod: boolean;
   setAod: (value: boolean) => void;
   minutes: number;
@@ -3640,28 +3760,6 @@ function PublishBody({
         </View>
       </View>
 
-      <View style={styles.checklist}>
-        <Text variant="caption" weight="600" style={styles.checkTitle}>
-          检查一下
-        </Text>
-        {errors.length ? (
-          errors.map(v => (
-            <View key={v} style={styles.checkRow}>
-              <Icon name="info" size={14} color="err" />
-              <Text variant="caption" color="err" style={styles.checkText}>
-                {v}
-              </Text>
-            </View>
-          ))
-        ) : (
-          <View style={styles.checkRow}>
-            <Icon name="check" size={14} color="ok" />
-            <Text variant="caption" color="ok" style={styles.checkText}>
-              看起来没问题
-            </Text>
-          </View>
-        )}
-      </View>
     </View>
   );
 }
@@ -3697,7 +3795,7 @@ const styles = StyleSheet.create({
   /* 顶栏右侧文字按钮（保存 / 反馈）：与完整编辑器、安装按钮同一套胶囊形状。 */
   headerPill: {
     height: 32,
-    paddingHorizontal: 14,
+    paddingHorizontal: 10,
     borderRadius: radius.pill,
     backgroundColor: colors.panel,
     borderWidth: StyleSheet.hairlineWidth,
@@ -3705,9 +3803,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
-    marginLeft: 6,
+    gap: 4,
+    marginLeft: 4,
   },
+  headerPillAccent: {backgroundColor: colors.accent, borderColor: colors.accent},
   /* 表盘下方动作行里的撤销 / 重做：紧跟在亮屏、把手按钮后面。 */
   undoBtn: {
     width: 36,
@@ -3793,7 +3892,11 @@ const styles = StyleSheet.create({
   hint: {paddingHorizontal: space.screenPadding, marginTop: space.xs},
   stage: {alignItems: 'center', paddingTop: 4, backgroundColor: colors.panel2},
   stageTopRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 26, gap: 6, paddingHorizontal: space.m, marginBottom: 2},
-  stageRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
+  stageRow: {position: 'relative', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', width: '100%'},
+  /* FX-2695：网格 / 对齐固定在画布上方左右空白角（圆外的方形角），不再占两侧整列。 */
+  stageCorner: {position: 'absolute', top: 6, zIndex: 12},
+  stageCornerLeft: {left: 6},
+  stageCornerRight: {right: 6},
   stageActionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3824,8 +3927,6 @@ const styles = StyleSheet.create({
   captionRow: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.s, marginBottom: space.m},
   captionDot: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.ok},
   canvasWrap: {alignItems: 'center', marginTop: 0},
-  /* FX-2675：网格 / 对齐按钮移到画布两侧（不再叠在表盘画面上）。 */
-  stageSide: {width: 40, alignItems: 'center', justifyContent: 'center'},
   stageToolPill: {
     flexDirection: 'column',
     alignItems: 'center',
@@ -3843,6 +3944,50 @@ const styles = StyleSheet.create({
   gridLineV: {position: 'absolute', top: 0, bottom: 0, width: 1, backgroundColor: 'rgba(255,90,31,0.24)'},
   gridLineH: {position: 'absolute', left: 0, right: 0, height: 1, backgroundColor: 'rgba(255,90,31,0.24)'},
   /* FX-2669：旧拟真表键三件套已删（唯一形态 = components/StageNextButton）。 */
+  /* FX-2695：全屏摆位模式（对齐网页端 .fe-app.is-focus / #feFocusPad）。 */
+  fsRoot: {position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, zIndex: 300, elevation: 40, backgroundColor: colors.bg, justifyContent: 'space-between'},
+  fsStage: {flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 0},
+  fsPad: {
+    marginHorizontal: 10,
+    marginBottom: 8,
+    padding: 10,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    backgroundColor: colors.panel,
+    gap: 8,
+  },
+  fsHead: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', gap: 6, paddingHorizontal: 2},
+  fsWhat: {flexShrink: 1},
+  fsReadout: {fontVariant: ['tabular-nums'], backgroundColor: colors.panel2, borderRadius: radius.sm, paddingHorizontal: 8, paddingVertical: 4, overflow: 'hidden'},
+  fsBody: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10},
+  fsGrid: {width: 144, flexDirection: 'row', flexWrap: 'wrap', gap: 6},
+  fsGridBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    backgroundColor: colors.panel2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  fsActions: {flex: 1, minWidth: 0, gap: 6},
+  fsRow: {flexDirection: 'row', gap: 6},
+  fsActBtn: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 40,
+    paddingHorizontal: 6,
+    borderRadius: radius.sm,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    backgroundColor: colors.panel2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  fsActBtnOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  fsActBtnExit: {borderColor: colors.accent},
   aodEmpty: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
   aodMipNote: {paddingHorizontal: 12, paddingTop: 8, lineHeight: 17},
   publish: {paddingHorizontal: space.screenPadding, paddingTop: space.l, gap: space.s},
