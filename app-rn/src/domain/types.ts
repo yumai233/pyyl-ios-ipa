@@ -253,7 +253,10 @@ export type WatchTarget = {
 export type EditorDesign = {
   id: string;
   name: string;
+  /** 编译目标（底层共享/分辨率组）；用户可见的机型选项另存 modelOptionId，绝不拿 targetId 判断选中态。 */
   targetId: string;
+  /** FX-2698：用户界面选中的具体机型选项（稳定 key，例如 PACE 2 与 PACE 3 共用 targetId=pace-3 但仍各自独立选中）。 */
+  modelOptionId?: string;
   /**
    * 2026-12-14（Link 对齐）：这份稿从哪来。
    * `import` / `remix` / `gallery` 都不是"你自己做的"——安装自用可以，**不能投稿到社区**。

@@ -270,18 +270,38 @@ const CATEGORY_FALLBACK = {
 } as const;
 
 let fontLoaderWarned = false;
+/** 上传字体文件名（family）→ 原生注册后的实际 PostScript/family 名（iOS/Android 都可能不同）。 */
+const nativeFontAliases = new Map<string, string>();
 
-/** 运行时注册上传字体（TTF/OTF）；失败返回 false，由调用方回退并如实提示。 */
+/**
+ * 运行时注册上传字体（TTF/OTF）；失败返回 false，由调用方回退并如实提示。
+ * Android: FontLoaderModule（Typeface + ReactFontManager）
+ * iOS (FX-2700): PyylFontLoader（CoreText 持久注册 + Application Support/PyylFonts 落盘 + NSUserDefaults 索引）
+ */
 export async function loadNativeFont(family: string, filePath: string): Promise<boolean> {
   if (loadedFamilies.has(family)) return true;
-  if (Platform.OS !== 'android') return false;
-  const loader = NativeModules.PyylFontLoader as {loadFont?: (f: string, p: string) => Promise<unknown>} | undefined;
+  if (Platform.OS !== 'android' && Platform.OS !== 'ios') return false;
+  const loader = NativeModules.PyylFontLoader as
+    | {
+        loadFont?: (f: string, p: string) => Promise<unknown>;
+        getFont?: (f: string) => Promise<Record<string, unknown> | undefined>;
+      }
+    | undefined;
   if (!loader?.loadFont) {
     fontLoaderWarned = true; /* 可选能力不许拖垮主流程：没有原生模块就退回系统族，不抛错。 */
     return false;
   }
   try {
-    await loader.loadFont(family, filePath);
+    let result: unknown = await loader.loadFont(family, filePath);
+    if (!result && loader.getFont) {
+      result = await loader.getFont(family).catch(() => null);
+    }
+    const record = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
+    const actual = String(record.postScriptName || record.fontFamily || '').trim();
+    if (actual) {
+      nativeFontAliases.set(family, actual);
+      loadedFamilies.add(actual);
+    }
     loadedFamilies.add(family);
     return true;
   } catch {
@@ -299,7 +319,8 @@ export function hasPreviewFont(family?: string): boolean {
 export function previewFontFamily(family?: string): string | undefined {
   const name = String(family || '').trim();
   if (!name) return undefined;
-  if (BUNDLED.has(name) || loadedFamilies.has(name)) return name;
+  if (BUNDLED.has(name)) return name;
+  if (loadedFamilies.has(name)) return nativeFontAliases.get(name) || name;
   const f = name.toLowerCase();
   /* 中文家族不可能靠拉丁 TTF 显示；用系统衬线/黑体，至少语义正确。 */
   if (/noto sans sc|思源黑体|lxgw|zcool|mashan|long cang|zhi mang|liu jian/.test(f)) return 'sans-serif';
@@ -321,6 +342,12 @@ type FontUser = {fontFamily?: string; fontFile?: string; fontWeight?: number; fo
 export async function prepareDesignFonts(
   design: {layers: FontUser[]},
   onProgress?: (label: string) => void,
+  options: {
+    /** true = 不驱动全局 DownloadProgressBar（安装流程自己用统一进度条，不再弹第二个窗口）。 */
+    silent?: boolean;
+    /** 本函数内部的真实施工比例（字体数 + 单字体下载比例）。 */
+    onRatio?: (ratio: number, label?: string) => void;
+  } = {},
 ): Promise<string[]> {
   const seen = new Set<string>();
   const jobs: FontUser[] = [];
@@ -331,54 +358,66 @@ export async function prepareDesignFonts(
     seen.add(family);
     jobs.push(layer);
   }
-  if (!jobs.length) return [];
+  const silent = options.silent === true;
+  if (!jobs.length) {
+    options.onRatio?.(1);
+    return [];
+  }
   const catalog = await listFonts();
   const failed: string[] = [];
   const total = jobs.length;
   let done = 0;
-  beginDownloadProgress('正在准备字体…', 0);
+  const report = (ratio: number, label: string) => {
+    const safe = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
+    options.onRatio?.(safe, label);
+    if (!silent) updateDownloadProgress(safe, label);
+  };
+  if (!silent) beginDownloadProgress('正在准备字体…', 0);
   try {
     for (const layer of jobs) {
       const family = String(layer.fontFamily);
       const label = `字体 ${family}`;
-      updateDownloadProgress(done / total, label);
+      report(done / total, label);
       onProgress?.(label);
       /* FX-2209：「上传字体」不在字体库目录里，直接把本地文件注册进引擎。 */
       const local = String(layer.fontFile || '');
       if (layer.fontSource === 'upload' || /^(file:|\/)/.test(local)) {
         try {
           const path = local.replace(/^file:\/\//, '');
+          /* 原生预览注册（Android Typeface / iOS CoreText 持久字体），与引擎舱共用同一份字节。 */
+          await loadNativeFont(family, local);
           const b64 = await RNFS.readFile(path, 'base64');
           await registerFont(family, layer.fontWeight || 400, decodeBase64(b64));
         } catch (e) {
           failed.push(`${family}（上传文件读不到：${e instanceof Error ? e.message : '未知错误'}）`);
         }
         done += 1;
-        updateDownloadProgress(done / total, label);
+        report(done / total, label);
         continue;
       }
       const entry = catalog.find(f => f.file === layer.fontFile || f.family === family);
       if (!entry) {
         failed.push(`${family}（字体库里没有）`);
         done += 1;
-        updateDownloadProgress(done / total, label);
+        report(done / total, label);
         continue;
       }
       try {
         const bytes = await loadFontBytes(entry, ratio =>
-          updateDownloadProgress((done + (ratio ?? 0)) / total, `正在下载 ${entry.nameZh || entry.family}`),
+          report((done + (ratio ?? 0)) / total, `正在下载 ${entry.nameZh || entry.family}`),
         );
         await registerFont(entry.family, layer.fontWeight || 600, bytes);
       } catch (e) {
         failed.push(`${family}（${e instanceof Error ? e.message : '注册失败'}）`);
       }
       done += 1;
-      updateDownloadProgress(done / total, label);
+      report(done / total, label);
     }
-    endDownloadProgress();
+    options.onRatio?.(1);
+    if (!silent) endDownloadProgress();
     return failed;
   } catch (error) {
-    hideDownloadProgress();
+    if (!silent) hideDownloadProgress();
     throw error;
   }
 }

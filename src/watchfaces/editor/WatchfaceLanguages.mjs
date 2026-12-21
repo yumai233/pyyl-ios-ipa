@@ -12,6 +12,8 @@
 
 /** "all" = 覆盖全部语言；"english" = 只覆盖英文；数组 = 只覆盖列出的语言。 */
 
+import { DEFAULT_DATE_LANGUAGE } from './DateLanguageDefaults.mjs';
+
 export const WATCH_LANGUAGE_NAMES = {
   chinese: "Chinese (Simplified)",
   chinese_tw: "Chinese (Traditional)",
@@ -121,9 +123,9 @@ export const WATCH_WEEKDAY_LABELS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "
 export const WATCH_MONTH_LABELS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 
 /** 与 CorosLink 同签名：`(kind, labelStyle, language)`。 */
-export function watchfaceDateLabels(kind, labelStyle = "upper", language = "english") {
+export function watchfaceDateLabels(kind, labelStyle = "upper", language = DEFAULT_DATE_LANGUAGE) {
   const style = labelStyle === "full" || labelStyle === "title" ? labelStyle : "upper";
-  const lang = String(language || "english");
+  const lang = String(language || DEFAULT_DATE_LANGUAGE);
   if (lang === "english" && style === "upper") {
     return [...(kind === "week" ? WATCH_WEEKDAY_LABELS : WATCH_MONTH_LABELS)];
   }

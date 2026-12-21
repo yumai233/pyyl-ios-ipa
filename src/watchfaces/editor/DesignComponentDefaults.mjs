@@ -18,6 +18,7 @@
  */
 import { PREVIEW_SAMPLES } from "./PreviewSamples.mjs";
 
+import { DEFAULT_DATE_LANGUAGE } from './DateLanguageDefaults.mjs';
 export const DESIGN_TIME_PARTS = ["hourMinute", "hours", "minutes", "seconds"];
 
 /**
@@ -273,7 +274,7 @@ export const DESIGN_TYPE_DEFAULTS = {
     box: { x: 300, y: 540, w: 104, h: 34 },
   },
   date: {
-    binding: { part: "monthDay", monthFormat: "digits", showWeekday: false, language: "english" },
+    binding: { part: "monthDay", monthFormat: "digits", showWeekday: false, language: DEFAULT_DATE_LANGUAGE },
     /* 官方日期控件 32×37（日）/ 94×46（星期）@416 → 36×41 / 105×52 @466。 */
     style: { fontFamily: "", fontSource: "template", fontId: null, fontSize: 38, fontWeight: 600, color: "#FFFFFF", letterSpacing: 0, align: "center" },
     box: { x: 310, y: 240, w: 110, h: 46 },

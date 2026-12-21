@@ -8,6 +8,7 @@
  * 这里按「一屏能改完」重排：一行一个字段（标签在左、控件在右），只留用户看得懂的中文；
  * 开发用的路径 / 命令名不再显示。
  */
+import { DEFAULT_DATE_LANGUAGE } from '../../../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
 import React, {useState} from 'react';
 import {ScrollView, StyleSheet, View} from 'react-native';
 import Slider from '@react-native-community/slider';
@@ -288,7 +289,7 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
           <SectionTitle title="日期" />
           <FieldRow label="语言" stacked>
             <Segmented
-              value={String(component.binding?.language ?? 'english')}
+              value={String(component.binding?.language ?? DEFAULT_DATE_LANGUAGE)}
               options={Object.keys(LANGUAGE_LABELS)}
               labels={Object.values(LANGUAGE_LABELS)}
               onCommit={value => editor.setBindingValue(layer.id, 'language', value)}

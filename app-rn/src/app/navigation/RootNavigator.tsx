@@ -10,7 +10,6 @@ import {ErrorBoundary} from '../../ui/ErrorBoundary';
 import {setAppVersion} from '../appVersion';
 import {setStatsAppVersion} from '../appStats';
 import {Icon, type IconName} from '../../ui/Icon';
-import {BlurView} from '@react-native-community/blur';
 import {Pressable} from '../../ui/Pressable';
 import {Text, textChildren} from '../../ui/Text';
 import type {RootStackParamList, TabParamList} from './types';
@@ -30,6 +29,7 @@ import {InstallScreen} from '../../features/install/InstallScreen';
 import {ProfileScreen} from '../../features/profile/ProfileScreen';
 import {CreateOverlay} from '../../features/create/CreateOverlay';
 import {CreateTabScreen} from '../../features/create/CreateTabScreen';
+import {IosNativeTabBar} from './NativeTabBar';
 import {DraftsScreen} from '../../features/drafts/DraftsScreen';
 import {FavoritesScreen} from '../../features/profile/FavoritesScreen';
 import {OfflineCenterScreen} from '../../features/profile/OfflineCenterScreen';
@@ -104,25 +104,20 @@ const ProfileTab = () => (
 const FLOATING_BAR_HEIGHT = nav.height;
 
 /**
- * 底栏（FX-2191：站长 2026-12-11「字都是乱的 + 切页卡顿」）。
+ * Android 底栏（FX-2191：站长 2026-12-11「字都是乱的 + 切页卡顿」）。
  *
- * 只做最简单的事：一个胶囊 + 4 个 tab + 中间圆钮。
- * 不用 BlurView / 不用 worklet / 不用 SVG 光晕 —— 那些在安卓上会花屏、也会拖慢切页。
+ * 只做最简单的事：一个胶囊 + 4 个 tab + 中间圆钮；不用模糊视图 / 不用 worklet。
+ * FX-2700：iOS 已完全换成原生 UITabBar（见 NativeTabBar.tsx / PyylNativeTabBar.m），
+ * 这一段只在 Android 上渲染，不再保留 iOS 自绘分支。
  */
-function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpenCreate: () => void}) {
+function AndroidAppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpenCreate: () => void}) {
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
   const [tabPulse, setTabPulse] = React.useState(0);
   const barWidth = Math.min(width - 32, 520);
-  /* FX-2237i：iOS 底部安全区比安卓大，再叠 +8 会把胶囊推得太高；这里只保留一部分安全区。 */
-  const ios = Platform.OS === 'ios';
-  const barBottom = ios ? Math.max(insets.bottom - 16, 8) : insets.bottom + 8;
-  /* 2026-12-14（站长 3.42.163）：iPhone 上加号与四个 tab 明显错位 —— 圆钮的底边必须跟着胶囊走。
-     胶囊中心 = barBottom + FLOATING_BAR_HEIGHT / 2；圆钮 52 高 ⇒ 底边 = 中心 - 26 = barBottom + 5。
-     以前 iOS 用 `insets.bottom - 28` 当圆钮底边，比胶囊中心低了十几像素，这就是偏移的来源。 */
+  const barBottom = insets.bottom + 8;
+  /* 圆钮的底边跟着胶囊走：胶囊中心 = barBottom + FLOATING_BAR_HEIGHT / 2；圆钮 52 高。 */
   const fabBottom = barBottom + (FLOATING_BAR_HEIGHT - 52) / 2;
-  /* iPhone 选中态要一层弥散光；Android 保持实色（FX-2191：安卓阴影/模糊会糊成白块）。 */
-  const glow = ios;
   const tabs = state.routes.filter(route => !TAB_META[route.name as keyof TabParamList].studio);
   const currentKey = state.routes[state.index]?.key;
 
@@ -130,9 +125,6 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
     const meta = TAB_META[route.name as keyof TabParamList];
     const focused = currentKey === route.key;
     return (
-      /* 2026-12-16（FX-2329）：原生 iOS TabBar 的按钮不整体缩放 ——
-         改用 RNPressable（无 Reanimated 节点、无按压缩放），点下去立即选中；
-         iOS 给一个系统 selection 触感，行为对齐 C-LINK 的 SwiftUI TabView。 */
       <RNPressable
         key={route.key}
         accessibilityRole="button"
@@ -148,8 +140,7 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
         style={({pressed}) => [styles.barItem, pressed && styles.barItemPressed]}>
         <View style={styles.barItemInner}>
           <TabIconBounce focused={focused} pulse={tabPulse}>
-            <View style={[styles.barIconRing, focused && styles.barIconRingOn, focused && glow && styles.barIconRingGlow]}>
-              {focused && glow ? <View pointerEvents="none" style={styles.barGlowIos} /> : null}
+            <View style={[styles.barIconRing, focused && styles.barIconRingOn]}>
               <Icon name={meta.icon} size={21} color={focused ? 'accent' : 'muted'} filled={focused} />
             </View>
           </TabIconBounce>
@@ -168,24 +159,7 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
 
   return (
     <View pointerEvents="box-none" style={[styles.barWrap, {paddingBottom: barBottom}]}>
-      <View
-        style={[
-          styles.barPill,
-          {width: barWidth},
-          Platform.OS === 'ios' && styles.barPillIos,
-        ]}>
-        {Platform.OS === 'ios' ? (
-          /* FX-2237d（站长 2026-12-12）：「iOS 底部悬浮 tab 栏后面的模糊似乎已经没有了」。
-             这是**有平台原因**的材质差异：iOS 用系统材质模糊，Android 保持实色胶底
-             （FX-2191 实测安卓 BlurView 会白块/花屏）。形状、高度、图标、字号两端一致。*/
-          <BlurView
-            pointerEvents="none"
-            style={StyleSheet.absoluteFill}
-            blurType="chromeMaterialLight"
-            blurAmount={18}
-            reducedTransparencyFallbackColor="rgba(255,255,255,0.9)"
-          />
-        ) : null}
+      <View style={[styles.barPill, {width: barWidth}]}>
         {tabs.slice(0, 2).map(renderTab)}
         <View style={styles.barGap} />
         {tabs.slice(2).map(renderTab)}
@@ -203,6 +177,14 @@ function AppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpe
       </View>
     </View>
   );
+}
+
+/** 底栏入口：iOS = 原生 UITabBar；Android = 原自绘胶囊（Android 外观不变）。 */
+function AppTabBar(props: BottomTabBarProps & {onOpenCreate: () => void}) {
+  if (Platform.OS === 'ios') {
+    return <IosNativeTabBar state={props.state} navigation={props.navigation} onOpenCreate={props.onOpenCreate} />;
+  }
+  return <AndroidAppTabBar {...props} />;
 }
 
 /**
@@ -310,6 +292,8 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
           animation: Platform.OS === 'ios' ? 'default' : 'fade_from_bottom',
           animationDuration: Platform.OS === 'ios' ? 220 : 180,
           gestureEnabled: true,
+          /* iOS 原生全屏侧滑返回（系统交互式手势）；Android 由系统返回键/原生栈处理。 */
+          fullScreenGestureEnabled: Platform.OS === 'ios',
           contentStyle: {backgroundColor: colors.bg},
         }}>
       <Stack.Screen name="Tabs" component={TabsScreen} />
@@ -411,34 +395,16 @@ const styles = StyleSheet.create({
     shadowOpacity: 0,
     elevation: 0,
   },
-  /* iOS：系统材质模糊（与 Android 实色胶底是**有平台原因**的材质差异）。
-     2026-12-14：换成系统 tab bar 同族的 `chromeMaterialLight`，并把底色压到几乎透明，
-     让「原生的那种模糊」真正露出来（以前 thinMaterial + 0.42 白底，看起来像一块灰玻璃）。 */
-  barPillIos: {backgroundColor: 'rgba(255,255,255,0.16)'},
+  /* iOS 已改用原生 UITabBar（NativeTabBar.tsx / PyylNativeTabBar.m），
+     以下样式只服务 Android 自绘底栏，保持 Android 原有外观不变。 */
   barItem: {flex: 1, height: FLOATING_BAR_HEIGHT},
   barItemPressed: {opacity: 0.72},
-  /* 2026-12-14：图标与文字整体上移 3px（以前 paddingTop 4 把它们压得偏低，加号看着更歪）。 */
   barItemInner: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingTop: 0, paddingBottom: 6},
   barIconRing: {
     width: nav.pillW, height: nav.pillH, borderRadius: nav.pillRadius,
     alignItems: 'center', justifyContent: 'center', backgroundColor: 'transparent',
   },
   barIconRingOn: {backgroundColor: colors.accentSoft},
-  /* iPhone 选中态：弥散光（iOS 的 shadow 天然是柔和光晕）。 */
-  barIconRingGlow: {
-    backgroundColor: 'rgba(255,106,46,0.16)',
-    shadowColor: '#FF5A1F',
-    shadowOpacity: 0.55,
-    shadowRadius: 10,
-    shadowOffset: {width: 0, height: 0},
-  },
-  barGlowIos: {
-    position: 'absolute',
-    width: 54,
-    height: 54,
-    borderRadius: 27,
-    backgroundColor: 'rgba(255,106,46,0.10)',
-  },
   barLabel: {fontSize: nav.label, lineHeight: 13, marginTop: 1, alignSelf: 'stretch', textAlign: 'center'},
   barGap: {width: 66},
   barFabSlot: {

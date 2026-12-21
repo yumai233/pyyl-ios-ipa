@@ -25,12 +25,10 @@ const REGIONS: {id: CorosRegion; label: string}[] = [
   {id: 'eu', label: '欧洲'},
 ];
 
-export function CorosLoginModal({
-  visible,
+export function CorosLoginPanel({
   onClose,
   onBound,
 }: {
-  visible: boolean;
   onClose: () => void;
   onBound?: () => void;
 }) {
@@ -65,55 +63,69 @@ export function CorosLoginModal({
   };
 
   return (
+    <View style={styles.card}>
+      <Text variant="headline" weight="800">登录高驰账号</Text>
+      <Text variant="label" color="muted2" style={styles.hint}>
+        用与手表配对的高驰账号登录：手表认证密钥会保存在本机（下次自动恢复，不用再登）；官方模板/官方表盘也用这个账号同步。密码只用一次，不保存在 App 里。切换账号会替换本机旧账号的密钥；退出只退云端会话，不删手表密钥。
+      </Text>
+      <TextInput
+        style={styles.input}
+        value={email}
+        onChangeText={setEmail}
+        placeholder="高驰账号（邮箱）"
+        placeholderTextColor={colors.muted2}
+        autoCapitalize="none"
+        autoCorrect={false}
+        keyboardType="email-address"
+      />
+      <TextInput
+        style={styles.input}
+        value={password}
+        onChangeText={setPassword}
+        placeholder="密码"
+        placeholderTextColor={colors.muted2}
+        secureTextEntry
+        autoCapitalize="none"
+        autoCorrect={false}
+      />
+      <View style={styles.regions}>
+        {REGIONS.map(item => (
+          <Pressable
+            key={item.id}
+            onPress={() => setRegion(item.id)}
+            style={[styles.region, region === item.id && styles.regionOn]}>
+            <Text variant="caption" weight={region === item.id ? '800' : '600'} color={region === item.id ? 'accent' : 'muted'} style={{textAlign: 'center'}}>
+              {item.label}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+      {error ? <Text variant="label" color="err">{error}</Text> : null}
+      <View style={styles.actions}>
+        <Pressable onPress={onClose} style={styles.cancel}>
+          <Text variant="caption" weight="700">取消</Text>
+        </Pressable>
+        <Pressable onPress={() => void submit()} style={styles.submit} disabled={busy}>
+          {busy ? <ActivityIndicator color={colors.onAccent} /> : <Text variant="caption" weight="800" color="onAccent">登录高驰</Text>}
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+export function CorosLoginModal({
+  visible,
+  onClose,
+  onBound,
+}: {
+  visible: boolean;
+  onClose: () => void;
+  onBound?: () => void;
+}) {
+  return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={styles.mask}>
-        <View style={styles.card}>
-          <Text variant="headline" weight="800">登录高驰账号</Text>
-          <Text variant="label" color="muted2" style={styles.hint}>
-            用与手表配对的高驰账号登录：手表认证密钥会保存在本机（下次自动恢复，不用再登）；官方模板/官方表盘也用这个账号同步。密码只用一次，不保存在 App 里。切换账号会替换本机旧账号的密钥；退出只退云端会话，不删手表密钥。
-          </Text>
-          <TextInput
-            style={styles.input}
-            value={email}
-            onChangeText={setEmail}
-            placeholder="高驰账号（邮箱）"
-            placeholderTextColor={colors.muted2}
-            autoCapitalize="none"
-            autoCorrect={false}
-            keyboardType="email-address"
-          />
-          <TextInput
-            style={styles.input}
-            value={password}
-            onChangeText={setPassword}
-            placeholder="密码"
-            placeholderTextColor={colors.muted2}
-            secureTextEntry
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-          <View style={styles.regions}>
-            {REGIONS.map(item => (
-              <Pressable
-                key={item.id}
-                onPress={() => setRegion(item.id)}
-                style={[styles.region, region === item.id && styles.regionOn]}>
-                <Text variant="caption" weight={region === item.id ? '800' : '600'} color={region === item.id ? 'accent' : 'muted'} style={{textAlign: 'center'}}>
-                  {item.label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-          {error ? <Text variant="label" color="err">{error}</Text> : null}
-          <View style={styles.actions}>
-            <Pressable onPress={onClose} style={styles.cancel}>
-              <Text variant="caption" weight="700">取消</Text>
-            </Pressable>
-            <Pressable onPress={() => void submit()} style={styles.submit} disabled={busy}>
-              {busy ? <ActivityIndicator color={colors.onAccent} /> : <Text variant="caption" weight="800" color="onAccent">登录高驰</Text>}
-            </Pressable>
-          </View>
-        </View>
+        <CorosLoginPanel onClose={onClose} onBound={onBound} />
       </View>
     </Modal>
   );

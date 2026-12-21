@@ -1,6 +1,7 @@
 import type {EditorDesign, Layer, LayerKind, WatchTarget} from '../../../domain/types';
 import {WATCH_TARGETS} from '../../../domain/fixtures';
 import {normalizeTargetId} from '../../../engine/targetId';
+import {DEFAULT_DATE_LANGUAGE} from '../../../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
 
 export const WALLPAPER_COLORS: [string, string][] = [
   ['#FBF8F2', '#EFE6D6'],
@@ -248,7 +249,7 @@ export function splitLegacyDateLayers(layers: Layer[]): Layer[] {
       fontSize: layer.fontSize, color: layer.color, align: layer.align,
       strokeWidth: layer.strokeWidth, fontWeight: layer.fontWeight,
       fontSource: layer.fontSource, fontFamily: layer.fontFamily,
-      dateLanguage: layer.dateLanguage || 'english',
+      dateLanguage: layer.dateLanguage || DEFAULT_DATE_LANGUAGE,
     };
     const parts: Layer[] = [];
     if (fmt === 'weekday') {
@@ -320,35 +321,49 @@ export function targetById(id: string): WatchTarget {
      8px 网格扫描整块母版 → 只要「四角都在圆内 + 与任何元素都不相交」→ 取离原落点最近的；
      没有完全不重叠的位置时取重叠面积最小的（平手再比距离）。
    App 这里用同一条规则（归一化 0.01 ≈ 800 母版的 8px），不再只试中心 5×5 个点。 */
-export function placeLayer(layers: Layer[], layer: Layer): Layer {
-  const boxOf = (l: Layer) => {
-    const text = String(l.text || l.name || '');
-    const h =
-      l.kind === 'image' || l.kind === 'bgImage' || l.kind === 'shape'
-        ? l.h ?? 0.3
-        : Math.min(0.3, Math.max(0.06, ((l.fontSize || 20) / 466) * 1.5));
-    const w =
-      l.kind === 'image' || l.kind === 'bgImage' || l.kind === 'shape'
-        ? l.w ?? 0.3
-        : Math.min(0.92, Math.max(0.14, (text.length * (l.fontSize || 20) * 0.55) / 466));
-    return {x: l.x - w / 2, y: l.y - h / 2, w, h};
-  };
-  const overlapArea = (a: ReturnType<typeof boxOf>, b: ReturnType<typeof boxOf>) => {
-    const x = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
-    const y = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
-    return x * y;
-  };
-  /* 四角都在圆内（留 0.5% 边），与网页 `boxInsideDial` 同一判据。 */
-  const insideDial = (box: ReturnType<typeof boxOf>) => {
-    const r = 0.5 - 0.005;
-    return [
-      [box.x, box.y],
-      [box.x + box.w, box.y],
-      [box.x, box.y + box.h],
-      [box.x + box.w, box.y + box.h],
-    ].every(([px, py]) => Math.hypot(px - 0.5, py - 0.5) <= r);
-  };
+export type LayerBox = {x: number; y: number; w: number; h: number};
 
+/** FX-2697：统一的图层占位盒（拆分图层有显式 w/h 时按真实盒算，避免新元素压住它们）。 */
+export function layerBox(l: Layer): LayerBox {
+  const explicitW = Number(l.w);
+  const explicitH = Number(l.h);
+  const useExplicit = l.kind !== 'text'
+    && Number.isFinite(explicitW) && explicitW > 0
+    && Number.isFinite(explicitH) && explicitH > 0;
+  const text = String(l.text || l.name || '');
+  const h = useExplicit
+    ? explicitH
+    : l.kind === 'image' || l.kind === 'bgImage' || l.kind === 'shape'
+      ? l.h ?? 0.3
+      : Math.min(0.3, Math.max(0.06, ((l.fontSize || 20) / 466) * 1.5));
+  const w = useExplicit
+    ? explicitW
+    : l.kind === 'image' || l.kind === 'bgImage' || l.kind === 'shape'
+      ? l.w ?? 0.3
+      : Math.min(0.92, Math.max(0.14, (text.length * (l.fontSize || 20) * 0.55) / 466));
+  return {x: l.x - w / 2, y: l.y - h / 2, w, h};
+}
+
+/** 两个矩形盒的重叠面积（0..1）。 */
+export function overlapArea(a: LayerBox, b: LayerBox): number {
+  const x = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const y = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  return x * y;
+}
+
+/** 四角都在圆内（留 0.5% 边），与网页 `boxInsideDial` 同一判据。 */
+const insideDial = (box: LayerBox) => {
+  const r = 0.5 - 0.005;
+  return [
+    [box.x, box.y],
+    [box.x + box.w, box.y],
+    [box.x, box.y + box.h],
+    [box.x + box.w, box.y + box.h],
+  ].every(([px, py]) => Math.hypot(px - 0.5, py - 0.5) <= r);
+};
+
+export function placeLayer(layers: Layer[], layer: Layer): Layer {
+  const boxOf = layerBox;
   const others = layers.map(boxOf);
   const large = layer.kind === 'time' || layer.kind === 'hours' || layer.kind === 'minutes';
   const preferred = large ? {x: 0.5, y: 0.44} : {x: layer.x ?? 0.5, y: layer.y ?? 0.5};
@@ -374,6 +389,46 @@ export function placeLayer(layers: Layer[], layer: Layer): Layer {
     }
   }
   return best;
+}
+
+/**
+ * FX-2697：整组元素（时间行 / 日期行 / 指标数据+图标）一起找空位。
+ * 以前时间行与日期行都固定回 y=0.44，后加的一组必然叠在先前元素上；这里按整组包围盒
+ * 扫 8px 网格，在圆内找最小重叠、离原落点最近的位置，整组平移过去。
+ */
+export function placeLayerGroup(
+  layers: Layer[],
+  group: Layer[],
+  preferredCenter?: {x: number; y: number},
+): Layer[] {
+  if (!group.length) return group;
+  const boxes = group.map(layerBox);
+  const minX = Math.min(...boxes.map(b => b.x));
+  const minY = Math.min(...boxes.map(b => b.y));
+  const maxX = Math.max(...boxes.map(b => b.x + b.w));
+  const maxY = Math.max(...boxes.map(b => b.y + b.h));
+  const w = Math.max(0.01, maxX - minX);
+  const h = Math.max(0.01, maxY - minY);
+  const others = layers.map(layerBox);
+  const pref = preferredCenter ?? {x: (minX + maxX) / 2, y: (minY + maxY) / 2};
+  const step = 8 / 800;
+  let best = {left: minX, top: minY, cost: Number.POSITIVE_INFINITY, dist: Number.POSITIVE_INFINITY};
+
+  for (let top = 0; top <= 1 - h + 1e-9; top += step) {
+    for (let left = 0; left <= 1 - w + 1e-9; left += step) {
+      const box = {x: left, y: top, w, h};
+      if (!insideDial(box)) continue;
+      const cost = others.reduce((sum, other) => sum + overlapArea(box, other), 0);
+      const dist = Math.hypot(left + w / 2 - pref.x, top + h / 2 - pref.y);
+      if (cost < best.cost - 1e-9 || (Math.abs(cost - best.cost) <= 1e-9 && dist < best.dist)) {
+        best = {left, top, cost, dist};
+      }
+    }
+  }
+  if (!Number.isFinite(best.cost)) return group;
+  const dx = best.left - minX;
+  const dy = best.top - minY;
+  return group.map(layer => ({...layer, x: layer.x + dx, y: layer.y + dy}));
 }
 
 export function makeLayer(kind: LayerKind, index: number): Layer {
@@ -411,7 +466,7 @@ export function makeLayer(kind: LayerKind, index: number): Layer {
     iconOffsetY: 0,
     fontSource: 'open',
     /* FX-2631：简易编辑器日期用中文「周X / X月X日」；导入官方稿的日期语言由 bridge 单独带回。 */
-    ...(kind === 'date' || kind === 'weekday' ? {dateLanguage: 'english'} : null),
+    ...(kind === 'date' || kind === 'weekday' ? {dateLanguage: DEFAULT_DATE_LANGUAGE} : null),
     timeFormat: '24',
     timeGrouped: false,
     showSeconds: false,

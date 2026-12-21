@@ -4,6 +4,7 @@
  * 页签顺序：排列 / 添加 / 时钟 / 背景 / 颜色 / 日期 / 实时数据 / 手表状态 / 图标 / 常亮显示
  * 每个页签只做两件事：展示当前值、通过 `useProEditor` 写模型（一条操作 = 一步撤销）。
  */
+import { DEFAULT_DATE_LANGUAGE } from '../../../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {Image, ScrollView, StyleSheet, Switch, TextInput, View} from 'react-native';
 import Slider from '@react-native-community/slider';
@@ -848,7 +849,7 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
                   <Chip
                     key={lang.id}
                     label={lang.label}
-                    active={String(dateComponent.binding?.language ?? 'english') === lang.id}
+                    active={String(dateComponent.binding?.language ?? DEFAULT_DATE_LANGUAGE) === lang.id}
                     onPress={() => editor.setBindingValue(dateComponent.id, 'language', lang.id)}
                   />
                 ))}

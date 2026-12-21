@@ -9,6 +9,7 @@
  *   → 右上角安装到手表 / 保存（完整编辑器不再有底部固定条）
  * 发布/导入/装机/自动化/图层/属性 收进「更多」，避免首屏堆满入口。
  */
+import { DEFAULT_DATE_LANGUAGE } from '../../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, BackHandler, Modal, ScrollView, StyleSheet, TextInput, useWindowDimensions, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
@@ -221,7 +222,7 @@ export function EditorProScreen() {
       const key = component.type === 'battery'
         ? 'battery'
         : component.type === 'date'
-          ? `date:${String(component.binding?.language ?? 'english')}`
+          ? `date:${String(component.binding?.language ?? DEFAULT_DATE_LANGUAGE)}`
           : `${String(component.type ?? '')}:${String(component.binding?.metric ?? component.id ?? '')}`;
       if (!byKey.has(key)) byKey.set(key, []);
       byKey.get(key)!.push(component);

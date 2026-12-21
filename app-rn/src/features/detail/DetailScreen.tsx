@@ -11,7 +11,6 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import Animated, {useAnimatedStyle, useReducedMotion, useSharedValue, withTiming, FadeIn, runOnJS} from 'react-native-reanimated';
-import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {easing, motionMs, reactionPop} from '../../design/motion';
 import {clearDetailOrigin, getDetailOrigin} from '../../ui/detailOrigin';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -95,18 +94,14 @@ export function DetailScreen() {
   const [heroRect, setHeroRect] = useState<{x: number; y: number; w: number; h: number} | null>(null);
   const heroVisible = useSharedValue(heroFlight ? 1 : 0);
   const heroP = useSharedValue(0);
-  const pageP = useSharedValue(0);
-  /* 2026-12-16（FX-2330）：iOS 原生式边缘右滑返回（跟手位移，松手过阈值就关闭）。 */
-  const swipeX = useSharedValue(0);
   const coverRef = useRef<View | null>(null);
   /* FX-2237cn：measureInWindow 的回调可能晚于卸载，回调里统一看这个开关。 */
   const mountedRef = useRef(true);
 
-  /* 页面轻淡入（没有来源封面时也至少是淡入，不会硬切）。 */
+  /* FX-2700：转场交给原生栈（系统 push/pop + 侧滑返回），不再在页面里做 JS 透明度/跟手位移。 */
   useEffect(() => {
     mark(origin ? 'detail:hero:open' : 'detail:open');
-    pageP.value = withTiming(1, {duration: motionMs(180), easing: easing.decel});
-  }, [origin, pageP]);
+  }, [origin]);
 
   useEffect(() => {
     if (!heroFlight || !heroRect || !origin) return;
@@ -125,10 +120,6 @@ export function DetailScreen() {
     clearDetailOrigin();
   }, []);
 
-  const pageStyle = useAnimatedStyle(() => ({
-    opacity: pageP.value,
-    transform: [{translateX: swipeX.value}],
-  }));
   /* FX-2237cn：动画完成回调只能 `runOnJS(真正的 JS 函数)`；
      以前在 worklet 里内联 `runOnJS(() => {...})()`，iOS 上会直接 abort。 */
   const hideHero = useCallback(() => {
@@ -505,22 +496,15 @@ export function DetailScreen() {
     mark('detail:close');
     if (heroFlight && heroRect) {
       heroVisible.value = 1;
-      /* FX-2266：先把详情内容快速淡掉（140ms），再把封面飞回卡片；**等封面落地才退页**。
-         原来 180ms 就 goBack，而飞行要 260ms —— 封面飞到一半被卸载，看起来就是「闪一下 +
-         阴影留在原地」。 */
-      pageP.value = withTiming(0, {duration: motionMs(140), easing: easing.standard});
       heroP.value = withTiming(0, {duration: motionMs(300), easing: easing.decel}, finished => {
         if (finished) runOnJS(finishBack)();
       });
     } else {
-      /* FX-2683（站长：iOS 点开详情动画很完美，返回却要先「死一下」才播退场动画）：
-         共享封面 heroFlight 现在是 false，旧逻辑却仍然先等 pageP 淡出 160ms 才 goBack，
-         紧接着原生栈再播 220ms pop —— 这两段拼起来就是「停一下再返回」。
-         打开已经是原生 push，返回也完全交给原生 pop，立刻 goBack，不再预淡出。 */
+      /* FX-2700：返回完全交给原生栈 pop（含原生交互式侧滑），不再预淡出。 */
       finishBack();
     }
     backTimer.current = setTimeout(finishBack, 480);
-  }, [finishBack, heroP, heroRect, heroVisible, heroFlight, pageP]);
+  }, [finishBack, heroP, heroRect, heroVisible, heroFlight]);
   useEffect(() => () => {
     if (backTimer.current) clearTimeout(backTimer.current);
   }, []);
@@ -528,6 +512,8 @@ export function DetailScreen() {
   /* 只在详情处于前台时接管返回：跳到编辑器等子页后必须把返回还给系统。 */
   useFocusEffect(
     useCallback(() => {
+      /* Android 硬件返回键接管；iOS 交互式右滑返回交给原生栈，不在这里抢手势。 */
+      if (Platform.OS !== 'android') return () => {};
       const sub = BackHandler.addEventListener('hardwareBackPress', () => {
         closeDetail();
         return true;
@@ -535,35 +521,6 @@ export function DetailScreen() {
       return () => sub.remove();
     }, [closeDetail]),
   );
-  /* FX-2680（iOS 真机闪退：.ips 栈 = RNGestureHandler → Reanimated worklet → Hermes abort）：
-     原先 `.onEnd` 是 UI 线程 worklet，里面调了普通 JS `motionMs()`（读模块级动效强度，
-     UI 线程里只是一个 HostObject）→ `Object is not a function` → 跨 JSI 直接 abort。
-     现在 worklet 里只读事件、写共享值、runOnJS；时长/曲线/withTiming/closeDetail 全在 JS 线程做；
-     再包 try/catch，worklet 里万一抛错也不会把进程带走。 */
-  const swipeSettle = useCallback((dismiss: boolean) => {
-    if (dismiss) {
-      /* FX-2683：退场交给原生 pop；不要再自己把页面 timing 推到屏幕外，
-         否则会和原生返回动画叠成两段。保留当前跟手位移，松手立即 goBack。 */
-      closeDetail();
-      return;
-    }
-    swipeX.value = withTiming(0, {duration: motionMs(180), easing: easing.decel});
-  }, [closeDetail, swipeX, width]);
-  const edgeSwipe = Gesture.Pan()
-    .enabled(Platform.OS === 'ios')
-    .activeOffsetX([-14, 14])
-    .failOffsetY([-18, 18])
-    .onUpdate(e => {
-      try {
-        if (e.translationX > 0) swipeX.value = Math.min(width, e.translationX);
-      } catch {}
-    })
-    .onEnd(e => {
-      try {
-        runOnJS(swipeSettle)(e.translationX > 96 || e.velocityX > 700);
-      } catch {}
-    });
-
   /* 2026-12-16（站长：离线内容点已缓存表盘点进去「没有找到这款表盘」）：
      本机缓存包 / 自己做的草稿包 id 不一定在云端公开目录里（或已下架/离线目录读不到）。
      只要本机真有这份包/草稿，就用本机元数据合成一份可展示的详情，不再把本机内容判成「没找到」。 */
@@ -663,7 +620,7 @@ export function DetailScreen() {
   if (loading) {
     return (
       <View style={styles.overlay}>
-        <Animated.View style={[styles.root, pageStyle, {paddingTop: insets.top + 8}]}>
+        <View style={[styles.root, {paddingTop: insets.top + 8}]}>
         <View style={{alignItems: 'center', paddingTop: 56}}>
           <Skeleton width={Math.min(220, Math.round(width * 0.54))} height={Math.min(220, Math.round(width * 0.54))} style={{borderRadius: 110}} />
         </View>
@@ -673,7 +630,7 @@ export function DetailScreen() {
           <Skeleton width={'100%'} height={14} style={{marginTop: space.xl}} />
           <Skeleton width={'90%'} height={14} style={{marginTop: space.s}} />
         </View>
-        </Animated.View>
+        </View>
       </View>
     );
   }
@@ -681,12 +638,12 @@ export function DetailScreen() {
   if (error || !design) {
     return (
       <View style={styles.overlay}>
-        <Animated.View style={[styles.root, pageStyle, {paddingTop: insets.top + 40}]}>
+        <View style={[styles.root, {paddingTop: insets.top + 40}]}>
           <View style={[styles.backSlot, {top: insets.top + space.s}]}>
             <BackButton onPress={closeDetail} />
           </View>
           <ErrorState reason={error ?? '没有找到这款表盘'} onRetry={() => void load()} />
-        </Animated.View>
+        </View>
       </View>
     );
   }
@@ -694,9 +651,8 @@ export function DetailScreen() {
   const favorited = isFavorite(design.id);
 
   return (
-    <GestureDetector gesture={edgeSwipe}>
       <View style={styles.overlay}>
-        <Animated.View style={[styles.root, pageStyle]}>
+        <View style={[styles.root]}>
                 <OfflineBanner visible={offline} />
         <ScrollView
           contentContainerStyle={{paddingBottom: 132 + insets.bottom}}
@@ -1020,7 +976,7 @@ export function DetailScreen() {
             <Button label="取消" variant="ghost" full onPress={() => setMoreOpen(false)} />
           </View>
         </Sheet>
-      </Animated.View>
+      </View>
       {heroFlight && origin && heroRect ? (
         <Animated.View
           pointerEvents="none"
@@ -1037,7 +993,6 @@ export function DetailScreen() {
         </Animated.View>
       ) : null}
       </View>
-    </GestureDetector>
   );
 }
 

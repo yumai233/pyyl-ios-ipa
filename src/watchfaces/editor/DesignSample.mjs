@@ -14,6 +14,7 @@ import { PREVIEW_SAMPLES } from "./PreviewSamples.mjs";
 import { controlDateLanguageOf, controlDatePartsAt, controlPreviewOf } from "./ControlDate.mjs";
 import { controlTimeText, isControlTimeMetric } from "./ControlValue.mjs";
 import { watchfaceDateLabels } from "./WatchfaceLanguages.mjs";
+import { DEFAULT_DATE_LANGUAGE } from "./DateLanguageDefaults.mjs";
 /* FX-1274：场景/预置只有一份（`EditorSimulation.SIMULATION_PRESETS`），这里不再抄第二张表。 */
 import { PREVIEW_SCENARIOS } from "./EditorSimulation.mjs";
 
@@ -146,7 +147,7 @@ export function resolveComponentValue(component, context = {}) {
     /* FX-1176：预览用**和字库帧同一份**本地化标签（CorosLink watchfaceDateLabels）。
        以前这里永远读英文 MON/JAN ⇒ 选了德语/法语的设计，预览是英文、表上是德/法。
        FX-1270：大小写形式（upper / title / full）与上游 `dateTypography.labelStyle` 同一口径。 */
-    const language = String(b.language || "english");
+    const language = String(b.language || DEFAULT_DATE_LANGUAGE);
     const labelStyle = String(component?.style?.labelStyle || "upper");
     if (part === "weekday") {
       const i = corosWeekdayIndex(ctx.at);

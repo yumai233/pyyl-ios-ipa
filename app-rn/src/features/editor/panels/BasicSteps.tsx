@@ -19,8 +19,9 @@ import type {Layer} from '../../../domain/types';
 import {accountCall} from '../../../web/account/client';
 import {bleSession} from '../../../ble/session';
 import {WALLPAPER_COLORS, LAYER_COLORS, SINGLETON_KINDS, SPLIT_METRIC_KINDS, SIMPLE_DATE_DEFAULT_FONT_SIZE, targetById, splitMetricEntries} from '../wizard/createDesign';
+import {DEFAULT_DATE_LANGUAGE} from '../../../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
 
-type ModelRow = {id: string; label: string; family: string};
+type ModelRow = {id: string; key: string; label: string; targetId: string; family: string};
 
 const MODEL_FAMILIES = ['PACE', 'VERTIX', 'APEX', 'KIPRUN', 'NOMAD', '其它'];
 
@@ -63,7 +64,7 @@ export function ModelStep({
             const label = String(m.name || m.label || m.code || id)
               .replace(/[（(]?\s*\d{2,4}\s*[×xX*]\s*\d{2,4}\s*(?:px)?\s*[)）]?/g, '')
               .trim();
-            return id ? {id, label, family: familyOf(label)} : null;
+            return id ? {id, key: label, label, targetId: normalizeTargetId(id), family: familyOf(label)} : null;
           })
           .filter((x): x is ModelRow => Boolean(x));
         if (rows.length) {
@@ -79,12 +80,17 @@ export function ModelStep({
 
   const list: ModelRow[] = models.length
     ? models
-    : PUBLISH_MODELS.map(m => ({id: m.label, label: m.label, family: familyOf(m.label)}));
+    : PUBLISH_MODELS.map(m => ({id: m.label, key: m.label, label: m.label, targetId: normalizeTargetId(m.targetId), family: familyOf(m.label)}));
   const groups = MODEL_FAMILIES.map(f => ({family: f, items: list.filter(m => m.family === f)})).filter(
     g => g.items.length,
   );
   const mip = Boolean(targetById(design.targetId)?.mip);
   const connectedTargetId = normalizeTargetId(bleSession.connected?.target?.id || '');
+  /* FX-2698：界面选择按具体机型选项 key（唯一稳定标识）判断；targetId 只负责底层编译/资源复用。 */
+  const savedOptionId = String(design.modelOptionId || '');
+  const activeKey = savedOptionId && list.some(m => m.key === savedOptionId)
+    ? savedOptionId
+    : (list.find(m => m.targetId === normalizeTargetId(design.targetId))?.key || '');
 
   return (
     <View style={styles.step}>
@@ -103,17 +109,18 @@ export function ModelStep({
           </Text>
           <View style={styles.modelGrid}>
             {group.items.map(t => {
-              const active = design.targetId === normalizeTargetId(t.id);
+              const active = t.key === activeKey;
+              const connectedOption = t.targetId === connectedTargetId;
               return (
                 <Pressable
-                  key={t.id}
-                  onPress={() => onChange({targetId: normalizeTargetId(t.id)})}
+                  key={t.key}
+                  onPress={() => onChange({targetId: t.targetId, modelOptionId: t.key})}
                   scaleTo={0.97}
-                  accessibilityLabel={`${t.label}${normalizeTargetId(t.id) === connectedTargetId ? '（已连接的手表）' : ''}`}
+                  accessibilityLabel={`${t.label}${connectedOption ? '（已连接的手表）' : ''}`}
                   accessibilityState={{selected: active}}
                   style={[styles.modelChip, {width: chipWidth}, active && styles.modelChipActive]}>
                   <View style={styles.modelChipRow}>
-                    {normalizeTargetId(t.id) === connectedTargetId ? <View style={styles.connectedDot} /> : null}
+                    {connectedOption ? <View style={styles.connectedDot} /> : null}
                     <Text variant="caption" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'} numberOfLines={1}>
                       {t.label}
                     </Text>
@@ -530,17 +537,22 @@ export function ElementsStep({
       ],
     },
   ];
-  /* FX-2666 / FX-2679：Link 的日期样本只有数字月/日 + 斜杠 + 英文大写星期。
-     新建星期缺省是 MON–SUN（不是中文“周日”）；显式选择中文的旧稿仍保留中文。
-     每个日期格式一次放成独立图层 —— 月 / 斜杠 / 日 / 星期 各自可选、可拖动、可改字体与样式。 */
-  const dateMonth = {kind: 'date' as LayerKind, extra: {x: 0.4, y: 0.44, datePart: 'month', showWeekday: false, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
-  const dateDay = {kind: 'date' as LayerKind, extra: {x: 0.6, y: 0.44, datePart: 'day', showWeekday: false, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
-  const dateSlash = {kind: 'text' as LayerKind, extra: {x: 0.5, y: 0.44, text: '/', name: '斜杠', fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE, textLocked: true}};
-  const dateWeek = {kind: 'weekday' as LayerKind, extra: {x: 0.7, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', showWeekday: true, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
+  /* 新建日期默认简体中文（统一默认入口 DateLanguageDefaults）：
+     · 月份用 labels 字模 → 「12月」；月+日 → 「12月18日」（日字单独一个锁定文本层，表上/预览一致）；
+     · 星期默认短式「周二」；也可直接选完整式「星期二」（style 里仍可来回切换）；
+     · 用户仍可在样式面板换成其他语言/数字月份；导入作品已指定的语言不会被强制改写。 */
+  const dateMonth = {kind: 'date' as LayerKind, extra: {x: 0.34, y: 0.44, datePart: 'month', monthFormat: 'labels', showWeekday: false, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
+  const dateDay = {kind: 'date' as LayerKind, extra: {x: 0.48, y: 0.44, datePart: 'day', showWeekday: false, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
+  const dateDaySuffix = {kind: 'text' as LayerKind, extra: {x: 0.61, y: 0.44, text: '日', name: '日', fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE, textLocked: true}};
+  const dateWeek = {kind: 'weekday' as LayerKind, extra: {x: 0.5, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', dateLabelStyle: 'upper', showWeekday: true, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
+  const dateWeekFull = {kind: 'weekday' as LayerKind, extra: {x: 0.5, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', dateLabelStyle: 'full', showWeekday: true, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
+  const dateWeekInline = {...dateWeek, extra: {...dateWeek.extra, x: 0.76}};
   const dateOptions: FormatOption[] = [
-    {label: '12/07', parts: [dateMonth, dateSlash, dateDay]},
-    {label: 'SUN', parts: [dateWeek]},
-    {label: '12/07 SUN', parts: [dateMonth, dateSlash, dateDay, dateWeek]},
+    {label: '12月', parts: [dateMonth]},
+    {label: '12月18日', parts: [dateMonth, dateDay, dateDaySuffix]},
+    {label: '周二', parts: [dateWeek]},
+    {label: '星期二', parts: [dateWeekFull]},
+    {label: '12月18日 周二', parts: [dateMonth, dateDay, dateDaySuffix, dateWeekInline]},
   ];
 
   return (

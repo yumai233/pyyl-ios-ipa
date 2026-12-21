@@ -1,10 +1,12 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActivityIndicator, Alert, Image, Linking, ScrollView, StyleSheet, View} from 'react-native';
+import {Alert, Image, Linking, ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
+import Animated, {cancelAnimation, useAnimatedStyle, useSharedValue, withRepeat, withTiming} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
+import {easing, motionMs} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {PageHeader} from '../../ui/PageHeader';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
@@ -14,7 +16,6 @@ import {Pressable} from '../../ui/Pressable';
 import {WatchIcon} from '../../ui/WatchIcon';
 import {WatchModel} from '../../ui/WatchModel';
 import {WatchModelVariantPicker} from '../../ui/WatchModelVariantPicker';
-import {resolveDeviceModelCode} from '../../assets/deviceModels';
 import {Confetti} from '../onboarding/Confetti';
 import {bleSession} from '../../ble/session';
 import {useWatchConnection} from '../../ble/useWatchConnection';
@@ -36,6 +37,9 @@ import type {RootStackParamList} from '../../app/navigation/types';
  */
 export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const insets = useSafeAreaInsets();
+  const {width: windowWidth} = useWindowDimensions();
+  /* FX-2697：设备页顶部表盘机模放大（窄屏仍留在卡片内）。 */
+  const heroWatchSize = Math.max(240, Math.min(316, Math.round(windowWidth - 72)));
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const transport = bleSession.transport;
   const conn = useWatchConnection();
@@ -50,8 +54,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   /* 槽位名/预览图来自 COROS 账号目录（BLE 只回 faceId）。 */
   const [slotMeta, setSlotMeta] = useState<Record<number, {name: string | null; previewUrl: string | null}>>({});
   const [slotPreview, setSlotPreview] = useState<Record<number, string>>({});
-  /* FX-2695：槽位清单先上屏，服务端预览图后台补 —— 这段期间顶部表盘图给轻量加载动画。 */
-  const [slotPreviewLoading, setSlotPreviewLoading] = useState(false);
   const [slotMetaNote, setSlotMetaNote] = useState('');
   /* 2026-12-15（站长）：读槽位需要高驰账号认证 —— 没登录/认证失败直接弹登录框，不再显示错位的占位图。 */
   const [corosLoginOpen, setCorosLoginOpen] = useState(false);
@@ -63,6 +65,24 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [savedFaces, setSavedFaces] = useState<Record<number, SlotFace>>({});
 
   const hasWatch = Boolean(connectedName);
+  /* FX-2697：槽位图标只做很轻的呼吸（不抢视野），不再在顶部放转圈/加载提示。 */
+  const slotPulse = useSharedValue(0);
+  const slotGhostLoading = hasWatch && slotsLoading && !slots;
+  useEffect(() => {
+    if (!slotGhostLoading) {
+      cancelAnimation(slotPulse);
+      slotPulse.value = 0;
+      return;
+    }
+    slotPulse.value = 0;
+    slotPulse.value = withRepeat(
+      withTiming(1, {duration: motionMs(1100), easing: easing.standard}),
+      -1,
+      true,
+    );
+    return () => cancelAnimation(slotPulse);
+  }, [slotGhostLoading, slotPulse]);
+  const slotGhostStyle = useAnimatedStyle(() => ({opacity: 0.5 + 0.28 * slotPulse.value}));
 
   /* 2026-12-15（站长）：连接上次的手表失败时必须说清原因和下一步，而不是只弹一句英文超时。 */
   const retryLastWatch = useCallback(async () => {
@@ -134,7 +154,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
     if (!wanted.length) {
       setSlotMeta({});
       setSlotPreview({});
-      setSlotPreviewLoading(false);
       return;
     }
     const model = bleSession.connected?.target?.id || 'pace-4';
@@ -152,7 +171,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       } else {
         setSlotMetaNote('');
       }
-      setSlotPreviewLoading(false);
       return;
     }
     try {
@@ -179,25 +197,22 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       const previews: Record<number, string> = {};
       for (const [id, data] of pairs) if (data) previews[id] = data;
       setSlotPreview(previews);
-    } finally {
-      setSlotPreviewLoading(false);
+    } catch {
+      /* 预览图后台补齐失败不影响槽位清单显示 */
     }
   }, []);
 
   const loadSlots = useCallback(async () => {
     if (!bleSession.connected) return;
     setSlotsLoading(true);
-    setSlotPreviewLoading(true);
     setSlotsError('');
-    let faceLoadingHandedOff = false;
     try {
       const ids = await transport.readSlots();
       setSlots(ids);
       setSlotsUnknown(false);
       setSlotsError('');
-      /* FX-2689：槽位清单一到就先上屏，本地封面/服务端预览图在后台补，不再阻塞「正在读取…」。 */
+      /* FX-2689：槽位清单一到就先上屏，本地封面/服务端预览图在后台补，不再阻塞顶部表盘画面。 */
       setSlotsLoading(false);
-      faceLoadingHandedOff = true;
       void loadSlotFaces(ids);
       void listSlotFaces(bleSession.connected?.id || '')
         .then(faces => setSavedFaces(faces))
@@ -211,7 +226,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       setSlotsUnknown(true);
       setSlotMeta({});
       setSlotPreview({});
-      setSlotPreviewLoading(false);
       if (needCoros) {
         setSlotsError('');
         setCorosLoginOpen(true);
@@ -220,7 +234,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       }
     } finally {
       setSlotsLoading(false);
-      if (!faceLoadingHandedOff) setSlotPreviewLoading(false);
     }
   }, [loadSlotFaces, transport]);
 
@@ -282,8 +295,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   }, [hasWatch, savedFaces, slotMeta, slotPreview, slots]);
 
   const occupied = (slots || []).filter(id => (id >>> 0) !== 0xffffffff).length;
-  const heroFaceLoading = hasWatch && !heroFace && (slotsLoading || slotPreviewLoading || slots === null);
-
   return (
     <View style={styles.root}>
       <TopBarBackdrop height={insets.top + 52} />
@@ -314,10 +325,10 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           <Pressable onPress={() => setMenuOpen(true)} containerStyle={styles.cardMenuBtn} accessibilityLabel={menuOpen ? '关闭更多操作' : '更多操作'}>
             <Icon name={menuOpen ? 'close' : 'more'} size={18} color={colors.muted} />
           </Pressable>
-          <View style={styles.watchRing}>
+          <View style={[styles.watchRing, {width: heroWatchSize, height: heroWatchSize}]}>
             {hasWatch ? (
               <WatchModel
-                size={226}
+                size={heroWatchSize}
                 modelNumber={connected?.info?.modelNumber}
                 deviceName={connected?.name || connectedName}
                 targetHardware={connected?.target?.hardware}
@@ -331,11 +342,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 </View>
               </View>
             )}
-            {heroFaceLoading ? (
-              <View pointerEvents="none" style={styles.heroFaceLoading} accessibilityLabel="正在加载表盘画面">
-                <ActivityIndicator size="small" color={colors.accent} />
-              </View>
-            ) : null}
           </View>
           {confetti ? (
             <View pointerEvents="none" style={styles.confettiWrap}>
@@ -348,10 +354,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           {(hasWatch && heroFace?.name) ? (
             <Text variant="caption" color="muted2" style={styles.heroFaceName} numberOfLines={1}>
               表盘 · {heroFace.name}
-            </Text>
-          ) : hasWatch && heroFaceLoading ? (
-            <Text variant="caption" color="muted2" style={styles.heroFaceName} numberOfLines={1}>
-              正在加载表盘图…
             </Text>
           ) : null}
           {!hasWatch ? (
@@ -408,15 +410,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               targetHardware={connected?.target?.hardware}
             />
           ) : null}
-          {hasWatch && !resolveDeviceModelCode({
-            modelNumber: connected?.info?.modelNumber,
-            deviceName: connected?.name || connectedName,
-            targetHardware: connected?.target?.hardware,
-          }) ? (
-            <Text variant="label" color="muted2" align="center" style={styles.modelUnknownHint}>
-              还没读到具体型号：先显示通用手表图标，连接稳定后会自动换成真实机模。
-            </Text>
-          ) : null}
         </View>
 
         {/* 2026-12-15：连接失败原因 + 下一步。以前只在 WatchConnectSheet 里一闪而过，
@@ -451,12 +444,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             <Text variant="secondary" weight="700" style={styles.cardTitle}>
               手表上的表盘
             </Text>
-            {hasWatch && slotsLoading ? (
-              <View style={styles.slotLoadingRow} accessibilityLabel="正在读取手表上的表盘">
-                <ActivityIndicator size="small" color={colors.accent} />
-                <Text variant="label" color="muted2">正在读取…</Text>
-              </View>
-            ) : null}
           </View>
 
           {!hasWatch ? (
@@ -483,7 +470,12 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 const preview = unknown || empty ? '' : slotPreview[id] || (saved?.coverPath ? `file://${saved.coverPath}` : '');
                 return (
                   <View key={i} style={styles.slotTile}>
-                    <View style={[styles.slotThumb, !empty && styles.slotThumbOn]}>
+                    <Animated.View
+                      style={[
+                        styles.slotThumb,
+                        !empty && styles.slotThumbOn,
+                        unknown && slotGhostLoading ? slotGhostStyle : null,
+                      ]}>
                       {preview ? (
                         <Image
                           source={{uri: preview}}
@@ -493,7 +485,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                       ) : (
                         <WatchIcon size={26} color={empty ? colors.muted2 : colors.accent} />
                       )}
-                    </View>
+                    </Animated.View>
                     <Text variant="label" align="center" numberOfLines={1} color={empty ? 'muted2' : 'text'}>
                       {unknown
                         ? `位置 ${i + 1}`
@@ -679,16 +671,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accentSoft,
     zIndex: 3,
   },
-  heroFaceLoading: {
-    position: 'absolute',
-    width: 54,
-    height: 54,
-    borderRadius: 27,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.surface,
-    opacity: 0.94,
-  },
   connErrorCard: {
     marginHorizontal: space.screenPadding,
     marginTop: space.m,
@@ -702,10 +684,9 @@ const styles = StyleSheet.create({
   connErrorTitle: {flex: 1},
   connErrorText: {lineHeight: 20},
   connErrorActions: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.m},
-  watchRing: {width: 226, height: 226, alignItems: 'center', justifyContent: 'center', marginTop: space.xs},
+  watchRing: {alignItems: 'center', justifyContent: 'center', marginTop: space.xs},
   confettiWrap: {position: 'absolute', top: -20, left: 0, right: 0, alignItems: 'center', zIndex: 2},
   batteryLabel: {marginTop: space.s, textAlign: 'center'},
-  modelUnknownHint: {marginTop: space.xs, textAlign: 'center', lineHeight: 17},
   cardMenuBtn: {position: 'absolute', top: 12, right: 12, width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', zIndex: 3},
   /* FX-2695：与 CorosAccountCard「更多」菜单同一套样式（居中卡片 + MenuRow）。 */
   menuStage: {
@@ -741,7 +722,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.panel2,
   },
   watchIconOn: {backgroundColor: colors.accentSoft},
-  slotLoadingRow: {flexDirection: 'row', alignItems: 'center', gap: 6},
   heroFaceName: {marginTop: 2, textAlign: 'center', maxWidth: '80%'},
   watchName: {marginTop: space.m, textAlign: 'center'},
   statusRow: {flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: space.xs},

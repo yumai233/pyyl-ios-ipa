@@ -87,6 +87,7 @@ import {
   migrateSlotIconsToIconLayers,
   migrateSplitDateDesign,
   placeLayer,
+  placeLayerGroup,
   SINGLETON_KINDS,
   SPLIT_METRIC_KINDS,
   targetById,
@@ -98,7 +99,18 @@ import {
   type StepId,
   WIZARD_STEPS,
 } from './wizard/steps';
-import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../data/local/downloadProgress';
+import {hideDownloadProgress} from '../../data/local/downloadProgress';
+import {
+  advanceInstallProgress,
+  beginInstallProgress,
+  failInstallProgress,
+  pauseInstallProgress,
+  peekInstallProgress,
+  resetInstallProgress,
+  useInstallProgress,
+} from '../install/installProgress';
+import {compileStageRatio} from '../install/installPhaseMap';
+import {InstallProgressBar} from '../install/InstallProgressBar';
 import {
   clearsAutoContrast,
   contrastDefaults,
@@ -482,6 +494,10 @@ export function WizardScreen() {
 
   const [busy, setBusy] = useState(false);
   const [compilePercent, setCompilePercent] = useState<number | null>(null);
+  const installProgress = useInstallProgress();
+  const [prepFailed, setPrepFailed] = useState(false);
+  /** FX-2698：全屏摆位底栏实测高度（适配小屏 / 系统字体 / 安全区），画布按剩余高度自适应。 */
+  const [fsPadHeight, setFsPadHeight] = useState(236);
   /* 预览左下角的「亮屏 / 息屏」开关：只切换预览，不改变正在编辑的步骤。 */
   const [previewAod, setPreviewAod] = useState<boolean | null>(null);
   useEffect(() => {
@@ -1212,6 +1228,8 @@ export function WizardScreen() {
     let layers = scope === 'aod' ? baseDesign.aod.layers : baseDesign.layers;
     /* 拆分布局时把旧的"整段时间"层移除，避免整段 + 拆分两份叠在一起。 */
     if (entries.some(e => e.kind === 'hours')) layers = layers.filter(l => l.kind !== 'time');
+    /* FX-2698：一次添加「时:分:秒」时同一批里有两个冒号，去重只能看本批之前的已有层。 */
+    const layersBeforeBatch = layers;
     const added: Layer[] = [];
     const splitTime = entries.some(e => e.kind === 'hours');
     /* FX-2672：日期默认拆成 月 / 斜杠 / 日 / 星期 独立图层；指标默认拆成 数据层 + 图标层。 */
@@ -1232,7 +1250,7 @@ export function WizardScreen() {
     for (const entry of entries) {
       const kind = entry.kind;
       if (kind !== 'text' && layers.some(l => sameRole(l, kind, entry.extra))) continue;
-      if (kind === 'text' && entry.extra?.textLocked && layers.some(l => l.textLocked && l.text === entry.extra?.text)) continue;
+      if (kind === 'text' && entry.extra?.textLocked && layersBeforeBatch.some(l => l.textLocked && l.text === entry.extra?.text)) continue;
       const dateConflict = sourceDateAddConflict(cur, kind, entry.extra);
       if (dateConflict) {
         toast.show(`源模板已带${dateConflict}的全局日期键，再添加会被源稿配置覆盖；请直接编辑原有日期元素`, 'err');
@@ -1243,7 +1261,9 @@ export function WizardScreen() {
       if (kind === 'date' && entry.extra?.datePart) base.text = undefined;
       const toned = !entry.extra?.color && !entry.extra?.textGradient?.enabled ? withAutoContrast(base, wallpaperTone) : base;
       /* 拆分时间/日期同一行排；拆分指标的图标层由 layoutSplitMetricPair 相对数据层摆（Link 4px 间距）。 */
-      const placed = splitTime || splitDate || (metricSplit(kind) && entry.extra?.iconOnly) ? toned : placeLayer(layers, toned);
+      /* 拆分时间/日期同一行排；拆分指标的数据层+图标层一起摆；整组由 placeLayerGroup 避开已有元素。 */
+      const deferredGroup = splitTime || splitDate || metricSplit(kind);
+      const placed = deferredGroup ? toned : placeLayer(layers, toned);
       added.push(placed);
       layers = [...layers, placed];
     }
@@ -1277,6 +1297,15 @@ export function WizardScreen() {
           } : l));
         }
       }
+    }
+    /* FX-2697：时间行 / 日期行 / 指标对整组一起找空位，后加的不再和已有时间、日期、心率叠在一起。 */
+    if (splitTime || splitDate || added.some(l => SPLIT_METRIC_KINDS.includes(l.kind))) {
+      const addedIds = new Set(added.map(l => l.id));
+      const others = layers.filter(l => !addedIds.has(l.id));
+      const groupNow = layers.filter(l => addedIds.has(l.id));
+      const moved = placeLayerGroup(others, groupNow);
+      const movedById = new Map(moved.map(l => [l.id, l]));
+      layers = layers.map(l => movedById.get(l.id) ?? l);
     }
     if (scope === 'aod') {
       commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
@@ -1386,7 +1415,9 @@ export function WizardScreen() {
     setBusyStage('');
     setCompilePercent(null);
     setPublishError('');
+    setPrepFailed(false);
     hideDownloadProgress();
+    resetInstallProgress();
   }, []);
   const closePublishModal = useCallback(() => {
     if (busy) {
@@ -1430,6 +1461,8 @@ export function WizardScreen() {
     installRunRef.current += 1;
     installBusyRef.current = false;
     if (busyRef.current) hideDownloadProgress();
+    /* 离开编辑器时仍在准备中（返回/取消）⇒ 停掉计时器，避免后台一直跑假进度；暂停态保留给安装屏续上。 */
+    if (peekInstallProgress().status === 'running') resetInstallProgress();
   }, []);
 
   /* FX-2237aq：编辑器内的手机返回键只回上一层，绝不退出软件。
@@ -1548,7 +1581,7 @@ export function WizardScreen() {
 
   /* FX-2695：预览更大 —— 把网格/对齐挪到画布左上/右上空白角后，画布不再被两侧按钮挤窄；
      全屏模式时画布取「去掉底部操作栏后的最大正方形」，两侧贴手机边框（参考网页端 is-focus）。 */
-  const fullscreenCanvasSize = Math.max(160, Math.min(width, height - insets.top - insets.bottom - 236));
+  const fullscreenCanvasSize = Math.max(160, Math.min(width, height - insets.top - insets.bottom - fsPadHeight - 8));
   const canvasSize = Math.min(
     fullscreen ? width : width - 12,
     fullscreen
@@ -1701,27 +1734,41 @@ export function WizardScreen() {
     if (!design) throw new Error('没有设计稿');
     const runId = installRunRef.current;
     const targetId = model?.targetId || design.targetId;
+    /* FX-2698：安装准备走统一的连续进度（普通界面只显示「安装中」，阶段名只留在内部埋点）。 */
+    beginInstallProgress('prepare');
     setBusyStage('正在准备设计稿…');
     setCompilePercent(null);
-    await prepareDesignFonts(design, label => {
-      if (runId === installRunRef.current) setBusyStage(`正在准备字体 · ${label}`);
-    });
+    advanceInstallProgress('prepare', 1);
+    advanceInstallProgress('resources', 0);
+    await prepareDesignFonts(
+      design,
+      label => {
+        if (runId === installRunRef.current) setBusyStage(`正在准备字体 · ${label}`);
+      },
+      {
+        /* 不再弹全局 DownloadProgressBar 第二个进度窗口；字体真实比例并入统一安装进度。 */
+        silent: true,
+        onRatio: ratio => {
+          if (runId === installRunRef.current) advanceInstallProgress('resources', ratio);
+        },
+      },
+    );
     if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
-    beginDownloadProgress('正在编译表盘…', null);
+    advanceInstallProgress('compile', 0);
     try {
       const result = await compileSimpleDesign({...design, targetId}, targetId, (ratio, stage) => {
         if (runId !== installRunRef.current) return;
-        /* FX-2660：编译链在打包前只给阶段文案（null/0），不要停在「正在编译 0%」；
-           0 当作不确定态 → UI 显示流动光带动画 + 当前阶段。 */
         const numeric = typeof ratio === 'number' && ratio > 0 ? ratio : null;
         setCompilePercent(numeric);
         if (stage) setBusyStage(stage);
-        updateDownloadProgress(numeric, stage || '正在编译表盘…');
+        /* 阶段名只作内部日志；进度按真实阶段里程碑加权推进，不把技术文案显示给用户。 */
+        advanceInstallProgress('compile', compileStageRatio(stage || '', numeric));
       });
       if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
+      advanceInstallProgress('save', 0);
       setBusyStage('正在保存安装包…');
-      updateDownloadProgress(null, '正在保存安装包…');
       await files.savePackage(design.id, result.bytes);
+      advanceInstallProgress('save', 0.6);
       await kv.set(`package:meta:${design.id}`, {
         version: 'r16-v1',
         id: design.id,
@@ -1737,7 +1784,7 @@ export function WizardScreen() {
       await rememberPackage({id: design.id, name: String((design as any).name || ''), coverUrl: design.coverUri, targetId}).catch(() => {});
       void enforceCacheLimit(undefined, {keepId: design.id}).catch(() => {});
       if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
-      endDownloadProgress();
+      advanceInstallProgress('save', 1);
       setCompilePercent(null);
       setCompiledBin({bytes: result.bytes, targetId, magic: result.magic, sha256: result.sha256, packageZip: result.packageZip});
       if (model) setCompiledModel(model);
@@ -1746,6 +1793,7 @@ export function WizardScreen() {
       if (runId === installRunRef.current) {
         hideDownloadProgress();
         setCompilePercent(null);
+        failInstallProgress(error instanceof Error ? error.message : String(error ?? '安装准备失败'));
       }
       throw error;
     }
@@ -2003,6 +2051,9 @@ export function WizardScreen() {
       /* FX-2695：简易编辑器不再经过 PublishActions 的「名称 / 机型」过渡页，编译并落盘封面后
          直接进入最终安装页（InstallScreen）。这里已经没有任何发布 Modal，无需再等 Modal dismiss。 */
       track('wizard_nav_install', true, `ms=${Date.now() - startedAt}`);
+      /* 准备/编译/文件生成已完成：暂停在同一进度上，进安装选择页后发送阶段接着走，不归零。 */
+      pauseInstallProgress();
+      setPrepFailed(false);
       nav.navigate('Install', {
         designId: design.id,
         name: design.name,
@@ -2010,11 +2061,14 @@ export function WizardScreen() {
         /* 2026-12-18（站长）：安装别人的表盘（导入/官方模板/改编）不显示改名框，直接用原名；
            只有自己做的原创稿才允许在安装页改名。 */
         allowRename: rights.ok !== false,
+        resumePrepare: true,
       });
     } catch (e) {
       if (runId !== installRunRef.current) return;
       const message = e instanceof Error ? e.message : String(e ?? '安装失败');
+      failInstallProgress(message);
       setPublishError(`没有准备成功：${message}`);
+      setPrepFailed(true);
       track('wizard_install_fail', false, `${Date.now() - startedAt}ms:${message}`);
       toast.show(e instanceof Error ? `没有准备成功：${e.message}` : '没有准备成功', 'err');
     } finally {
@@ -2039,7 +2093,8 @@ export function WizardScreen() {
       return;
     }
     setPublishError('');
-    changeModel({targetId: model.targetId});
+    setPrepFailed(false);
+    changeModel({targetId: model.targetId, modelOptionId: model.label});
     const runId = ++installRunRef.current;
     setBusy(true);
     setBusyStage('正在准备…');
@@ -2064,7 +2119,9 @@ export function WizardScreen() {
       return;
     }
     const connectedTargetId = watchConn.connected?.target?.id || '';
-    const model = PUBLISH_MODELS.find(item => item.targetId === connectedTargetId)
+    const savedOption = String(design.modelOptionId || '');
+    const model = PUBLISH_MODELS.find(item => item.label === savedOption)
+      ?? PUBLISH_MODELS.find(item => item.targetId === connectedTargetId)
       ?? PUBLISH_MODELS.find(item => item.targetId === design.targetId)
       ?? DEFAULT_PUBLISH_MODEL;
     beginInstall(model);
@@ -3520,6 +3577,58 @@ export function WizardScreen() {
 
       <FeedbackSheet visible={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
 
+      {/* FX-2698：同一个安装进度（普通界面只保留稳定「安装中」；失败立刻停住给原因 + 重试/关闭）。 */}
+      {(busy || prepFailed) && (installProgress.status === 'running' || installProgress.status === 'failed') ? (
+        <View style={styles.installPrepOverlay} accessibilityViewIsModal>
+          <View style={styles.installPrepCard}>
+            <Text variant="title" weight="800" align="center">
+              安装中
+            </Text>
+            <InstallProgressBar
+              percent={installProgress.percent}
+              shimmer={installProgress.status === 'running' && installProgress.atCeiling}
+              height={10}
+              style={styles.installPrepBar}
+            />
+            <Text variant="secondary" weight="700" align="center" style={styles.installPrepPct}>
+              {installProgress.percent}%
+            </Text>
+            {installProgress.status === 'failed' || prepFailed ? (
+              <>
+                <Text variant="caption" color="err" align="center" style={styles.installPrepError}>
+                  {installProgress.error || publishError || '安装准备失败，请重试。'}
+                </Text>
+                <View style={styles.installPrepActions}>
+                  <Button
+                    label="重试"
+                    onPress={() => {
+                      setPrepFailed(false);
+                      setPublishError('');
+                      startDirectInstall();
+                    }}
+                    style={styles.installPrepBtn}
+                  />
+                  <Button
+                    label="关闭"
+                    variant="secondary"
+                    onPress={() => {
+                      setPrepFailed(false);
+                      setPublishError('');
+                      resetInstallProgress();
+                    }}
+                    style={styles.installPrepBtn}
+                  />
+                </View>
+              </>
+            ) : (
+              <Text variant="caption" color="muted2" align="center" style={styles.installPrepHint}>
+                请保持应用打开
+              </Text>
+            )}
+          </View>
+        </View>
+      ) : null}
+
       {/* FX-2695：全屏模式（参照网页端 is-focus 全屏预览）：表盘最大化、两侧贴手机边，
           其余界面隐藏，底部保留摆位操作（方向微调 / 大小 / 步长 / 居中 / 锁定 / 手柄 / 退出）。 */}
       {fullscreen ? (
@@ -3527,73 +3636,140 @@ export function WizardScreen() {
           <View style={styles.fsStage}>
             {renderDialCanvas(fullscreenCanvasSize, true)}
           </View>
-          <View style={styles.fsPad}>
+          <View
+            style={styles.fsPad}
+            onLayout={e => {
+              const h = Math.round(e.nativeEvent.layout.height);
+              if (h > 0 && Math.abs(h - fsPadHeight) > 1) setFsPadHeight(h);
+            }}>
             <View style={styles.fsHead}>
-              <Text variant="label" weight="700" numberOfLines={1} style={styles.fsWhat}>
-                {fullscreenLayer ? `全屏摆位：${fullscreenLayer.name}` : '先点一个元素'}
-              </Text>
-              <Text variant="label" color="muted2" numberOfLines={1} style={styles.fsReadout}>
-                {fullscreenReadout}
-              </Text>
+              <View style={styles.fsHeadText}>
+                <Text variant="label" weight="700" numberOfLines={1} style={styles.fsWhat}>
+                  {fullscreenLayer ? `全屏摆位：${fullscreenLayer.name}` : '先点一个元素'}
+                </Text>
+                <Text variant="label" color="muted2" numberOfLines={1} style={styles.fsReadout}>
+                  {fullscreenReadout}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setFullscreen(false)}
+                scaleTo={0.95}
+                containerStyle={styles.fsExitOuter}
+                style={styles.fsExitBtn}
+                accessibilityRole="button"
+                accessibilityLabel="退出全屏摆位">
+                <Icon name="close" size={18} color="accent" />
+                <Text variant="label" weight="700" color="accent">退出</Text>
+              </Pressable>
             </View>
-            <View style={styles.fsBody}>
-              <View style={styles.fsGrid}>
+
+            <View style={styles.fsGroup}>
+              <Text variant="caption" weight="700" color="muted2" style={styles.fsGroupLabel}>
+                位置微调
+              </Text>
+              <View style={styles.fsRow}>
                 {([
-                  ['smaller', '－'],
-                  ['up', '↑'],
-                  ['bigger', '＋'],
-                  ['left', '←'],
-                  ['down', '↓'],
-                  ['right', '→'],
-                ] as const).map(([dir, glyph]) => (
+                  ['smaller', '－', '缩小'],
+                  ['left', '←', '左移'],
+                  ['up', '↑', '上移'],
+                  ['down', '↓', '下移'],
+                  ['right', '→', '右移'],
+                  ['bigger', '＋', '放大'],
+                ] as const).map(([dir, glyph, label]) => (
                   <Pressable
                     key={dir}
                     onPress={() => nudgeFullscreen(dir)}
-                    scaleTo={0.92}
+                    containerStyle={styles.fsCell}
+                    style={styles.fsGridBtn}
                     accessibilityRole="button"
-                    accessibilityLabel={
-                      dir === 'smaller' ? '缩小' : dir === 'bigger' ? '放大'
-                        : dir === 'up' ? '上移' : dir === 'down' ? '下移'
-                          : dir === 'left' ? '左移' : '右移'
-                    }
-                    style={styles.fsGridBtn}>
-                    <Text variant="secondary" weight="800" color="text">{glyph}</Text>
+                    accessibilityLabel={label}>
+                    <Text variant="secondary" weight="800" color="text" style={styles.fsGlyph}>
+                      {glyph}
+                    </Text>
                   </Pressable>
                 ))}
               </View>
-              <View style={styles.fsActions}>
-                <View style={styles.fsRow}>
-                  <Pressable onPress={() => setNudgeStep(stepValue => (stepValue === 1 ? 10 : 1))} scaleTo={0.95} style={styles.fsActBtn}>
-                    <Text variant="label" weight="700" color="text">步长 {nudgeStep}px</Text>
-                  </Pressable>
-                  <Pressable onPress={centerFullscreen} scaleTo={0.95} style={styles.fsActBtn}>
-                    <Text variant="label" weight="700" color="text">居中</Text>
-                  </Pressable>
-                </View>
-                <View style={styles.fsRow}>
-                  <Pressable onPress={toggleFullscreenLock} scaleTo={0.95} style={[styles.fsActBtn, fullscreenLayer?.locked && styles.fsActBtnOn]}>
-                    <Text variant="label" weight="700" color={fullscreenLayer?.locked ? 'accent' : 'text'}>
-                      {fullscreenLayer?.locked ? '解锁' : '锁定'}
-                    </Text>
-                  </Pressable>
-                  <Pressable onPress={() => setHandles(v => !v)} scaleTo={0.95} style={[styles.fsActBtn, handles && styles.fsActBtnOn]}>
-                    <Text variant="label" weight="700" color={handles ? 'accent' : 'text'}>
-                      {handles ? '手柄开' : '手柄关'}
-                    </Text>
-                  </Pressable>
-                  <Pressable onPress={() => setFullscreen(false)} scaleTo={0.95} style={[styles.fsActBtn, styles.fsActBtnExit]}>
-                    <Text variant="label" weight="700" color="accent">退出</Text>
-                  </Pressable>
-                </View>
-                {deleteTarget ? (
-                  <View style={styles.fsRow}>
-                    <Pressable onPress={() => removeLayer(deleteScope, deleteTarget)} scaleTo={0.95} style={styles.fsActBtn}>
-                      <Text variant="label" weight="700" color="err">删除这个元素</Text>
-                    </Pressable>
-                  </View>
-                ) : null}
+            </View>
+
+            <View style={styles.fsGroup}>
+              <Text variant="caption" weight="700" color="muted2" style={styles.fsGroupLabel}>
+                常用操作
+              </Text>
+              <View style={styles.fsRow}>
+                <Pressable
+                  onPress={() => setNudgeStep(stepValue => (stepValue === 1 ? 10 : 1))}
+                  containerStyle={styles.fsCell}
+                  style={styles.fsActBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel={`步长 ${nudgeStep} 像素，点按切换`}>
+                  <Icon name="sliders" size={20} color="text" />
+                  <Text variant="label" weight="700" color="text" numberOfLines={1} style={styles.fsActLabel}>
+                    步长 {nudgeStep}px
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={centerFullscreen}
+                  containerStyle={styles.fsCell}
+                  style={styles.fsActBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel="居中">
+                  <Icon name="dial" size={20} color="text" />
+                  <Text variant="label" weight="700" color="text" numberOfLines={1} style={styles.fsActLabel}>
+                    居中
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={toggleFullscreenLock}
+                  containerStyle={styles.fsCell}
+                  style={[styles.fsActBtn, fullscreenLayer?.locked && styles.fsActBtnOn]}
+                  accessibilityRole="button"
+                  accessibilityState={{selected: Boolean(fullscreenLayer?.locked)}}
+                  accessibilityLabel={fullscreenLayer?.locked ? '解锁元素' : '锁定元素'}>
+                  <Icon name="lock" size={20} color={fullscreenLayer?.locked ? 'accent' : 'text'} />
+                  <Text
+                    variant="label"
+                    weight="700"
+                    color={fullscreenLayer?.locked ? 'accent' : 'text'}
+                    numberOfLines={1}
+                    style={styles.fsActLabel}>
+                    {fullscreenLayer?.locked ? '解锁' : '锁定'}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => setHandles(v => !v)}
+                  containerStyle={styles.fsCell}
+                  style={[styles.fsActBtn, handles && styles.fsActBtnOn]}
+                  accessibilityRole="button"
+                  accessibilityState={{selected: handles}}
+                  accessibilityLabel={handles ? '隐藏手柄' : '显示手柄'}>
+                  <Icon name={handles ? 'eye' : 'eyeOff'} size={20} color={handles ? 'accent' : 'text'} />
+                  <Text
+                    variant="label"
+                    weight="700"
+                    color={handles ? 'accent' : 'text'}
+                    numberOfLines={1}
+                    style={styles.fsActLabel}>
+                    {handles ? '手柄开' : '手柄关'}
+                  </Text>
+                </Pressable>
               </View>
             </View>
+
+            {deleteTarget ? (
+              <View style={styles.fsGroup}>
+                <Pressable
+                  onPress={() => removeLayer(deleteScope, deleteTarget)}
+                  containerStyle={styles.fsDeleteOuter}
+                  style={[styles.fsDeleteBtn]}
+                  accessibilityRole="button"
+                  accessibilityLabel="删除这个元素">
+                  <Icon name="trash" size={20} color="err" />
+                  <Text variant="label" weight="700" color="err" style={styles.fsActLabel}>
+                    删除这个元素
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
           </View>
         </View>
       ) : null}
@@ -3809,9 +3985,9 @@ const styles = StyleSheet.create({
   headerPillAccent: {backgroundColor: colors.accent, borderColor: colors.accent},
   /* 表盘下方动作行里的撤销 / 重做：紧跟在亮屏、把手按钮后面。 */
   undoBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+    width: 44,
+    height: 44,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.panel,
@@ -3900,11 +4076,12 @@ const styles = StyleSheet.create({
   stageActionBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    minWidth: 72,
-    height: 36,
+    gap: 6,
+    minWidth: 84,
+    minHeight: 44,
     paddingHorizontal: 12,
-    borderRadius: 18,
+    paddingVertical: 6,
+    borderRadius: 12,
     justifyContent: 'center',
     backgroundColor: colors.panel,
     borderWidth: StyleSheet.hairlineWidth,
@@ -3913,14 +4090,14 @@ const styles = StyleSheet.create({
   stageBottomRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    height: 44,
+    minHeight: 48,
     gap: space.s,
-    paddingHorizontal: space.m,
-    marginTop: 2,
+    paddingHorizontal: 16,
+    marginTop: 4,
   },
   stageBottomSpacer: {flex: 1},
-  stageBottomPlaceholder: {width: 72, height: 36},
-  stageBottomHandle: {width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center'},
+  stageBottomPlaceholder: {width: 84, height: 44},
+  stageBottomHandle: {width: 44, height: 44, borderRadius: 12, alignItems: 'center', justifyContent: 'center'},
   canvasSlot: {alignItems: 'center', justifyContent: 'center'},
   previewWaiting: {alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.28)'},
   brandRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
@@ -3932,10 +4109,11 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 2,
-    width: 38,
-    height: 44,
+    width: 44,
+    minHeight: 44,
     paddingHorizontal: 0,
-    borderRadius: 14,
+    paddingVertical: 4,
+    borderRadius: 12,
     backgroundColor: colors.panel,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
@@ -3944,50 +4122,119 @@ const styles = StyleSheet.create({
   gridLineV: {position: 'absolute', top: 0, bottom: 0, width: 1, backgroundColor: 'rgba(255,90,31,0.24)'},
   gridLineH: {position: 'absolute', left: 0, right: 0, height: 1, backgroundColor: 'rgba(255,90,31,0.24)'},
   /* FX-2669：旧拟真表键三件套已删（唯一形态 = components/StageNextButton）。 */
-  /* FX-2695：全屏摆位模式（对齐网页端 .fe-app.is-focus / #feFocusPad）。 */
+  /* FX-2698：安装准备进度浮层（与安装页发送进度同一条进度条样式）。 */
+  installPrepOverlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+    zIndex: 420,
+    elevation: 48,
+    backgroundColor: 'rgba(0,0,0,0.62)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: space.xl,
+  },
+  installPrepCard: {
+    width: '100%',
+    maxWidth: 340,
+    backgroundColor: colors.panel,
+    borderRadius: radius.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    paddingHorizontal: space.l,
+    paddingVertical: space.xl,
+  },
+  installPrepBar: {marginTop: space.l},
+  installPrepPct: {marginTop: space.s, fontVariant: ['tabular-nums']},
+  installPrepHint: {marginTop: space.s},
+  installPrepError: {marginTop: space.m, lineHeight: 19},
+  installPrepActions: {flexDirection: 'row', gap: space.s, marginTop: space.l},
+  installPrepBtn: {flex: 1},
+  /* FX-2695 / FX-2698：全屏摆位模式（对齐网页端 .fe-app.is-focus / #feFocusPad）。 */
   fsRoot: {position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, zIndex: 300, elevation: 40, backgroundColor: colors.bg, justifyContent: 'space-between'},
   fsStage: {flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 0},
   fsPad: {
-    marginHorizontal: 10,
+    marginHorizontal: 12,
     marginBottom: 8,
-    padding: 10,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 12,
     borderRadius: radius.lg,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
     backgroundColor: colors.panel,
-    gap: 8,
+    gap: 12,
   },
-  fsHead: {flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', gap: 6, paddingHorizontal: 2},
+  fsHead: {flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44},
+  fsHeadText: {flex: 1, minWidth: 0, gap: 2},
   fsWhat: {flexShrink: 1},
-  fsReadout: {fontVariant: ['tabular-nums'], backgroundColor: colors.panel2, borderRadius: radius.sm, paddingHorizontal: 8, paddingVertical: 4, overflow: 'hidden'},
-  fsBody: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10},
-  fsGrid: {width: 144, flexDirection: 'row', flexWrap: 'wrap', gap: 6},
+  fsReadout: {
+    alignSelf: 'flex-start',
+    fontVariant: ['tabular-nums'],
+    backgroundColor: colors.panel2,
+    borderRadius: radius.sm,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    overflow: 'hidden',
+  },
+  fsExitOuter: {flexShrink: 0},
+  fsExitBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    backgroundColor: colors.accentSoft,
+  },
+  fsGroup: {gap: 6},
+  fsGroupLabel: {paddingHorizontal: 2},
+  fsRow: {flexDirection: 'row', alignItems: 'stretch', gap: 8},
+  fsCell: {flex: 1, minWidth: 0},
   fsGridBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: radius.sm,
+    minHeight: 44,
+    borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
     backgroundColor: colors.panel2,
     alignItems: 'center',
     justifyContent: 'center',
+    paddingHorizontal: 4,
   },
-  fsActions: {flex: 1, minWidth: 0, gap: 6},
-  fsRow: {flexDirection: 'row', gap: 6},
+  fsGlyph: {fontSize: 20, lineHeight: 24, includeFontPadding: false},
   fsActBtn: {
-    flex: 1,
-    minWidth: 0,
-    minHeight: 40,
+    minHeight: 48,
     paddingHorizontal: 6,
-    borderRadius: radius.sm,
+    paddingVertical: 6,
+    borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
     backgroundColor: colors.panel2,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 2,
   },
+  fsActLabel: {textAlign: 'center'},
   fsActBtnOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
-  fsActBtnExit: {borderColor: colors.accent},
+  fsDeleteOuter: {width: '100%'},
+  fsDeleteBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.err,
+    backgroundColor: colors.panel2,
+  },
   aodEmpty: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
   aodMipNote: {paddingHorizontal: 12, paddingTop: 8, lineHeight: 17},
   publish: {paddingHorizontal: space.screenPadding, paddingTop: space.l, gap: space.s},
@@ -4118,7 +4365,7 @@ const styles = StyleSheet.create({
     borderColor: colors.err,
   },
   publishErrorText: {flex: 1, minWidth: 0, lineHeight: 18},
-  footBtn: {minWidth: 84},
+  footBtn: {minWidth: 96, height: 46},
   footGrow: {flex: 1},
   sheetBody: {paddingHorizontal: space.screenPadding, paddingTop: space.l, paddingBottom: 40},
   sheetTitle: {marginBottom: space.xs},

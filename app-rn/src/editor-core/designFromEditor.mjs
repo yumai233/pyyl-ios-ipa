@@ -13,6 +13,7 @@
 
 import { metricIconBase, metricIconIdOf, slotIconKey } from '../../../src/watchfaces/editor/ResourceResolver.mjs';
 import {SOURCE_EDIT_MODEL_VERSION, sourceRefKey, sourceRefKeyOf} from './SourceEditModel.mjs';
+import { DEFAULT_DATE_LANGUAGE } from '../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
 
 const MASTER = 800;
 const EDITOR_CANVAS = 466;
@@ -419,8 +420,9 @@ export function componentOfLayer(layer, index) {
             : (layer.dateFormat ? '' : 'monthDay'))));
     if (part) binding.part = String(part);
     if (layer.monthFormat) binding.monthFormat = String(layer.monthFormat);
+    if (layer.dateLabelStyle) style.labelStyle = String(layer.dateLabelStyle);
     if (layer.dateLanguage) binding.language = String(layer.dateLanguage);
-    else if (isSimpleAddedLayer(layer)) binding.language = 'english';
+    else if (isSimpleAddedLayer(layer)) binding.language = DEFAULT_DATE_LANGUAGE;
     if (layer.dateFormat) binding.dateFormat = String(layer.dateFormat);
     if (layer.showWeekday && !combinedInline) binding.showWeekday = true;
   }
@@ -587,7 +589,7 @@ export function componentsOfLayer(layer, index) {
   const cy = clamp01(layer.y, 0.5) * MASTER;
   let cursor = cx - totalW / 2;
   const baseId = String(layer.id || `date${index}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 60);
-  const language = String(layer.dateLanguage || 'english');
+  const language = String(layer.dateLanguage || DEFAULT_DATE_LANGUAGE);
   const out = [];
   let textSlot = 0;
   for (const u of units) {

@@ -1,9 +1,9 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {Pressable as RNPressable, RefreshControl, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
-import Animated from 'react-native-reanimated';
+import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {colors, radius, shadow, space} from '../../design/tokens';
-import {chipPop} from '../../design/motion';
+import {dur, motionMs} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Icon, type IconName} from '../../ui/Icon';
@@ -14,13 +14,13 @@ import {Button} from '../../ui/Button';
 import {Sheet} from '../../ui/Sheet';
 import {DynamicBrand} from '../../ui/DynamicBrand';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
-import {usePopOnChange} from '../../ui/Motion';
 import {useToast} from '../../ui/Toast';
 import {openLoginPrompt} from '../../app/loginPrompt';
 import {accountCall} from '../../web/account/client';
 import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {WATCH_TARGETS} from '../../domain/fixtures';
+import {communityPublishAction} from '../../../../src/shared/CommunityPublish.mjs';
 
 const API = 'https://pyyl.club';
 type Tab = 'wishes' | 'bugs' | 'suggestions';
@@ -106,8 +106,13 @@ export function EngageScreen() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [closed, setClosed] = useState<Record<Tab, string>>({wishes: '', bugs: '', suggestions: ''});
-  const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  /* FX-2698：列表顺序来自快照；点赞只改票数，不立刻重排（下拉刷新 / 切换分类 / 切换排序 / 重进才重新拍快照）。 */
+  const [sortEpoch, setSortEpoch] = useState(0);
+  const [orderMap, setOrderMap] = useState<Record<string, {votes: number; createdAt: string}>>({});
+  const rawListRef = useRef<Entry[]>([]);
+  const voteBusyRef = useRef<Record<string, boolean>>({});
   const [writeVisible, setWriteVisible] = useState(false);
   const [writeTitle, setWriteTitle] = useState('');
   const [writeBody, setWriteBody] = useState('');
@@ -150,6 +155,8 @@ export function EngageScreen() {
     /* 三个都失败才是整页错误；只要有一个能读，就按分页显示。 */
     if (rejected.length === 3) setError(rejected[0] || '请求失败');
     setLoading(false);
+    /* 数据到齐后重新拍一次顺序快照；点赞本身不会走到这里。 */
+    setSortEpoch(v => v + 1);
   }, []);
 
   const vote = async (kind: 'wish' | 'bug', id: string, dir: 'up' | 'down') => {
@@ -157,6 +164,9 @@ export function EngageScreen() {
       openLoginPrompt('登录后才能点赞 / 投票');
       return;
     }
+    /* FX-2698：同一目标在请求返回前不接受连点，避免乐观票数叠加 / 回滚错位。 */
+    if (voteBusyRef.current[id]) return;
+    voteBusyRef.current[id] = true;
     const prev = myVotes[id];
     const next = prev === dir ? 'cancel' : dir;
     const delta = next === 'cancel' ? -1 : prev ? 0 : 1;
@@ -183,6 +193,8 @@ export function EngageScreen() {
       else setBugs(prevList => revert(prevList) as typeof prevList);
       setMyVotes(map => ({...map, [id]: prev ?? ''}));
       toast.show(e instanceof Error ? e.message : '操作失败', 'err');
+    } finally {
+      voteBusyRef.current[id] = false;
     }
   };
 
@@ -195,13 +207,24 @@ export function EngageScreen() {
   const list = q
     ? rawList.filter(x => `${x.title} ${x.body}`.toLowerCase().includes(q))
     : rawList;
+  rawListRef.current = rawList;
+  /* 只在切分类 / 切排序 / 改筛选词 / 重新加载后拍顺序快照。 */
+  useEffect(() => {
+    const next: Record<string, {votes: number; createdAt: string}> = {};
+    for (const item of rawListRef.current) {
+      next[item.id] = {votes: item.votes, createdAt: item.createdAt};
+    }
+    setOrderMap(next);
+  }, [tab, filter, query, sortEpoch]);
   const sorted = useMemo(() => {
     const arr = list.slice();
-    if (filter === 'want') arr.sort((a, b) => b.votes - a.votes);
-    else if (filter === 'unwant') arr.sort((a, b) => a.votes - b.votes);
-    else arr.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    const voteOf = (x: Entry) => orderMap[x.id]?.votes ?? x.votes;
+    const createdOf = (x: Entry) => String(orderMap[x.id]?.createdAt ?? x.createdAt);
+    if (filter === 'want') arr.sort((a, b) => voteOf(b) - voteOf(a) || createdOf(b).localeCompare(createdOf(a)));
+    else if (filter === 'unwant') arr.sort((a, b) => voteOf(a) - voteOf(b) || createdOf(b).localeCompare(createdOf(a)));
+    else arr.sort((a, b) => createdOf(b).localeCompare(createdOf(a)));
     return arr;
-  }, [list, filter]);
+  }, [list, filter, orderMap]);
 
   /* FX-2172：社区一次最多 400 条（服务端上限），旧实现全量挂到 ScrollView 里，
      切 tab 会重建几百张卡 → 卡顿甚至 ANR。现在分批上屏，切 tab 回到顶部。 */
@@ -214,9 +237,16 @@ export function EngageScreen() {
   }, [tab, filter, query]);
   const visible = sorted.slice(0, shown);
   const more = Math.max(0, sorted.length - visible.length);
-  /* 一处文案来源（协议 9）：右下角胶囊、写稿标题、提交按钮都用它。 */
-  const actionText = tab === 'wishes' ? '提一条心愿' : tab === 'bugs' ? '提一条 Bug' : '提一条建议';
-  const submitText = tab === 'wishes' ? '提交心愿' : tab === 'bugs' ? '提交 Bug' : '提交建议';
+  /* 一处文案来源（协议 9）：右下角悬浮按钮、写稿标题、提交按钮共用共享映射。 */
+  const action = communityPublishAction(tab);
+  const actionText = action?.label || '提一条';
+  const submitText = action?.submitLabel || '提交';
+  const fabIcon: IconName = tab === 'wishes' ? 'heart' : tab === 'bugs' ? 'info' : 'pen';
+
+  const onRefresh = useCallback(() => {
+    setRefreshing(true);
+    void load(true).finally(() => setRefreshing(false));
+  }, [load]);
 
   const terms = useMemo(() => {
     return wishes
@@ -234,7 +264,7 @@ export function EngageScreen() {
 
   /* 2026-12-15：其余 tab 页补上同款顶部渐进式模糊（与首页 / 市场同一形态：
      模糊层在滚动内容之上、顶栏之下；列表从顶栏下方起步、滚动时从模糊层下面穿过）。 */
-  const headerH = 52 + 58 + space.s + (searchOpen ? 42 + space.s : 0);
+  const headerH = 52 + 58 + space.s;
   const barHeight = insets.top + headerH;
 
   return (
@@ -243,9 +273,6 @@ export function EngageScreen() {
       <View style={[styles.header, styles.headerOverlay, {paddingTop: insets.top}]}>
         <View style={styles.topbar}>
           <DynamicBrand brand={site.brand} height={34} />
-          <Pressable onPress={() => setSearchOpen(v => !v)} scaleTo={0.94} style={styles.searchBtn} accessibilityLabel="搜索">
-            <Icon name="search" size={19} color="text" />
-          </Pressable>
         </View>
 
         <View style={styles.tabs}>
@@ -274,15 +301,6 @@ export function EngageScreen() {
           );
         })}
         </View>
-        {searchOpen ? (
-          <TextInput
-            value={query}
-            onChangeText={setQuery}
-            placeholder="搜索心愿 / Bug / 建议"
-            placeholderTextColor={colors.muted2}
-            style={styles.searchInput}
-          />
-        ) : null}
       </View>
 
       <ScrollView
@@ -290,7 +308,15 @@ export function EngageScreen() {
         style={styles.scroll}
         contentContainerStyle={{paddingTop: insets.top + headerH + space.s, paddingBottom: insets.bottom + 100, width: '100%'}}
         showsVerticalScrollIndicator={false}
-        keyboardShouldPersistTaps="handled">
+        keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onRefresh}
+            tintColor={colors.accent}
+            colors={[colors.accent]}
+          />
+        }>
         {/* FX-2176：切 tab 立即换内容（不再让整块内容做 opacity/位移动画；
             数据没到时由上面的 Skeleton 负责）。 */}
         <View style={{width: '100%'}}>
@@ -452,24 +478,31 @@ export function EngageScreen() {
         </View>
       </ScrollView>
 
-      <Pressable
-        onPress={() => {
-          setWriteVisible(true);
-        }}
-        scaleTo={0.95}
-        containerStyle={[styles.fab, {bottom: insets.bottom + 92}]}
-        style={styles.fabInner}
-        accessibilityLabel={actionText}>
-        <Icon name="plus" size={18} color="onAccent" strokeWidth={2.2} />
-        <Text variant="caption" weight="700" color="onAccent" style={styles.fabText}>
-          {actionText}
-        </Text>
-      </Pressable>
+      {action && !closed[tab] ? (
+        <Pressable
+          onPress={() => {
+            if (!account.user) {
+              openLoginPrompt('登录后才能发布');
+              return;
+            }
+            setWriteVisible(true);
+          }}
+          ripple
+          containerStyle={[styles.fab, {bottom: insets.bottom + 92}]}
+          style={styles.fabInner}
+          accessibilityRole="button"
+          accessibilityLabel={actionText}>
+          <Icon name={fabIcon} size={18} color="onAccent" strokeWidth={2.1} />
+          <Text variant="caption" weight="700" color="onAccent" style={styles.fabText}>
+            {actionText}
+          </Text>
+        </Pressable>
+      ) : null}
 
       <Sheet visible={writeVisible} onClose={() => setWriteVisible(false)} heightRatio={0.6}>
         <View style={styles.writeBody}>
           <Text variant="headline" weight="700">
-            {actionText}
+            {action?.sheetTitle || actionText}
           </Text>
           <Text variant="caption" color="muted" style={styles.writeHint}>
             {tab === 'wishes'
@@ -504,7 +537,7 @@ export function EngageScreen() {
           <TextInput
             value={writeTitle}
             onChangeText={setWriteTitle}
-            placeholder={tab === 'wishes' ? '一句话标题' : '一句话标题'}
+            placeholder={action?.placeholder || '一句话标题'}
             placeholderTextColor={colors.muted2}
             style={styles.input}
           />
@@ -525,8 +558,7 @@ export function EngageScreen() {
               setSending(true);
               const title = writeTitle.trim();
               const body = writeBody.trim();
-              const path =
-                tab === 'wishes' ? '/api/account/wishes' : tab === 'bugs' ? '/api/account/bugs' : '/api/account/suggestions';
+              const path = action?.path || '/api/account/suggestions';
               const payload =
                 tab === 'wishes'
                   ? {title, body}
@@ -552,7 +584,10 @@ export function EngageScreen() {
   );
 }
 
-/** 点赞按钮：按下缩放 + 数字弹一下（不重载页面、不回到顶部）。 */
+/**
+ * 点赞按钮（FX-2698）：同轮廓双层心形淡入淡出（未赞空心次级色 / 已赞品牌色填充），
+ * 180ms 过渡；不改边框宽度、不弹跳、不撑开布局，热区 ≥ 44。
+ */
 function VoteButton({
   label,
   votes,
@@ -564,16 +599,33 @@ function VoteButton({
   active: boolean;
   onPress: () => void;
 }) {
-  const pop = usePopOnChange(votes, chipPop);
+  const on = useSharedValue(active ? 1 : 0);
+  useEffect(() => {
+    try {
+      on.value = withTiming(active ? 1 : 0, {duration: motionMs(dur.normal)});
+    } catch {
+      on.value = active ? 1 : 0;
+    }
+  }, [active, on]);
+  const fillStyle = useAnimatedStyle(() => ({opacity: on.value}));
   return (
-    <Pressable onPress={onPress} scaleTo={0.9} style={[styles.voteBtn, active && styles.voteOn]}>
-      <Icon name="heart" size={14} color="accent" filled={active} />
-      <Animated.View style={pop}>
-        <Text variant="label" weight="600" color="accent" style={styles.voteText}>
-          {label} {votes}
-        </Text>
-      </Animated.View>
-    </Pressable>
+    <RNPressable
+      onPress={onPress}
+      hitSlop={6}
+      accessibilityRole="button"
+      accessibilityLabel={`${label} ${votes}`}
+      accessibilityState={{selected: active}}
+      style={[styles.voteBtn, active && styles.voteOn]}>
+      <View style={styles.voteIconWrap}>
+        <Icon name="heart" size={18} color="muted2" strokeWidth={1.75} />
+        <Animated.View pointerEvents="none" style={[styles.voteIconFill, fillStyle]}>
+          <Icon name="heart" size={18} color="accent" strokeWidth={1.75} filled />
+        </Animated.View>
+      </View>
+      <Text variant="label" weight="600" color={active ? 'accent' : 'muted'} style={styles.voteText}>
+        {label} {votes}
+      </Text>
+    </RNPressable>
   );
 }
 
@@ -587,27 +639,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.screenPadding,
   },
   logo: {width: 108, height: 34},
-  searchInput: {
-    marginHorizontal: space.screenPadding,
-    marginTop: space.s,
-    height: 42,
-    borderRadius: radius.md,
-    backgroundColor: colors.panel,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    paddingHorizontal: space.m,
-    color: colors.text,
-  },
-  searchBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.panel,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-  },
   header: {backgroundColor: 'transparent'},
   headerOverlay: {position: 'absolute', left: 0, right: 0, top: 0, zIndex: 3},
   tabs: {
@@ -696,9 +727,22 @@ const styles = StyleSheet.create({
   wishMeta: {flex: 1, marginLeft: space.m},
   wishSub: {flexDirection: 'row', alignItems: 'center', marginTop: 2, gap: space.s},
   statusBadge: {paddingHorizontal: space.s, paddingVertical: 1, borderRadius: radius.pill, backgroundColor: colors.accentSoft},
-  voteBtn: {flexDirection: 'row', alignItems: 'center', paddingHorizontal: space.m, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: colors.panel2},
-  voteText: {marginLeft: 4},
-  voteOn: {backgroundColor: colors.accentSoft, borderWidth: 1, borderColor: colors.accent},
+  voteBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 44,
+    paddingHorizontal: space.m,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    backgroundColor: colors.panel2,
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  voteIconWrap: {width: 18, height: 18, alignItems: 'center', justifyContent: 'center'},
+  voteIconFill: {position: 'absolute', left: 0, top: 0, width: 18, height: 18, alignItems: 'center', justifyContent: 'center'},
+  voteText: {marginLeft: 6},
+  voteOn: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
   wishBody: {marginTop: space.m, lineHeight: 20},
   list: {paddingHorizontal: space.screenPadding, paddingTop: space.m},
   entryCard: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l, marginBottom: space.s, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line},
@@ -708,20 +752,22 @@ const styles = StyleSheet.create({
   entryDate: {marginTop: space.s},
   pad: {padding: space.screenPadding},
   gap: {marginTop: space.m},
-  fabInner: {flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
+  fabInner: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
   fab: {
     position: 'absolute',
     right: space.screenPadding,
     zIndex: 10,
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     paddingHorizontal: space.l,
-    height: 46,
-    borderRadius: 23,
+    minWidth: 128,
+    height: 48,
+    borderRadius: radius.lg,
     backgroundColor: colors.accent,
     ...shadow.float,
   },
-  fabText: {marginLeft: space.xs},
+  fabText: {marginLeft: 8},
   writeBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
   deviceRow: {gap: space.s, paddingVertical: space.s},
   deviceScroll: {flexGrow: 0, height: 52},

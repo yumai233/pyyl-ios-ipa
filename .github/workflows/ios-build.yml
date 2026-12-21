@@ -1,13 +1,9 @@
 name: ios-build
 
-# Build an unsigned iOS IPA on GitHub's macOS runner.
+# Build an unsigned Release iOS IPA on GitHub's macOS runner (FX-2700).
 # The IPA must be signed with Sideloadly / AltStore / TrollStore before installing.
-#
-# macOS 26 = Xcode 26 (iOS 26 SDK): system UI (nav bars, back button, alerts, system sheets)
-# adopts Liquid Glass on iOS 26 automatically.
-# NOTE: the explicit Swift compatibility library path in OTHER_LDFLAGS is required,
-# otherwise the link fails with `swiftCompatibility56` not found
-# (referenced by ble-plx MultiplatformBleAdapter and react-native-document-picker).
+# macOS 26 = Xcode 26 (iOS 26 SDK): system UI (UITabBar / native stack / alerts / sheets)
+# adopts Liquid Glass on iOS 26 automatically; older iOS keeps native system styles.
 on:
   workflow_dispatch:
   push:
@@ -41,7 +37,7 @@ jobs:
         working-directory: app-rn/ios
         run: echo "export NODE_BINARY=$(which node)" > .xcode.env.local
 
-      - name: Build unsigned device app
+      - name: Build unsigned Release device app
         working-directory: app-rn/ios
         env:
           NODE_OPTIONS: "--max-old-space-size=4096"
@@ -62,6 +58,21 @@ jobs:
             OTHER_LDFLAGS="\$(inherited) -L$SWIFT_LIB" \
             build
 
+      - name: Verify Release app contains native modules + JS bundle
+        working-directory: app-rn/ios
+        run: |
+          set -euo pipefail
+          APP=build/Build/Products/Release-iphoneos/PyylApp.app
+          test -f "$APP/PyylApp"
+          test -f "$APP/main.jsbundle"
+          strings "$APP/PyylApp" > build/app-strings.txt
+          grep -q "PyylNativeTabBar" build/app-strings.txt
+          grep -q "PyylFontLoader" build/app-strings.txt
+          grep -q "PyylHaptics" build/app-strings.txt
+          ls "$APP" > build/app-files.txt
+          grep -qi "Assets.car" build/app-files.txt
+          echo "native modules, JS bundle and asset catalog verified"
+
       - name: Package Payload/PyylApp.app as .ipa
         working-directory: app-rn/ios
         run: |
@@ -71,6 +82,7 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/PyylApp.app build/Payload/
           cd build
           zip -qry PyylApp-unsigned.ipa Payload
+          sha256sum PyylApp-unsigned.ipa
 
       - uses: actions/upload-artifact@v4
         with:

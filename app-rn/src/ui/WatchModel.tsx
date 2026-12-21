@@ -9,7 +9,7 @@
 import React, {useEffect, useState} from 'react';
 import {Image, StyleSheet, View, type ImageSourcePropType, type StyleProp, type ViewStyle} from 'react-native';
 import {colors} from '../design/tokens';
-import {baseDeviceModelCode, modelArtForCode, resolveDeviceModelCode, type DeviceModelLookup} from '../assets/deviceModels';
+import {DEVICE_MODEL_VISIBLE, baseDeviceModelCode, modelArtForCode, normalizeDeviceModelCode, resolveDeviceModelCode, type DeviceModelLookup} from '../assets/deviceModels';
 import {useDeviceModelVariant} from '../assets/deviceModelSelection';
 import {WatchIcon} from './WatchIcon';
 
@@ -24,6 +24,8 @@ type Props = DeviceModelLookup & {
   variant?: string | null;
   /** 正方形显示边长（px）。 */
   size: number;
+  /** FX-2698：按机模 alpha 可见主体居中放大（连接页用：去掉官方图透明留白，不同型号视觉重量接近）。 */
+  normalizeVisible?: boolean;
   style?: StyleProp<ViewStyle>;
   /** 网络封面加载失败时退回默认表盘，而不是留一个空白圆。 */
   onFaceError?: () => void;
@@ -40,6 +42,7 @@ export function WatchModel({
   variant,
   size,
   style,
+  normalizeVisible = false,
   onFaceError,
   renderFaceOverlay,
 }: Props) {
@@ -62,13 +65,25 @@ export function WatchModel({
     );
   }
 
-  const faceBox = (size * FACE_SIZE) / ART_CANVAS;
-  const faceOffset = (size * FACE_OFFSET) / ART_CANVAS;
+  const visible = normalizeVisible ? (DEVICE_MODEL_VISIBLE[family] || DEVICE_MODEL_VISIBLE[normalizeDeviceModelCode(resolvedCode)]) : null;
+  const innerSize = visible ? size * (0.94 / Math.max(visible.x1 - visible.x0, visible.y1 - visible.y0)) : size;
+  const innerLeft = visible ? size / 2 - ((visible.x0 + visible.x1) / 2) * innerSize : 0;
+  const innerTop = visible ? size / 2 - ((visible.y0 + visible.y1) / 2) * innerSize : 0;
+  const faceBox = (innerSize * FACE_SIZE) / ART_CANVAS;
+  const faceOffset = (innerSize * FACE_OFFSET) / ART_CANVAS;
   const faceSource: ImageSourcePropType =
     faceUri && failedFaceUri !== faceUri ? {uri: faceUri} : art.face;
 
   return (
     <View style={[{width: size, height: size}, style]} pointerEvents="none">
+      <View
+        style={{
+          position: 'absolute',
+          left: innerLeft,
+          top: innerTop,
+          width: innerSize,
+          height: innerSize,
+        }}>
       <View
         style={[
           styles.faceClip,
@@ -96,6 +111,7 @@ export function WatchModel({
         ) : null}
       </View>
       <Image source={art.bg} style={[StyleSheet.absoluteFillObject, styles.body]} resizeMode="contain" />
+      </View>
     </View>
   );
 }

@@ -16,6 +16,7 @@ import {officialKindFor} from '../../../../../src/watchfaces/editor/DesignFontEx
 import {getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {renderIconPng} from '../../../engine/bridge';
 import {decodeBase64, encodeBase64} from '../../../data/local/base64';
+import {DATE_LANGUAGE_OPTIONS, DEFAULT_DATE_LANGUAGE} from '../../../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
 
 type Props = {
   layer: Layer | null;
@@ -633,6 +634,67 @@ export function StyleControls({
         </>
       ) : null}
 
+      {layer.kind === 'date' || layer.kind === 'weekday' ? (
+        <Section title="日期语言">
+          <View style={styles.dateLangGrid}>
+            {DATE_LANGUAGE_OPTIONS.map(opt => {
+              const on = (layer.dateLanguage || DEFAULT_DATE_LANGUAGE) === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => onCommit({dateLanguage: opt.id})}
+                  scaleTo={0.95}
+                  accessibilityLabel={`日期语言 ${opt.label}`}
+                  accessibilityState={{selected: on}}
+                  style={[styles.slotChip, on && styles.slotChipOn]}>
+                  <Text variant="label" weight="600" color={on ? 'accent' : 'muted'}>
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          {layer.kind === 'weekday' ? (
+            <>
+              <Text variant="label" color="muted2" style={styles.note}>星期写法</Text>
+              <View style={styles.slotGrid}>
+                {([['upper', '周二'], ['full', '星期二']] as const).map(([id, label]) => {
+                  const on = (layer.dateLabelStyle || 'upper') === id;
+                  return (
+                    <Pressable
+                      key={id}
+                      onPress={() => onCommit({dateLabelStyle: id})}
+                      scaleTo={0.95}
+                      style={[styles.slotChip, on && styles.slotChipOn]}>
+                      <Text variant="label" weight="600" color={on ? 'accent' : 'muted'}>{label}</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </>
+          ) : null}
+          {layer.kind === 'date' && (layer.datePart === 'month' || !layer.datePart) ? (
+            <>
+              <Text variant="label" color="muted2" style={styles.note}>月份写法</Text>
+              <View style={styles.slotGrid}>
+                {([['digits', '数字 12'], ['labels', '12月']] as const).map(([id, label]) => {
+                  const on = (layer.monthFormat || 'digits') === id;
+                  return (
+                    <Pressable
+                      key={id}
+                      onPress={() => onCommit({monthFormat: id})}
+                      scaleTo={0.95}
+                      style={[styles.slotChip, on && styles.slotChipOn]}>
+                      <Text variant="label" weight="600" color={on ? 'accent' : 'muted'}>{label}</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </>
+          ) : null}
+        </Section>
+      ) : null}
+
       <Section title="位置">
         {/* 2026-12-15（站长）：与网页 `fw-subcap 上下` + `fw-actions` / `fw-seg` 同一布局：
             上下三颗（上面/中间/下面），文字类再一行左右（靠左/居中/靠右）。 */}
@@ -1095,6 +1157,7 @@ export function StyleControls({
 }
 
 const styles = StyleSheet.create({
+  dateLangGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 6},
   empty: {paddingVertical: space.xl, paddingHorizontal: space.l},
   section: {marginTop: space.l},
   sectionTitle: {marginBottom: space.s},

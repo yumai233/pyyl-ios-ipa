@@ -36,6 +36,7 @@ import {useWatchConnection} from '../ble/useWatchConnection';
 import {normalizeIdentity} from '../ble/watchIdentity';
 import {scannedLabelOf} from '../ble/scanMatch';
 import {resolveDeviceModelCode} from '../assets/deviceModels';
+import {splitDeviceDisplayName} from '../features/device/deviceDisplay';
 import type {ScannedDevice} from '../ble/transport';
 import type {ConnectedWatch} from '../ble/session';
 
@@ -55,6 +56,7 @@ type FocusState = {
   id: string;
   name: string;
   modelNumber?: string;
+  serialNumber?: string;
   /** FX-2688：从被点击的列表行图标中心 → 面板中心做共享元素位移/缩放。 */
   origin?: {dx: number; dy: number; scale: number};
 };
@@ -64,6 +66,8 @@ const ROW_WATCH_SIZE = 52;
 export function WatchConnectSheet({visible, onClose, onConnected, title = '连接手表', scanOnOpen = false, inline = false}: Props) {
   const insets = useSafeAreaInsets();
   const {width: windowWidth, height: windowHeight} = useWindowDimensions();
+  /* FX-2698：删除装饰橙色圆环后，机模按屏幕尺寸放大（相对 188 基础约 +20~30%），并用 alpha 可见主体居中。 */
+  const focusWatchSize = Math.max(200, Math.min(244, Math.round(Math.min(windowWidth * 0.64, windowHeight * 0.34, FOCUS_WATCH_SIZE * 1.3))));
   const toast = useToast();
   const conn = useWatchConnection();
   const started = useRef(false);
@@ -108,7 +112,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
   }, [focus, focusX, focusY, focusScale, focusOpacity, focusDetailOpacity, focusBackdrop]);
 
   /** 量出被点击行的机模图标中心，换算成相对全屏中心的起点；量不到就退回居中弹簧。 */
-  const startFocus = (info: {id: string; name: string; modelNumber?: string}, iconKey: string) => {
+  const startFocus = (info: {id: string; name: string; modelNumber?: string; serialNumber?: string}, iconKey: string) => {
     const icon = deviceIconRefs.current[iconKey];
     if (!icon || typeof icon.measureInWindow !== 'function') {
       setFocus(info);
@@ -138,7 +142,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
           finish({
             dx: iconCx - sheetCx,
             dy: iconCy - sheetCy,
-            scale: Math.max(0.2, Math.min(1, ROW_WATCH_SIZE / FOCUS_WATCH_SIZE)),
+            scale: Math.max(0.2, Math.min(1, ROW_WATCH_SIZE / focusWatchSize)),
           });
         } catch {
           finish();
@@ -176,7 +180,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
     onClose();
   };
 
-  const connect = async (device: ScannedDevice | {id: string; name: string}, modelNumber?: string, iconKey?: string) => {
+  const connect = async (device: ScannedDevice | {id: string; name: string}, modelNumber?: string, iconKey?: string, serialNumber?: string) => {
     const remembered = watchConnection
       .getSnapshot()
       .known.find(k => normalizeIdentity(k.id) === normalizeIdentity(device.id));
@@ -184,6 +188,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
       id: device.id,
       name: device.name || device.id,
       modelNumber: modelNumber || remembered?.modelNumber || '',
+      serialNumber: serialNumber || remembered?.serialNumber || '',
     };
     if (iconKey) startFocus(info, iconKey);
     else setFocus(info);
@@ -220,6 +225,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
     .slice()
     .sort((a, b) => Number(Boolean(b.coros)) - Number(Boolean(a.coros)) || (b.rssi ?? -999) - (a.rssi ?? -999));
   const mismatch = conn.identityMismatch;
+  const focusIdentity = focus ? splitDeviceDisplayName({id: focus.id, name: focus.name, modelNumber: focus.modelNumber, serialNumber: focus.serialNumber}) : null;
   /* FX-2692：连接时手表单独弹到全屏毛玻璃舞台上 —— 背景高斯模糊/磨砂、暖色光晕，
      不再在抽屉内容上叠一层半透明灰罩（旧版会把下面的按钮透出来、显得杂乱）。 */
   const focusOverlay = focus ? (
@@ -236,21 +242,24 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
         ) : null}
         <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, focusBackdropStyle]}>
           <View style={[styles.connectingTint, !isIOS ? styles.connectingTintAndroid : null]} />
-          <View style={styles.focusHalo} />
-          <View style={styles.focusHaloCore} />
         </Animated.View>
       </View>
-      <Animated.View style={[styles.focusModelStage, focusStyle]}>
-        <WatchModel size={FOCUS_WATCH_SIZE} deviceName={focus.name} modelNumber={focus.modelNumber} />
+      <Animated.View style={[styles.focusModelStage, focusStyle, {width: focusWatchSize, height: focusWatchSize, marginLeft: -focusWatchSize / 2, marginTop: -focusWatchSize / 2}]}>
+        <WatchModel size={focusWatchSize} deviceName={focus.name} modelNumber={focus.modelNumber} normalizeVisible />
       </Animated.View>
-      <Animated.View style={[styles.focusDetails, focusDetailStyle]}>
-        <Text variant="title" weight="800" numberOfLines={1} style={styles.focusName}>
-          {scannedLabelOf(focus.id, focus.name)}
+      <Animated.View style={[styles.focusDetails, focusDetailStyle, {marginTop: focusWatchSize / 2 + space.l}]}>
+        <Text variant="title" weight="800" numberOfLines={2} style={styles.focusName}>
+          {focusIdentity?.title || scannedLabelOf(focus.id, focus.name)}
         </Text>
+        {focusIdentity?.code ? (
+          <Text variant="caption" color="muted2" numberOfLines={1} style={styles.focusCode}>
+            {focusIdentity.code}
+          </Text>
+        ) : null}
         <View style={styles.focusStatus}>
           <ActivityIndicator size="small" color={colors.accent} />
           <Text variant="secondary" weight="600" color="muted">
-            {resolveDeviceModelCode({deviceName: focus.name, modelNumber: focus.modelNumber}) ? '正在连接…' : '正在连接并识别型号…'}
+            正在连接…
           </Text>
         </View>
         <Text variant="caption" color="muted2" align="center" style={styles.focusHint}>
@@ -345,13 +354,12 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
               {conn.known.slice(0, 1).map(k => {
                 const busy = conn.connectingId === k.id;
                 const iconKey = `known:${normalizeIdentity(k.id)}`;
-                const knownModel = Boolean(resolveDeviceModelCode({deviceName: k.name, modelNumber: k.modelNumber}));
                 return (
                   <Pressable
                     key={k.id}
                     scaleTo={0.98}
                     disabled={Boolean(conn.connectingId)}
-                    onPress={() => void connect({id: k.id, name: k.name}, k.modelNumber, iconKey)}
+                    onPress={() => void connect({id: k.id, name: k.name}, k.modelNumber, iconKey, k.serialNumber)}
                     style={styles.row}>
                     <View
                       ref={el => { deviceIconRefs.current[iconKey] = el; }}
@@ -364,7 +372,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                         {k.name || k.id}
                       </Text>
                       <Text variant="label" color="muted2" numberOfLines={1}>
-                        {busy ? '正在连接…' : knownModel ? '上次连过 · 直接连接' : '上次连过 · 连接后识别型号'}
+                        {busy ? '正在连接…' : '上次连过 · 直接连接'}
                       </Text>
                     </View>
                     <Icon name="chevronRight" size={16} color="muted2" />
@@ -379,13 +387,12 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
               {listed.map(d => {
                 const iconKey = `scan:${normalizeIdentity(d.id)}`;
                 const modelNumber = conn.known.find(k => normalizeIdentity(k.id) === normalizeIdentity(d.id))?.modelNumber;
-                const modelKnown = Boolean(resolveDeviceModelCode({deviceName: d.name, modelNumber}));
                 return (
                   <Pressable
                     key={d.id}
                     scaleTo={0.98}
                     disabled={Boolean(conn.connectingId)}
-                    onPress={() => void connect(d, modelNumber, iconKey)}
+                    onPress={() => void connect(d, modelNumber, iconKey, conn.known.find(k => normalizeIdentity(k.id) === normalizeIdentity(d.id))?.serialNumber)}
                     style={styles.row}>
                     <View
                       ref={el => { deviceIconRefs.current[iconKey] = el; }}
@@ -399,7 +406,6 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                       </Text>
                       <Text variant="label" color="muted2" numberOfLines={1}>
                         {d.rssi !== null ? `${d.rssi} dBm` : '信号未知'}
-                        {modelKnown ? '' : ' · 连接后识别型号'}
                       </Text>
                     </View>
                     <Button
@@ -431,11 +437,6 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                   onPress={() => void watchConnection.startScan()}
                   style={styles.rescan}
                 />
-              ) : null}
-              {listed.length ? (
-                <Text variant="label" color="muted2" align="center" style={styles.unknownHint}>
-                  认不出型号的手表会先显示通用占位，连上读到型号后自动换成真实机模。
-                </Text>
               ) : null}
             </View>
           ) : conn.connected ? (
@@ -532,39 +533,11 @@ const styles = StyleSheet.create({
   connectingBackdrop: {...StyleSheet.absoluteFillObject},
   connectingTint: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(255,248,239,0.42)'},
   connectingTintAndroid: {backgroundColor: 'rgba(255,248,239,0.9)'},
-  focusHalo: {
-    position: 'absolute',
-    left: '50%',
-    top: '50%',
-    width: 288,
-    height: 288,
-    marginLeft: -144,
-    marginTop: -144,
-    borderRadius: 144,
-    backgroundColor: 'rgba(255,90,31,0.07)',
-    borderWidth: 1,
-    borderColor: colors.accentPill,
-  },
-  focusHaloCore: {
-    position: 'absolute',
-    left: '50%',
-    top: '50%',
-    width: 232,
-    height: 232,
-    marginLeft: -116,
-    marginTop: -116,
-    borderRadius: 116,
-    backgroundColor: 'rgba(255,255,255,0.55)',
-  },
   /* FX-2688：机模从被点的列表行图标位置/大小（52px）弹性飞到全屏中心（188px）。 */
   focusModelStage: {
     position: 'absolute',
     left: '50%',
     top: '50%',
-    width: FOCUS_WATCH_SIZE,
-    height: FOCUS_WATCH_SIZE,
-    marginLeft: -FOCUS_WATCH_SIZE / 2,
-    marginTop: -FOCUS_WATCH_SIZE / 2,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -573,11 +546,11 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     top: '50%',
-    marginTop: FOCUS_WATCH_SIZE / 2 + space.l,
     alignItems: 'center',
     paddingHorizontal: space.l,
   },
-  focusName: {maxWidth: 300, textAlign: 'center'},
+  focusName: {maxWidth: 320, textAlign: 'center', lineHeight: 28},
+  focusCode: {marginTop: 2, letterSpacing: 0.6},
   focusStatus: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -589,7 +562,6 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255,255,255,0.78)',
   },
   focusHint: {marginTop: space.m},
-  unknownHint: {marginTop: space.s, lineHeight: 17},
   rowMeta: {flex: 1, minWidth: 0},
   filterRow: {flexDirection: 'row', gap: space.s, marginTop: space.m},
   chip: {

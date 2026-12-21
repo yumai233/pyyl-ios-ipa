@@ -15,7 +15,7 @@ import {Icon} from '../ui/Icon';
 import {Pressable} from '../ui/Pressable';
 import {auth, COROS_LOGIN_REGIONS, type CorosAccountSummary} from '../ble/auth';
 import {corosUserStatus} from '../data/remote/corosAccount';
-import {CorosLoginModal} from '../features/editor-pro/ui/CorosLoginModal';
+import {CorosLoginPanel} from '../features/editor-pro/ui/CorosLoginModal';
 
 function whenOf(ms?: number): string {
   if (!ms || !Number.isFinite(ms)) return '—';
@@ -100,9 +100,15 @@ export function CorosAccountCard() {
     || (summary?.accountIdTail ? `账号 •••• ${summary.accountIdTail}` : '未登录');
 
   const closeMenu = () => setMenuOpen(false);
+  /* FX-2697：菜单与登录共用同一个原生 Modal（只切换内部内容，不关一个再开一个），
+     避免「点切换账号没反应、整页被残留 Modal 卡住」。 */
   const openLogin = () => {
-    closeMenu();
-    setTimeout(() => setOpen(true), 180);
+    setMenuOpen(false);
+    setOpen(true);
+  };
+  const closeOverlay = () => {
+    if (open) setOpen(false);
+    else closeMenu();
   };
   const logoutFromMenu = () => {
     closeMenu();
@@ -181,35 +187,36 @@ export function CorosAccountCard() {
         </Text>
       ) : null}
 
-      <Modal transparent visible={menuOpen} animationType="fade" onRequestClose={closeMenu}>
+      <Modal transparent visible={menuOpen || open} animationType="fade" onRequestClose={closeOverlay}>
         <View style={styles.menuStage}>
-          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={closeMenu} accessibilityLabel="关闭账号操作" />
-          <View style={styles.menuCard} accessibilityRole="menu">
-            <Text variant="label" color="muted2" style={styles.menuTitle}>高驰账号</Text>
-            {!signedIn ? (
-              <MenuRow label="登录高驰" onPress={openLogin} />
-            ) : (
-              <MenuRow label="切换账号" onPress={openLogin} />
-            )}
-            {summary?.hasSession ? (
-              <MenuRow label="退出云端会话" danger disabled={busy} onPress={logoutFromMenu} />
-            ) : null}
-            {summary?.hasWatchKey ? (
-              <MenuRow label="移除手表密钥" danger disabled={busy} onPress={forgetKeyFromMenu} />
-            ) : null}
-            <MenuRow label="取消" onPress={closeMenu} />
-          </View>
+          <Pressable containerStyle={StyleSheet.absoluteFill} onPress={closeOverlay} accessibilityLabel={open ? '关闭登录' : '关闭账号操作'} />
+          {open ? (
+            <CorosLoginPanel
+              onClose={() => setOpen(false)}
+              onBound={() => {
+                setOpen(false);
+                void refresh();
+              }}
+            />
+          ) : (
+            <View style={styles.menuCard} accessibilityRole="menu">
+              <Text variant="label" color="muted2" style={styles.menuTitle}>高驰账号</Text>
+              {!signedIn ? (
+                <MenuRow label="登录高驰" onPress={openLogin} />
+              ) : (
+                <MenuRow label="切换账号" onPress={openLogin} />
+              )}
+              {summary?.hasSession ? (
+                <MenuRow label="退出云端会话" danger disabled={busy} onPress={logoutFromMenu} />
+              ) : null}
+              {summary?.hasWatchKey ? (
+                <MenuRow label="移除手表密钥" danger disabled={busy} onPress={forgetKeyFromMenu} />
+              ) : null}
+              <MenuRow label="取消" onPress={closeMenu} />
+            </View>
+          )}
         </View>
       </Modal>
-
-      <CorosLoginModal
-        visible={open}
-        onClose={() => setOpen(false)}
-        onBound={() => {
-          setOpen(false);
-          void refresh();
-        }}
-      />
     </View>
   );
 }

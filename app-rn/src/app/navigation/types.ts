@@ -27,6 +27,8 @@ export type RootStackParamList = {
     allowRename?: boolean;
     /** 详情页一键安装：进安装屏直接开始跑进度条（自动选第一个空槽位；满槽仍需自选确认）。 */
     autoStart?: boolean;
+    /** FX-2698：从简易编辑器准备阶段过来，发送时接着暂停的安装进度走（不归零）。 */
+    resumePrepare?: boolean;
   };
   Drafts: undefined;
   Favorites: undefined;

@@ -53,6 +53,11 @@ type Props = {
   edgeMaxAlpha?: number;
   /** @deprecated FX-2689：不再加主色光晕/阴影。 */
   glow?: boolean;
+  /** FX-2697：可选数字阴影（安装百分比等深色底上需要）。 */
+  shadowColor?: string;
+  shadowOpacity?: number;
+  shadowOffsetY?: number;
+  shadowBlur?: number;
 };
 
 const AnimatedSvgText = Animated.createAnimatedComponent(SvgText);
@@ -94,6 +99,10 @@ export function RollingDigits({
   containerStyle,
   duration = dur.transition,
   reserveDigits,
+  shadowColor,
+  shadowOpacity = 0,
+  shadowOffsetY = 0,
+  shadowBlur = 0,
 }: Props) {
   const text = String(value ?? '');
   const cells = buildCells(text, reserveDigits);
@@ -128,6 +137,10 @@ export function RollingDigits({
             weight={weight}
             duration={duration}
             lineH={lineH}
+            shadowColor={shadowColor}
+            shadowOpacity={shadowOpacity}
+            shadowOffsetY={shadowOffsetY}
+            shadowBlur={shadowBlur}
           />
         );
       })}
@@ -142,6 +155,10 @@ function RollingDigit({
   weight,
   duration,
   lineH,
+  shadowColor,
+  shadowOpacity,
+  shadowOffsetY,
+  shadowBlur,
 }: {
   digit: string;
   fontSize: number;
@@ -149,6 +166,10 @@ function RollingDigit({
   weight: TextStyle['fontWeight'];
   duration: number;
   lineH: number;
+  shadowColor?: string;
+  shadowOpacity: number;
+  shadowOffsetY: number;
+  shadowBlur: number;
 }) {
   const [uid] = useState(() => `rd${++rollingIdSeq}`);
   const [from, setFrom] = useState(digit);
@@ -170,6 +191,10 @@ function RollingDigit({
   const lift = lineH * 0.72;
   const baseline = lineH / 2 + fontSize * 0.34;
   const blurStd = Math.max(0.5, fontSize * 0.055);
+  const shadowOpacityValue = Math.max(0, Math.min(1, Number(shadowOpacity) || 0));
+  const hasShadow = Boolean(shadowColor) && shadowOpacityValue > 0;
+  const shadowStd = Math.max(0.5, Number(shadowBlur) || 0);
+  const shadowFilter = hasShadow && shadowStd > 0 ? `url(#shadow-${uid})` : undefined;
 
   const oldSharpProps = useAnimatedProps(() => ({
     y: baseline - lift * p.value,
@@ -187,11 +212,20 @@ function RollingDigit({
     y: baseline + lift * (1 - p.value),
     opacity: p.value * (1 - p.value),
   }));
+  const oldShadowProps = useAnimatedProps(() => ({
+    y: baseline + shadowOffsetY - lift * p.value,
+    opacity: shadowOpacityValue * (1 - p.value) * (1 - p.value),
+  }));
+  const newShadowProps = useAnimatedProps(() => ({
+    y: baseline + shadowOffsetY + lift * (1 - p.value),
+    opacity: shadowOpacityValue * p.value * p.value,
+  }));
 
   const animating = from !== to;
   const fadeId = `fade-${uid}`;
   const maskId = `mask-${uid}`;
   const blurId = `blur-${uid}`;
+  const shadowId = `shadow-${uid}`;
   const textProps = {
     x: width / 2,
     fontSize,
@@ -236,12 +270,57 @@ function RollingDigit({
             height={lineH * 3}>
             <FeGaussianBlur stdDeviation={[blurStd, blurStd]} edgeMode="duplicate" />
           </Filter>
+          {hasShadow ? (
+            <Filter
+              id={shadowId}
+              filterUnits="userSpaceOnUse"
+              x={-width}
+              y={-lineH}
+              width={width * 3}
+              height={lineH * 3}>
+              <FeGaussianBlur stdDeviation={[shadowStd, shadowStd]} edgeMode="duplicate" />
+            </Filter>
+          ) : null}
         </Defs>
         <G mask={`url(#${maskId})`}>
           {!animating ? (
-            to ? <SvgText {...textProps} y={baseline}>{to}</SvgText> : null
+            <>
+              {hasShadow && to ? (
+                <SvgText
+                  {...textProps}
+                  fill={shadowColor}
+                  y={baseline + shadowOffsetY}
+                  opacity={shadowOpacityValue}
+                  filter={shadowFilter}>
+                  {to}
+                </SvgText>
+              ) : null}
+              {to ? <SvgText {...textProps} y={baseline}>{to}</SvgText> : null}
+            </>
           ) : (
             <>
+              {hasShadow ? (
+                <>
+                  {from ? (
+                    <AnimatedSvgText
+                      {...textProps}
+                      fill={shadowColor}
+                      animatedProps={oldShadowProps as any}
+                      filter={shadowFilter}>
+                      {from}
+                    </AnimatedSvgText>
+                  ) : null}
+                  {to ? (
+                    <AnimatedSvgText
+                      {...textProps}
+                      fill={shadowColor}
+                      animatedProps={newShadowProps as any}
+                      filter={shadowFilter}>
+                      {to}
+                    </AnimatedSvgText>
+                  ) : null}
+                </>
+              ) : null}
               {from ? (
                 <>
                   <AnimatedSvgText

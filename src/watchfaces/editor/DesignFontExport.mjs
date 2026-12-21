@@ -19,6 +19,7 @@
 
 import { DESIGN_TYPE_DEFAULTS } from "./DesignComponentDefaults.mjs";
 import { WATCH_LANGUAGE_NAMES, WATCH_MONTH_LABELS, WATCH_WEEKDAY_LABELS, watchfaceDateLabels } from "./WatchfaceLanguages.mjs";
+import { DEFAULT_DATE_LANGUAGE } from "./DateLanguageDefaults.mjs";
 import { drawBatteryLevel } from "./DesignRenderIcons.mjs";
 import { clampIconScale } from "./IconSlot.mjs";
 import { cellSizeFromInk, digitInkBox, drawInkCentered, labelInkBox } from "./GlyphGeometry.mjs";
@@ -46,7 +47,7 @@ export const WEEK_MONTH_LANGUAGES = ["english", ...Object.keys(WATCH_LANGUAGE_NA
    这里只做「出字库帧」的薄包装，预览（DesignSample）读的是同一份。
    FX-1270：大小写形式（upper / title / full）取 `style.labelStyle`（上游 dateTypography）。 */
 function localeLabels(kind, language, labelStyle = "upper") {
-  return watchfaceDateLabels(kind, labelStyle, language || "english");
+  return watchfaceDateLabels(kind, labelStyle, language || DEFAULT_DATE_LANGUAGE);
 }
 
 /** 组件稳定的字库 id。只取组件 id，换字体不换 id（发布时整目录重画）。 */
@@ -393,7 +394,7 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
     const style = { ...(defaults.style || {}), ...(component.style || {}) };
     const binding = { ...(defaults.binding || {}), ...(component.binding || {}) };
     const fontSize = (Number(style.fontSize) || 40) * k;
-    const language = String(component?.binding?.language || "english");
+    const language = String(component?.binding?.language || DEFAULT_DATE_LANGUAGE);
     /* FX-1192：官方字体是**现成 PNG**，不再走浏览器栅格化。
        帧由 `ensureOfficialFonts()` 先按目标分辨率归一化好，这里只负责把它们
        铺成固件要的目录名（数字 = 基础 id；星期/月份 = `<id>__week|__month`）。

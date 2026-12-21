@@ -24,6 +24,7 @@ import { faceFromStyle, fontString, layoutText, drawLayout, shearOffsets, TEXT_A
 /* FX-1177：格子几何的唯一真源（与导出的 PNG 帧同一份算法）。 */
 import { applyFace, cellSizeFromInk, digitInkBox, fillTextSheared, inkCenteredOrigin, labelInkBox } from "./GlyphGeometry.mjs";
 import { watchfaceDateLabels } from "./WatchfaceLanguages.mjs";
+import { DEFAULT_DATE_LANGUAGE } from "./DateLanguageDefaults.mjs";
 import { effectPadding, hasEffects } from "./DesignRenderEffects.mjs";
 import { DESIGN_TYPE_DEFAULTS, DESIGN_SHAPE_KINDS, DESIGN_IMAGE_FITS, DESIGN_PROGRESS_KINDS, DESIGN_CHART_PAGES, DESIGN_CHART_SOURCES } from "./DesignComponentDefaults.mjs";
 import { DEFAULT_TEXT_STYLE } from "./DesignDefaults.mjs";
@@ -329,7 +330,7 @@ function paintDateLabels(ctx, info, text, kind, language) {
   if (!face.fontSize) return paintTextComponent(ctx, info, text);
   const scale = Number(info.scale) > 0 ? Number(info.scale) : 1;
   const canvasFace = { ...face, fontSize: face.fontSize * scale };
-  const labels = watchfaceDateLabels(kind, String(style.labelStyle || "upper"), String(language || "english"));
+  const labels = watchfaceDateLabels(kind, String(style.labelStyle || "upper"), String(language || DEFAULT_DATE_LANGUAGE));
   const ink = labelInkBox(ctx, canvasFace, labels.length ? labels : [text], { expandItalic: false });
   const base = cellSizeFromInk(ink);
   /* FX-1190：描边/阴影/发光要扩边，否则标签帧会裁掉效果。
@@ -656,7 +657,7 @@ function paintTemplateLabel(ctx, info, text, roleName) {
   if (!role) return null;
   const cell = templateCell(info, role);
   const pack = info.templateFonts;
-  const lang = String(info.binding?.language || "english");
+  const lang = String(info.binding?.language || DEFAULT_DATE_LANGUAGE);
   const frames = pack?.roles?.[roleName] ? role.frames : role.frames;
   /* 帧序：星期 周一=0，月份 JAN=0（与固件一致）。 */
   const index = Math.max(0, Math.min(frames.length - 1, Number(info.value?.stateIndex) || 0));
@@ -1440,7 +1441,7 @@ export const RENDER_PAINTERS = {
     const labels = part === "weekday"
       || (part === "month" && b.monthFormat === "labels");
     if (labels) {
-      const lang = String(b.language || "english");
+      const lang = String(b.language || DEFAULT_DATE_LANGUAGE);
       const roleName = part === "weekday" ? "week" : "month";
       /* FX-1192：官方字体是用户挑的另一套字形，优先于源模板。 */
       const official = paintOfficialLabel(ctx, info, text, roleName);

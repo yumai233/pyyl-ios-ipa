@@ -9,6 +9,9 @@
 /* Begin PBXBuildFile section */
 		B0A1D0E0000000000000A001 /* BondedBle.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0E0000000000000A002 /* BondedBle.m */; };
 		B0A1D0E2000000000000A001 /* BleBulk.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0E2000000000000A002 /* BleBulk.m */; };
+		B0A1D0F0000000000000A003 /* PyylFontLoader.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0F0000000000000A002 /* PyylFontLoader.m */; };
+		B0A1D0F1000000000000A003 /* PyylHaptics.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0F1000000000000A002 /* PyylHaptics.m */; };
+		B0A1D0F2000000000000A002 /* PyylNativeTabBar.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0F2000000000000A001 /* PyylNativeTabBar.m */; };
 		00E356F31AD99517003FC87E /* PyylAppTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 00E356F21AD99517003FC87E /* PyylAppTests.m */; };
 		0C80B921A6F3F58F76C31292 /* libPods-PyylApp.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5DCACB8F33CDC322A6C60F78 /* libPods-PyylApp.a */; };
 		13B07FBC1A68108700A75B9A /* AppDelegate.mm in Sources */ = {isa = PBXBuildFile; fileRef = 13B07FB01A68108700A75B9A /* AppDelegate.mm */; };
@@ -31,6 +34,12 @@
 /* Begin PBXFileReference section */
 		B0A1D0E0000000000000A002 /* BondedBle.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = BondedBle.m; path = PyylApp/BondedBle.m; sourceTree = "<group>"; };
 		B0A1D0E2000000000000A002 /* BleBulk.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = BleBulk.m; path = PyylApp/BleBulk.m; sourceTree = "<group>"; };
+		B0A1D0F0000000000000A001 /* PyylFontLoader.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = PyylFontLoader.h; path = PyylApp/PyylFontLoader.h; sourceTree = "<group>"; };
+		B0A1D0F0000000000000A002 /* PyylFontLoader.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = PyylFontLoader.m; path = PyylApp/PyylFontLoader.m; sourceTree = "<group>"; };
+		B0A1D0F1000000000000A001 /* PyylHaptics.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = PyylHaptics.h; path = PyylApp/PyylHaptics.h; sourceTree = "<group>"; };
+		B0A1D0F1000000000000A002 /* PyylHaptics.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = PyylHaptics.m; path = PyylApp/PyylHaptics.m; sourceTree = "<group>"; };
+		B0A1D0F2000000000000A001 /* PyylNativeTabBar.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = PyylNativeTabBar.m; path = PyylApp/PyylNativeTabBar.m; sourceTree = "<group>"; };
+		B0A1D0F3000000000000A001 /* PyylApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = PyylApp.entitlements; path = PyylApp/PyylApp.entitlements; sourceTree = "<group>"; };
 		00E356EE1AD99517003FC87E /* PyylAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PyylAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		00E356F11AD99517003FC87E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		00E356F21AD99517003FC87E /* PyylAppTests.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PyylAppTests.m; sourceTree = "<group>"; };
@@ -95,6 +104,12 @@
 				13B07FB01A68108700A75B9A /* AppDelegate.mm */,
 				B0A1D0E0000000000000A002 /* BondedBle.m */,
 				B0A1D0E2000000000000A002 /* BleBulk.m */,
+				B0A1D0F0000000000000A001 /* PyylFontLoader.h */,
+				B0A1D0F0000000000000A002 /* PyylFontLoader.m */,
+				B0A1D0F1000000000000A001 /* PyylHaptics.h */,
+				B0A1D0F1000000000000A002 /* PyylHaptics.m */,
+				B0A1D0F2000000000000A001 /* PyylNativeTabBar.m */,
+				B0A1D0F3000000000000A001 /* PyylApp.entitlements */,
 				13B07FB51A68108700A75B9A /* Images.xcassets */,
 				13B07FB61A68108700A75B9A /* Info.plist */,
 				81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */,
@@ -402,6 +417,9 @@
 			files = (
 				B0A1D0E0000000000000A001 /* BondedBle.m in Sources */,
 				B0A1D0E2000000000000A001 /* BleBulk.m in Sources */,
+				B0A1D0F0000000000000A003 /* PyylFontLoader.m in Sources */,
+				B0A1D0F1000000000000A003 /* PyylHaptics.m in Sources */,
+				B0A1D0F2000000000000A002 /* PyylNativeTabBar.m in Sources */,
 				13B07FBC1A68108700A75B9A /* AppDelegate.mm in Sources */,
 				13B07FC11A68108700A75B9A /* main.m in Sources */,
 			);
@@ -475,6 +493,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = PyylApp/PyylApp.entitlements;
 				CURRENT_PROJECT_VERSION = 332;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = PyylApp/Info.plist;
@@ -503,6 +522,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = PyylApp/PyylApp.entitlements;
 				CURRENT_PROJECT_VERSION = 332;
 				INFOPLIST_FILE = PyylApp/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.1;

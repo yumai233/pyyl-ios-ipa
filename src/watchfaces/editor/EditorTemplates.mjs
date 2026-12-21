@@ -10,6 +10,7 @@
      · 每套组件 id 唯一、z 连续、stats 如实；
      · 「随机」= 从非空模板里随机 + 换一套自有配色（配色由壳层传进来，避免第二份色表）。
    ============================================================ */
+import { DEFAULT_DATE_LANGUAGE } from './DateLanguageDefaults.mjs';
 import { starterDesign } from "./DesignStarter.mjs";
 import { DESIGN_TYPE_DEFAULTS } from "./DesignComponentDefaults.mjs";
 
@@ -46,7 +47,7 @@ function component(type, id, box, binding, style) {
 }
 
 const TIME_BINDING = { part: "hourMinute", hour24: true, showSeconds: false };
-const DATE_BINDING = { part: "monthDay", monthFormat: "digits", language: "english", showWeekday: false };
+const DATE_BINDING = { part: "monthDay", monthFormat: "digits", language: DEFAULT_DATE_LANGUAGE, showWeekday: false };
 
 function minimalComponents() {
   return [

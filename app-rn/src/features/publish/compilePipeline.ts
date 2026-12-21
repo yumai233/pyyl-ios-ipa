@@ -17,6 +17,7 @@
 import RNFS from 'react-native-fs';
 import {decodeBase64, encodeBase64} from '../../data/local/base64';
 import {PUBLISH_MODELS} from '../../domain/publishModels';
+import { DEFAULT_DATE_LANGUAGE } from '../../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
 import {buildProjectPackage} from '../../editor-core/package.mjs';
 import {componentOfLayer, componentsOfLayer, designJsonFromEditor, simpleBackgroundZoom, metricIconAssetBase, buildHybridDesignFromSource as buildHybridDesignFromSourceCore, AOD_BG_IMAGE_ID, customBatteryFramesOfDesign} from '../../editor-core/designFromEditor.mjs';
 import {sourceSnapshotRequirement} from '../../editor-core/SourceEditModel.mjs';
@@ -1641,7 +1642,7 @@ export async function compileFullProject(
          这里把主键换成该组件选中语言（如 chinese）的归一化帧，否则编译封面/缩略图又显示英文星期。 */
       for (const comp of Array.isArray(previewPayload.design?.components) ? previewPayload.design.components : []) {
         if (!comp || comp.type !== 'date') continue;
-        const lang = String(comp.binding?.language || 'english');
+        const lang = String(comp.binding?.language || DEFAULT_DATE_LANGUAGE);
         if (!lang || lang === 'english') continue;
         const langEntry = previewPlan.officialFonts?.[`${String(comp.id || '')}:${previewDateRole(comp)}:${lang}`];
         if (!langEntry?.dataUrls?.length) continue;

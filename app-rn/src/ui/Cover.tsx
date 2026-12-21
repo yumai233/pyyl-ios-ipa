@@ -26,7 +26,7 @@ type Props = {
  * 一屏 8~12 张卡就是十几套动画节点 + 每次图片解码都触发 JS 回调，快速滑过屏幕时卡顿/掉帧。
  * 现在直接原生 Image（fadeDuration=0、resizeMethod=resize），不再挂任何动画节点。
  */
-export function Cover({
+function CoverImpl({
   coverUrl,
   palette,
   seed = 'pyyl',
@@ -69,5 +69,9 @@ export function Cover({
     />
   );
 }
+
+/* FX-2700：列表/详情高频复用的封面做浅比较 memo；父级收藏/计数刷新不重挂 Image。 */
+export const Cover = React.memo(CoverImpl);
+Cover.displayName = 'Cover';
 
 export const coverRadius = radius;

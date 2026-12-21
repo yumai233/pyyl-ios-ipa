@@ -15,16 +15,14 @@ import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import Animated, {
-  cancelAnimation,
   type SharedValue,
   useAnimatedStyle,
   useSharedValue,
-  withRepeat,
   withTiming,
 } from 'react-native-reanimated';
-import Svg, {Path} from 'react-native-svg';
+import Svg, {Defs, FeColorMatrix, Filter, Image as SvgImage} from 'react-native-svg';
 import {colors, radius, space} from '../../design/tokens';
-import {dur, easing, motionMs} from '../../design/motion';
+import {easing, motionMs} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
@@ -41,9 +39,17 @@ import {listSlotFaces, rememberSlotFace, type SlotFace} from '../../data/local/s
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
 import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
 import {useWatchConnection} from '../../ble/useWatchConnection';
-import type {InstallPhase} from '../../ble/transport';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {trackInstallStep} from '../../app/appStats';
+import {
+  advanceInstallProgress,
+  completeInstallProgress,
+  failInstallProgress,
+  startInstallSending,
+  useInstallProgress,
+} from './installProgress';
+import {transportPhaseToInstall} from './installPhaseMap';
+import {InstallProgressBar} from './InstallProgressBar';
 import {sha256Hex} from '../../engine/sha256';
 import {
   INSTALL_VERIFICATION,
@@ -57,6 +63,9 @@ const EMPTY = 0xffffffff;
 const slotEmpty = (id: number | undefined) => id === undefined || (id >>> 0) === EMPTY;
 
 type Stage = 'choose' | 'sending' | 'done';
+
+/** FX-2697：进度停滞超过这个时长就提示用户不要退出、正在努力传输中。 */
+const STUCK_HINT_MS = 6000;
 
 export function InstallScreen() {
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
@@ -82,15 +91,19 @@ export function InstallScreen() {
   const [loadingSlots, setLoadingSlots] = useState(false);
   const [selected, setSelected] = useState(0);
   const [stage, setStage] = useState<Stage>('choose');
-  const [pct, setPct] = useState(0);
-  /** Link 同款阶段：auth → slot → transfer → verify（安装屏只负责发送，安装包在进屏前已准备好）。 */
-  const [sendPhase, setSendPhase] = useState<InstallPhase>('auth');
+  /* FX-2698：整条安装（准备→资源→编译→文件→连接→传输→确认→完成）共用同一份连续进度；发送页不重置。 */
+  const installProgress = useInstallProgress();
+  const pct = installProgress.percent;
   const [autoPending, setAutoPending] = useState(route.params?.autoStart === true);
   const [error, setError] = useState('');
   /* 第 16 轮：区分「传输已被手表确认」与「槽位清单已看到新 faceId」——都不是屏幕显示正确的证明。 */
   const [verification, setVerification] = useState('');
   const [warn, setWarn] = useState('');
   const [cancelRequested, setCancelRequested] = useState(false);
+  const [stuckHint, setStuckHint] = useState(false);
+  const progressAtRef = useRef(Date.now());
+  const lastAttemptSlotRef = useRef<number | null>(null);
+  const lastPctRef = useRef(0);
   const cancelRef = useRef(false);
   const [scanVisible, setScanVisible] = useState(false);
   const [bindOpen, setBindOpen] = useState(false);
@@ -161,10 +174,6 @@ export function InstallScreen() {
     }, [connected, loadSlots]),
   );
 
-  const usedCount = useMemo(
-    () => (slots ? slots.filter(id => !slotEmpty(id)).length : 0),
-    [slots],
-  );
   const selectedEmpty = slotEmpty(slots?.[selected]);
 
   const install = useCallback(
@@ -206,14 +215,19 @@ export function InstallScreen() {
       /* FX-2323（对齐 Link）：进入本屏前安装包已经下载/编译好；这里只有发送 + 核对一条进度。
          进度弧 0..100 完全按 BLE 真实 sent/total（每发完一块推进），不再混入下载/编译阶段。 */
       setStage('sending');
-      setPct(0);
-      setSendPhase('auth');
+      lastAttemptSlotRef.current = slot;
+      /* 从编辑器准备阶段过来：接着暂停的进度继续（不归零）；独立进安装屏则从连接准备开始。 */
+      startInstallSending(route.params?.resumePrepare === true);
+      setStuckHint(false);
+      progressAtRef.current = Date.now();
+      lastPctRef.current = 0;
       const sendStartedAt = Date.now();
       let lastPhase = '';
       track('send_start', {ok: true, message: `slot=${slot};target=${trackTarget}`});
       try {
         const bin = await files.readPackage(designId);
         if (!bin) throw new Error('安装包还没准备好，请返回作品页重新点「安装」');
+        advanceInstallProgress('connect', 0.1);
         /* 第 16 轮：交给传输层之前核对「缓存包 → 当前手表目标 → 摘要」，旧缓存（别的机型）/损坏缓存
            在写任何 BLE 数据之前就拒绝；封装（HF 文件头/块头）由传输层按共享计划生成，与净载荷分开算摘要。 */
         const digest = sha256Hex(bin);
@@ -235,6 +249,7 @@ export function InstallScreen() {
           ok: true,
           message: `target=${trackTarget || 'unknown'};sha256=${digest};bytes=${bin.length};meta=${meta?.version || 'legacy'};slot=${slot}`,
         });
+        advanceInstallProgress('connect', 0.25);
         /* 2026-12-15（对齐 Link）：把加载槽位时的 faceId 作为预期值交给传输层，
            写入前再读一次槽位，若期间被手表/别的 App 改了就不覆盖；占用槽必须确认覆盖。 */
         const slotId = (slots?.[slot] ?? EMPTY) >>> 0;
@@ -246,7 +261,11 @@ export function InstallScreen() {
           knownSlots: slots ?? undefined,
           shouldCancel: () => cancelRef.current,
           onStage: phase => {
-            setSendPhase(phase);
+            /* 阶段名只进内部埋点/日志；普通界面始终只显示「安装中」。 */
+            const mapped = transportPhaseToInstall(phase);
+            advanceInstallProgress(mapped.phase, mapped.ratio);
+            progressAtRef.current = Date.now();
+            setStuckHint(false);
             if (phase !== lastPhase) {
               lastPhase = phase;
               track(`phase_${phase}`, {ok: true});
@@ -254,7 +273,13 @@ export function InstallScreen() {
           },
           onProgress: (sent, total) => {
             const ratio = total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0;
-            setPct(Math.max(0, Math.min(100, Math.round(ratio * 100))));
+            advanceInstallProgress('transfer', ratio);
+            const nextPct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+            if (nextPct !== lastPctRef.current) {
+              lastPctRef.current = nextPct;
+              progressAtRef.current = Date.now();
+              setStuckHint(false);
+            }
           },
         });
         const resultAny = result as unknown as Record<string, any>;
@@ -270,7 +295,7 @@ export function InstallScreen() {
           ms: spendMs,
           message: `verification=${confirmKind};slot=${result.slot};sha256=${digest};wrapper=${resultAny.fileBytes ?? 0};blocks=${resultAny.blockCount ?? 0};resends=${resultAny.resends ?? 0};kbs=${kbs};prio=${prio}`,
         });
-        setPct(100);
+        advanceInstallProgress('verify', 0.9);
         setVerification(confirmKind);
         const deviceId = bleSession.connected?.id || '';
         /* 2026-12-15：安装页没带 coverUrl 时，从草稿里补封面（完整编辑器/旧入口都能记住槽位图）。 */
@@ -296,6 +321,7 @@ export function InstallScreen() {
           track('installed_mark_fail', {ok: false, message: e instanceof Error ? e.message : String(e)});
         }
         if (warnings.length) setWarn(`手表已确认这个槽位，但本机${warnings.join('、')}没保存成功；不影响手表上的表盘。`);
+        completeInstallProgress();
         setStage('done');
       } catch (e) {
         const info = classifyInstallError(e);
@@ -304,11 +330,19 @@ export function InstallScreen() {
           ms: Date.now() - sendStartedAt,
           message: `${info.code || info.kind}: ${info.message}`,
         });
-        if (info.kind === 'cancelled') setError('已取消发送，安装没有完成。请重新连接手表后再试。');
-        else if (info.kind === 'disconnected') setError('传输中手表断开了，安装没有完成。请重新连接后重试。');
-        else if (info.kind === 'timeout') setError(`传输超时，安装没有完成：${info.message}`);
-        else setError(info.message);
+        const failureMessage =
+          info.kind === 'cancelled'
+            ? '已取消发送，安装没有完成。请重新连接手表后再试。'
+            : info.kind === 'disconnected'
+              ? '传输中手表断开了，安装没有完成。请重新连接后重试。'
+              : info.kind === 'timeout'
+                ? `传输超时，安装没有完成：${info.message}`
+                : info.message;
+        /* 失败立刻停在当前进度（不补 100、不伪造），在槽位页给可理解原因 + 重试/重连。 */
+        failInstallProgress(failureMessage);
+        setError(failureMessage);
         setStage('choose');
+        setStuckHint(false);
         setCancelRequested(false);
         /* 如果还没开始写块就失败（认证 / 槽位已变），链路还在：立即重读槽位让用户看到最新状态。 */
         if (bleSession.connected) void loadSlots();
@@ -367,15 +401,7 @@ export function InstallScreen() {
   };
 
   const title = nameReady ? `安装 ${cleanName}` : '安装表盘';
-  const sendingTitle =
-    sendPhase === 'transfer'
-      ? `正在发送到槽位 ${selected + 1}`
-      : sendPhase === 'slot'
-        ? '正在读取手表槽位…'
-        : sendPhase === 'auth'
-          ? '正在确认手表授权…'
-          : '正在准备发送…';
-  const sendingHint = '请保持应用打开，不要退出。';
+  const sendingHint = stuckHint ? '请不要退出，正在努力传输中…' : '请保持应用打开，不要退出。';
 
   if (stage === 'sending' || stage === 'done') {
     return (
@@ -383,7 +409,7 @@ export function InstallScreen() {
         <View style={styles.simpleHead}>
           {stage === 'done' ? <BackButton onPress={() => nav.goBack()} /> : <View style={styles.backBtn} />}
           <Text variant="secondary" weight="700">
-            {stage === 'done' ? '安装完成' : '正在发送'}
+            {stage === 'done' ? '安装完成' : '安装中'}
           </Text>
           <View style={styles.backBtn} />
         </View>
@@ -416,9 +442,25 @@ export function InstallScreen() {
           ) : (
             <>
               <Text variant="title" weight="700" align="center" style={styles.sendingTitle}>
-                {sendingTitle}
+                安装中
               </Text>
-              <Text variant="label" color="muted2" align="center" style={styles.sendingHint}>
+              <View style={styles.sendingProgress}>
+                <InstallProgressBar
+                  percent={installProgress.percent}
+                  shimmer={installProgress.status === 'running' && installProgress.atCeiling}
+                  height={10}
+                />
+                <Text variant="secondary" weight="700" align="center" style={styles.sendingPct}>
+                  {installProgress.percent}%
+                </Text>
+              </View>
+              <Text
+                variant="label"
+                color={stuckHint ? 'accent' : 'muted2'}
+                weight={stuckHint ? '700' : '400'}
+                align="center"
+                style={styles.sendingHint}
+                accessibilityLiveRegion="polite">
                 {sendingHint}
               </Text>
               <Button
@@ -465,7 +507,7 @@ export function InstallScreen() {
         {conn.connected ? (
           <View style={styles.targetHero}>
             <WatchModel
-              size={172}
+              size={224}
               modelNumber={conn.connected.info?.modelNumber}
               deviceName={conn.connected.name}
               targetHardware={conn.connected.target?.hardware}
@@ -526,9 +568,6 @@ export function InstallScreen() {
 
         {conn.connected ? (
           <>
-            <Text variant="caption" color="muted" style={styles.lead}>
-              选择在 {conn.connected.target?.label || conn.connected.name} 上的安装位置。
-            </Text>
             <View style={styles.slotCard}>
               {slots ? (
                 rows.map((row, rowIndex) => (
@@ -590,7 +629,7 @@ export function InstallScreen() {
                 <View style={styles.slotLoading}>
                   <ActivityIndicator size="small" color={colors.accent} />
                   <Text variant="label" color="muted2" style={styles.slotLoadingText}>
-                    正在读取手表槽位…
+                    安装中…
                   </Text>
                 </View>
               ) : (
@@ -625,11 +664,6 @@ export function InstallScreen() {
                   : `槽位 ${selected + 1} 已经有表盘，安装会覆盖它。`}
               </Text>
             ) : null}
-            {slots && !slotsError && usedCount >= slots.length ? (
-              <Text variant="label" color="muted2" style={styles.fullNote}>
-                这 ${slots.length} 个槽位都占满了 —— 直接点一个槽位就能用新表盘替换它，不需要先删表盘。
-              </Text>
-            ) : null}
             {/* FX-2689：槽位选完，紧接着就是安装动作（不再在屏幕底部另挂一条固定的 footer）。 */}
             <Button
               label={selectedEmpty ? `安装到槽位 ${selected + 1}` : `覆盖槽位 ${selected + 1} 的表盘`}
@@ -643,9 +677,33 @@ export function InstallScreen() {
         ) : null}
 
         {error ? (
-          <Text variant="label" color="err" style={styles.error}>
-            {error}
-          </Text>
+          <View style={styles.errorBox} accessibilityRole="alert">
+            <Text variant="label" color="err" style={styles.error}>
+              {error}
+            </Text>
+            {lastAttemptSlotRef.current != null && slots ? (
+              <View style={styles.errorActions}>
+                <Button
+                  label="重试安装"
+                  variant="secondary"
+                  style={styles.errorBtn}
+                  onPress={() => {
+                    const slot = lastAttemptSlotRef.current;
+                    if (slot != null) {
+                      if (slotEmpty(slots[slot])) void install(slot);
+                      else confirmOverwrite(slot);
+                    }
+                  }}
+                />
+                <Button
+                  label="重新连接手表"
+                  variant="secondary"
+                  style={styles.errorBtn}
+                  onPress={() => setScanVisible(true)}
+                />
+              </View>
+            ) : null}
+          </View>
         ) : null}
       </ScrollView>
 
@@ -677,10 +735,10 @@ export function InstallScreen() {
 }
 
 /**
- * FX-2689：安装动画 = 真实机模居中 + 屏孔内「置灰表盘 / 水位上升彩色表盘 / 居中百分比」。
- * - 屏孔底下是置灰的待安装表盘预览；
- * - 水位从下往上升，水位以下的表盘是有颜色的，水面有湍湍流动的双层水波；
- * - 百分比数字在表盘正中，百分号静止；不再画外侧橙色进度环，也没有勾/光晕/阴影层。
+ * FX-2689 / FX-2697：安装动画 = 真实机模居中 + 屏孔内「纯黑白表盘 / 水平线上升揭出彩色表盘 / 居中百分比」。
+ * - 未经过的区域保持纯黑白（去饱和），经过的区域显示原色；
+ * - 去掉水波纹，只剩一条水平直边从下往上升；
+ * - 百分比数字与百分号作为一体居中，并带阴影；不再画外侧橙色进度环。
  */
 const FACE_ART_SCREEN = 2040;
 const FACE_ART_FACE = 820;
@@ -701,13 +759,13 @@ function InstallDial({
   targetHardware?: string;
 }) {
   const {width: windowWidth} = useWindowDimensions();
-  const watchSize = Math.max(220, Math.min(300, Math.round(windowWidth * 0.8)));
+  const watchSize = Math.max(260, Math.min(340, Math.round(windowWidth * 0.88)));
   const faceSize = (watchSize * FACE_ART_FACE) / FACE_ART_SCREEN;
-  const numberFont = Math.max(30, Math.min(48, Math.round(faceSize * 0.4)));
+  const numberFont = Math.max(32, Math.min(54, Math.round(faceSize * 0.4)));
   const progress = useSharedValue(0);
 
   useEffect(() => {
-    /* 进度按「当前值 → 新值」补间，水位/颜色跟着真实百分比连续上涨。 */
+    /* 进度按「当前值 → 新值」补间，水平切口/颜色跟着真实百分比连续上涨。 */
     const target = stage === 'done' ? 1 : Math.max(0, Math.min(100, pct)) / 100;
     progress.value = withTiming(target, {
       duration: motionMs(stage === 'done' ? 280 : 320),
@@ -725,7 +783,7 @@ function InstallDial({
           targetHardware={targetHardware}
           faceUri={coverUrl}
           renderFaceOverlay={({width, height}) => (
-            <InstallWaterOverlay
+            <InstallRevealOverlay
               width={width}
               height={height}
               progress={progress}
@@ -741,7 +799,40 @@ function InstallDial({
   );
 }
 
-function InstallWaterOverlay({
+function GrayscaleFace({
+  width,
+  height,
+  coverUrl,
+}: {
+  width: number;
+  height: number;
+  coverUrl?: string;
+}) {
+  if (!coverUrl) {
+    return <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.grayscaleFallback]} />;
+  }
+  const filterId = 'installFaceGrayscale';
+  return (
+    <Svg width={width} height={height} style={StyleSheet.absoluteFill} viewBox={`0 0 ${width} ${height}`}>
+      <Defs>
+        <Filter id={filterId} x="0" y="0" width={width} height={height} filterUnits="userSpaceOnUse">
+          <FeColorMatrix type="saturate" values="0" />
+        </Filter>
+      </Defs>
+      <SvgImage
+        href={{uri: coverUrl}}
+        x={0}
+        y={0}
+        width={width}
+        height={height}
+        preserveAspectRatio="xMidYMid slice"
+        filter={`url(#${filterId})`}
+      />
+    </Svg>
+  );
+}
+
+function InstallRevealOverlay({
   width,
   height,
   progress,
@@ -758,14 +849,17 @@ function InstallWaterOverlay({
   showNumber: boolean;
   pct: number;
 }) {
+  /* FX-2697：水平直边从下往上推进；条还没经过的区域只看黑白原图，经过的区域才露原色。 */
   const fillStyle = useAnimatedStyle(() => ({
     height: Math.max(0, Math.min(height, height * progress.value)),
   }));
+  const edgeStyle = useAnimatedStyle(() => ({
+    opacity: progress.value >= 0.999 ? 0 : progress.value > 0.002 ? 0.9 : 0,
+  }));
   return (
-    <View style={[styles.waterStage, {width, height, borderRadius: width / 2}]}>
-      {/* 置灰的表盘预览：留在水下彩色层后面。 */}
-      <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.greyWash]} />
-      <Animated.View pointerEvents="none" style={[styles.waterClip, {width}, fillStyle]}>
+    <View style={[styles.revealStage, {width, height, borderRadius: width / 2}]}>
+      <GrayscaleFace width={width} height={height} coverUrl={coverUrl} />
+      <Animated.View pointerEvents="none" style={[styles.revealClip, {width}, fillStyle]}>
         {coverUrl ? (
           <Image
             source={{uri: coverUrl}}
@@ -773,10 +867,9 @@ function InstallWaterOverlay({
             resizeMode="cover"
           />
         ) : (
-          <View style={[StyleSheet.absoluteFill, styles.waterColorFallback]} />
+          <View style={[StyleSheet.absoluteFill, styles.colorFallback]} />
         )}
-        <View pointerEvents="none" style={[StyleSheet.absoluteFill, styles.waterTint]} />
-        <WaterWaves width={width} />
+        <Animated.View pointerEvents="none" style={[styles.revealEdge, edgeStyle]} />
       </Animated.View>
       {showNumber ? (
         <View pointerEvents="none" style={styles.faceNumber}>
@@ -787,70 +880,21 @@ function InstallWaterOverlay({
   );
 }
 
-function buildWavePath(w: number, h: number, wavelength: number, amp: number): string {
-  const half = Math.max(8, wavelength / 2);
-  let d = `M0 ${h / 2}`;
-  let x = 0;
-  let dir = -1;
-  while (x < w + half) {
-    d += ` Q ${x + half / 2} ${h / 2 + dir * amp} ${x + half} ${h / 2}`;
-    x += half;
-    dir *= -1;
-  }
-  return `${d} L ${x} ${h} L 0 ${h} Z`;
-}
-
-function WaterWaves({width}: {width: number}) {
-  const period = Math.max(22, Math.round(width / 2));
-  const waveWidth = width + period * 2;
-  const waveH = Math.max(10, Math.round(width * 0.11));
-  const backX = useSharedValue(0);
-  const frontX = useSharedValue(-period);
-
-  useEffect(() => {
-    backX.value = 0;
-    backX.value = withRepeat(
-      withTiming(-period, {duration: motionMs(dur.waterBack), easing: easing.linear}),
-      -1,
-      false,
-    );
-    frontX.value = -period;
-    frontX.value = withRepeat(
-      withTiming(0, {duration: motionMs(dur.waterFront), easing: easing.linear}),
-      -1,
-      false,
-    );
-    return () => {
-      cancelAnimation(backX);
-      cancelAnimation(frontX);
-    };
-  }, [backX, frontX, period]);
-
-  const backStyle = useAnimatedStyle(() => ({transform: [{translateX: backX.value}]}));
-  const frontStyle = useAnimatedStyle(() => ({transform: [{translateX: frontX.value}]}));
-
-  return (
-    <View pointerEvents="none" style={styles.waveWrap}>
-      <Animated.View style={[styles.waveLayer, {width: waveWidth, height: waveH}, backStyle]}>
-        <Svg width={waveWidth} height={waveH} viewBox={`0 0 ${waveWidth} ${waveH}`}>
-          <Path d={buildWavePath(waveWidth, waveH, period, waveH * 0.32)} fill="rgba(126, 214, 255, 0.55)" />
-        </Svg>
-      </Animated.View>
-      <Animated.View style={[styles.waveLayer, styles.waveLayerFront, {width: waveWidth, height: waveH}, frontStyle]}>
-        <Svg width={waveWidth} height={waveH} viewBox={`0 0 ${waveWidth} ${waveH}`}>
-          <Path d={buildWavePath(waveWidth, waveH, period * 1.25, waveH * 0.22)} fill="rgba(221, 247, 255, 0.58)" />
-        </Svg>
-      </Animated.View>
-    </View>
-  );
-}
-
 /**
- * 居中等宽百分比：数字位独立滚动 + 渐变遮罩 + 渐进模糊；百分号静止，不参与动画。
- * 固定 3 个数字位（000%），9% → 10% → 100% 时百分号始终在同一位置。
+ * FX-2697：数字 + 百分号作为一体按实际宽度整体居中（不再预留固定 3 位把 % 钉在固定位置），
+ * 数字与百分号都带阴影。
  */
 function Odometer({value, fontSize = 56}: {value: number; fontSize?: number}) {
   const target = Math.max(0, Math.min(100, Math.round(value)));
+  const shadowY = Math.max(1, Math.round(fontSize * 0.055));
+  const shadowBlur = Math.max(1, Math.round(fontSize * 0.055));
+  const percentStyle = {
+    fontSize: Math.round(fontSize * 0.62),
+    lineHeight: Math.round(fontSize * 1.16),
+    textShadowColor: 'rgba(0, 0, 0, 0.62)',
+    textShadowOffset: {width: 0, height: shadowY},
+    textShadowRadius: shadowBlur,
+  };
   return (
     <View style={styles.numberRow} pointerEvents="none">
       <RollingDigits
@@ -858,17 +902,13 @@ function Odometer({value, fontSize = 56}: {value: number; fontSize?: number}) {
         fontSize={fontSize}
         color="#FFFFFF"
         weight="800"
-        reserveDigits={3}
         duration={motionMs(280)}
+        shadowColor="#000000"
+        shadowOpacity={0.62}
+        shadowOffsetY={shadowY}
+        shadowBlur={shadowBlur}
       />
-      <Text
-        allowFontScaling={false}
-        style={[
-          styles.percentSign,
-          {fontSize: Math.round(fontSize * 0.62), lineHeight: Math.round(fontSize * 1.16)},
-        ]}>
-        %
-      </Text>
+      <Text allowFontScaling={false} style={[styles.percentSign, percentStyle]}>%</Text>
     </View>
   );
 }
@@ -953,24 +993,34 @@ const styles = StyleSheet.create({
   slotNote: {marginTop: space.m, lineHeight: 20},
   retrySlots: {marginTop: space.s},
   installAction: {marginTop: space.l},
-  fullNote: {marginTop: space.xs, lineHeight: 18},
-  error: {marginTop: space.s},
+  error: {textAlign: 'center', lineHeight: 19},
+  errorBox: {
+    marginTop: space.m,
+    paddingHorizontal: space.m,
+    paddingVertical: space.m,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.err,
+    backgroundColor: colors.panel,
+    gap: space.s,
+  },
+  errorActions: {flexDirection: 'row', gap: space.s},
+  errorBtn: {flex: 1},
   sendingBody: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.xl},
   dialBlock: {alignItems: 'center', justifyContent: 'center'},
-  waterStage: {overflow: 'hidden', alignItems: 'center', justifyContent: 'center'},
-  greyWash: {backgroundColor: 'rgba(86, 90, 96, 0.58)'},
-  waterClip: {position: 'absolute', left: 0, bottom: 0, overflow: 'hidden'},
-  waterColorFallback: {backgroundColor: 'rgba(74, 174, 232, 0.72)'},
-  waterTint: {backgroundColor: 'rgba(74, 174, 232, 0.10)'},
-  waveWrap: {position: 'absolute', left: 0, right: 0, top: -1, height: 20},
-  waveLayer: {position: 'absolute', left: 0, top: 0},
-  waveLayerFront: {top: 2},
+  revealStage: {overflow: 'hidden', alignItems: 'center', justifyContent: 'center', backgroundColor: '#000000'},
+  grayscaleFallback: {backgroundColor: '#6B6B6B'},
+  colorFallback: {backgroundColor: 'rgba(74, 174, 232, 0.72)'},
+  revealClip: {position: 'absolute', left: 0, bottom: 0, overflow: 'hidden'},
+  revealEdge: {position: 'absolute', left: 0, right: 0, top: 0, height: 2, backgroundColor: 'rgba(255, 255, 255, 0.92)'},
   faceNumber: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
   numberRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
-  percentSign: {color: '#FFFFFF', fontWeight: '800', marginLeft: 2, includeFontPadding: false},
+  percentSign: {color: '#FFFFFF', fontWeight: '800', marginLeft: 1, includeFontPadding: false},
   sendingTitle: {marginTop: space.xl},
+  sendingProgress: {width: '100%', maxWidth: 300, marginTop: space.l},
+  sendingPct: {marginTop: space.s, fontVariant: ['tabular-nums']},
   sendingMeta: {marginTop: space.s, lineHeight: 20},
-  sendingHint: {marginTop: space.xl},
+  sendingHint: {marginTop: space.xl, paddingHorizontal: space.m},
   doneBtn: {marginTop: space.xxl, alignSelf: 'stretch'},
   cancelBtn: {marginTop: space.xl, alignSelf: 'stretch'},
 });

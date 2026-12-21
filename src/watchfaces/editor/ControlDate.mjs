@@ -20,6 +20,7 @@
    ============================================================ */
 import { ALL_LANG_PREFIXES, LANG_DISPLAY } from "./ZhRefs.mjs";
 import { watchfaceDateLabels } from "./WatchfaceLanguages.mjs";
+import { DEFAULT_DATE_LANGUAGE } from "./DateLanguageDefaults.mjs";
 import { DESIGN_CONTROL_METRICS } from "./DesignComponentDefaults.mjs";
 
 /** 有真实包证据的语言（11 种）。顺序跟 ZhRefs 的稳定顺序一致。 */
@@ -51,7 +52,7 @@ export function controlDateLanguageInfo(binding) {
   /* 控件槽自己选的语言优先；没有就沿用组件上的 `language`（日期组件/旧稿可能有）。 */
   const requested = String(binding?.controlDateLanguage || binding?.language || "").trim();
   if (CONTROL_DATE_LANGS.includes(requested)) return { lang: requested, requested, disabled: false };
-  if (!requested) return { lang: "english", requested: "", disabled: false };
+  if (!requested) return { lang: DEFAULT_DATE_LANGUAGE, requested: "", disabled: false };
   return { lang: "chinese", requested, disabled: true };
 }
 
@@ -90,7 +91,7 @@ export function controlDateBoxes(box) {
 const pad2 = (n) => String(Math.max(0, Number(n) || 0)).padStart(2, "0");
 
 /** 当前时刻在某种语言下的星期 / 月 / 日（预览与编译样例共用）。 */
-export function controlDatePartsAt(at, language = "english", labelStyle = "upper") {
+export function controlDatePartsAt(at, language = DEFAULT_DATE_LANGUAGE, labelStyle = "upper") {
   const date = at instanceof Date && Number.isFinite(at.getTime()) ? at : new Date();
   const lang = CONTROL_DATE_LANGS.includes(String(language)) ? String(language) : "chinese";
   const weekIndex = (date.getUTCDay() + 6) % 7;

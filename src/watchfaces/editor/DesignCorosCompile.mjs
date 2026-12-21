@@ -18,6 +18,7 @@
      · info.json / config.txt 不写任何当前时间；
      · 同一设计包字节两次编译必须逐字节一致（fx1149 钉住）。
    ============================================================ */
+import { DEFAULT_DATE_LANGUAGE } from './DateLanguageDefaults.mjs';
 import crypto from "node:crypto";
 import { readZipEntries, writeZipDeflate, crc32of } from "../../backup/ZipReader.mjs";
 import { validateDesignPackage } from "./DesignValidate.mjs";
@@ -1507,10 +1508,10 @@ export function buildCorosConfig({
       || resolveComponentFont(c, "month", "date", style, s, fonts, fontsUsed, aod, language, monthOptions(language)).value;
     /* 预览/校验只需要一个样本语言；真正写 config 时逐语言取各自字库。 */
     const sampleWeek = b.showWeekday || b.part === "weekday"
-      ? resolveComponentFont(c, "week", "date", style, s, fonts, fontsUsed, aod, "english", weekOptions("english"))
+      ? resolveComponentFont(c, "week", "date", style, s, fonts, fontsUsed, aod, DEFAULT_DATE_LANGUAGE, weekOptions(DEFAULT_DATE_LANGUAGE))
       : digitFont;
     const sampleMonth = labels
-      ? resolveComponentFont(c, "month", "date", style, s, fonts, fontsUsed, aod, "english", monthOptions("english"))
+      ? resolveComponentFont(c, "month", "date", style, s, fonts, fontsUsed, aod, DEFAULT_DATE_LANGUAGE, monthOptions(DEFAULT_DATE_LANGUAGE))
       : digitFont;
     const customFont = Boolean(digitFont.folderId || sampleWeek.folderId || sampleMonth.folderId);
     const color = colorValue(style, aod && !customFont && !aodExplicitColor.has(String(c.id)) ? AOD_DIM_FACTOR * factor : 1);
@@ -1548,9 +1549,9 @@ export function buildCorosConfig({
       if (dateFamily === "control") {
         const present = sourceDateLanguages();
         if (present.length) return present;
-        /* 手绘稿：只写用户选中的那一种（默认 english），不再十六种一起写。 */
-        const chosen = String(b.language || "english");
-        return DATE_LANGS.includes(chosen) ? [chosen] : ["english"];
+        /* 手绘稿：只写用户选中的那一种（默认简体中文），不再十六种一起写。 */
+        const chosen = String(b.language || DEFAULT_DATE_LANGUAGE);
+        return DATE_LANGS.includes(chosen) ? [chosen] : [DEFAULT_DATE_LANGUAGE];
       }
       if (importSrc) {
         const present = sourcePlainDateLanguages();

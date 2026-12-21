@@ -14,6 +14,7 @@
      · 只用已登记的组件类型；每套 id 唯一、z 连续、manifest.stats 是真值。
      · 纯数据 + 纯函数：不碰文件系统、不碰 DOM（服务端与测试都能直接跑）。
    ============================================================ */
+import { DEFAULT_DATE_LANGUAGE } from './DateLanguageDefaults.mjs';
 import { starterDesign } from "./DesignStarter.mjs";
 import { DESIGN_TYPE_DEFAULTS } from "./DesignComponentDefaults.mjs";
 
@@ -52,7 +53,7 @@ function comp(type, id, box, binding = {}, style = {}) {
 }
 
 const TIME = { part: "hourMinute", hour24: true, showSeconds: false };
-const DATE = { part: "monthDay", monthFormat: "digits", language: "english", showWeekday: false };
+const DATE = { part: "monthDay", monthFormat: "digits", language: DEFAULT_DATE_LANGUAGE, showWeekday: false };
 
 const time = (box, size, color = "#FFFFFF", extra = {}) => comp("time", "c_time_1", box, TIME,
   { fontSize: size, fontWeight: 700, color, align: "center", ...extra });
