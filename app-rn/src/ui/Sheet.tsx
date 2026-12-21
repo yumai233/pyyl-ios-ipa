@@ -107,6 +107,36 @@ function SheetHost({
   const expandHeight = useSharedValue<number>(sheetHeight);
   const dragStart = useSharedValue<number>(sheetHeight);
 
+  /* FX-2680（iOS 真机闪退：RNGH → Reanimated worklet → Hermes abort）：
+     worklet 里只做共享值读写 + `runOnJS(真函数)`；`withTiming` / `easing` / 收尾判断全部放回
+     JS 线程（这几个回调）。每个 worklet 回调再包 try/catch —— 万一抛错也不会跨 JSI 带走进程。 */
+  const settleExpand = useCallback((velocityY: number) => {
+    const current = expandHeight.value;
+    const mid = (sheetHeight + fullHeight) / 2;
+    if (velocityY > 900 || current < sheetHeight * 0.82) {
+      expandHeight.value = withTiming(sheetHeight, {duration: tNormal, easing: easing.decel});
+      onClose();
+      return;
+    }
+    const goFull = velocityY < -450 || (velocityY <= 450 && current > mid);
+    expandHeight.value = withTiming(goFull ? fullHeight : sheetHeight, {
+      duration: tDetail,
+      easing: easing.spring,
+    });
+  }, [expandHeight, fullHeight, onClose, sheetHeight, tDetail, tNormal]);
+  const toggleGrabExpand = useCallback(() => {
+    const mid = (sheetHeight + fullHeight) / 2;
+    const to = expandHeight.value > mid ? sheetHeight : fullHeight;
+    expandHeight.value = withTiming(to, {duration: tDetail, easing: easing.spring});
+  }, [expandHeight, fullHeight, sheetHeight, tDetail]);
+  const settlePan = useCallback((translationY: number, velocityY: number) => {
+    if (translationY > sheetHeight * 0.25 || velocityY > 900) {
+      onClose();
+      return;
+    }
+    translateY.value = withTiming(0, {duration: tDetail, easing: easing.spring});
+  }, [onClose, sheetHeight, tDetail, translateY]);
+
   useEffect(() => {
     if (!motionEnabled()) {
       translateY.value = 0;
@@ -125,7 +155,9 @@ function SheetHost({
       translateY.value = withTiming(distance.sheet, {duration: motionMs(dur.normal), easing: easing.decel});
       opacity.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.decel});
       backdrop.value = withTiming(0, {duration: motionMs(dur.normal), easing: easing.standard}, finished => {
-        if (finished) runOnJS(onHidden)();
+        try {
+          if (finished) runOnJS(onHidden)();
+        } catch {}
       });
     }
   }, [visible, sheetHeight, translateY, opacity, backdrop, tNormal, tDetail, onHidden]);
@@ -145,25 +177,20 @@ function SheetHost({
     .failOffsetX([-24, 24])
     .shouldCancelWhenOutside(false)
     .onBegin(() => {
-      dragStart.value = expandHeight.value;
+      try {
+        dragStart.value = expandHeight.value;
+      } catch {}
     })
     .onUpdate(e => {
-      const next = Math.max(sheetHeight, Math.min(fullHeight, dragStart.value - e.translationY));
-      expandHeight.value = next;
+      try {
+        const next = Math.max(sheetHeight, Math.min(fullHeight, dragStart.value - e.translationY));
+        expandHeight.value = next;
+      } catch {}
     })
     .onEnd(e => {
-      const current = expandHeight.value;
-      const mid = (sheetHeight + fullHeight) / 2;
-      if (e.velocityY > 900 || current < sheetHeight * 0.82) {
-        expandHeight.value = withTiming(sheetHeight, {duration: tNormal, easing: easing.decel});
-        runOnJS(onClose)();
-        return;
-      }
-      const goFull = e.velocityY < -450 || (e.velocityY <= 450 && current > mid);
-      expandHeight.value = withTiming(goFull ? fullHeight : sheetHeight, {
-        duration: tDetail,
-        easing: easing.spring,
-      });
+      try {
+        runOnJS(settleExpand)(e.velocityY);
+      } catch {}
     });
 
   /* 轻点横条 = 半屏 / 全屏切换（拖不动的人也能用；比只靠拖更不容易「看起来没反应」）。 */
@@ -172,10 +199,9 @@ function SheetHost({
     .maxDuration(320)
     .maxDistance(14)
     .onEnd((_e, success) => {
-      if (!success) return;
-      const mid = (sheetHeight + fullHeight) / 2;
-      const to = expandHeight.value > mid ? sheetHeight : fullHeight;
-      expandHeight.value = withTiming(to, {duration: tDetail, easing: easing.spring});
+      try {
+        if (success) runOnJS(toggleGrabExpand)();
+      } catch {}
     });
 
   const grabGesture = Gesture.Race(expandPan, grabTap);
@@ -233,14 +259,14 @@ function SheetHost({
   const pan = Gesture.Pan()
     .enabled(panEnabled && !expandable)
     .onUpdate(e => {
-      translateY.value = Math.max(0, e.translationY);
+      try {
+        translateY.value = Math.max(0, e.translationY);
+      } catch {}
     })
     .onEnd(e => {
-      if (e.translationY > sheetHeight * 0.25 || e.velocityY > 900) {
-        runOnJS(onClose)();
-      } else {
-        translateY.value = withTiming(0, {duration: tDetail, easing: easing.spring});
-      }
+      try {
+        runOnJS(settlePan)(e.translationY, e.velocityY);
+      } catch {}
     });
 
   /* FX-2237aw：worklet 抛错会跨 JSI abort —— 兜住（出错就保持原位）。 */

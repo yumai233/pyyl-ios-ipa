@@ -476,6 +476,7 @@ function DraggableLayer({
     const resize = (sx: 1 | -1, sy: 1 | -1) =>
       Gesture.Pan()
         .onBegin(() => {
+      try {
           dragging.value = true;
           gestureMode.value = 2;
           guideV.value = -1;
@@ -497,8 +498,10 @@ function DraggableLayer({
           runOnJS(beginTransform)();
           runOnJS(onSelect)(layerId);
           runOnJS(onDragStart)(layerId);
-        })
+        } catch {}
+    })
         .onUpdate(e => {
+      try {
           resizeRawX.value = e.translationX;
           resizeRawY.value = e.translationY;
           if (sliceReady.value > 0) {
@@ -581,8 +584,10 @@ function DraggableLayer({
             guideV.value = vLine;
             guideH.value = hLine;
           }
-        })
+        } catch {}
+    })
         .onEnd(e => {
+      try {
           dragging.value = false;
           gestureMode.value = 0;
           guideV.value = -1;
@@ -634,10 +639,12 @@ function DraggableLayer({
             const patch = {x: ncx, y: ncy, w: nw, h: nh, fontSize: fs};
             runOnJS(finishResize)(patch, {boxW: startBoxW.value, boxH: startBoxH.value, kx: k, ky: k, nx: ncx, ny: ncy});
           }
-        });
+        } catch {}
+    });
 
     const pan = Gesture.Pan()
       .onBegin(() => {
+      try {
         dragging.value = true;
         gestureMode.value = 1;
         guideV.value = -1;
@@ -658,8 +665,10 @@ function DraggableLayer({
         dragRawY.value = 0;
         runOnJS(onSelect)(layerId);
         runOnJS(onDragStart)(layerId);
-      })
+      } catch {}
+    })
       .onUpdate(e => {
+      try {
         dragRawX.value = e.translationX;
         dragRawY.value = e.translationY;
         /* FX-2657：真实切片没就绪前不单独移动选框（以前会先闪成「框跑了、数字还在原地」），
@@ -734,8 +743,10 @@ function DraggableLayer({
           guideV.value = vLine;
           guideH.value = hLine;
         }
-      })
+      } catch {}
+    })
       .onEnd(() => {
+      try {
         dragging.value = false;
         gestureMode.value = 0;
         guideV.value = -1;
@@ -761,42 +772,59 @@ function DraggableLayer({
           liveShiftY.value = 0;
           runOnJS(onDragCancel)();
         }
-      });
+      } catch {}
+    });
 
     const pinch = Gesture.Pinch()
       .onBegin(() => {
+      try {
         startScale.value = scale.value;
         dragging.value = true;
-      })
+      } catch {}
+    })
       .onUpdate(e => {
+      try {
         scale.value = Math.min(3, Math.max(0.5, startScale.value * e.scale));
-      })
+      } catch {}
+    })
       .onEnd(() => {
+      try {
         dragging.value = false;
         runOnJS(commit)();
-      });
+      } catch {}
+    });
 
     const rotate = Gesture.Rotation()
       .onBegin(() => {
+      try {
         startRotation.value = rotation.value;
-      })
+      } catch {}
+    })
       .onUpdate(e => {
+      try {
         const raw = startRotation.value + (e.rotation * 180) / Math.PI;
         const snapped = Math.round(raw / 15) * 15;
         rotation.value = Math.abs(raw - snapped) < 6 ? snapped : raw;
-      })
+      } catch {}
+    })
       .onEnd(() => {
+      try {
         runOnJS(commit)();
-      });
+      } catch {}
+    });
 
     const tap = Gesture.Tap()
       .maxDuration(250)
       .onEnd(() => {
+      try {
         runOnJS(onSelect)(layerId);
-      });
+      } catch {}
+    });
 
     const lockedTap = Gesture.Tap().onEnd(() => {
+      try {
       runOnJS(onSelect)(layerId);
+    } catch {}
     });
 
     return {

@@ -1466,46 +1466,58 @@ export function WizardScreen() {
         Gesture.Pan()
           .enabled(photoEnabled)
           .onBegin(() => {
-            photoDragging.value = 1;
-            /* 2026-12-15：不再「一上手先放大到 1.2」（那一下就是拖动开始时的跳/卡）。
-               照片始终多留 15% 余量（PHOTO_OVERSCAN），所以 1 倍也能直接拖。 */
-            photoBaseX.value = photoX.value;
-            photoBaseY.value = photoY.value;
-            photoBaseZ.value = photoZoom.value;
+            try {
+              photoDragging.value = 1;
+              /* 2026-12-15：不再「一上手先放大到 1.2」（那一下就是拖动开始时的跳/卡）。
+                 照片始终多留 15% 余量（PHOTO_OVERSCAN），所以 1 倍也能直接拖。 */
+              photoBaseX.value = photoX.value;
+              photoBaseY.value = photoY.value;
+              photoBaseZ.value = photoZoom.value;
+            } catch {}
           })
           .onUpdate(e => {
-            const size = Math.max(1, canvasSizeSV.value);
-            const lim = Math.max(0, (photoBaseZ.value * photoOverscanFactor - 1) / 2);
-            const nx = photoBaseX.value + e.translationX / size;
-            const ny = photoBaseY.value + e.translationY / size;
-            photoX.value = Math.min(lim, Math.max(-lim, nx));
-            photoY.value = Math.min(lim, Math.max(-lim, ny));
+            try {
+              const size = Math.max(1, canvasSizeSV.value);
+              const lim = Math.max(0, (photoBaseZ.value * photoOverscanFactor - 1) / 2);
+              const nx = photoBaseX.value + e.translationX / size;
+              const ny = photoBaseY.value + e.translationY / size;
+              photoX.value = Math.min(lim, Math.max(-lim, nx));
+              photoY.value = Math.min(lim, Math.max(-lim, ny));
+            } catch {}
           })
           .onEnd(() => {
-            photoDragging.value = 0;
-            runOnJS(commitPhoto)(photoX.value, photoY.value, photoZoom.value);
+            try {
+              photoDragging.value = 0;
+              runOnJS(commitPhoto)(photoX.value, photoY.value, photoZoom.value);
+            } catch {}
           }),
         Gesture.Pinch()
           .enabled(photoEnabled)
           .onBegin(() => {
-            photoDragging.value = 1;
-            photoBaseZ.value = photoZoom.value;
-            photoBaseX.value = photoX.value;
-            photoBaseY.value = photoY.value;
+            try {
+              photoDragging.value = 1;
+              photoBaseZ.value = photoZoom.value;
+              photoBaseX.value = photoX.value;
+              photoBaseY.value = photoY.value;
+            } catch {}
           })
           .onUpdate(e => {
-            // FX-2628：壁纸缩放不夹 1–2.25（站长要无界放大缩小）；只拒绝非正数。
-            const z = photoBaseZ.value * e.scale;
-            if (z > 0 && z !== Infinity) {
-              photoZoom.value = z;
-              const lim = Math.max(0, (z * photoOverscanFactor - 1) / 2);
-              photoX.value = Math.min(lim, Math.max(-lim, photoBaseX.value));
-              photoY.value = Math.min(lim, Math.max(-lim, photoBaseY.value));
-            }
+            try {
+              // FX-2628：壁纸缩放不夹 1–2.25（站长要无界放大缩小）；只拒绝非正数。
+              const z = photoBaseZ.value * e.scale;
+              if (z > 0 && z !== Infinity) {
+                photoZoom.value = z;
+                const lim = Math.max(0, (z * photoOverscanFactor - 1) / 2);
+                photoX.value = Math.min(lim, Math.max(-lim, photoBaseX.value));
+                photoY.value = Math.min(lim, Math.max(-lim, photoBaseY.value));
+              }
+            } catch {}
           })
           .onEnd(() => {
-            photoDragging.value = 0;
-            runOnJS(commitPhoto)(photoX.value, photoY.value, photoZoom.value);
+            try {
+              photoDragging.value = 0;
+              runOnJS(commitPhoto)(photoX.value, photoY.value, photoZoom.value);
+            } catch {}
           }),
       ),
     [commitPhoto, photoEnabled, photoOverscanFactor, photoBaseX, photoBaseY, photoBaseZ, photoDragging, photoX, photoY, photoZoom],

@@ -93,33 +93,41 @@ export function Slider({
     .activeOffsetX([-4, 4])
     .failOffsetY([-18, 18])
     .onBegin(() => {
-      startProgress.value = progress.value;
+      try {
+        startProgress.value = progress.value;
+      } catch {}
     })
     .onStart(() => {
-      dragging.value = 1;
+      try {
+        dragging.value = 1;
+      } catch {}
     })
     .onUpdate(e => {
-      if (trackW.value <= 0 || max <= min) return;
-      /* 相对位移：按下不动不会改值，只有真的拖起来才走。 */
-      const next = Math.min(1, Math.max(0, startProgress.value + e.translationX / trackW.value));
-      progress.value = next;
-      const v = min + next * (max - min);
-      const stepped = Math.round((v - min) / step) * step + min;
-      if (Math.abs(stepped - lastSent.value) >= step / 2) {
-        lastSent.value = stepped;
-        const now = Date.now();
-        /* FX-2211：拖动时最多 ~25 次/秒回 JS，避免每一小格都重绘整块画布。 */
-        if (now - lastAt.value >= 40) {
-          lastAt.value = now;
-          runOnJS(emitLive)(Number(stepped.toFixed(6)));
+      try {
+        if (trackW.value <= 0 || max <= min) return;
+        /* 相对位移：按下不动不会改值，只有真的拖起来才走。 */
+        const next = Math.min(1, Math.max(0, startProgress.value + e.translationX / trackW.value));
+        progress.value = next;
+        const v = min + next * (max - min);
+        const stepped = Math.round((v - min) / step) * step + min;
+        if (Math.abs(stepped - lastSent.value) >= step / 2) {
+          lastSent.value = stepped;
+          const now = Date.now();
+          /* FX-2211：拖动时最多 ~25 次/秒回 JS，避免每一小格都重绘整块画布。 */
+          if (now - lastAt.value >= 40) {
+            lastAt.value = now;
+            runOnJS(emitLive)(Number(stepped.toFixed(6)));
+          }
         }
-      }
+      } catch {}
     })
     .onEnd(() => {
-      dragging.value = 0;
-      const v = min + progress.value * (max - min);
-      const stepped = Math.round((v - min) / step) * step + min;
-      runOnJS(emitCommit)(Number(stepped.toFixed(6)));
+      try {
+        dragging.value = 0;
+        const v = min + progress.value * (max - min);
+        const stepped = Math.round((v - min) / step) * step + min;
+        runOnJS(emitCommit)(Number(stepped.toFixed(6)));
+      } catch {}
     });
 
   const thumbStyle = useAnimatedStyle(() => ({

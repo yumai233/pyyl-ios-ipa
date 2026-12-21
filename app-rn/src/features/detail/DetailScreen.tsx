@@ -519,22 +519,32 @@ export function DetailScreen() {
       return () => sub.remove();
     }, [closeDetail]),
   );
-  /* iOS 边缘右滑返回：从屏幕左/右横向拖动，跟手移动；松手超过 96px 或速度 >700 就关闭。
-     Android 继续走系统返回键/手势，不叠加自定义手势。 */
+  /* FX-2680（iOS 真机闪退：.ips 栈 = RNGestureHandler → Reanimated worklet → Hermes abort）：
+     原先 `.onEnd` 是 UI 线程 worklet，里面调了普通 JS `motionMs()`（读模块级动效强度，
+     UI 线程里只是一个 HostObject）→ `Object is not a function` → 跨 JSI 直接 abort。
+     现在 worklet 里只读事件、写共享值、runOnJS；时长/曲线/withTiming/closeDetail 全在 JS 线程做；
+     再包 try/catch，worklet 里万一抛错也不会把进程带走。 */
+  const swipeSettle = useCallback((dismiss: boolean) => {
+    if (dismiss) {
+      swipeX.value = withTiming(width, {duration: motionMs(140), easing: easing.standard});
+      closeDetail();
+      return;
+    }
+    swipeX.value = withTiming(0, {duration: motionMs(180), easing: easing.decel});
+  }, [closeDetail, swipeX, width]);
   const edgeSwipe = Gesture.Pan()
     .enabled(Platform.OS === 'ios')
     .activeOffsetX([-14, 14])
     .failOffsetY([-18, 18])
     .onUpdate(e => {
-      if (e.translationX > 0) swipeX.value = Math.min(width, e.translationX);
+      try {
+        if (e.translationX > 0) swipeX.value = Math.min(width, e.translationX);
+      } catch {}
     })
     .onEnd(e => {
-      if (e.translationX > 96 || e.velocityX > 700) {
-        swipeX.value = withTiming(width, {duration: motionMs(140), easing: easing.standard});
-        runOnJS(closeDetail)();
-        return;
-      }
-      swipeX.value = withTiming(0, {duration: motionMs(180), easing: easing.decel});
+      try {
+        runOnJS(swipeSettle)(e.translationX > 96 || e.velocityX > 700);
+      } catch {}
     });
 
   /* 2026-12-16（站长：离线内容点已缓存表盘点进去「没有找到这款表盘」）：
