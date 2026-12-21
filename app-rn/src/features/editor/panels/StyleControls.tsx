@@ -683,6 +683,29 @@ export function StyleControls({
             </View>
           </>
         ) : null}
+        {/* FX-2686（站长：选中元素后调整坐标的滑块被取消，现在只能手指拖动）：
+            位置卡恢复 X / Y 坐标滑块 —— 拖动中 onLive 实时更新画布，松手 onCommit 记账；
+            画布拖动/方向按钮改的是同一份 layer.x/layer.y，滑块与画布天然双向同步。 */}
+        <RangeRow
+          label="X 坐标"
+          value={Math.round((Number(layer.x ?? 0.5)) * 100)}
+          min={0}
+          max={100}
+          step={1}
+          unit="%"
+          onLive={v => onLive({x: Math.max(0, Math.min(1, v / 100))})}
+          onCommit={v => onCommit({x: Math.max(0, Math.min(1, v / 100))})}
+        />
+        <RangeRow
+          label="Y 坐标"
+          value={Math.round((Number(layer.y ?? 0.5)) * 100)}
+          min={0}
+          max={100}
+          step={1}
+          unit="%"
+          onLive={v => onLive({y: Math.max(0, Math.min(1, v / 100))})}
+          onCommit={v => onCommit({y: Math.max(0, Math.min(1, v / 100))})}
+        />
       </Section>
 
       {isText ? (

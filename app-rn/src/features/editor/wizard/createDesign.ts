@@ -33,24 +33,46 @@ export const LAYER_COLORS = [
 ];
 
 const KIND_META: Record<LayerKind, {name: string; fontSize: number; color: string}> = {
-  time: {name: '时间', fontSize: 72, color: '#1A1A1A'},
-  hours: {name: '小时', fontSize: 72, color: '#1A1A1A'},
-  minutes: {name: '分钟', fontSize: 72, color: '#1A1A1A'},
-  seconds: {name: '秒', fontSize: 72, color: '#1A1A1A'},
-  /* FX-2631：动态数据默认字号按真表可读口径（原 18/20 在 416 上只有 15×21 px 帧，表上像噪点）。
-     对应官方模板 800 母版 46–56（÷1.716 ≈ 27–33）；日期/电量 22–26。字重仍保持 400（FX-2267）。 */
-  date: {name: '日期', fontSize: 26, color: '#6E675C'},
-  steps: {name: '步数', fontSize: 36, color: '#1A1A1A'},
-  calories: {name: '卡路里', fontSize: 36, color: '#FF5A1F'},
-  weekday: {name: '星期', fontSize: 24, color: '#6E675C'},
-  heart: {name: '心率', fontSize: 36, color: '#B3261E'},
+  time: {name: '时间', fontSize: 104, color: '#1A1A1A'},
+  hours: {name: '小时', fontSize: 104, color: '#1A1A1A'},
+  minutes: {name: '分钟', fontSize: 104, color: '#1A1A1A'},
+  seconds: {name: '秒', fontSize: 104, color: '#1A1A1A'},
+  /* FX-2686（站长：各种元素装表后仍然非常小）：2026-12-21 按官方模板实测可见墨迹重新对齐默认字号。
+     以前 72 / 36 / 26 是 466 画布 px 的 CSS 字号，Archivo 数字墨迹只有约 0.7em，
+     换到 416/466 真机比官方字模小 30–45%。这里统一放大到与官方模板同量级：
+       · 时间 104（= 官方 800 母版 178 号换算到 466）；
+       · 日期 / 星期 40（可见墨迹 ≈ 官方 14×39 帧的 21px@390 比例）；
+       · 步数 / 心率 / 卡路里 / 控件槽 40（可见墨迹 ≈ 官方 group-04/09 读数比例）；
+       · 电量保持 28（和 7.5% 屏宽电池图标同一行，放大反而压住图标）。
+    旧草稿里仍是旧默认值的添加层由 migrateSimpleDefaultSizes 一次性迁移（见下方）。 */
+  date: {name: '日期', fontSize: 40, color: '#6E675C'},
+  steps: {name: '步数', fontSize: 40, color: '#1A1A1A'},
+  calories: {name: '卡路里', fontSize: 40, color: '#FF5A1F'},
+  weekday: {name: '星期', fontSize: 40, color: '#6E675C'},
+  heart: {name: '心率', fontSize: 40, color: '#B3261E'},
   battery: {name: '电量', fontSize: 28, color: '#1A1A1A'},
   progress: {name: '进度', fontSize: 26, color: '#FF5A1F'},
-  slot: {name: '控件槽', fontSize: 36, color: '#1A1A1A'},
+  slot: {name: '控件槽', fontSize: 40, color: '#1A1A1A'},
   text: {name: '文字', fontSize: 22, color: '#1A1A1A'},
   shape: {name: '形状', fontSize: 22, color: '#FF5A1F'},
   image: {name: '图片', fontSize: 22, color: '#90897C'},
   bgImage: {name: '后景图', fontSize: 22, color: '#90897C'},
+};
+
+/** FX-2686：日期 / 斜杠 / 星期新建时的默认字号（BasicSteps 拆分日期时与 KIND_META 共用这一份）。 */
+export const SIMPLE_DATE_DEFAULT_FONT_SIZE = 40;
+export const SIMPLE_DEFAULT_SIZE_VERSION = 2;
+const LEGACY_DEFAULT_FONT_SIZES: Partial<Record<LayerKind, number[]>> = {
+  time: [72, 56],
+  hours: [72, 56],
+  minutes: [72, 56],
+  seconds: [72, 56],
+  date: [26, 22, 20],
+  weekday: [26, 24, 22, 20],
+  steps: [36, 20, 18],
+  calories: [36, 20, 18],
+  heart: [36, 20, 18],
+  slot: [36, 20, 18],
 };
 
 export const SINGLETON_KINDS: LayerKind[] = ['time', 'date', 'steps', 'calories', 'heart', 'battery', 'slot', 'progress'];
@@ -149,7 +171,7 @@ export function makeSlotIconLayer(data: Layer, index: number): Layer {
  * FX-2672：把「月 / 斜杠 / 日 / 星期」排成一行（与旧组合日期内部拆分同一套 em 宽度），
  * 但每段是独立图层：可分别点选、拖动、改字体/字号/颜色/官方字模。
  */
-export function layoutSplitDateRow(layers: Layer[], ids?: Set<string>, centerX = 0.5): Layer[] {
+export function layoutSplitDateRow(layers: Layer[], ids?: Set<string>, centerX = 0.5, options?: {preserveY?: boolean}): Layer[] {
   const isPart = (l: Layer) => {
     if (!l) return false;
     if (ids && !ids.has(l.id)) return false;
@@ -188,7 +210,7 @@ export function layoutSplitDateRow(layers: Layer[], ids?: Set<string>, centerX =
     const h = heightOf(l);
     placed.set(l.id, {
       x: (cursor + w / 2) / EDITOR_CANVAS_PX,
-      y,
+      y: options?.preserveY ? (Number(l.y) || y) : y,
       w: w / EDITOR_CANVAS_PX,
       h: h / EDITOR_CANVAS_PX,
       fontSize: Number(l.fontSize) || 26,
@@ -452,7 +474,10 @@ export function initialLayers(): Layer[] {
  * 整组水平居中、冒号真的占位；超过 86% 表盘宽就整体缩字号。
  * 这里用同一套比例（466 画布）算一遍，x/y 是元素中心。
  */
-export function layoutSplitTimeRow(layers: Layer[]): Layer[] {
+export function layoutSplitTimeRow(
+  layers: Layer[],
+  options?: {rowCenterX?: number; preserveY?: boolean; syncFont?: boolean},
+): Layer[] {
   const isPart = (l: Layer) =>
     l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'seconds' ||
     (l.kind === 'text' && String(l.text || '').trim() === ':');
@@ -481,7 +506,7 @@ export function layoutSplitTimeRow(layers: Layer[]): Layer[] {
     ...(big?.fontFile ? {fontFile: big.fontFile} : {fontFile: undefined}),
     ...(big?.letterSpacing !== undefined ? {letterSpacing: big.letterSpacing} : null),
   });
-  sorted = sorted.map(syncFont);
+  if (options?.syncFont !== false) sorted = sorted.map(syncFont);
   const widthOf = (l: Layer) =>
     l.kind === 'text'
       ? Math.max(8, (Number(l.fontSize) || hoursSize) * 0.34)
@@ -498,16 +523,160 @@ export function layoutSplitTimeRow(layers: Layer[]): Layer[] {
     total = totalOf(sorted);
   }
 
-  let cursor = (CANVAS - total) / 2;
+  const rowCenterX = Number.isFinite(Number(options?.rowCenterX)) ? Number(options?.rowCenterX) : 0.5;
+  let cursor = CANVAS * rowCenterX - total / 2;
   const placed = new Map<string, {x: number; y: number; fontSize: number}>();
   for (const layer of sorted) {
     const w = widthOf(layer);
     placed.set(layer.id, {
       x: (cursor + w / 2) / CANVAS,
-      y: 0.44,
+      y: options?.preserveY ? (Number(layer.y) || 0.44) : 0.44,
       fontSize: Number(layer.fontSize) || hoursSize,
     });
     cursor += w + gap;
   }
   return layers.map(layer => (placed.has(layer.id) ? {...layer, ...placed.get(layer.id)} : layer));
+}
+
+/* ---------------- FX-2686：旧简易草稿默认字号一次性迁移到官方同量级 ---------------- */
+
+function isSimpleDefaultSizeLayer(layer: Layer): boolean {
+  if (!layer || typeof layer !== 'object' || (layer as any).sourceRef) return false;
+  if (layer.added === true) return true;
+  return /^(?:sloticon|[A-Za-z][A-Za-z0-9]*)-\d{13}-\d+$/.test(String(layer.id || ''));
+}
+
+function migrateLayerList(layers: Layer[]): {layers: Layer[]; changed: boolean; migrated: Set<string>} {
+  if (!Array.isArray(layers)) return {layers, changed: false, migrated: new Set()};
+  let changed = false;
+  const migrated = new Set<string>();
+  const out = layers.map(layer => {
+    if (!isSimpleDefaultSizeLayer(layer)) return layer;
+    const fs = Number(layer.fontSize);
+    if (!Number.isFinite(fs)) return layer;
+    let nextFs = 0;
+    if (layer.kind === 'text' && layer.textLocked === true) {
+      if (String(layer.text || '').trim() === ':' && [72, 56].includes(fs)) nextFs = KIND_META.time.fontSize;
+      else if (String(layer.text || '').trim() === '/' && [26, 22, 20].includes(fs)) nextFs = KIND_META.date.fontSize;
+    } else {
+      const legacy = LEGACY_DEFAULT_FONT_SIZES[layer.kind];
+      if (legacy && legacy.includes(fs)) nextFs = KIND_META[layer.kind]?.fontSize || 0;
+    }
+    if (!nextFs || nextFs === fs) return layer;
+    changed = true;
+    if (layer.id) migrated.add(layer.id);
+    return {...layer, fontSize: nextFs};
+  });
+  return {layers: out, changed, migrated};
+}
+
+/**
+ * FX-2686：2026-12-21 之前保存的简易草稿里，时间 / 日期 / 星期 / 步数 / 心率 / 控件的默认字号
+ * 仍是旧小号（72 / 26 / 36）。载入时只迁移「仍然是旧默认值」的添加层（用户手动调过字号的一律不动），
+ * 同时按新字号重排拆分后的日期行、时间行、数据+图标盒，避免字号变大后互相压住。
+ * 只跑一次（design.simpleDefaultSizeVersion = 2），幂等。
+ */
+export function migrateSimpleDefaultSizes(design: EditorDesign): EditorDesign {
+  if (!design || typeof design !== 'object') return design;
+  if ((design as any).simpleDefaultSizeVersion >= SIMPLE_DEFAULT_SIZE_VERSION) return design;
+
+  const apply = (list: Layer[]): Layer[] => {
+    const oldLayers = Array.isArray(list) ? list : [];
+    const result = migrateLayerList(oldLayers);
+    if (!result.changed) return oldLayers;
+    let out = result.layers;
+    const oldById = new Map(oldLayers.map(l => [String(l.id || ''), l]));
+    const migrated = result.migrated;
+
+    /* 1) 拆分日期行：按新字号重排（保留原行水平中心与每个部件自己的 y）。 */
+    const dateIds = new Set([...migrated].filter(id => {
+      const l = out.find(x => String(x.id || '') === id);
+      if (!l) return false;
+      return (l.kind === 'date' && (l.datePart === 'month' || l.datePart === 'day'))
+        || l.kind === 'weekday' || (l.kind === 'text' && String(l.text || '').trim() === '/');
+    }));
+    if (dateIds.size) {
+      let minLeft = Infinity;
+      let maxRight = -Infinity;
+      for (const id of dateIds) {
+        const old = oldById.get(id);
+        if (!old || !Number.isFinite(Number(old.x))) continue;
+        const w = Number(old.w) > 0 ? Number(old.w) : 0.12;
+        minLeft = Math.min(minLeft, Number(old.x) - w / 2);
+        maxRight = Math.max(maxRight, Number(old.x) + w / 2);
+      }
+      const centerX = Number.isFinite(minLeft) && Number.isFinite(maxRight) ? (minLeft + maxRight) / 2 : 0.5;
+      out = layoutSplitDateRow(out, dateIds, centerX, {preserveY: true});
+    }
+
+    /* 2) 拆分时间行：只在确实迁移了时/分/秒/冒号时重排（保留原中心与自定义字号差异）。 */
+    const timeIds = new Set([...migrated].filter(id => {
+      const l = out.find(x => String(x.id || '') === id);
+      if (!l) return false;
+      return l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'seconds'
+        || (l.kind === 'text' && String(l.text || '').trim() === ':');
+    }));
+    if (timeIds.size && out.some(l => l.kind === 'hours') && out.some(l => l.kind === 'minutes')) {
+      const oldTimeParts = oldLayers.filter(l => timeIds.has(String(l.id || '')) && Number.isFinite(Number(l.x)));
+      let centerX = 0.5;
+      if (oldTimeParts.length) {
+        const canvas = 466;
+        const oldWidth = (l: Layer) => (l.kind === 'text'
+          ? Math.max(8, (Number(l.fontSize) || 72) * 0.34)
+          : Math.max(20, 2 * (Number(l.fontSize) || 72) * 0.58));
+        let minLeft = Infinity;
+        let maxRight = -Infinity;
+        for (const l of oldTimeParts) {
+          minLeft = Math.min(minLeft, Number(l.x) * canvas - oldWidth(l) / 2);
+          maxRight = Math.max(maxRight, Number(l.x) * canvas + oldWidth(l) / 2);
+        }
+        if (Number.isFinite(minLeft) && Number.isFinite(maxRight)) centerX = (minLeft + maxRight) / 2 / canvas;
+      }
+      out = layoutSplitTimeRow(out, {rowCenterX: centerX, preserveY: true, syncFont: false});
+    }
+
+    /* 3) 拆分指标（数据层 + 独立图标层）：字号变大后盒宽同步放大，左缘/图标间隙保持。 */
+    for (const kind of SPLIT_METRIC_KINDS) {
+      const data = out.find(l => l.kind === kind && l.iconOnly !== true && migrated.has(String(l.id || '')));
+      if (!data) continue;
+      const oldData = oldById.get(String(data.id || ''));
+      const newBox = splitMetricDataBox(kind, Number(data.fontSize) || 36);
+      const oldW = Number(oldData?.w);
+      const oldH = Number(oldData?.h);
+      const dataX = Number.isFinite(oldW) && oldW > 0 ? Number(data.x) + (newBox.w - oldW) / 2 : Number(data.x);
+      out = out.map(l => (l.id === data.id ? {
+        ...l,
+        w: newBox.w,
+        h: Number.isFinite(oldH) && oldH > 0 ? Math.max(newBox.h, oldH) : newBox.h,
+        x: Number.isFinite(dataX) ? dataX : l.x,
+      } : l));
+      const icon = out.find(l => l.kind === kind && l.iconOnly === true);
+      if (icon && migrated.has(String(icon.id || ''))) {
+        const oldIcon = oldById.get(String(icon.id || ''));
+        const iconBox = splitMetricIconBox(kind, Number(icon.fontSize) || Number(data.fontSize) || 36);
+        const oldIW = Number(oldIcon?.w);
+        const side = iconBox.w;
+        const sideSign = Number(icon.x) <= Number(data.x) ? -1 : 1;
+        const iconX = Number.isFinite(oldIW) && oldIW > 0 ? Number(icon.x) + sideSign * (side - oldIW) / 2 : Number(icon.x);
+        out = out.map(l => (l.id === icon.id ? {
+          ...l,
+          w: side,
+          h: iconBox.h,
+          x: Number.isFinite(iconX) ? iconX : l.x,
+        } : l));
+      }
+    }
+    return out;
+  };
+
+  const layers = apply(design.layers || []);
+  const aod = design.aod && Array.isArray(design.aod.layers)
+    ? {...design.aod, layers: apply(design.aod.layers)}
+    : design.aod;
+  return {
+    ...design,
+    layers,
+    ...(aod && aod !== design.aod ? {aod} : null),
+    ...( {simpleDefaultSizeVersion: SIMPLE_DEFAULT_SIZE_VERSION} as any),
+  } as EditorDesign;
 }

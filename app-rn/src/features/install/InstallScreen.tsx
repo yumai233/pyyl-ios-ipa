@@ -31,6 +31,7 @@ import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {WatchIcon} from '../../ui/WatchIcon';
+import {WatchModel} from '../../ui/WatchModel';
 import {RollingDigits} from '../../ui/RollingDigits';
 import {bleSession} from '../../ble/session';
 import {auth} from '../../ble/auth';
@@ -390,7 +391,14 @@ export function InstallScreen() {
         </View>
 
         <View style={styles.sendingBody}>
-          <InstallDial stage={stage} pct={pct} coverUrl={coverUrl} />
+          <InstallDial
+            stage={stage}
+            pct={pct}
+            coverUrl={coverUrl}
+            modelNumber={conn.connected?.info?.modelNumber}
+            deviceName={conn.connected?.name}
+            targetHardware={conn.connected?.target?.hardware}
+          />
 
           {stage === 'done' ? (
             <>
@@ -506,6 +514,15 @@ export function InstallScreen() {
 
         {conn.connected ? (
           <>
+            <View style={styles.targetHero}>
+              <WatchModel
+                size={164}
+                modelNumber={conn.connected.info?.modelNumber}
+                deviceName={conn.connected.name}
+                targetHardware={conn.connected.target?.hardware}
+                faceUri={coverUrl}
+              />
+            </View>
             <View style={styles.slotCard}>
               {slots ? (
                 rows.map((row, rowIndex) => (
@@ -664,7 +681,21 @@ export function InstallScreen() {
 const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 const AnimatedTextInput = Animated.createAnimatedComponent(TextInput);
 
-function InstallDial({stage, pct, coverUrl}: {stage: Stage; pct: number; coverUrl?: string}) {
+function InstallDial({
+  stage,
+  pct,
+  coverUrl,
+  modelNumber,
+  deviceName,
+  targetHardware,
+}: {
+  stage: Stage;
+  pct: number;
+  coverUrl?: string;
+  modelNumber?: string;
+  deviceName?: string;
+  targetHardware?: string;
+}) {
   const progress = useSharedValue(0);
 
   useEffect(() => {
@@ -679,51 +710,53 @@ function InstallDial({stage, pct, coverUrl}: {stage: Stage; pct: number; coverUr
   const ringProps = useAnimatedProps(() => ({strokeDashoffset: RING_C * (1 - progress.value)}));
 
   return (
-    <View style={styles.dial}>
-      <Svg width={RING} height={RING} style={StyleSheet.absoluteFill}>
-        {/* FX-2318：未读取/未发送到的地方保持没有颜色（透明轨道），只有已填充的弧才上色。 */}
-        <Circle cx={RING / 2} cy={RING / 2} r={RING_R} stroke="transparent" strokeWidth={RING_STROKE} fill="none" />
-        <AnimatedCircle
-          cx={RING / 2}
-          cy={RING / 2}
-          r={RING_R}
-          stroke={colors.accent}
-          strokeWidth={RING_STROKE}
-          strokeLinecap="round"
-          fill="none"
-          strokeDasharray={`${RING_C}`}
-          animatedProps={ringProps}
-          transform={`rotate(-90 ${RING / 2} ${RING / 2})`}
-        />
-      </Svg>
+    <View style={styles.dialBlock}>
+      <View style={styles.dial}>
+        <Svg width={RING} height={RING} style={StyleSheet.absoluteFill}>
+          {/* FX-2318：未读取/未发送到的地方保持没有颜色（透明轨道），只有已填充的弧才上色。 */}
+          <Circle cx={RING / 2} cy={RING / 2} r={RING_R} stroke="transparent" strokeWidth={RING_STROKE} fill="none" />
+          <AnimatedCircle
+            cx={RING / 2}
+            cy={RING / 2}
+            r={RING_R}
+            stroke={colors.accent}
+            strokeWidth={RING_STROKE}
+            strokeLinecap="round"
+            fill="none"
+            strokeDasharray={`${RING_C}`}
+            animatedProps={ringProps}
+            transform={`rotate(-90 ${RING / 2} ${RING / 2})`}
+          />
+        </Svg>
 
-      <View pointerEvents="none" style={styles.dialCenter}>
-        <View style={styles.dialCover}>
-          {coverUrl ? (
-            <Image source={{uri: coverUrl}} style={styles.dialImage} resizeMode="cover" />
-          ) : (
-            <View style={styles.dialFallback}>
-              <WatchIcon size={52} color={colors.muted2} />
-            </View>
-          )}
-          <View style={styles.dialScrim} />
+        {/* 真实机模 + 屏孔里的待安装表盘封面；有进度环围着，不再用一块遮罩挡住表盘。 */}
+        <View pointerEvents="none" style={styles.dialCenter}>
+          <WatchModel
+            size={188}
+            modelNumber={modelNumber}
+            deviceName={deviceName}
+            targetHardware={targetHardware}
+            faceUri={coverUrl}
+          />
         </View>
+
+        {stage === 'done' ? (
+          <View pointerEvents="none" style={styles.dialCheck}>
+            <Animated.View entering={ZoomIn.springify().damping(11).stiffness(160)}>
+              <Icon name="check" size={32} color={colors.onAccent} strokeWidth={3} />
+            </Animated.View>
+          </View>
+        ) : null}
       </View>
 
-      <View pointerEvents="none" style={styles.dialCenter}>
-        {stage === 'done' ? (
-          <Animated.View entering={ZoomIn.springify().damping(11).stiffness(160)}>
-            <Icon name="check" size={64} color={colors.accent} strokeWidth={3} />
-          </Animated.View>
-        ) : (
-          <View style={styles.dialNumber}>
-            <Odometer value={pct} />
-            <Text variant="title" weight="800" style={styles.percentSign}>
-              %
-            </Text>
-          </View>
-        )}
-      </View>
+      {stage === 'done' ? null : (
+        <View pointerEvents="none" style={styles.dialNumber}>
+          <Odometer value={pct} />
+          <Text variant="title" weight="800" style={styles.percentSign}>
+            %
+          </Text>
+        </View>
+      )}
     </View>
   );
 }
@@ -810,6 +843,7 @@ const styles = StyleSheet.create({
   },
   connectIcon: {alignSelf: 'center', marginBottom: space.xs},
   connectHint: {lineHeight: 20, marginBottom: space.xs},
+  targetHero: {alignItems: 'center', justifyContent: 'center', marginTop: space.xs},
   slotCard: {
     marginTop: space.m,
     borderRadius: radius.xl,
@@ -850,21 +884,23 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg,
   },
   sendingBody: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.xl},
+  dialBlock: {alignItems: 'center', justifyContent: 'center'},
   dial: {width: RING, height: RING, alignItems: 'center', justifyContent: 'center'},
   dialCenter: {...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center'},
-  dialCover: {
-    width: RING - RING_STROKE * 4,
-    height: RING - RING_STROKE * 4,
-    borderRadius: (RING - RING_STROKE * 4) / 2,
-    overflow: 'hidden',
+  dialCheck: {
+    position: 'absolute',
+    right: 6,
+    bottom: 18,
+    width: 48,
+    height: 48,
+    borderRadius: 24,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.panel2,
+    backgroundColor: colors.accent,
+    borderWidth: 3,
+    borderColor: colors.surface,
   },
-  dialImage: {width: '100%', height: '100%'},
-  dialFallback: {alignItems: 'center', justifyContent: 'center'},
-  dialScrim: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(251,248,242,0.55)'},
-  dialNumber: {flexDirection: 'row', alignItems: 'center'},
+  dialNumber: {flexDirection: 'row', alignItems: 'center', marginTop: space.xs},
   /* FX-2675（站长：百分号离数字太远）：数字右对齐，百分号紧贴数字右侧。 */
   percentSign: {fontSize: 34, lineHeight: 74, marginLeft: 4},
   numberBox: {width: 112, height: 74, alignItems: 'center', justifyContent: 'center'},

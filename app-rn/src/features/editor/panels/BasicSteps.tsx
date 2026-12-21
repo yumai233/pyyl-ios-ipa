@@ -17,7 +17,7 @@ import {launchImageLibrary} from 'react-native-image-picker';
 import {photoDataUrl} from './photoData';
 import type {Layer} from '../../../domain/types';
 import {accountCall} from '../../../web/account/client';
-import {WALLPAPER_COLORS, LAYER_COLORS, SINGLETON_KINDS, SPLIT_METRIC_KINDS, targetById, splitMetricEntries} from '../wizard/createDesign';
+import {WALLPAPER_COLORS, LAYER_COLORS, SINGLETON_KINDS, SPLIT_METRIC_KINDS, SIMPLE_DATE_DEFAULT_FONT_SIZE, targetById, splitMetricEntries} from '../wizard/createDesign';
 
 type ModelRow = {id: string; label: string; family: string};
 
@@ -509,10 +509,10 @@ export function ElementsStep({
   /* FX-2666 / FX-2679：Link 的日期样本只有数字月/日 + 斜杠 + 英文大写星期。
      新建星期缺省是 MON–SUN（不是中文“周日”）；显式选择中文的旧稿仍保留中文。
      每个日期格式一次放成独立图层 —— 月 / 斜杠 / 日 / 星期 各自可选、可拖动、可改字体与样式。 */
-  const dateMonth = {kind: 'date' as LayerKind, extra: {x: 0.4, y: 0.44, datePart: 'month', showWeekday: false, fontSize: 26}};
-  const dateDay = {kind: 'date' as LayerKind, extra: {x: 0.6, y: 0.44, datePart: 'day', showWeekday: false, fontSize: 26}};
-  const dateSlash = {kind: 'text' as LayerKind, extra: {x: 0.5, y: 0.44, text: '/', name: '斜杠', fontSize: 26, textLocked: true}};
-  const dateWeek = {kind: 'weekday' as LayerKind, extra: {x: 0.7, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', showWeekday: true, fontSize: 26}};
+  const dateMonth = {kind: 'date' as LayerKind, extra: {x: 0.4, y: 0.44, datePart: 'month', showWeekday: false, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
+  const dateDay = {kind: 'date' as LayerKind, extra: {x: 0.6, y: 0.44, datePart: 'day', showWeekday: false, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
+  const dateSlash = {kind: 'text' as LayerKind, extra: {x: 0.5, y: 0.44, text: '/', name: '斜杠', fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE, textLocked: true}};
+  const dateWeek = {kind: 'weekday' as LayerKind, extra: {x: 0.7, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', showWeekday: true, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
   const dateOptions: {label: string; parts: {kind: LayerKind; extra?: Partial<Layer>}[]}[] = [
     {label: '12/07', parts: [dateMonth, dateSlash, dateDay]},
     {label: 'SUN', parts: [dateWeek]},

@@ -14,8 +14,8 @@ import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {WatchIcon} from '../../ui/WatchIcon';
+import {WatchModel} from '../../ui/WatchModel';
 import {Confetti} from '../onboarding/Confetti';
-import Svg, {Circle} from 'react-native-svg';
 import {bleSession} from '../../ble/session';
 import {useWatchConnection} from '../../ble/useWatchConnection';
 import {watchConnection} from '../../ble/connection';
@@ -289,40 +289,19 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             <Icon name={menuOpen ? 'close' : 'more'} size={18} color={colors.muted} />
           </Pressable>
           <View style={styles.watchRing}>
-            <Svg width={124} height={124} style={StyleSheet.absoluteFill}>
-              <Circle cx={62} cy={62} r={56} stroke={colors.panel2} strokeWidth={5} fill="none" />
-              {hasWatch ? (
-                <Circle
-                  cx={62}
-                  cy={62}
-                  r={56}
-                  stroke={
-                    connected?.battery == null
-                      ? colors.muted2
-                      : connected.battery <= 15
-                        ? colors.err
-                        : connected.battery <= 35
-                          ? colors.warn
-                          : colors.ok
-                  }
-                  strokeWidth={5}
-                  fill="none"
-                  strokeLinecap="round"
-                  strokeDasharray={`${2 * Math.PI * 56}`}
-                  strokeDashoffset={`${2 * Math.PI * 56 * (1 - Math.min(100, Math.max(0, connected?.battery ?? 0)) / 100)}`}
-                  transform="rotate(-90 62 62)"
-                />
-              ) : null}
-            </Svg>
-            {heroFace ? (
-              <View style={styles.heroFaceClip}>
-                <Image source={{uri: heroFace.uri}} style={styles.heroFaceImg} resizeMode="cover" />
-              </View>
+            {hasWatch ? (
+              <WatchModel
+                size={226}
+                modelNumber={connected?.info?.modelNumber}
+                deviceName={connected?.name || connectedName}
+                targetHardware={connected?.target?.hardware}
+                faceUri={heroFace?.uri}
+              />
             ) : (
               <View style={[styles.watchIcon, hasWatch ? styles.watchIconOn : null]}>
-                {/* 表冠在右，图形重心比外框右偏约 2px；补偿后电量环看起来才是同心的。 */}
+                {/* 表冠在右，图形重心比外框右偏约 2px；补偿后图标看起来才是居中的。 */}
                 <View style={{transform: [{translateX: -2}]}}>
-                  <WatchIcon size={52} color={hasWatch ? colors.accent : colors.muted2} />
+                  <WatchIcon size={56} color={colors.muted2} />
                 </View>
               </View>
             )}
@@ -636,7 +615,7 @@ const styles = StyleSheet.create({
   connErrorTitle: {flex: 1},
   connErrorText: {lineHeight: 20},
   connErrorActions: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.m},
-  watchRing: {width: 124, height: 124, alignItems: 'center', justifyContent: 'center'},
+  watchRing: {width: 226, height: 226, alignItems: 'center', justifyContent: 'center', marginTop: space.xs},
   confettiWrap: {position: 'absolute', top: -20, left: 0, right: 0, alignItems: 'center', zIndex: 2},
   batteryLabel: {marginTop: space.s},
   cardMenuBtn: {position: 'absolute', top: 12, right: 12, width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', zIndex: 3},
@@ -649,24 +628,14 @@ const styles = StyleSheet.create({
   menuRow: {paddingHorizontal: 16, paddingVertical: 12},
   menuRowInner: {flexDirection: 'row', alignItems: 'center', gap: 10},
   watchIcon: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
+    width: 96,
+    height: 96,
+    borderRadius: 48,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.panel2,
   },
   watchIconOn: {backgroundColor: colors.accentSoft},
-  heroFaceClip: {
-    width: 100,
-    height: 100,
-    borderRadius: 50,
-    overflow: 'hidden',
-    backgroundColor: colors.panel2,
-    borderWidth: 2,
-    borderColor: colors.surface,
-  },
-  heroFaceImg: {width: '100%', height: '100%'},
   slotLoadingRow: {flexDirection: 'row', alignItems: 'center', gap: 6},
   heroFaceName: {marginTop: 2, textAlign: 'center', maxWidth: '80%'},
   watchName: {marginTop: space.m, textAlign: 'center'},

@@ -83,6 +83,7 @@ import {
   layoutSplitTimeRow,
   makeLayer,
   makeSlotIconLayer,
+  migrateSimpleDefaultSizes,
   migrateSplitDateDesign,
   placeLayer,
   SINGLETON_KINDS,
@@ -644,7 +645,9 @@ export function WizardScreen() {
               layers: [],
             },
       };
-      const migratedDesign = migrateSplitDateDesign(migrateSourceEditModel(base as any).design as EditorDesign);
+      const migratedDesign = migrateSimpleDefaultSizes(
+        migrateSplitDateDesign(migrateSourceEditModel(base as any).design as EditorDesign),
+      );
       /* FX-2677：旧稿/快速连点可能留下重复的控件槽或电量层（数据层+图标层各只该一份），
          载入时统一去重，画布与表上不再叠两层。 */
       migratedDesign.layers = dedupeSingletonLayers(migratedDesign.layers || []);
