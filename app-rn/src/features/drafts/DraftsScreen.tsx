@@ -19,6 +19,8 @@ import {useToast} from '../../ui/Toast';
 import {accountCall} from '../../web/account/client';
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import contract from '../../shared/ui-contract';
+import {bleSession} from '../../ble/session';
+import {ensureInstallPackage} from '../install/installPackage';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -42,6 +44,11 @@ type Work = {
   updatedAt?: string | null;
   installFaceId?: string;
   publish?: {state?: string; label?: string; note?: string; canSubmit?: boolean; description?: string} | null;
+  /** FX-2685：App 投稿（binWorkStore）标记，未上架也可以通过账号包端点装到自己手表。 */
+  sourceKind?: string;
+  appKey?: string;
+  bytes?: number;
+  reviewNote?: string;
 };
 
 type FilterId = 'all' | 'listed' | 'review' | 'approved' | 'rejected' | 'unlisted' | 'hidden';
@@ -194,6 +201,40 @@ export function DraftsScreen() {
     setSubmitFor(work);
   };
 
+  /* FX-2685：待审核 / 已驳回的 App 投稿也能作者本人安装到自己手表：
+     走账号包端点取 ZIP → 本机生成安装包 → 进安装屏（不上架公开目录）。 */
+  const installOwn = useCallback(async (work: Work) => {
+    const targetId = bleSession.connected?.target?.id || '';
+    if (!targetId) {
+      toast.show('先连接手表，再安装自己的草稿表盘', 'normal');
+      return;
+    }
+    setBusyKey(work.key);
+    toast.show('正在准备草稿表盘…', 'normal');
+    try {
+      await ensureInstallPackage({
+        designId: work.key,
+        key: work.key,
+        name: work.name || '我的表盘',
+        coverUrl: absolute(work.coverUrl),
+        targetId,
+        owner: true,
+      });
+      nav.navigate('Install', {
+        designId: work.key,
+        key: work.key,
+        name: work.name || '我的表盘',
+        coverUrl: absolute(work.coverUrl),
+        allowRename: true,
+        autoStart: true,
+      });
+    } catch (e) {
+      toast.show(e instanceof Error ? e.message : '草稿表盘准备失败，请重试', 'err');
+    } finally {
+      setBusyKey('');
+    }
+  }, [nav, toast]);
+
   const submit = async () => {
     if (!submitFor) return;
     const t = title.trim();
@@ -276,7 +317,12 @@ export function DraftsScreen() {
             const stKey = statusKeyOf(w);
             const st = statusOf(w);
             const listedNow = st.filter === 'listed';
-            const canInstall = listedNow && Boolean(w.installFaceId);
+            const isAppWork = w.sourceKind === 'binwork';
+            /* FX-2685：App 投稿在待审核 / 已驳回时也能作者本人装到自己手表；
+               公开上架后仍按普通作品安装。 */
+            const canInstall = isAppWork
+              ? (listedNow || stKey === 'review' || stKey === 'rejected' || stKey === 'approved')
+              : listedNow && Boolean(w.installFaceId);
             const note = (stKey === 'rejected' || stKey === 'expired') && w.publish?.note ? String(w.publish.note).trim() : '';
             return (
               <FadeUp key={w.key} delay={enterDelay(i)}>
@@ -321,8 +367,11 @@ export function DraftsScreen() {
                   <View style={styles.actions}>
                     {canInstall ? (
                       <Action
-                        label="安装"
-                        onPress={() => nav.navigate('Device', {designId: w.key})}
+                        label={isAppWork && !listedNow ? '装到自己手表' : '安装'}
+                        onPress={() => {
+                          if (isAppWork) void installOwn(w);
+                          else nav.navigate('Device', {designId: w.key});
+                        }}
                         disabled={busyKey === w.key}
                       />
                     ) : null}
@@ -334,12 +383,14 @@ export function DraftsScreen() {
                         disabled={busyKey === w.key}
                       />
                     ) : null}
-                    {w.userHidden ? (
+                    {!isAppWork && (w.userHidden ? (
                       <Action label="恢复显示" onPress={() => askAction(w, 'show')} disabled={busyKey === w.key} />
                     ) : listedNow ? (
                       <Action label="停用" onPress={() => askAction(w, 'hide')} disabled={busyKey === w.key} />
+                    ) : null)}
+                    {!isAppWork ? (
+                      <Action label="删除" danger onPress={() => askAction(w, 'delete')} disabled={busyKey === w.key} />
                     ) : null}
-                    <Action label="删除" danger onPress={() => askAction(w, 'delete')} disabled={busyKey === w.key} />
                   </View>
                 </View>
               </FadeUp>

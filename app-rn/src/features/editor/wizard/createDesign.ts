@@ -36,7 +36,7 @@ const KIND_META: Record<LayerKind, {name: string; fontSize: number; color: strin
   time: {name: '时间', fontSize: 72, color: '#1A1A1A'},
   hours: {name: '小时', fontSize: 72, color: '#1A1A1A'},
   minutes: {name: '分钟', fontSize: 72, color: '#1A1A1A'},
-  seconds: {name: '秒', fontSize: 56, color: '#1A1A1A'},
+  seconds: {name: '秒', fontSize: 72, color: '#1A1A1A'},
   /* FX-2631：动态数据默认字号按真表可读口径（原 18/20 在 416 上只有 15×21 px 帧，表上像噪点）。
      对应官方模板 800 母版 46–56（÷1.716 ≈ 27–33）；日期/电量 22–26。字重仍保持 400（FX-2267）。 */
   date: {name: '日期', fontSize: 26, color: '#6E675C'},
@@ -464,19 +464,24 @@ export function layoutSplitTimeRow(layers: Layer[]): Layer[] {
   let sorted = parts.slice().sort((a, b) => a.x - b.x);
   const big = sorted.find(l => l.kind === 'hours');
   const hoursSize = Math.max(8, Number(big?.fontSize) || 72);
-  /* 冒号与数字同字号/同字体，才不会看起来「粘在数字上」。 */
-  sorted = sorted.map(l =>
-    l.kind === 'text'
-      ? {
-          ...l,
-          fontSize: hoursSize,
-          color: big?.color ?? l.color,
-          fontFamily: big?.fontFamily ?? l.fontFamily,
-          fontWeight: big?.fontWeight ?? l.fontWeight,
-          officialFont: big?.officialFont ?? l.officialFont,
-        }
-      : l,
-  );
+  /* FX-2682（站长：加了时:分:秒后秒数「00」字体、大小和前面完全对不上）：
+     以前只把冒号同步成小时的字号/字体，秒（KIND_META 默认 56）和分保持各自默认值 ⇒
+     72 的时/分后面跟一个 56 的细体秒。所有数字与冒号统一跟小时层的字号/颜色/字重/字体
+     （含官方字模/fontSource）走同一套，整段时间才是一行一致的字体。 */
+  const syncFont = (l: Layer): Layer => ({
+    ...l,
+    fontSize: hoursSize,
+    color: big?.color ?? l.color,
+    fontWeight: big?.fontWeight ?? l.fontWeight,
+    ...(l.kind === 'text' ? null : (big?.align ? {align: big.align} : null)),
+    ...(big?.fontFamily ? {fontFamily: big.fontFamily} : {fontFamily: undefined}),
+    ...(big?.officialFont ? {officialFont: big.officialFont} : {officialFont: undefined}),
+    ...(big?.fontSource ? {fontSource: big.fontSource} : null),
+    ...(big?.fontId ? {fontId: big.fontId} : {fontId: undefined}),
+    ...(big?.fontFile ? {fontFile: big.fontFile} : {fontFile: undefined}),
+    ...(big?.letterSpacing !== undefined ? {letterSpacing: big.letterSpacing} : null),
+  });
+  sorted = sorted.map(syncFont);
   const widthOf = (l: Layer) =>
     l.kind === 'text'
       ? Math.max(8, (Number(l.fontSize) || hoursSize) * 0.34)

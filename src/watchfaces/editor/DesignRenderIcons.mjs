@@ -33,11 +33,18 @@ const DEFAULT_METRIC_GLYPHS = {
   steps: ["ph-sneaker-move", "step"],
   calories: ["bs-fire", "flame"],
   heartRate: ["bs-heart-pulse-fill", "heart"],
-  battery: ["bs-battery-full"],
+  battery: ["bs-battery-full", "ph-battery-full"],
   elevation: ["bs-geo-alt-fill", "mountain"],
   temperature: ["bs-thermometer-half", "thermometer"],
   floors: ["stairs"],
   exercise: ["bs-stopwatch-fill", "timer"],
+  /* FX-2682（站长：所有控件都要有对应图标，比如气压；换图标也要按元素推荐）：
+     之前没有默认图标的控件槽指标（距离 / 睡眠 / 气压只用不存在的 speed 兜底）补上真实存在的
+     开源/内置字形；气压改用仪表/速度表，和「气压」语义一致。 */
+  distance: ["ph-target", "bs-bullseye", "flag"],
+  sleep: ["bs-moon-stars-fill", "sleep"],
+  sleep_score: ["bs-moon-stars-fill", "sleep"],
+  sleepScore: ["bs-moon-stars-fill", "sleep"],
   date_year: ["bs-calendar-fill", "calendar"],
   /* FX-1705：控件槽的日出 / 日落 / 日期也要有默认图标（开源优先，再退内置）。 */
   sunrise: ["bs-sun-fill", "sun"],
@@ -45,14 +52,15 @@ const DEFAULT_METRIC_GLYPHS = {
   date: ["bs-calendar-fill", "calendar"],
   stress: ["bs-activity", "mind"],
   stamina: ["bs-lightning-charge-fill", "bolt"],
-  sleep_score: ["bs-moon-stars-fill", "sleep"],
   week_tl: ["bs-graph-up", "trend"],
   /* FX-1242：训练汇总的默认图标；只有 run/bike/swim/elev 四类。 */
   today_run: ["ph-person-simple-run", "run"], week_run: ["ph-person-simple-run", "run"],
   today_bike: ["bs-bicycle", "bike"], week_bike: ["bs-bicycle", "bike"],
   today_swim: ["water"], week_swim: ["water"],
   today_elev: ["bs-geo-alt-fill", "mountain"], week_elev: ["bs-geo-alt-fill", "mountain"],
-  barometer: ["speed"],
+  barometer: ["ph-gauge", "bs-speedometer2", "speed"],
+  baro: ["ph-gauge", "bs-speedometer2", "speed"],
+  pressure: ["ph-gauge", "bs-speedometer2", "speed"],
   /* FX-2026f（站长 2026-12-08）：「久坐 / 周跑量没有图标」——
      这两类不能只依赖官方模板帧；给它们内置默认字形（开源优先，再退内置）。 */
   sedentary: ["bs-person-walking", "activity"],

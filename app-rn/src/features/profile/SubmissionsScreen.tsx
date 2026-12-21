@@ -22,6 +22,7 @@ type Submission = {
   title: string;
   status: string;
   sourceKind: string;
+  platformLabel?: string;
   bytes: number;
   reviewNote: string;
   createdAt: string;
@@ -146,7 +147,7 @@ export function SubmissionsScreen() {
                 <Text variant="label" color="muted2" style={styles.meta}>
                   {fmtDate(item.createdAt)}
                   {item.bytes ? ` · ${Math.max(1, Math.round(item.bytes / 1024))} KB` : ''}
-                  {item.sourceKind ? ` · ${item.sourceKind}` : ''}
+                  {item.sourceKind ? ` · ${item.platformLabel || (item.sourceKind === 'app' ? 'APP投稿' : item.sourceKind)}` : ''}
                 </Text>
                 {item.reviewNote ? (
                   <Text variant="label" color={tone === 'err' ? 'err' : 'muted'} style={styles.note}>

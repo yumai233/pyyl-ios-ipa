@@ -33,6 +33,7 @@ import {Skeleton} from '../../ui/Skeleton';
 import {VerifiedBadge} from '../../ui/VerifiedBadge';
 import {Sheet} from '../../ui/Sheet';
 import {ErrorState} from '../../ui/ErrorState';
+import {RollingDigits} from '../../ui/RollingDigits';
 import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
 import {ShareSheet} from '../../components/ShareSheet';
@@ -267,10 +268,15 @@ export function DetailScreen() {
     }
   }, [design, liked, account.user, toast, playReaction, likePulse]);
 
+  /* FX-2683：安装与改编共用同一把忙碌锁（对齐 Link：编译/发送期间所有并发入口禁用）。
+     同一次点击只允许一个流程在跑，避免双倍请求、手机同时编译两份和导航互相抢。 */
+  const actionLockRef = useRef(false);
+
   /* 2026-12-16：改编第一步 —— 下载这款表盘的设计源包（按 Link cloneAsRemix 生成改编稿并先入创作中心），
      完成后弹出「用哪个编辑器改编？」让用户选简易或完整。 */
   const startRemix = useCallback(async () => {
-    if (!design || remixBusy) return;
+    if (!design || actionLockRef.current) return;
+    actionLockRef.current = true;
     setRemixBusy(true);
     setRemixProgress(0);
     setRemixStage('正在下载表盘…');
@@ -301,87 +307,93 @@ export function DetailScreen() {
     } finally {
       emitter.cancel();
       remixEmitterRef.current = null;
+      actionLockRef.current = false;
       if (mountedRef.current) {
         setRemixBusy(false);
         setRemixProgress(undefined);
         setRemixStage('');
       }
     }
-  }, [design, remixBusy, toast]);
+  }, [design, toast]);
 
   const prepareAndOpenInstall = useCallback(async () => {
-    if (!design || installBusy) return;
-    const targetId = bleSession.connected?.target?.id || 'pace-4';
-    const openInstall = () => {
-      nav.navigate('Install', {
-        designId: design.id,
-        name: design.name,
-        coverUrl: design.coverUrl,
-        key: design.key || design.id,
-        allowRename: false,
-        autoStart: true,
-      });
-    };
-    /* 已下载过安装包：直接进安装屏发送；没下载过：先在详情页按钮里把读条跑完再进去。
-       第 16 轮：缓存命中还必须核对机型 —— 换了手表/选择了别的目标机型时，旧缓存
-       （package:meta / 旧 package:target）与当前目标不一致就不能复用，必须按当前机型重新准备。 */
-    let has = downloaded;
-    if (!has) has = await files.hasPackage(design.id).catch(() => false);
-    if (has) {
-      const meta = await kv.get<Record<string, any>>(`${PACKAGE_META_PREFIX}${design.id}`).catch(() => null);
-      const legacyTarget = await kv.get<string>(`${LEGACY_PACKAGE_TARGET_PREFIX}${design.id}`).catch(() => '');
-      const cachedTarget = String(meta?.targetId || legacyTarget || '');
-      if (cachedTarget && cachedTarget !== targetId) {
-        has = false;
-      }
-    }
-    if (has) {
-      if (mountedRef.current) setDownloaded(true);
-      openInstall();
-      return;
-    }
-    setInstallBusy(true);
-    setInstallProgress(0);
-    setInstallStage('正在下载表盘…');
-    const emitter = createProgressEmitter(ratio => {
-      if (mountedRef.current) setInstallProgress(ratio);
-    }, 64);
-    installEmitterRef.current = emitter;
+    if (!design || actionLockRef.current) return;
+    actionLockRef.current = true;
+    let emitter: ReturnType<typeof createProgressEmitter> | null = null;
     try {
-      await ensureInstallPackage({
-        designId: design.id,
-        key: design.key || design.id,
-        name: design.name,
-        coverUrl: design.coverUrl,
-        targetId,
-        onProgress: (ratio, label) => {
-          if (!mountedRef.current) return;
-          emitter.push(ratio);
-          if (label) setInstallStage(label);
-        },
-      });
-      emitter.push(1);
-      emitter.flush();
-      if (!mountedRef.current) return;
-      setDownloaded(true);
-      setInstallStage('安装包已准备好');
-      await new Promise<void>(resolve => setTimeout(resolve, 140));
-      if (!mountedRef.current) return;
-      openInstall();
-    } catch (e) {
-      if (mountedRef.current) {
-        toast.show(e instanceof Error ? `准备安装包失败：${e.message}` : '准备安装包失败', 'err');
+      const targetId = bleSession.connected?.target?.id || 'pace-4';
+      const openInstall = () => {
+        nav.navigate('Install', {
+          designId: design.id,
+          name: design.name,
+          coverUrl: design.coverUrl,
+          key: design.key || design.id,
+          allowRename: false,
+          autoStart: true,
+        });
+      };
+      /* 已下载过安装包：直接进安装屏发送；没下载过：先在详情页按钮里把读条跑完再进去。
+         第 16 轮：缓存命中还必须核对机型 —— 换了手表/选择了别的目标机型时，旧缓存
+         （package:meta / 旧 package:target）与当前目标不一致就不能复用，必须按当前机型重新准备。 */
+      let has = downloaded;
+      if (!has) has = await files.hasPackage(design.id).catch(() => false);
+      if (has) {
+        const meta = await kv.get<Record<string, any>>(`${PACKAGE_META_PREFIX}${design.id}`).catch(() => null);
+        const legacyTarget = await kv.get<string>(`${LEGACY_PACKAGE_TARGET_PREFIX}${design.id}`).catch(() => '');
+        const cachedTarget = String(meta?.targetId || legacyTarget || '');
+        if (cachedTarget && cachedTarget !== targetId) {
+          has = false;
+        }
+      }
+      if (has) {
+        if (mountedRef.current) setDownloaded(true);
+        openInstall();
+        return;
+      }
+      setInstallBusy(true);
+      setInstallProgress(0);
+      setInstallStage('正在下载表盘…');
+      emitter = createProgressEmitter(ratio => {
+        if (mountedRef.current) setInstallProgress(ratio);
+      }, 64);
+      installEmitterRef.current = emitter;
+      try {
+        await ensureInstallPackage({
+          designId: design.id,
+          key: design.key || design.id,
+          name: design.name,
+          coverUrl: design.coverUrl,
+          targetId,
+          onProgress: (ratio, label) => {
+            if (!mountedRef.current) return;
+            emitter?.push(ratio);
+            if (label) setInstallStage(label);
+          },
+        });
+        emitter.push(1);
+        emitter.flush();
+        if (!mountedRef.current) return;
+        setDownloaded(true);
+        setInstallStage('安装包已准备好');
+        await new Promise<void>(resolve => setTimeout(resolve, 140));
+        if (!mountedRef.current) return;
+        openInstall();
+      } catch (e) {
+        if (mountedRef.current) {
+          toast.show(e instanceof Error ? `准备安装包失败：${e.message}` : '准备安装包失败', 'err');
+        }
       }
     } finally {
-      emitter.cancel();
+      emitter?.cancel();
       installEmitterRef.current = null;
+      actionLockRef.current = false;
       if (mountedRef.current) {
         setInstallBusy(false);
         setInstallProgress(undefined);
         setInstallStage('');
       }
     }
-  }, [design, downloaded, installBusy, nav, toast]);
+  }, [design, downloaded, nav, toast]);
 
   /* 2026-12-18（站长：点了改编没反应、只看到「已放进创作中心」）：
      以前选「简易编辑器」时，只要元素映射不出图层就直接抛错 → 只弹一句 toast，用户停在原地
@@ -389,8 +401,9 @@ export function DetailScreen() {
      只有两条路都失败才报错。 */
   const chooseRemixEditor = useCallback(async (mode: RemixEditorMode) => {
     const prepared = remixPrepared;
-    if (!prepared || remixBusy || remixOpeningRef.current) return;
+    if (!prepared || remixBusy || remixOpeningRef.current || actionLockRef.current) return;
     remixOpeningRef.current = true;
+    actionLockRef.current = true;
     setRemixPrepared(null);
     setRemixBusy(true);
     setRemixProgress(undefined);
@@ -414,6 +427,7 @@ export function DetailScreen() {
       );
     } finally {
       remixOpeningRef.current = false;
+      actionLockRef.current = false;
       if (mountedRef.current) {
         setRemixBusy(false);
         setRemixStage('');
@@ -499,9 +513,11 @@ export function DetailScreen() {
         if (finished) runOnJS(finishBack)();
       });
     } else {
-      pageP.value = withTiming(0, {duration: motionMs(160), easing: easing.standard}, finished => {
-        if (finished) runOnJS(finishBack)();
-      });
+      /* FX-2683（站长：iOS 点开详情动画很完美，返回却要先「死一下」才播退场动画）：
+         共享封面 heroFlight 现在是 false，旧逻辑却仍然先等 pageP 淡出 160ms 才 goBack，
+         紧接着原生栈再播 220ms pop —— 这两段拼起来就是「停一下再返回」。
+         打开已经是原生 push，返回也完全交给原生 pop，立刻 goBack，不再预淡出。 */
+      finishBack();
     }
     backTimer.current = setTimeout(finishBack, 480);
   }, [finishBack, heroP, heroRect, heroVisible, heroFlight, pageP]);
@@ -526,7 +542,8 @@ export function DetailScreen() {
      再包 try/catch，worklet 里万一抛错也不会把进程带走。 */
   const swipeSettle = useCallback((dismiss: boolean) => {
     if (dismiss) {
-      swipeX.value = withTiming(width, {duration: motionMs(140), easing: easing.standard});
+      /* FX-2683：退场交给原生 pop；不要再自己把页面 timing 推到屏幕外，
+         否则会和原生返回动画叠成两段。保留当前跟手位移，松手立即 goBack。 */
       closeDetail();
       return;
     }
@@ -640,6 +657,8 @@ export function DetailScreen() {
     waitingForAdapter ||
     installState === 'no-package' ||
     installState === 'offline';
+  /* FX-2683：安装 / 改编共用一个忙碌态 —— 任意一个在跑时两颗按钮都禁用（对齐 Link busy）。 */
+  const actionBusy = installBusy || remixBusy;
 
   if (loading) {
     return (
@@ -766,13 +785,22 @@ export function DetailScreen() {
 
           {design.legacyArch ? <LegacyArchNotice onPressContact={openLegacyContact} /> : null}
 
-          {/* FX-2678：安装次数（安装量来自公开聚合口）。FX-2680：撤销重复的点赞数——下方点赞按钮已经带数字。 */}
-          <View style={styles.statRow}>
-            <View style={styles.statItem}>
-              <Text variant="secondary" weight="800">{installs.toLocaleString('zh-CN')}</Text>
-              <Text variant="label" color="muted2">安装次数</Text>
+          {/* FX-2683（站长）：安装次数不要做成抢眼的大数字卡片，风格对齐网页端详情页——
+             作者行下面一行弱视觉的小字：图标 +「已被安装 N 次」，数字用正文色加粗，0/未取到不显示。 */}
+          {installs > 0 ? (
+            <View style={styles.installsLine}>
+              <Icon name="download" size={14} color="muted" />
+              <Text variant="caption" color="muted" style={styles.installsText}>已被安装</Text>
+              <RollingDigits
+                value={installs.toLocaleString('zh-CN')}
+                fontSize={12.5}
+                color={colors.text}
+                weight="600"
+                edgeColor={colors.bg}
+              />
+              <Text variant="caption" color="muted" style={styles.installsText}>次</Text>
             </View>
-          </View>
+          ) : null}
 
           {/* 点赞 / 收藏 / 分享 / 更多：网页有的能力在 App 里补齐，不再只留一个心。 */}
           <View style={styles.actions}>
@@ -780,9 +808,18 @@ export function DetailScreen() {
               <Animated.View style={likeIconStyle}>
                 <Icon name="heart" size={22} color={liked ? 'accent' : 'ink'} filled={liked} />
               </Animated.View>
-              <Text variant="label" weight="700" color={liked ? 'accent' : 'muted'}>
-                点赞{likes > 0 ? ` ${likes}` : ''}
-              </Text>
+              <View style={styles.likeLabelRow}>
+                <Text variant="label" weight="700" color={liked ? 'accent' : 'muted'}>点赞</Text>
+                {likes > 0 ? (
+                  <RollingDigits
+                    value={likes}
+                    fontSize={11}
+                    color={liked ? colors.accent : colors.muted}
+                    weight="700"
+                    edgeColor={colors.bg}
+                  />
+                ) : null}
+              </View>
             </Pressable>
             <Pressable onPress={() => void toggleFavorite()} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="收藏">
               <Animated.View style={favIconStyle}>
@@ -846,7 +883,7 @@ export function DetailScreen() {
         <Button
           label={installBusy ? (installStage || '正在准备安装包…') : primaryLabel}
           onPress={() => {
-            if (waitingForAdapter || installBusy) return;
+            if (waitingForAdapter || actionBusy) return;
             /* FX-2323（对齐 Link：先把安装包准备好，再发送到手表）：
                没下载过安装包时先在按钮里连续跑「下载 → 编译 → 保存」读条，准备好后才进入安装屏；
                已下载过则直接进入安装屏发送。市场/上架作品不能改名字。 */
@@ -854,7 +891,7 @@ export function DetailScreen() {
           }}
           loading={installBusy && installProgress === undefined}
           progress={installBusy && installProgress !== undefined ? installProgress : undefined}
-          disabled={primaryDisabled || installBusy}
+          disabled={primaryDisabled || actionBusy}
           full
         />
         {waitingForAdapter ? (
@@ -880,8 +917,8 @@ export function DetailScreen() {
           size="small"
           loading={remixBusy}
           progress={remixBusy && remixProgress !== undefined ? remixProgress : undefined}
-          disabled={remixBusy}
-          accessibilityHint={remixBusy ? remixStage : undefined}
+          disabled={actionBusy}
+          accessibilityHint={remixBusy ? remixStage : installBusy ? '安装包正在准备，完成后再改编' : undefined}
           onPress={() => void startRemix()}
           style={styles.secondary}
         />
@@ -1082,6 +1119,7 @@ const styles = StyleSheet.create({
     borderBottomColor: colors.line,
   },
   actionItem: {alignItems: 'center', gap: 6, minWidth: 64, minHeight: 44, justifyContent: 'center'},
+  likeLabelRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 3},
   hero: {alignItems: 'center', backgroundColor: colors.bg, paddingBottom: space.l},
   coverTarget: {alignSelf: 'center'},
   skeletonBody: {padding: space.screenPadding},
@@ -1100,15 +1138,15 @@ const styles = StyleSheet.create({
   models: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.l},
   modelChip: {marginRight: space.s, marginTop: space.xs},
   stats: {marginTop: space.m},
-  statRow: {
+  installsLine: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginTop: space.m,
-    paddingVertical: space.s,
-    borderRadius: radius.lg,
-    backgroundColor: colors.surface,
+    justifyContent: 'center',
+    gap: 6,
+    marginTop: 4,
+    marginBottom: 2,
   },
-  statItem: {flex: 1, alignItems: 'center', gap: 2},
+  installsText: {fontSize: 12.5},
   divider: {marginVertical: space.l},
   summary: {fontSize: 15, lineHeight: 24},
   expand: {paddingVertical: space.s},

@@ -102,7 +102,7 @@ async function canOpen(url: string): Promise<boolean> {
   }
 }
 
-/** FX-2680：把作者主页上的抖音链接映射成跳转配置。
+/** FX-2682：把作者主页上的抖音链接映射成跳转配置。
  *  站长本人的规范主页 → 数字 UID 深链（snssdk1128://user/profile/<数字uid>）；
  *  别把站长的 uid 套到其他作者身上：未知作者只有 sec_uid 时仍走网页兜底。 */
 export function douyinConfigFromUrl(url: string): FollowConfig | null {
@@ -127,7 +127,7 @@ export async function openFollowTarget(
   const log: FollowResult['attempts'] = [];
   let openedUrl: string | null = null;
   for (const attempt of attempts) {
-    /* FX-2680：App 深链不先问 canOpenURL，直接 openURL。
+    /* FX-2682：App 深链不先问 canOpenURL，直接 openURL。
        iOS 的 canOpenURL 对自定义 scheme 会偶发返回 false（白名单虽已声明），
        旧逻辑因此跳过 snssdk1128:// 降级到 https ⇒ 开 Safari，还要再点「打开」。
        直接 openURL：装上抖音就直达主页；没装会 reject，再继续走后面的网页兜底。 */

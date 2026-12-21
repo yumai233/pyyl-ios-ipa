@@ -1017,6 +1017,17 @@ export function WizardScreen() {
       const scopeLayers = scope === 'aod' ? curForScope.aod.layers : curForScope.layers;
       const curLayer = scopeLayers.find(l => l.id === id);
       let extraLayerOps: ((layers: Layer[]) => Layer[]) | null = null;
+      /* FX-2682：拆分后的控件槽图标写入必须落到独立图标层（否则照片只挂在数据层，
+         独立图标层仍是默认字形、也没法拖动那个图标）。 */
+      let applyId = id;
+      if (curLayer && curLayer.kind === 'slot' && curLayer.iconOnly !== true && nextPatch.slotIcons && typeof nextPatch.slotIcons === 'object') {
+        const iconSibling = scopeLayers.find(l => l.kind === 'slot' && l.iconOnly === true && l.id !== id);
+        if (iconSibling) {
+          applyId = iconSibling.id;
+          nextPatch = {...nextPatch, visible: true};
+        }
+      }
+      /* 注意：applyId 可能被改指到独立图标层（上面）；下面 hasSync/动画等都用 applyId 判「当前层」。 */
       if (curLayer && curLayer.kind === 'slot') {
         const hasToggle = Object.prototype.hasOwnProperty.call(nextPatch, 'slotShowIcon');
         const hasSync = 'slotMetrics' in nextPatch || 'slotPreview' in nextPatch;
@@ -1044,7 +1055,7 @@ export function WizardScreen() {
           }
         } else if (hasSync) {
           extraLayerOps = (layers) => layers.map(l => {
-            if (l.kind !== 'slot' || l.id === id) return l;
+            if (l.kind !== 'slot' || l.id === applyId) return l;
             return {
               ...l,
               ...('slotMetrics' in nextPatch ? {slotMetrics: nextPatch.slotMetrics} : null),
@@ -1066,7 +1077,7 @@ export function WizardScreen() {
         }
       }
       const apply = (layers: Layer[]) => {
-        const mapped = layers.map(l => (l.id === id ? {...l, ...nextPatch} : l));
+        const mapped = layers.map(l => (l.id === applyId ? {...l, ...nextPatch} : l));
         return extraLayerOps ? extraLayerOps(mapped) : mapped;
       };
       const nextDesign = markEdited(

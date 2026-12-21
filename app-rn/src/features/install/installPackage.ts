@@ -10,6 +10,8 @@
  */
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
+import {fetchPublicDesignPackage} from '../../data/local/designPackageSource';
+import {fetchAccountDesignPackage} from '../../data/local/accountDesignPackageSource';
 import {assertWatchfaceBin, compilePackage, parseDesignPackage} from '../../engine/bridge';
 import {compileFullProject} from '../publish/compilePipeline';
 import {sha256Hex} from '../../engine/sha256';
@@ -41,6 +43,8 @@ export type EnsureInstallPackageInput = {
   name: string;
   coverUrl?: string;
   targetId: string;
+  /** FX-2685：作者本人安装自己的 App 投稿（含未上架草稿）→ 走账号包端点。 */
+  owner?: boolean;
   /** 0..1 的真实阶段进度（下载按 loaded/total 映射到 0..DOWNLOAD_END，编译/保存按阶段推进）；label 是给按钮/圆盘看的短句。 */
   onProgress?: (ratio: number, label?: string) => void;
 };
@@ -75,17 +79,20 @@ export async function ensureInstallPackage(input: EnsureInstallPackageInput): Pr
   report(0, '正在下载表盘…');
   track('download_start', {ok: true});
   const downloadStartedAt = Date.now();
-  const pkg = await downloadBytesWithProgress(
-    `${API_BASE}/api/public/design-package?key=${encodeURIComponent(key)}`,
-    {
-      label: '正在下载表盘…',
-      silent: true,
-      onProgress: ratio => {
-        if (ratio == null) return;
-        report(ratio * PREP_DOWNLOAD_END, '正在下载表盘…');
-      },
-    },
-  );
+  /* FX-2683：与「改编」共用同一个取包入口：同 key 在途合并 + 60 秒短缓存，
+     同一台手机同时点安装/改编、或连续点两个动作，都只打服务器一次。 */
+  let pkg;
+  if (input.owner === true) {
+    pkg = await fetchAccountDesignPackage(key, ratio => {
+      if (ratio == null) return;
+      report(ratio * PREP_DOWNLOAD_END, '正在下载草稿…');
+    });
+  } else {
+    pkg = await fetchPublicDesignPackage(key, ratio => {
+      if (ratio == null) return;
+      report(ratio * PREP_DOWNLOAD_END, '正在下载表盘…');
+    });
+  }
   if (pkg.ok && pkg.bytes) {
     track('download_ok', {ok: true, ms: Date.now() - downloadStartedAt});
     sourceZip = pkg.bytes;

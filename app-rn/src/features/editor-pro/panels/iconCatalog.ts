@@ -36,7 +36,8 @@ export function iconGroups(): IconGroup[] {
   return groups.filter(group => group.items.length);
 }
 
-/* 与网页同一张「指标 → 关键词」表：用来给图标打分。 */
+/* FX-2682：与网页 `face-editor.js#recommendationTokens` 同一张「指标 → 关键词」表（多项目打分）。
+   网页端已经有这套推荐；App 图标选择器直接复用同一张表 + 同一个 `recommend=` 接口。 */
 const TOKENS: Record<string, string[]> = {
   heartRate: ['heart', 'pulse', '心率'],
   steps: ['step', 'walk', 'footprint', '步数'],
@@ -51,20 +52,37 @@ const TOKENS: Record<string, string[]> = {
   floors: ['stairs', 'floor', '爬楼'],
   exercise: ['exercise', 'run', 'activity', '运动'],
   stress: ['pulse', 'stress', '压力'],
-  stamina: ['battery', 'stamina', '体能'],
-  barometer: ['gauge', 'pressure', '气压', '压力'],
+  stamina: ['battery', 'lightning', 'stamina', '体力', '体能'],
+  barometer: ['gauge', 'pressure', 'baro', '气压', '压力'],
+  baro: ['gauge', 'pressure', 'baro', '气压', '压力'],
   date_year: ['calendar', 'date', '年份'],
   time: ['clock', 'time', '时间'],
   date: ['calendar', 'date', '日期'],
   notification: ['bell', 'notify', '通知'],
   weather: ['sun', 'cloud', 'weather', '天气'],
+  weather_temp: ['sun', 'cloud', 'weather', 'temperature', '天气'],
+  weather_aqi: ['wind', 'weather', 'air', '空气'],
   altitude: ['mountain', 'elevation', '海拔'],
-  distance: ['route', 'distance', '距离'],
+  distance: ['route', 'distance', 'target', '距离'],
+  sunrise: ['sun', 'sunrise', '日出'],
+  sunset: ['sun', 'sunset', '日落'],
 };
 
+/** 某个指标 id 的推荐关键词（网页同表；未知指标给通用兜底）。 */
+export function tokensForMetric(metric: string): string[] {
+  const key = String(metric || '');
+  return TOKENS[key] ?? ['activity', 'star', '运动'];
+}
+
 export function recommendationTokens(component: any): string[] {
-  const metric = String(component?.binding?.metric || component?.type || '');
-  return TOKENS[metric] ?? [];
+  const raw = String(component?.binding?.metric || component?.type || '');
+  /* FX-2661（网页同口径）：控件槽按**当前预览指标**推荐（气压就推仪表，不推星标/活动）。 */
+  if (raw === 'complication' || String(component?.type || '') === 'complication') {
+    const preview = String(component?.binding?.controlPreview || '');
+    const first = Array.isArray(component?.binding?.controlMetrics) ? String(component.binding.controlMetrics[0] || '') : '';
+    return tokensForMetric(preview || first || 'steps');
+  }
+  return tokensForMetric(raw);
 }
 
 export function recommendationScore(item: IconItem, tokens: string[]): number {

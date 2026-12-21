@@ -305,6 +305,42 @@ export async function ensureDistribution({ binWorks, key } = {}) {
 
 /* 同一机型并发只渲染一次：key/target -> Promise */
 const inFlight = new Map();
+/* FX-2683：ZIP-only 作品的现编译 BIN 限额内存缓存（按 key+target+源 ZIP mtime/size 失效）。
+   站长问「100 个人同时按安装会不会卡」：同一作品同一机型只编译一次，后续直接命中内存，
+   不会每次都重新解 ZIP + 编译；源 ZIP 被重新发布（mtime/大小变）即视为新 key。 */
+const BIN_MEM_CACHE_MAX_ENTRIES = 64;
+const BIN_MEM_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const binMemCache = new Map();
+let binMemCacheBytes = 0;
+
+function memCacheGet(cacheKey) {
+  const hit = binMemCache.get(cacheKey);
+  if (!hit) return null;
+  binMemCache.delete(cacheKey);
+  binMemCache.set(cacheKey, hit); // LRU：命中挪到队尾
+  return hit;
+}
+
+function memCachePut(cacheKey, entry) {
+  if (!entry?.bytes?.length || entry.bytes.length > BIN_MEM_CACHE_MAX_BYTES) return;
+  const old = binMemCache.get(cacheKey);
+  if (old) { binMemCache.delete(cacheKey); binMemCacheBytes -= old.bytes.length; }
+  while (binMemCache.size >= BIN_MEM_CACHE_MAX_ENTRIES || binMemCacheBytes + entry.bytes.length > BIN_MEM_CACHE_MAX_BYTES) {
+    const oldest = binMemCache.keys().next().value;
+    if (oldest === undefined) break;
+    const evicted = binMemCache.get(oldest);
+    binMemCache.delete(oldest);
+    binMemCacheBytes -= evicted.bytes.length;
+  }
+  binMemCache.set(cacheKey, entry);
+  binMemCacheBytes += entry.bytes.length;
+}
+
+/** 测试用：清空现编译 BIN 内存缓存。 */
+export function clearTargetBinMemCacheForTests() {
+  binMemCache.clear();
+  binMemCacheBytes = 0;
+}
 /**
  * 公开下载口用：拿到某个机型的 BIN 字节。
  *
@@ -329,8 +365,19 @@ export async function ensureTargetBin({ binWorks, key, targetId } = {}) {
     if (!target) return { ok: false, code: "BIN_TARGET_NOT_AVAILABLE", message: "没有这个机型的登记信息。" };
 
     let bytes = null;
-    try { bytes = await fs.readFile(path.join(binWorks.workDir(rec.key), rec.source.file)); }
+    let srcPath = "";
+    try {
+      srcPath = path.join(binWorks.workDir(rec.key), rec.source.file);
+      bytes = await fs.readFile(srcPath);
+    }
     catch { return { ok: false, code: "SOURCE_UNREADABLE", message: "源 ZIP 读不出来（文件可能已被删除）。" }; }
+    let srcStat = null;
+    try { srcStat = await fs.stat(srcPath); } catch { srcStat = null; }
+    const memKey = srcStat ? `${jobKey}::${srcStat.mtimeMs}:${srcStat.size}` : "";
+    if (memKey) {
+      const hit = memCacheGet(memKey);
+      if (hit) return { ok: true, bytes: hit.bytes, target: hit.target, work: rec };
+    }
     if (bytes.length > MAX_SOURCE_BYTES) return { ok: false, code: "SOURCE_TOO_LARGE", message: "源 ZIP 超过 80MB。" };
 
     let entries = null;
@@ -346,9 +393,9 @@ export async function ensureTargetBin({ binWorks, key, targetId } = {}) {
     if (!compiled.ok) return compiled;
 
     const bin = compiled.bins[0];
-    /* ZIP-only：BIN 是缓存，不落盘；每次下载现编译，源 ZIP 是唯一真源。 */
+    /* ZIP-only：BIN 是缓存，不落盘；源 ZIP 是唯一真源（FX-2683 起在内存限额缓存，源文件变即失效）。 */
     const sha256 = crypto.createHash("sha256").update(bin.bytes).digest("hex");
-    return {
+    const result = {
       ok: true,
       bytes: bin.bytes,
       target: {
@@ -360,6 +407,8 @@ export async function ensureTargetBin({ binWorks, key, targetId } = {}) {
       },
       work: rec,
     };
+    if (memKey) memCachePut(memKey, { bytes: result.bytes, target: result.target });
+    return result;
   })().finally(() => inFlight.delete(jobKey));
   inFlight.set(jobKey, job);
   return job;

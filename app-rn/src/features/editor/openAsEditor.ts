@@ -21,9 +21,8 @@ import {saveSourceSnapshot, sourceSnapshotEntryFileUri} from '../../data/local/s
 import {setPendingProProject} from '../../data/local/pendingProProject';
 import {setPendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {materializeDesignAssets} from '../../data/local/materialize';
-import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
+import {fetchPublicDesignPackage} from '../../data/local/designPackageSource';
 import {encodeBase64} from '../../data/local/base64';
-import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import {editorDesignFromPackage, parseDesignPackage} from '../../engine/bridge';
 import {sha256Hex} from '../../engine/sha256';
 import {createProject} from '../../editor-core';
@@ -104,17 +103,12 @@ export async function prepareMarketDesignRemix(
   /* FX-2323：改编读条覆盖「下载 → 解析 → 生成改编稿 → 保存草稿」整段（下载按真实 loaded/total，
      后面按阶段推进），按钮上的进度条不再下载完突然跳/长时间停在原地。 */
   onProgress?.(0, '正在下载表盘…');
-  const downloadOnce = () => downloadBytesWithProgress(
-    `${API_BASE}/api/public/design-package?key=${encodeURIComponent(sourceKey)}`,
-    {
-      label: '正在下载表盘…',
-      silent: true,
-      onProgress: ratio => {
-        if (ratio == null) return;
-        onProgress?.(ratio * 0.78, '正在下载表盘…');
-      },
-    },
-  );
+  /* FX-2683：走共享取包入口 —— 与「安装」合并同一份在途下载 + 60 秒短缓存，
+     不再两边各发一个请求。 */
+  const downloadOnce = () => fetchPublicDesignPackage(sourceKey, ratio => {
+    if (ratio == null) return;
+    onProgress?.(ratio * 0.78, '正在下载表盘…');
+  });
   /* FX-2661：网络抖动/超时自动重试一次（只对 status 0 或 5xx，4xx 原样报错），
      不让一次短暂断流就让「改编」白点、草稿没进创作中心。 */
   let pkg = await downloadOnce();

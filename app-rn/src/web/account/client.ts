@@ -162,7 +162,19 @@ export async function accountGetImageUri(path: string): Promise<string> {
     'User-Agent': APP_UA,
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${API_BASE}${path}`, {headers});
+  /* FX-2682（官方图标空白）：以前这个 fetch 没有超时，服务器慢/断网时每个格子永远停在
+     空占位；12 秒超时后抛明确错误，让格子显示「加载失败 · 点此重试」。 */
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => { try { controller.abort(); } catch { /* ignore */ } }, 12000) : null;
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {...(controller ? {signal: controller.signal} : null), headers});
+  } catch (e) {
+    const aborted = e instanceof Error && /abort/i.test(e.message);
+    throw new Error(aborted ? '图片服务器响应较慢，加载超时，请点重试' : '网络不可用，图片没有加载出来，请点重试');
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   if (!res.ok) {
     let message = '';
     try {
@@ -172,7 +184,11 @@ export async function accountGetImageUri(path: string): Promise<string> {
         if (parsed && typeof parsed === 'object' && typeof parsed.message === 'string') message = parsed.message;
       } catch { /* 非 JSON 错误页 */ }
     } catch { /* 读不到错误正文 */ }
-    throw new Error(message || `预览图读取失败 HTTP ${res.status}`);
+    throw new Error(message || (res.status === 401 || res.status === 403
+      ? '官方素材需要登录引力号后使用'
+      : res.status >= 500
+        ? `图片服务器暂时不可用（HTTP ${res.status}），请点重试`
+        : `预览图读取失败 HTTP ${res.status}`));
   }
   const bytes = new Uint8Array(await res.arrayBuffer());
   if (!bytes.length) throw new Error('预览图为空');

@@ -31,6 +31,7 @@ import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {WatchIcon} from '../../ui/WatchIcon';
+import {RollingDigits} from '../../ui/RollingDigits';
 import {bleSession} from '../../ble/session';
 import {auth} from '../../ble/auth';
 import {files} from '../../data/local/files';
@@ -734,11 +735,9 @@ function InstallDial({stage, pct, coverUrl}: {stage: Stage; pct: number; coverUr
  */
 function Odometer({value}: {value: number}) {
   const target = Math.max(0, Math.min(100, Math.round(value)));
-  const shown = useSharedValue(0);
   const bump = useSharedValue(0);
   const first = useRef(true);
   useEffect(() => {
-    shown.value = withTiming(target, {duration: motionMs(320), easing: easing.decel});
     if (!first.current) {
       bump.value = 0;
       bump.value = withSequence(
@@ -747,26 +746,21 @@ function Odometer({value}: {value: number}) {
       );
     }
     first.current = false;
-  }, [target, shown, bump]);
-  const numberProps = useAnimatedProps(() => ({text: String(Math.round(shown.value))} as any));
+  }, [target, bump]);
   const numberStyle = useAnimatedStyle(() => ({
     transform: [{translateY: -bump.value * 2}, {scale: 1 + bump.value * 0.045}],
   }));
   return (
     <Animated.View style={[styles.numberBox, numberStyle]}>
-      <AnimatedTextInput
-        editable={false}
-        focusable={false}
-        pointerEvents="none"
-        defaultValue={String(target)}
-        animatedProps={numberProps}
-        style={styles.numberInput}
-        underlineColorAndroid="transparent"
-        caretHidden
-        contextMenuHidden
-        maxLength={3}
-        accessibilityElementsHidden
-        importantForAccessibility="no"
+      <RollingDigits
+        value={String(target)}
+        fontSize={56}
+        color={colors.text}
+        weight="800"
+        edgeColor="#FBF8F2"
+        edgeMaxAlpha={0.55}
+        glow
+        duration={motionMs(320)}
       />
     </Animated.View>
   );

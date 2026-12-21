@@ -450,37 +450,89 @@ export function useProEditor(options: Options = {}) {
     [project, command],
   );
 
-  /** 时钟版式（Analog / Digital / Stacked / Under the clock…）：命令由 EditorClock 给。 */
+  /** 时钟版式（Analog / Digital / Stacked / Under the clock…）：命令口径对齐网页 `applyClockCardOption`。 */
   const applyClockStyle = useCallback(
     (id: string, style: string) => {
+      const design = project.design as any;
+      const components: any[] = Array.isArray(design?.components) ? design.components : [];
+      const timeTarget = components.find((c: any) => c?.id === id && c.type === 'time')
+        ?? components.find((c: any) => c?.type === 'time' && c.visible !== false)
+        ?? components.find((c: any) => c?.type === 'time');
+      const analogs = components.filter((c: any) => c?.type === 'analog');
+      const hideAnalog = analogs.map((c: any) => ({op: 'update_component' as const, id: c.id, patch: {visible: false}}));
       if (style === 'analog') {
-        const existing = (project.design.components ?? []).find((c: any) => c?.type === 'analog');
+        const existing = analogs[0];
+        const hideTimes = components
+          .filter((c: any) => c?.type === 'time')
+          .map((c: any) => ({op: 'update_component' as const, id: c.id, patch: {visible: false}}));
         if (existing) {
-          setSelection(existing.id);
-          return {ok: true as const};
+          const result = command('切换指针时钟', [
+            ...hideTimes,
+            {op: 'update_component', id: existing.id, patch: {visible: true}},
+          ]);
+          if (result.ok) setSelection(existing.id);
+          return result;
         }
-        const analog = createComponent({type: 'analog', existing: (project.design.components ?? []) as any[]});
+        const analog = createComponent({type: 'analog', existing: components as any[]});
         if (!analog) return {ok: false as const};
-        return command('添加指针', [{op: 'add_component', component: analog}]);
+        const result = command('添加指针', [
+          ...hideTimes,
+          {op: 'add_component', component: analog},
+        ]);
+        if (result.ok) setSelection(analog.id);
+        return result;
       }
-      let commands = buildClockStyleCommands(project.design, id, style as any);
-      if (!commands || !commands.length) {
+      if (!timeTarget) {
+        say('先加一个时间元素再选时钟样式。');
+        return {ok: false as const};
+      }
+      /* 大号数据 / 时间下方：与网页端同一口径 —— 落预设标记，不假造固件版式键。 */
+      if (style === 'bigNumbers' || style === 'underClock') {
+        const binding = {...(timeTarget.binding ?? {}), part: 'hourMinute', clockPreset: style};
+        const patch: Record<string, unknown> = {visible: true, binding};
+        if (style === 'bigNumbers' && String(timeTarget.binding?.clockPreset || '') !== 'bigNumbers') {
+          const base = Math.max(8, Number(timeTarget.style?.fontSize) || 64);
+          patch.style = {...(timeTarget.style ?? {}), fontSize: Math.max(24, Math.round(base * 1.25))};
+        }
+        const commands: any[] = [
+          ...hideAnalog,
+          {op: 'update_component', id: timeTarget.id, patch},
+          ...components
+            .filter((c: any) => c?.type === 'time' && c.id !== timeTarget.id)
+            .map((c: any) => ({op: 'update_component', id: c.id, patch: {visible: false}})),
+        ];
+        if (style === 'underClock') {
+          const boxes = (arrangeDataValues(design, {master: 800}) || []) as unknown as {id: string; box: any}[];
+          for (const item of boxes) commands.push({op: 'update_component', id: item.id, patch: {box: item.box}});
+        }
+        return command(`时钟版式：${style}`, commands);
+      }
+      let newId = '';
+      {
+        const used = new Set(components.map((c: any) => String(c?.id ?? '')));
+        let n = 1;
+        while (used.has(`c_time_${n}`)) n += 1;
+        newId = `c_time_${n}`;
+      }
+      let styleCmds = buildClockStyleCommands(design, timeTarget.id, style as any, {newId});
+      if (!styleCmds || !styleCmds.length) {
         /* 单层时间（starter 默认）先按 C-LINK 做法拆成时/分，再套版式。 */
-        const split = buildSplitTimeCommands(project.design, id) as any[] | null;
+        const split = buildSplitTimeCommands(design, timeTarget.id, {newId}) as any[] | null;
         if (!split || !split.length) {
           say('这个版式需要时间层：先用「＋ 时间」加一个。');
           return {ok: false as const};
         }
         if (!commit('拆分时/分', ({applyCommands}) => applyCommands(split).ok).ok) return {ok: false as const};
-        commands = buildClockStyleCommands(project.design, id, style as any);
+        styleCmds = buildClockStyleCommands(project.design, timeTarget.id, style as any, {newId});
       }
-      if (!commands || !commands.length) {
+      if (!styleCmds || !styleCmds.length) {
         say('这个版式暂时套不上（缺时/分两层）。');
         return {ok: false as const};
       }
-      return commit(`时钟版式：${style}`, ({applyCommands}) => applyCommands(commands as any[]).ok);
+      const finalStyleCmds = styleCmds as any[];
+      return commit(`时钟版式：${style}`, ({applyCommands}) => applyCommands([...hideAnalog, ...finalStyleCmds] as any[]).ok);
     },
-    [project, commit, command, say],
+    [project, commit, command, say, setSelection],
   );
 
   /**

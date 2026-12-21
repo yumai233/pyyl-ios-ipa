@@ -238,6 +238,18 @@ export function StyleControls({
     ? slotPreviewOverride
     : (layer.slotPreview || slotMetrics[0] || 'steps');
   const slotIconTitle = `换图标（${SLOT_METRICS.find(m => m.id === slotPreview)?.label || slotPreview}）`;
+  /* FX-2682：图标选择器的「智能推荐」要按当前元素/预览指标算（控件槽看 slotPreview，其余看 kind/metric）。 */
+  const recoMetric = isSlot
+    ? slotPreview
+    : layer.kind === 'heart'
+      ? 'heartRate'
+      : layer.kind === 'steps'
+        ? 'steps'
+        : layer.kind === 'calories'
+          ? 'calories'
+          : layer.kind === 'battery'
+            ? 'battery'
+            : String((layerComponent as any)?.binding?.metric || layer.kind);
   const iconSheetTitle = isSlot ? slotIconTitle : isBatteryIconLayer ? '换图标（电量 · 自动生成 12 帧）' : `换图标（${metricIconLabel}）`;
 
   const setSlot = (patch: Partial<Layer>) => onCommit(patch);
@@ -953,6 +965,7 @@ export function StyleControls({
         onClose={() => setIconOpen(false)}
         title={iconSheetTitle}
         screen={screen}
+        metric={recoMetric}
         onPick={(choice: IconPickChoice) => {
           /* FX-2675（站长：电量点击「换图标」自动生成 12 帧）：选中的字形/图片先栅格成 PNG，
              存成 1 张自定义帧（编译/预览时自动展开成 12 帧电量图标）。 */
@@ -1015,15 +1028,31 @@ export function StyleControls({
             return {w: side, h: side};
           })();
           if (isSlot) {
-            const prev = layer.slotIcons?.[slotPreview] || {};
+            /* FX-2682（站长：选了相册照片后没显示图片、也没法拖动，仍是步数图标）：
+              拆分后的控件槽图标属于**独立图标层**（iconOnly）。如果当前选中的是数据层且旁边
+              有图标层，图标必须写到图标层（可单独拖动的那个）；以前写到数据层 slotIcons，
+              预览/画布上独立图标层仍旧是默认字形，照片也拖不动。 */
+            const targetLayer = !iconOnly && sibling?.iconOnly ? sibling : layer;
+            const prev = targetLayer.slotIcons?.[slotPreview] || {};
             const nextSpec =
               choice.kind === 'glyph'
                 ? {...prev, icon: choice.id, image: undefined, ...(choice.paint ? {paint: choice.paint} : null)}
                 : {...prev, image: choice.dataUrl, icon: undefined, paint: undefined};
-            onCommit({
-              slotIcons: {...(layer.slotIcons || {}), [slotPreview]: nextSpec},
+            /* FX-2682：同时把当前预览指标/勾选列表同步回图层（patchLayer 的 hasSync 会同步到
+               数据层和图标层）—— 以前全局预览页与图层 slotPreview 可能不一致，照片写到「气压」
+               但预览还算着「步数」，表盘上看到的仍是步数默认图标。 */
+            const patch: Partial<Layer> = {
+              slotIcons: {...(targetLayer.slotIcons || {}), [slotPreview]: nextSpec},
+              slotPreview,
+              slotMetrics,
               ...(imageSizePatch || null),
-            });
+              ...(targetLayer !== layer ? {visible: true} : null),
+            };
+            if (targetLayer !== layer && onPatchSibling) {
+              onPatchSibling(targetLayer.id, patch);
+              return;
+            }
+            onCommit(patch);
             return;
           }
           if (!canPickMetricIcon) return;

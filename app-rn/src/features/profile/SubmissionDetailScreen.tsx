@@ -69,7 +69,7 @@ export function SubmissionDetailScreen() {
           <Text variant="label" color="muted2" style={styles.meta}>
             {fmtDate(p.createdAt)}
             {p.bytes ? ` · ${Math.max(1, Math.round(p.bytes / 1024))} KB` : ''}
-            {p.sourceKind ? ` · ${p.sourceKind}` : ''}
+            {p.sourceKind ? ` · ${p.sourceKind === 'app' ? 'APP投稿' : p.sourceKind}` : ''}
           </Text>
         </View>
 
@@ -83,7 +83,7 @@ export function SubmissionDetailScreen() {
               ? '作品已经通过审核。已上架的作品可以在市场里打开；如果市场还没出现，稍等一会儿或下拉刷新。'
               : status === 'rejected'
               ? '审核没有通过，按下面的说明修改后可以重新提交。'
-              : '审核通过后会出现在网页和 App 的市场里；通过前这里只能看到投稿记录。'}
+              : '审核通过后会出现在网页和 App 的市场里；通过前你可以在「我的表盘」里把这份草稿装到自己手表。'}
           </Text>
           {p.reviewNote ? (
             <View style={styles.note}>

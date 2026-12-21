@@ -144,7 +144,7 @@ export function AuthorScreen() {
 
   const shareUrl = author ? authorPageUrl(author.slug) : '';
 
-  /* FX-2680：作者的外链也走统一跳转。抖音有数字 UID 时直接 snssdk1128:// 进 App 主页，
+  /* FX-2682：作者的外链也走统一跳转。抖音有数字 UID 时直接 snssdk1128:// 进 App 主页，
      不再把 https 丢给 iOS 开 Safari（安卓之前已靠 App Links 直接进抖音，双端要一致）。 */
   const openAuthorLink = async (link: {type: string; url: string}) => {
     if (link.type === 'douyin') {

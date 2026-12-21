@@ -231,28 +231,33 @@ export function OpenFontPicker({
                 </Pressable>
               </View>
               <Text style={[styles.sample, {fontFamily: previewFontFamily(font.family)}]} numberOfLines={1}>{SAMPLE}</Text>
+              {/* FX-2682（站长：预览/使用按钮被挤成很小的圆点）：
+                  布局样式必须落在外层 containerStyle（Pressable 内层 style 拿不到 row 的 flex 宽度），
+                  改成两颗等高 36px、等宽并排的圆角按钮；不再用 pill 把短文字压成小圆点。 */}
               <View style={styles.actions}>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="预览字体"
+                  containerStyle={styles.actionWrap}
                   onPress={() => {
                     setPreviewId(previewId === font.id ? '' : font.id);
                     setPreviewFont(previewId === font.id ? null : font);
                     onPreview?.(font);
                   }}
-                  style={styles.miniBtn}>
+                  style={[styles.actionBtn, previewId === font.id && styles.actionBtnOn]}>
                   <Text variant="label" weight="700" color="accent">{previewId === font.id ? '收起' : '预览'}</Text>
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="使用这个字体"
                   disabled={Boolean(applying)}
+                  containerStyle={styles.actionWrap}
                   onPress={() => {
                     pushRecent(font.id);
                     void onPick(font);
                   }}
-                  style={[styles.miniBtn, styles.miniBtnPrimary]}>
-                  <Text variant="label" weight="700" color="onAccent">{applying === font.id ? '下载中' : '使用'}</Text>
+                  style={[styles.actionBtn, styles.actionBtnPrimary, Boolean(applying) && styles.actionBtnDisabled]}>
+                  <Text variant="label" weight="700" color="onAccent">{applying === font.id ? '下载中…' : '使用'}</Text>
                 </Pressable>
               </View>
               {progress && progress[font.id] !== undefined ? (
@@ -335,13 +340,26 @@ const styles = StyleSheet.create({
   previewCard: {marginHorizontal: space.l, marginTop: 6, padding: space.m, borderRadius: radius.lg, backgroundColor: colors.sand, gap: 4},
   previewLine: {fontSize: 22, color: colors.text},
   previewClose: {alignSelf: 'flex-end'},
-  list: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 8, paddingHorizontal: space.l, paddingTop: 6, paddingBottom: 16},
-  card: {width: '48.5%', padding: 8, borderRadius: radius.md, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, gap: 2},
-  cardHead: {flexDirection: 'row', alignItems: 'center', gap: 4},
-  sample: {fontSize: 16, color: colors.text, paddingVertical: 2},
-  actions: {flexDirection: 'row', gap: 4, paddingTop: 2},
-  miniBtn: {flex: 1, minWidth: 0, alignItems: 'center', paddingVertical: 5, borderRadius: radius.pill, backgroundColor: colors.sand},
-  miniBtnPrimary: {backgroundColor: colors.accent},
+  list: {flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', rowGap: 10, paddingHorizontal: space.l, paddingTop: 6, paddingBottom: 16},
+  card: {width: '48.5%', padding: 12, borderRadius: radius.lg, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, gap: 8},
+  cardHead: {flexDirection: 'row', alignItems: 'center', gap: 6},
+  sample: {fontSize: 18, lineHeight: 24, color: colors.text, paddingVertical: 4},
+  actions: {flexDirection: 'row', alignItems: 'stretch', gap: 8},
+  actionWrap: {flex: 1, minWidth: 0},
+  actionBtn: {
+    minHeight: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: radius.md,
+    backgroundColor: colors.sand,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  actionBtnOn: {borderColor: colors.accent, backgroundColor: colors.accentPill},
+  actionBtnPrimary: {backgroundColor: colors.accent, borderColor: colors.accent},
+  actionBtnDisabled: {opacity: 0.6},
   progressBox: {gap: 4, paddingTop: 4},
   progressTrack: {height: 4, borderRadius: 2, backgroundColor: colors.panel2, overflow: 'hidden'},
   progressFill: {height: 4, borderRadius: 2, backgroundColor: colors.accent, opacity: 0.7},

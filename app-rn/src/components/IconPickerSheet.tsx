@@ -16,7 +16,8 @@ import {Text} from '../ui/Text';
 import {Pressable} from '../ui/Pressable';
 import {Sheet} from '../ui/Sheet';
 import {IconGlyph} from '../features/editor-pro/IconGlyph';
-import {iconGroups} from '../features/editor-pro/panels/iconCatalog';
+import {iconGroups, recommendationScore, tokensForMetric} from '../features/editor-pro/panels/iconCatalog';
+import {imageDataUrlToPng} from '../engine/bridge';
 import {
   getIconPaint,
   registerIconPaint,
@@ -26,6 +27,7 @@ import {
   fetchIconManifest,
   fetchIconPage,
   fetchIconsByIds,
+  fetchRecommendedIcons,
   fetchOfficialIconsPage,
   fetchOfficialIconBytes,
   type LibraryIcon,
@@ -50,6 +52,8 @@ type Props = {
   title?: string;
   /** 官方图标按目标机型屏取帧。 */
   screen?: number;
+  /** FX-2682：当前要换图标的元素/指标（steps/heartRate/barometer…），用于「智能推荐」排序。 */
+  metric?: string;
 };
 
 type SourceTab = 'builtin' | 'open' | 'official' | 'photo';
@@ -59,11 +63,16 @@ const OPEN_PAGE = 120;
 /* FX-2681：官方图标也分页（一页 120）—— 以前一次要 500 条，全集超过 500 时后面根本看不到。 */
 const OFFICIAL_PAGE = 120;
 
-export function IconPickerSheet({visible, onClose, onPick, title = '换图标', screen = 466}: Props) {
+export function IconPickerSheet({visible, onClose, onPick, title = '换图标', screen = 466, metric = ''}: Props) {
   const [tab, setTab] = useState<SourceTab>('builtin');
   const [query, setQuery] = useState('');
   const [builtinGroup, setBuiltinGroup] = useState('');
   const [busyKey, setBusyKey] = useState('');
+  const [photoError, setPhotoError] = useState('');
+  const hasContext = Boolean(String(metric || '').trim());
+  const tokens = useMemo(() => tokensForMetric(String(metric || '')), [metric]);
+  const tokenKey = tokens.join(',');
+  const [recoIcons, setRecoIcons] = useState<LibraryIcon[]>([]);
 
   /* 内置 / 精选 */
   const groups = useMemo(() => iconGroups(), []);
@@ -73,10 +82,16 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
   );
   const builtinShown = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return builtinFlat
+    const list = builtinFlat
       .filter(item => !builtinGroup || (item as any).__group === builtinGroup)
       .filter(item => !needle || `${item.id} ${item.label || ''} ${item.zh || ''} ${item.name || ''}`.toLowerCase().includes(needle));
-  }, [builtinFlat, builtinGroup, query]);
+    /* FX-2682：与网页内置图标选择器同口径 —— 按当前元素的关键词打分，推荐的排最上面。 */
+    if (!hasContext) return list;
+    return list
+      .map((item, index) => ({item, index, score: recommendationScore(item as any, tokens)}))
+      .sort((a, b) => (b.score - a.score) || (a.index - b.index))
+      .map(entry => entry.item);
+  }, [builtinFlat, builtinGroup, hasContext, query, tokens]);
 
   /* 开源图标库（分页） */
   const [sources, setSources] = useState<{id: string; label: string; license?: string; count?: number}[]>([]);
@@ -168,7 +183,12 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
       setOfficialHasMore(page.hasMore);
       setOfficialLoaded(true);
     } catch (e) {
-      if (seq === officialSeq.current) setOfficialError(String((e as Error)?.message || '官方图标加载失败'));
+      if (seq === officialSeq.current) {
+        const raw = String((e as Error)?.message || e || '');
+        setOfficialError(/abort|timeout|timed out|failed to fetch|network/i.test(raw)
+          ? '官方图标服务器响应较慢或网络不可用，请点「重试」'
+          : (raw || '官方图标加载失败'));
+      }
     } finally {
       if (seq === officialSeq.current) {
         officialLoadingRef.current = false;
@@ -194,6 +214,24 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
     if (tab === 'open') loadOpenMore();
     else if (tab === 'official') loadOfficialMore();
   }, [tab, loadOpenMore, loadOfficialMore]);
+
+  /* FX-2682：按当前指标拉「智能推荐」（网页 fetchIconRecommendations 同一条 recommend 接口）。 */
+  useEffect(() => {
+    if (!visible || !hasContext) {
+      setRecoIcons([]);
+      return;
+    }
+    let alive = true;
+    void fetchRecommendedIcons(tokens, 8)
+      .then(list => {
+        if (!alive) return;
+        for (const icon of list) if (icon?.paint) registerIconPaint(icon.id, icon.paint);
+        setRecoIcons(list);
+      })
+      .catch(() => { if (alive) setRecoIcons([]); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, hasContext, tokenKey]);
 
   useEffect(() => {
     if (!visible) return;
@@ -251,9 +289,13 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
     }
   };
 
-  /* FX-2673：本机图片/照片作为图标 —— 按图片本身尺寸映射进表盘，选完还能自由放大缩小。 */
+  /* FX-2673：本机图片/照片作为图标 —— 按图片本身尺寸映射进表盘，选完还能自由放大缩小。
+     FX-2682（站长：选了相册照片后没显示、仍是步数图标）：iOS 相册原图常是 HEIC / 带 EXIF 的
+     JPEG，直接塞进 WebView 预览可能解码失败 → 退回默认字形；而且读取失败以前静默 return。
+     现在读出来先统一转成 PNG（imageDataUrlToPng），失败给出明确提示供重试，不再无声无息。 */
   const pickPhoto = () => {
     setBusyKey('photo');
+    setPhotoError('');
     void launchImageLibrary(
       {mediaType: 'photo', selectionLimit: 1, includeBase64: true, maxWidth: 1024, maxHeight: 1024, quality: 0.9},
       res => {
@@ -262,19 +304,98 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
           setBusyKey('');
           return;
         }
-        void photoDataUrl(asset).then(dataUrl => {
-          setBusyKey('');
-          if (!dataUrl) return;
-          onPick({
-            kind: 'image',
-            dataUrl,
-            label: '本机图片',
-            width: Number(asset.width) || 0,
-            height: Number(asset.height) || 0,
-          });
-          onClose();
-        });
+        void (async () => {
+          try {
+            let dataUrl = await photoDataUrl(asset);
+            if (!dataUrl) {
+              setPhotoError('读取这张图片失败（相册没有返回图片数据），请换一张再试');
+              return;
+            }
+            if (!/^data:image\//i.test(dataUrl)) {
+              setPhotoError('这张图片格式不支持，请换一张 JPG / PNG 图片');
+              return;
+            }
+            try {
+              const png = await imageDataUrlToPng(dataUrl, 512);
+              if (png && /^data:image\/png[;,]/.test(png)) dataUrl = png;
+              else if (!/^data:image\/(png|jpe?g|webp)[;,]/.test(dataUrl)) {
+                setPhotoError('这张图片格式不支持，请换一张 JPG / PNG 图片');
+                return;
+              }
+            } catch {
+              if (!/^data:image\/(png|jpe?g|webp)[;,]/.test(dataUrl)) {
+                setPhotoError('这张图片无法解码，请换一张 JPG / PNG 图片');
+                return;
+              }
+            }
+            onPick({
+              kind: 'image',
+              dataUrl,
+              label: '本机图片',
+              width: Number(asset.width) || 0,
+              height: Number(asset.height) || 0,
+            });
+            onClose();
+          } catch (e) {
+            setPhotoError(String((e as Error)?.message || '读取这张图片失败，请换一张再试'));
+          } finally {
+            setBusyKey('');
+          }
+        })();
       },
+    );
+  };
+
+  const openShown = useMemo(() => {
+    if (!hasContext) return openIcons;
+    return openIcons
+      .map((icon, index) => ({icon, index, score: recommendationScore(icon as any, tokens)}))
+      .sort((a, b) => (b.score - a.score) || (a.index - b.index))
+      .map(entry => entry.icon);
+  }, [openIcons, hasContext, tokens]);
+
+  const officialRecoScore = useCallback((asset: OfficialIcon) => {
+    if (!hasContext) return 0;
+    const hay = `${asset.key} ${asset.category}`.toLowerCase();
+    return tokens.reduce((sum, token) => sum + (token && hay.includes(String(token).toLowerCase()) ? 1 : 0), 0);
+  }, [hasContext, tokens]);
+
+  const officialShown = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = officialIcons.filter(asset => !q || `${asset.key} ${asset.category}`.toLowerCase().includes(q));
+    if (!hasContext) return list;
+    return list
+      .map((asset, index) => ({asset, index, score: officialRecoScore(asset)}))
+      .sort((a, b) => (b.score - a.score) || (a.index - b.index))
+      .map(entry => entry.asset);
+  }, [officialIcons, query, hasContext, officialRecoScore]);
+
+  const renderRecoStrip = () => {
+    if (!recoIcons.length) return null;
+    return (
+      <View style={styles.recoBox}>
+        <Text variant="label" weight="700" color="accent">
+          智能推荐 · {tokens.slice(0, 3).join(' / ')}
+        </Text>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.recoRow}>
+          {recoIcons.map(icon => {
+            const paint = icon.paint || getIconPaint(icon.id);
+            if (!paint) return null;
+            return (
+              <Pressable
+                key={`reco-${icon.id}`}
+                onPress={() => pickGlyph(icon.id, icon.zh || icon.label || icon.name || icon.id, paint)}
+                scaleTo={0.92}
+                style={styles.recoCell}>
+                <IconGlyph paint={paint} size={26} color={colors.accent} />
+                <Text variant="label" color="text" numberOfLines={1} style={styles.cellLabel}>
+                  {icon.zh || icon.label || icon.name || icon.id}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      </View>
     );
   };
 
@@ -328,6 +449,9 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
               onPress={pickPhoto}
               full
             />
+            {photoError ? (
+              <Text variant="label" color="warn" style={styles.photoError}>{photoError}</Text>
+            ) : null}
           </View>
         ) : null}
 
@@ -346,10 +470,16 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                 </Pressable>
               ))}
             </ScrollView>
+            {hasContext ? (
+              <Text variant="label" color="muted2" style={styles.recoHint}>
+                已按「{tokens.slice(0, 3).join(' / ')}」把推荐图标排在最前
+              </Text>
+            ) : null}
             <ScrollView style={styles.gridScroll} contentContainerStyle={styles.grid} showsVerticalScrollIndicator={false}>
               {builtinShown.map(item => {
                 const paint = (item as any).paint || getIconPaint(item.id);
                 if (!paint) return null;
+                const score = hasContext ? recommendationScore(item as any, tokens) : 0;
                 return (
                   <Pressable
                     key={item.id}
@@ -357,8 +487,9 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                     scaleTo={0.92}
                     containerStyle={styles.cellWrap}
                     style={styles.cell}>
-                    <IconGlyph paint={paint} size={26} color={colors.text} />
-                    <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
+                    {score > 0 ? <Text variant="label" weight="800" color="accent" style={styles.recoTag}>推荐</Text> : null}
+                    <IconGlyph paint={paint} size={26} color={score > 0 ? colors.accent : colors.text} />
+                    <Text variant="label" color={score > 0 ? 'text' : 'muted2'} numberOfLines={1} style={styles.cellLabel}>
                       {item.zh || item.label || item.name || item.id}
                     </Text>
                   </Pressable>
@@ -371,6 +502,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
 
         {tab === 'open' ? (
           <>
+            {renderRecoStrip()}
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll} contentContainerStyle={styles.chips}>
               {[{id: '', label: '全部', count: 0}, ...sources].map(src => (
                 <Pressable
@@ -396,9 +528,10 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                 showsVerticalScrollIndicator={false}
                 scrollEventThrottle={100}
                 onScroll={onListScroll}>
-                {openIcons.map(icon => {
+                {openShown.map(icon => {
                   const paint = icon.paint || getIconPaint(icon.id);
                   if (!paint) return null;
+                  const score = hasContext ? recommendationScore(icon as any, tokens) : 0;
                   return (
                     <Pressable
                       key={icon.id}
@@ -406,8 +539,9 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                       scaleTo={0.92}
                       containerStyle={styles.cellWrap}
                       style={styles.cell}>
-                      <IconGlyph paint={paint} size={26} color={colors.text} />
-                      <Text variant="label" color="muted2" numberOfLines={1} style={styles.cellLabel}>
+                      {score > 0 ? <Text variant="label" weight="800" color="accent" style={styles.recoTag}>推荐</Text> : null}
+                      <IconGlyph paint={paint} size={26} color={score > 0 ? colors.accent : colors.text} />
+                      <Text variant="label" color={score > 0 ? 'text' : 'muted2'} numberOfLines={1} style={styles.cellLabel}>
                         {icon.zh || icon.label || icon.name || icon.id}
                       </Text>
                     </Pressable>
@@ -468,25 +602,46 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
               <Text variant="label" color="muted2">正在加载高驰官方图标…</Text>
             </View>
           ) : officialIcons.length ? (
+            <>
+              {officialError ? (
+                <View style={styles.errBanner}>
+                  <Text variant="label" color="warn" style={styles.errBannerText} numberOfLines={2}>{officialError}</Text>
+                  <View style={styles.errBannerActions}>
+                    {/登录/.test(officialError) ? (
+                      <Pressable onPress={() => openLoginPrompt('官方图标需要登录引力号')} scaleTo={0.96} style={styles.errBtn}>
+                        <Text variant="label" weight="700" color="accent">去登录</Text>
+                      </Pressable>
+                    ) : null}
+                    <Pressable
+                      onPress={() => { setOfficialError(''); setOfficialRetry(v => v + 1); }}
+                      scaleTo={0.96}
+                      style={styles.errBtn}>
+                      <Text variant="label" weight="700" color="accent">重试</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
+              {hasContext ? (
+                <Text variant="label" color="muted2" style={styles.recoHint}>
+                  已按「{tokens.slice(0, 3).join(' / ')}」把推荐图标排在最前
+                </Text>
+              ) : null}
             <ScrollView
               style={styles.gridScroll}
               contentContainerStyle={styles.grid}
               showsVerticalScrollIndicator={false}
               scrollEventThrottle={100}
               onScroll={onListScroll}>
-              {officialIcons
-                .filter(asset => {
-                  const q = query.trim().toLowerCase();
-                  if (!q) return true;
-                  return `${asset.key} ${asset.category}`.toLowerCase().includes(q);
-                })
-                .map(asset => (
+              {officialShown.map(asset => {
+                const score = officialRecoScore(asset);
+                return (
                   <Pressable
                     key={asset.id}
                     onPress={() => void pickOfficial(asset)}
                     scaleTo={0.92}
                     containerStyle={styles.cellWrap}
                     style={styles.cell}>
+                    {score > 0 ? <Text variant="label" weight="800" color="accent" style={styles.recoTag}>推荐</Text> : null}
                     <OfficialIconImage
                       key={`${asset.id}:${officialRetry}`}
                       asset={asset}
@@ -498,27 +653,16 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                       {busyKey === `official:${asset.id}` ? '加载中…' : asset.key.replace(/_icon$/, '')}
                     </Text>
                   </Pressable>
-                ))}
-              {officialError ? (
-                <View style={{width: '100%', gap: 6}}>
-                  <Text variant="label" color="warn">{officialError}</Text>
-                  <View style={{flexDirection: 'row', gap: 8}}>
-                    {/登录/.test(officialError) ? (
-                      <Pressable onPress={() => openLoginPrompt('官方图标需要登录引力号')} scaleTo={0.96} style={styles.moreBtn}>
-                        <Text variant="label" weight="700" color="accent">去登录</Text>
-                      </Pressable>
-                    ) : null}
-                    <Pressable
-                      onPress={() => { setOfficialError(''); setOfficialRetry(v => v + 1); }}
-                      scaleTo={0.96}
-                      style={styles.moreBtn}>
-                      <Text variant="label" weight="700" color="accent">重试</Text>
-                    </Pressable>
-                  </View>
-                </View>
-              ) : null}
-              {!officialIcons.some(asset => `${asset.key} ${asset.category}`.toLowerCase().includes(query.trim().toLowerCase())) ? (
+                );
+              })}
+              {!officialShown.length ? (
                 <Text variant="label" color="muted2">没有匹配的官方图标。</Text>
+              ) : null}
+              {officialLoading ? (
+                <View style={[styles.loadingRow, styles.moreWrap]}>
+                  <ActivityIndicator size="small" color={colors.accent} />
+                  <Text variant="label" color="muted2">正在加载更多官方图标…</Text>
+                </View>
               ) : null}
               {officialHasMore ? (
                 <Pressable
@@ -537,6 +681,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
                 </Text>
               ) : null}
             </ScrollView>
+            </>
           ) : (
             <View style={styles.emptyBox}>
               <Text variant="label" color="muted2" align="center">
@@ -654,9 +799,19 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   cellLabel: {maxWidth: '100%', fontSize: 10},
+  recoTag: {position: 'absolute', top: 4, right: 5, fontSize: 9, letterSpacing: 0},
+  recoHint: {paddingBottom: 6},
+  recoBox: {marginBottom: 8, paddingVertical: 8, paddingHorizontal: 8, borderRadius: radius.md, backgroundColor: colors.panel2, gap: 6},
+  recoRow: {flexDirection: 'row', alignItems: 'stretch', gap: 8, paddingRight: 6},
+  recoCell: {width: 72, minHeight: 72, alignItems: 'center', justifyContent: 'center', gap: 4, paddingVertical: 6, paddingHorizontal: 4, borderRadius: radius.md, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line},
+  errBanner: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6, paddingVertical: 6, paddingHorizontal: 10, borderRadius: radius.md, backgroundColor: colors.accentSoft, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.accent},
+  errBannerText: {flex: 1, minWidth: 0, lineHeight: 16},
+  errBannerActions: {flexDirection: 'row', gap: 6},
+  errBtn: {paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: colors.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.accent},
   officialImg: {width: 32, height: 32},
   photoPane: {paddingVertical: 18, gap: 10},
   photoHint: {lineHeight: 18, marginBottom: 6},
+  photoError: {lineHeight: 18},
   loadingRow: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 18},
   emptyBox: {alignItems: 'center', paddingVertical: 22, gap: 10},
   moreWrap: {width: '100%'},

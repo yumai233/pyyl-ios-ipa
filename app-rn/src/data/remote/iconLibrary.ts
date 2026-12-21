@@ -105,6 +105,29 @@ export async function fetchIconsByIds(ids: string[]): Promise<LibraryIcon[]> {
     }));
 }
 
+/** FX-2682：按元素关键词取「智能推荐」图标（与网页 `fetchIconRecommendations` 同一条 recommend 接口）。 */
+export async function fetchRecommendedIcons(tokens: string[], limit = 8): Promise<LibraryIcon[]> {
+  const clean = [...new Set((Array.isArray(tokens) ? tokens : []).map(token => String(token || '').trim().toLowerCase()).filter(Boolean))].slice(0, 12);
+  if (!clean.length) return [];
+  const params = [
+    'for=editor',
+    `recommend=${encodeURIComponent(clean.join(','))}`,
+    `limit=${encodeURIComponent(String(Math.max(1, Math.min(30, limit))))}`,
+  ].join('&');
+  const body = await json(`${API_BASE}/api/editor/icon-library?${params}`);
+  return (Array.isArray(body.icons) ? body.icons : [])
+    .filter((item: any) => item && item.id && item.paint)
+    .map((item: any) => ({
+      id: String(item.id),
+      label: String(item.label || item.zh || item.name || item.id),
+      name: String(item.name || ''),
+      zh: String(item.zh || ''),
+      group: String(item.group || ''),
+      source: String(item.source || ''),
+      paint: item.paint as IconPaint,
+    }));
+}
+
 export async function fetchOfficialIconsPage(options: {screen?: number; q?: string; limit?: number; offset?: number} = {}): Promise<{items: OfficialIcon[]; total: number; hasMore: boolean}> {
   const params = [
     'for=editor',
