@@ -26,6 +26,8 @@ export type FeedbackPackagePayload = {
   fonts?: {id: string; frames: {name: string; dataUrl: string}[]}[];
   previewPng?: string;
   sourceFiles?: {name: string; dataUrl: string}[];
+  /** FX-2707：编译后的 COROS 表盘 ZIP（base64）——与网页同口径，高驰能读懂、能直接编译/安装。 */
+  archiveBase64?: string;
 };
 
 export type FeedbackSheetProps = {
@@ -114,7 +116,10 @@ export function FeedbackSheet({visible, onClose, feedbackProvider}: FeedbackShee
       if (feedbackProvider) {
         try {
           const draft = await Promise.resolve(feedbackProvider());
-          if (draft && draft.design && typeof draft.design === 'object') {
+          /* FX-2707：首选上传编译后的 COROS 表盘 ZIP（与网页反馈包同一种文件，高驰能读懂、能编译）；
+             没有编译包或上传失败时才退回旧的设计源包，不能挡反馈提交。 */
+          const uploadSource = async () => {
+            if (!draft || !draft.design || typeof draft.design !== 'object') return;
             const pkgRes = await accountCall(
               'POST',
               '/api/editor/feedback-package?for=editor',
@@ -136,6 +141,38 @@ export function FeedbackSheet({visible, onClose, feedbackProvider}: FeedbackShee
             } else {
               packageNote = String(pkg?.message || pkgRes.body?.message || pkgRes.error || '草稿包没打出来');
             }
+          };
+          const archiveBase64 = String(draft?.archiveBase64 || '').trim();
+          if (draft && archiveBase64) {
+            try {
+              setMessage('正在上传可安装草稿包…');
+              const pkgRes = await accountCall(
+                'POST',
+                '/api/editor/feedback-package?for=editor',
+                {
+                  name: String(draft.name || '草稿'),
+                  kind: 'coros-archive',
+                  archiveBase64,
+                },
+                90000,
+              );
+              const pkg = pkgRes.body?.feedbackPackage as {ok?: boolean; file?: string; name?: string; message?: string; kind?: string} | undefined;
+              if (pkgRes.status === 200 && pkg?.ok === true && pkg.file) {
+                attach = String(pkg.file);
+                attachName = String(pkg.name || draft.name || '草稿').replace(/\.zip$/i, '');
+              } else {
+                packageNote = String(pkg?.message || pkgRes.body?.message || pkgRes.error || '表盘包没传上去');
+              }
+            } catch (error) {
+              packageNote = String((error as Error)?.message || error || '表盘包上传失败');
+            }
+            if (!attach && draft.design) {
+              try { await uploadSource(); } catch (error) {
+                if (!packageNote) packageNote = String((error as Error)?.message || error || '草稿包上传失败');
+              }
+            }
+          } else if (draft && draft.design && typeof draft.design === 'object') {
+            await uploadSource();
           } else {
             packageNote = '草稿还没生成';
           }
@@ -143,7 +180,7 @@ export function FeedbackSheet({visible, onClose, feedbackProvider}: FeedbackShee
           packageNote = String((error as Error)?.message || error || '草稿包上传失败');
         }
       }
-      setMessage(attach ? '正在提交（已附草稿包 ZIP）…' : '正在提交…');
+      setMessage(attach ? '正在提交（已附可安装表盘 ZIP）…' : '正在提交…');
       const res = await accountCall('POST', '/api/account/bugs', {
         content: text,
         images,

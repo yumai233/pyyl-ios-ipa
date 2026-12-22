@@ -214,8 +214,10 @@ export function InstallScreen() {
          进度弧 0..100 完全按 BLE 真实 sent/total（每发完一块推进），不再混入下载/编译阶段。 */
       setStage('sending');
       lastAttemptSlotRef.current = slot;
-      /* 从编辑器准备阶段过来：接着暂停的进度继续（不归零）；独立进安装屏则从连接准备开始。 */
-      startInstallSending(route.params?.resumePrepare === true);
+      /* FX-2706：安装页的发送动画每次从 0% 如实开始（准备/编译阶段的进度已在编辑器里展示完）；
+         不再沿用暂停的 60%~80% 作为起点，避免用户一进安装页就看到从 70% 起跳。
+         进度随后完全由 BLE 真实回包（sent/total）与阶段推进。 */
+      startInstallSending(false);
       const sendStartedAt = Date.now();
       let lastPhase = '';
       track('send_start', {ok: true, message: `slot=${slot};target=${trackTarget}`});
@@ -528,32 +530,40 @@ export function InstallScreen() {
             </Text>
           </View>
           {allowRename ? (
-            <TextInput
-              value={name}
-              onChangeText={value => {
-                setName(value);
-                if (error) setError('');
-              }}
-              placeholder="输入表盘名"
-              placeholderTextColor={colors.muted2}
-              maxLength={40}
-              style={[styles.nameInput, !nameReady && styles.nameInputMissing]}
-              accessibilityLabel="表盘名"
-            />
+            <>
+              <TextInput
+                value={name}
+                onChangeText={value => {
+                  setName(value);
+                  if (error) setError('');
+                }}
+                placeholder="输入表盘名"
+                placeholderTextColor={colors.muted2}
+                maxLength={40}
+                style={[styles.nameInput, !nameReady && styles.nameInputMissing]}
+                accessibilityLabel="表盘名"
+              />
+              <Text variant="label" color={nameReady ? 'muted2' : 'err'} style={styles.nameHint}>
+                {nameReady
+                  ? '安装后，手表槽位和「我的表盘」都会用这个名字；自己的作品可以在这里改名。'
+                  : '先给它起个名字，再安装。'}
+              </Text>
+            </>
           ) : (
+            /* FX-2706（站长）：市场安装的表盘名不再是灰掉的输入框，也不写任何禁止修改的提示；
+               如实展示为只读状态：静态名称 + 锁形「只读 · 上架名称」标记。 */
             <View style={styles.nameReadonly}>
-              <Text variant="secondary" weight="700" numberOfLines={1}>
+              <Text variant="secondary" weight="700" numberOfLines={1} style={styles.nameReadonlyValue}>
                 {cleanName || initialName || '未命名表盘'}
               </Text>
+              <View style={styles.nameReadonlyTag}>
+                <Icon name="lock" size={12} color="muted2" />
+                <Text variant="label" color="muted2" numberOfLines={1}>
+                  只读 · 上架名称
+                </Text>
+              </View>
             </View>
           )}
-          <Text variant="label" color={nameReady ? 'muted2' : 'err'} style={styles.nameHint}>
-            {allowRename
-              ? (nameReady
-                ? '安装后，手表槽位和「我的表盘」都会用这个名字；自己的作品可以在这里改名。'
-                : '先给它起个名字，再安装。')
-              : '按上架名称安装（市场作品不可改名）。'}
-          </Text>
         </View>
 
         {conn.connected ? (
@@ -935,10 +945,18 @@ const styles = StyleSheet.create({
   },
   nameInputMissing: {borderWidth: 1, borderColor: colors.err},
   nameReadonly: {
-    borderRadius: radius.md,
-    backgroundColor: colors.panel2,
-    paddingHorizontal: space.m,
-    paddingVertical: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space.s,
+    paddingVertical: 4,
+  },
+  nameReadonlyValue: {flex: 1, minWidth: 0},
+  nameReadonlyTag: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 0,
   },
   nameHint: {marginTop: space.s, lineHeight: 18},
   connectCard: {

@@ -56,9 +56,11 @@ export type CompileOutcome = {
   warnings?: string[];
   /** FX-2303：本次编译用的 R01 设计源包 ZIP（发布时直接上传它，不再上传成品 BIN）。 */
   packageZip?: Uint8Array;
+  /** FX-2707：includeArchive 时引擎产出的 COROS 表盘 ZIP（反馈附件用：高驰能读懂、能编译）。 */
+  archiveZip?: Uint8Array;
 };
 
-type FontSourceMap = Record<string, {kind: string; images: string[]}>;
+type FontSourceMap = Record<string, {kind: string; images: string[]; prebaked?: boolean}>;
 
 type PackageFont = {id: string; frames: {name: string; bytes: Uint8Array}[]; pad?: number};
 
@@ -370,9 +372,10 @@ export async function buildFontPlan(
          · 描边 / 阴影 / 发光 / 倾斜（style 上已选）没有烘进字模帧；
          · 整族格子没有按源字形盒等比缩放（宽窄/字距和网页不一样）。
        现在这些参数逐项交给引擎，与网页 normalizeOfficialFont 同一条算式。 */
-    const importedFont = String(official?.source || '') === 'zip-import';
+    const prebaked = src.prebaked === true;
+    const importedFont = !prebaked && String(official?.source || '') === 'zip-import';
     const colorOk = /^#[0-9a-f]{6}$/i.test(String(style.color || ''));
-    const wantsRecolor = official?.recolor === true || (importedFont && official?.mask === true);
+    const wantsRecolor = !prebaked && (official?.recolor === true || (importedFont && official?.mask === true));
     const recolor = colorOk && wantsRecolor ? String(style.color).toLowerCase() : '';
     const effectValues = {
       strokeWidth: Number(style.strokeWidth) || 0,
@@ -387,10 +390,10 @@ export async function buildFontPlan(
       glowColor: style.glowColor || style.color || '#ffffff',
       italicAngle: Number(style.italicAngle) || Number(style.skewX) || 0,
     };
-    const hasFx = effectValues.strokeWidth > 0
+    const hasFx = !prebaked && (effectValues.strokeWidth > 0
       || (effectValues.shadowBlur > 0 && effectValues.shadowAlpha > 0)
       || (effectValues.glow > 0 && effectValues.glowAlpha > 0)
-      || Math.abs(effectValues.italicAngle) > 0.01;
+      || Math.abs(effectValues.italicAngle) > 0.01);
     try {
       const norm = await normalizeOfficialFont(src.images, height, {
         ...(recolor ? {recolor} : null),
@@ -816,6 +819,7 @@ export async function compileSimpleDesign(
   design: EditorDesignLike,
   targetId: string,
   onProgress?: (ratio: number | null, label: string) => void,
+  options?: {includeArchive?: boolean},
 ): Promise<CompileOutcome> {
   const requestedTarget = normalizeTargetId(targetId || design.targetId || 'pace-4');
   /* 旧草稿/外部导入可能带着已下线的 targetId；不能到编译最后一步才报「未知机型」爆红，
@@ -1059,6 +1063,7 @@ export async function compileSimpleDesign(
       fontPlan,
       ...(Object.keys(configAssetsNative).length ? {configAssetsNative} : null),
       ...(hasSourceTemplate ? {srcTemplateId} : null),
+      ...(options?.includeArchive === true ? {includeArchive: true} : null),
     },
   );
   result.warnings = [
@@ -1067,7 +1072,14 @@ export async function compileSimpleDesign(
     ...packageFontAssets.missing.map(id => `字库没生成：${id}`),
     ...slotIconWarnings,
   ];
-return {bytes: result.bytes, sha256: result.sha256, magic: result.magic, warnings: result.warnings, packageZip: pkg.zip};
+  return {
+    bytes: result.bytes,
+    sha256: result.sha256,
+    magic: result.magic,
+    warnings: result.warnings,
+    packageZip: pkg.zip,
+    ...(result.archiveZip?.length ? {archiveZip: result.archiveZip} : null),
+  };
 }
 
 /** 简易编辑器里用户选的控件槽图片图标（dataURL）；键与 designFromEditor 的 iconAssetId 同形。 */
@@ -1160,6 +1172,88 @@ export type FullProject = {
 
 const BAKE_TYPES = new Set(['text', 'image', 'shape']);
 
+/**
+ * FX-2707（站长：预览里数字巨大、装上表后所有数字缩水——货不对板）：
+ * R01 设计包的官方字模帧只在 `assets/fonts/<fontId>/NN.png`（发布/简易编译时写进去），
+ * `design.json` 里只留 `style.officialFont` 元数据。以前安装/详情页/创作中心重编走
+ * `collectFullFontSources`，只认源包 importMeta 与外部 extra，**不读包内字库目录** ⇒
+ * 所有官方字模时间/心率/步数都退回内置极小的 `studio/df_*` 模板字模。
+ * 这里把包内已烘焙的官方帧按回各自 officialKey；标记 prebaked 以免再上色/描边。
+ */
+function collectPackageFontImages(entries: {path: string; data: Uint8Array}[]): Map<string, string[]> {
+  const byDir = new Map<string, {index: number; dataUrl: string}[]>();
+  for (const entry of entries || []) {
+    const m = /^assets\/fonts\/([A-Za-z0-9_-]{1,80})\/(\d+)\.png$/i.exec(String(entry?.path || '').replace(/\\/g, '/'));
+    if (!m || !entry?.data?.length) continue;
+    const list = byDir.get(m[1]) || [];
+    list.push({index: Number(m[2]), dataUrl: `data:image/png;base64,${encodeBase64(entry.data)}`});
+    byDir.set(m[1], list);
+  }
+  const out = new Map<string, string[]>();
+  for (const [dir, list] of byDir) {
+    out.set(dir, list.sort((a, b) => a.index - b.index).map(item => item.dataUrl));
+  }
+  return out;
+}
+
+function collectPackageOfficialFontSources(design: Record<string, any>, entries: {path: string; data: Uint8Array}[]): FontSourceMap {
+  const sources: FontSourceMap = {};
+  const dirs = collectPackageFontImages(entries);
+  const add = (key: string, kind: string, dir: string) => {
+    if (!key || sources[key]) return;
+    const images = dirs.get(dir);
+    if (!images?.length) return;
+    sources[key] = {kind: String(kind || 'digits'), images, prebaked: true};
+  };
+  for (const component of Array.isArray(design?.components) ? design.components : []) {
+    if (!component || typeof component !== 'object' || !component.id) continue;
+    const id = String(component.id);
+    const style = component.style && typeof component.style === 'object' ? component.style : {};
+    const official = style.officialFont && typeof style.officialFont === 'object' ? style.officialFont : null;
+    if (!official) continue;
+    const kind = officialKindFor(component);
+    const baseFontId = String(style.fontId || '').trim() || fontIdForComponent(component);
+    add(id, kind, baseFontId);
+    if (kind === 'digits' && style.slotFonts && typeof style.slotFonts === 'object') {
+      for (const level of ['high', 'low']) {
+        if (String(style.slotFonts?.[level]?.id || '').trim()) add(`${id}:${level}`, 'digits', `${baseFontId}__${level}`);
+      }
+    }
+    const aodId = String(style.aodFontId || '').trim();
+    if (/^[A-Za-z0-9_-]{1,64}$/.test(aodId)) add(`${id}:aod`, 'digits', aodId);
+    const langTable = style.langFonts && typeof style.langFonts === 'object' ? style.langFonts[kind] : null;
+    if (langTable && typeof langTable === 'object') {
+      for (const lang of Object.keys(langTable)) {
+        const langId = String(langTable[lang]?.id || '').trim();
+        if (/^[A-Za-z0-9_-]{1,64}$/.test(langId)) add(`${id}:${kind}:${lang}`, kind, `${langId}__${kind}_${lang}`);
+      }
+    }
+  }
+  const baseFontIds = new Set<string>();
+  const baseById = new Map<string, Record<string, any>>();
+  for (const component of Array.isArray(design?.components) ? design.components : []) {
+    const fid = String(component?.style?.fontId || '').trim();
+    if (fid) baseFontIds.add(fid);
+    if (component?.id) baseById.set(String(component.id), component);
+  }
+  const overrides = Array.isArray(design?.modeOverrides?.aod?.components) ? design.modeOverrides.aod.components : [];
+  for (const override of overrides) {
+    if (!override || typeof override !== 'object' || !override.id) continue;
+    const fid = String(override.style?.fontId || '').trim();
+    if (!fid.startsWith('f_aod_') || baseFontIds.has(fid) || !override.style?.officialFont) continue;
+    const base = baseById.get(String(override.id)) || {};
+    const effective = {
+      ...base,
+      ...override,
+      type: override.type || base.type,
+      style: {...(base.style || {}), ...(override.style || {})},
+      binding: {...(base.binding || {}), ...(override.binding || {})},
+    };
+    add(`${String(override.id)}:aod`, officialKindFor(effective), fid);
+  }
+  return sources;
+}
+
 function collectFullFontSources(
   design: Record<string, any>,
   project: FullProject,
@@ -1188,6 +1282,15 @@ function collectFullFontSources(
         }
       }
     }
+  }
+  /* FX-2707：包里自带的官方字库帧（assets/fonts/<fontId>）补齐官方字模，缺的才补，不覆盖源包原帧。 */
+  try {
+    const packaged = collectPackageOfficialFontSources(design, project.entries || []);
+    for (const [key, entry] of Object.entries(packaged)) {
+      if (!sources[key]) sources[key] = entry;
+    }
+  } catch {
+    /* 包内字库异常不影响其它来源。 */
   }
   return sources;
 }
@@ -1642,6 +1745,8 @@ export async function compileFullProject(
     extraFontSources?: FontSourceMap;
     /** FX-2675：简易稿自定义电量 12 帧（组件 id → 12 帧 dataURL）。 */
     customBatteryFrames?: Map<string, string[]>;
+    /** FX-2707：让引擎把编译生成的 COROS 表盘 ZIP 一并回传（反馈附件用）。 */
+    includeArchive?: boolean;
   } = {},
 ): Promise<CompileOutcome> {
   const normalizedTarget = normalizeTargetId(targetId);
@@ -1881,6 +1986,7 @@ export async function compileFullProject(
       fontsNativeScreen: screen,
       fontPlan,
       ...(hasSourceTemplate ? {srcTemplateId} : null),
+      ...(options.includeArchive === true ? {includeArchive: true} : null),
     },
     options.publishMeta ?? (clean as Record<string, any>).publishMeta ?? null,
   );
@@ -1890,5 +1996,12 @@ export async function compileFullProject(
     ...packageFontAssets.missing.map(id => `字库没生成：${id}`),
     ...slotIconWarnings,
   ];
-return {bytes: result.bytes, sha256: result.sha256, magic: result.magic, warnings: result.warnings, packageZip: packaged.zip};
+  return {
+    bytes: result.bytes,
+    sha256: result.sha256,
+    magic: result.magic,
+    warnings: result.warnings,
+    packageZip: packaged.zip,
+    ...(result.archiveZip?.length ? {archiveZip: result.archiveZip} : null),
+  };
 }

@@ -284,19 +284,26 @@ export function CreateTabScreen({
   const [openingEditor, setOpeningEditor] = useState(false);
   const openingEditorRef = useRef(false);
   const galleryReq = useRef(0);
-  /* 2026-12-15（站长）：恢复机型切换 —— 官方模板/官方表盘下载前可以切机型（默认已连接手表，没有用 PACE 4）。 */
+  /* 2026-12-15（站长）：恢复机型切换 —— 官方模板/官方表盘下载前可以切机型（默认已连接手表，没有用 PACE 4）。
+     FX-2706：列表展示 PUBLISH_MODELS 全部机型；同分辨率共用链接/内容的机型也各占一枚 chip，
+     用 label 区分当前选中项（只按 targetId 高亮会把 PACE 3 / PACE 2 同时点亮）。 */
   const [activeModelId, setActiveModelId] = useState(() => bleSession.connected?.target?.id || 'pace-4');
+  const [activeModelLabel, setActiveModelLabel] = useState(
+    () => PUBLISH_MODELS.find(item => item.targetId === (bleSession.connected?.target?.id || 'pace-4'))?.label || 'PACE 4',
+  );
   /* FX-2695：用户在创作中心期间连上了手表，选机 / 新建稿直接切到这只已连接的手表（没有连接则保持 PACE 4）。 */
   const connectedTargetId = bleSession.connected?.target?.id || '';
   useEffect(() => {
     if (connectedTargetId) setActiveModelId(connectedTargetId);
+    if (connectedTargetId) {
+      const match = PUBLISH_MODELS.find(item => item.targetId === connectedTargetId);
+      if (match) setActiveModelLabel(match.label);
+    }
   }, [connectedTargetId]);
-  const targetLabel = targetById(activeModelId)?.label || 'PACE 4';
-  /* 同分辨率组只留一条（PACE 3 / PACE 2 编译产物完全相同；仍展示组内代表机型）。 */
-  const galleryModels = useMemo(
-    () => PUBLISH_MODELS.filter((item, index, all) => all.findIndex(other => other.targetId === item.targetId) === index),
-    [],
-  );
+  const targetLabel = activeModelLabel || targetById(activeModelId)?.label || 'PACE 4';
+  /* FX-2706：全部机型都展示（不再按 targetId 去重）—— 即使部分机型共用同一个链接/编译内容，
+     用户仍要能看到并切到每一款。 */
+  const galleryModels = useMemo(() => PUBLISH_MODELS.slice(), []);
   /* FX-2179：列表改成一行 3 个（网页端同款密度）；预览框按三列宽度算，不再整屏一张。 */
   /* FX-2234：三列等宽 —— 可用宽 = 屏宽 - 两侧留白 - 两个列间距；卡片再留 12px 内边距给文字。 */
   const galleryTile = Math.max(72, Math.floor((width - space.xl * 2 - space.s * 2) / 3));
@@ -1486,12 +1493,13 @@ export function CreateTabScreen({
             </Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.galleryModelScroll}>
               {galleryModels.map(model => {
-                const on = model.targetId === activeModelId;
+                const on = model.label === activeModelLabel;
                 return (
                   <Pressable
-                    key={model.targetId}
+                    key={`${model.label}:${model.targetId}`}
                     onPress={() => {
                       if (on) return;
+                      setActiveModelLabel(model.label);
                       setActiveModelId(model.targetId);
                       void openGallery(catalog, model.targetId);
                     }}

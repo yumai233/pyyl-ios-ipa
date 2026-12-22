@@ -198,9 +198,13 @@ function ResizeHandle({
     const sy = Math.max(0.05, Math.abs(ky * scale.value));
     return {transform: [{scaleX: 1 / sx}, {scaleY: 1 / sy}]};
   });
+  /* FX-2706：视觉小圆点仍是 12px，但外层触摸区扩大到 44×44（以角点为中心），
+     并保留反向缩放，手指更容易点中四角把手。 */
   return (
     <GestureDetector gesture={gesture}>
-      <Animated.View style={[styles.handle, positionStyle, counterScale]} />
+      <Animated.View style={[styles.handleTouch, positionStyle, counterScale]}>
+        <View style={styles.handle} />
+      </Animated.View>
     </GestureDetector>
   );
 }
@@ -347,6 +351,8 @@ function DraggableLayer({
   const resizeSy = useSharedValue(1);
   /* 0 = idle；1 = 拖动；2 = 改尺寸（切片晚到好时按当前手势补上位移/缩放） */
   const gestureMode = useSharedValue(0);
+  /* FX-2706：手势已经开始更新 x/y 或 liveW/H（不再等切片就绪才动框）。 */
+  const gestureLive = useSharedValue(0);
   /* FX-2658：吸附参考线（画布 px；-1 = 不显示）。 */
   const guideV = useSharedValue(-1);
   const guideH = useSharedValue(-1);
@@ -388,11 +394,13 @@ function DraggableLayer({
     sliceReady.value = dragSpriteActive ? 1 : 0;
     if (!dragSpriteActive && !wasReady) return;
     if (dragSpriteActive && !wasReady) {
-      /* 切片晚到：把已经累计的手指位移/缩放一次性补上，框和元素继续跟手。 */
-      if (gestureMode.value === 1) {
-        x.value = startX.value + dragRawX.value;
-        y.value = startY.value + dragRawY.value;
-      } else if (gestureMode.value === 2) {
+      /* 切片晚到：把已经累计的手指位移/缩放一次性补上（仅当手势还没有逐帧更新过时）。
+         FX-2706：onUpdate 已经不再等待切片，因此正常拖动不会再走到这里，框从第一帧就跟手。 */
+      if (gestureLive.value === 0) {
+        if (gestureMode.value === 1) {
+          x.value = startX.value + dragRawX.value;
+          y.value = startY.value + dragRawY.value;
+        } else if (gestureMode.value === 2) {
         const tx = resizeRawX.value * resizeSx.value;
         const ty = resizeRawY.value * resizeSy.value;
         if (boxLayer) {
@@ -408,6 +416,7 @@ function DraggableLayer({
           liveShiftX.value = resizeSx.value * (startBoxW.value / 2) * (k - 1);
           liveShiftY.value = resizeSy.value * (startBoxH.value / 2) * (k - 1);
         }
+      }
       }
     }
   }, [dragSpriteActive, sliceReady, gestureMode, x, y, startX, startY, dragRawX, dragRawY,
@@ -517,6 +526,7 @@ function DraggableLayer({
       try {
           dragging.value = true;
           gestureMode.value = 2;
+          gestureLive.value = 0;
           guideV.value = -1;
           guideH.value = -1;
           resizeSx.value = sx;
@@ -542,7 +552,10 @@ function DraggableLayer({
       try {
           resizeRawX.value = e.translationX;
           resizeRawY.value = e.translationY;
-          if (sliceReady.value > 0) {
+          /* FX-2706：框不等切片解码 —— 一跟手就更新 liveW/H/偏移，元素像素切片到了会
+             按同一组 shared value 直接绘制，不再「按半天把手框不动」。 */
+          gestureLive.value = 1;
+          {
             let vLine = -1;
             let hLine = -1;
             if (boxLayer) {
@@ -641,14 +654,10 @@ function DraggableLayer({
             runOnJS(onDragCancel)();
             return;
           }
-          const ready = sliceReady.value > 0;
+          /* 始终优先使用逐帧更新的 live 值（含吸附结果），不等切片晚到再重算。 */
           if (boxLayer) {
-            const kxLive = ready
-              ? liveW.value
-              : Math.max(0.15, 1 + tx / size / Math.max(0.05, startW.value));
-            const kyLive = ready
-              ? liveH.value
-              : Math.max(0.15, 1 + ty / size / Math.max(0.05, startH.value));
+            const kxLive = liveW.value;
+            const kyLive = liveH.value;
             const nw = Math.min(1, Math.max(0.05, startW.value * kxLive));
             const nh = Math.min(1, Math.max(0.05, startH.value * kyLive));
             const kx = nw / Math.max(0.0001, startW.value);
@@ -662,9 +671,7 @@ function DraggableLayer({
             const patch = {x: ncx, y: ncy, w: nw, h: nh};
             runOnJS(finishResize)(patch, {boxW: startBoxW.value, boxH: startBoxH.value, kx, ky, nx: ncx, ny: ncy});
           } else {
-            const kx = Math.max(0.4, 1 + tx / 2 / Math.max(8, startFont.value));
-            const ky = Math.max(0.4, 1 + ty / 2 / Math.max(8, startFont.value));
-            const kRaw = ready ? liveFont.value : (Math.abs(ty) > Math.abs(tx) ? ky : kx);
+            const kRaw = liveFont.value;
             const fs = Math.min(200, Math.max(8, startFont.value * kRaw));
             const k = fs / Math.max(1, startFont.value);
             const nw = Math.min(1, Math.max(0.05, startW.value * k));
@@ -685,6 +692,7 @@ function DraggableLayer({
       try {
         dragging.value = true;
         gestureMode.value = 1;
+        gestureLive.value = 0;
         guideV.value = -1;
         guideH.value = -1;
         startX.value = x.value;
@@ -709,9 +717,10 @@ function DraggableLayer({
       try {
         dragRawX.value = e.translationX;
         dragRawY.value = e.translationY;
-        /* FX-2657：真实切片没就绪前不单独移动选框（以前会先闪成「框跑了、数字还在原地」），
-           就绪后由 sliceReady effect 一次性补上位移，元素从第一帧起就跟着手走。 */
-        if (sliceReady.value > 0) {
+        /* FX-2706：拖动不再等切片解码才走框 —— 第一帧手指位移就更新 x/y，切片晚到会按同一份
+           shared value 绘制；以前没预热好时整段拖动框和元素都不动，主观就是「很卡」。 */
+        gestureLive.value = 1;
+        {
           let nx = startX.value + e.translationX;
           let ny = startY.value + e.translationY;
           let vLine = -1;
@@ -1047,8 +1056,8 @@ const styles = StyleSheet.create({
     borderColor: colors.accent,
     borderRadius: radius.md,
   },
+  handleTouch: {position: 'absolute', width: 44, height: 44, alignItems: 'center', justifyContent: 'center'},
   handle: {
-    position: 'absolute',
     width: 12,
     height: 12,
     borderRadius: 6,
@@ -1056,8 +1065,8 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: colors.accent,
   },
-  hTL: {left: -6, top: -6},
-  hTR: {right: -6, top: -6},
-  hBL: {left: -6, bottom: -6},
-  hBR: {right: -6, bottom: -6},
+  hTL: {left: -22, top: -22},
+  hTR: {right: -22, top: -22},
+  hBL: {left: -22, bottom: -22},
+  hBR: {right: -22, bottom: -22},
 });

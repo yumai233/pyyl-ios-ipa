@@ -35,8 +35,9 @@ export function useInstallStall(active: boolean, percent: number, thresholdMs = 
       wasActive.current = true;
       lastRef.current = {percent, at: Date.now()};
       setStalled(false);
-      return;
     }
+    /* FX-2706：即使百分比一整段都不变，也要持续轮询；以前在「首次启动/百分比变化」分支
+       return 了，定时器根本没挂上，卡在某个数字时永远等不到停滞提示。 */
     const check = () => {
       setStalled(isInstallStalled(lastRef.current.at, Date.now(), thresholdMs));
     };

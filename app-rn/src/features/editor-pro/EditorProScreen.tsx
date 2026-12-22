@@ -40,6 +40,9 @@ import {InstallPublishPanel, ImportPanel, AutomationPanel} from './panels/Extras
 import {AiPanel} from './panels/AiPanel';
 import {buildScene} from '../../editor-core';
 import {normalizeDesignForPublish} from '../../../../src/watchfaces/editor/DesignRepair.mjs';
+import {compileFullProject} from '../publish/compilePipeline';
+import {prepareDesignFonts} from '../../data/local/fonts';
+import {encodeBase64} from '../../data/local/base64';
 import {
   createGenerationGate,
   dragCacheKeyOf,
@@ -1261,14 +1264,46 @@ export function EditorProScreen() {
       {/* 反馈 Bug（与网页同一个收件箱） */}
       <FeedbackSheet visible={feedbackOpen}
         onClose={() => setFeedbackOpen(false)}
-        feedbackProvider={() => {
+        feedbackProvider={async () => {
           const raw = editor.project.design as Record<string, any>;
           const clean = normalizeDesignForPublish(raw).design as Record<string, any>;
+          const name = String(raw.name || editor.project.name || '我的表盘');
+          /* FX-2707：反馈附件优先带编译后的 COROS 表盘 ZIP（高驰能读懂、能编译）；失败就只带设计源包。 */
+          let archiveBase64 = '';
+          try {
+            const fontLayerOf = (component: any) => ({
+              fontFamily: component?.style?.fontFamily,
+              fontFile: component?.style?.fontFile,
+              fontSource: component?.style?.fontSource,
+              fontWeight: Number(component?.style?.fontWeight) || 400,
+            });
+            await prepareDesignFonts({
+              layers: [
+                ...((raw.components ?? []) as any[]).map(fontLayerOf),
+                ...((raw.modeOverrides?.aod?.components ?? []) as any[]).map(fontLayerOf),
+                ...((raw.aod?.components ?? []) as any[]).map(fontLayerOf),
+              ],
+            });
+            const officialFrames = (editor as unknown as {officialFontFrames?: {dataUrl: string; w: number; h: number}[]}).officialFontFrames;
+            const officialId = (editor as unknown as {officialFontId?: string}).officialFontId;
+            const targetId = String((editor as unknown as {targetId?: string}).targetId || raw.model || 'pace-4');
+            const result = await compileFullProject(editor.project as any, targetId, undefined, {
+              ...(officialId && officialFrames?.length ? {extraOfficialFont: {id: officialId, frames: officialFrames}} : null),
+              publishMeta: raw.publishMeta ?? null,
+              includeArchive: true,
+            });
+            if (result.archiveZip?.length && result.archiveZip.length <= 12 * 1024 * 1024) {
+              archiveBase64 = encodeBase64(result.archiveZip);
+            }
+          } catch {
+            archiveBase64 = '';
+          }
           return {
-            name: String(raw.name || editor.project.name || '我的表盘'),
+            name,
+            ...(archiveBase64 ? {archiveBase64} : null),
             design: clean,
             manifest: {
-              name: String(raw.name || editor.project.name || '我的表盘'),
+              name,
               master: {width: 800, height: 800},
               model: String(raw.model || editor.targetId || 'pace-4'),
               createdAt: new Date().toISOString(),

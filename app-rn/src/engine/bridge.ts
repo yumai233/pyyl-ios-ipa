@@ -231,6 +231,8 @@ export async function compile(
 export type PackageCompileResult = Omit<CompileResult, 'warnings'> & {
   warnings: string[];
   skipped: string[];
+  /** FX-2707：includeArchive 时引擎同时产出的 COROS 表盘 ZIP（高驰能读懂、能编译的成品包）。 */
+  archiveZip?: Uint8Array;
 };
 
 /**
@@ -260,6 +262,8 @@ export type CompileBake = {
   sourceFileNames?: string[];
   configAssetsNative?: Record<string, unknown>;
   verbatimConfig?: boolean;
+  /** FX-2707：让引擎把编译生成的 COROS 表盘 ZIP 一并回传（反馈包用）。 */
+  includeArchive?: boolean;
   /**
    * 在引擎 WebView（有 canvas/document）里生成随包位图字库。
    * RN JS 线程没有 document，不能调 renderDesignFontAssets。
@@ -300,6 +304,9 @@ export async function compilePackage(
     model,
     magic,
     archiveBytes: Number(res.archiveBytes) || 0,
+    ...(bake?.includeArchive && res.archiveBase64
+      ? { archiveZip: decodeBase64(String(res.archiveBase64)) }
+      : null),
   };
 }
 

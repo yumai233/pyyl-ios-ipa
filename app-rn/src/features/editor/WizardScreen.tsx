@@ -48,7 +48,7 @@ import {rememberPackage} from '../../data/local/library';
 import {enforceCacheLimit} from '../../data/local/cachePolicy';
 import {enqueuePublishFailure} from '../../data/local/outboxRunner';
 import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFontFamily, notePreviewFontLoaded, saveUploadedFont, type FontEntry} from '../../data/local/fonts';
-import {decodeBase64} from '../../data/local/base64';
+import {decodeBase64, encodeBase64} from '../../data/local/base64';
 import {readOfficialFontFrames} from '../../data/remote/officialFonts';
 import {OfficialFontPicker} from '../../components/OfficialFontPicker';
 import {OpenFontPicker} from '../editor-pro/panels/OpenFontPicker';
@@ -528,7 +528,8 @@ export function WizardScreen() {
      日期层/星期层/月相这类组件只有换一天才看得出对不对。0 = 今天。 */
   const [simDayOffset, setSimDayOffset] = useState(0);
   const [simRandomValues, setSimRandomValues] = useState<Record<string, number> | null>(null);
-  const [handles, setHandles] = useState(true);
+  /* FX-2706：普通编辑默认收起把手（选中仍有选框）；进入全屏摆位时自动打开，全屏里仍可手动开关。 */
+  const [handles, setHandles] = useState(false);
   /* FX-2658：画布左上角「网格」、右上角「对齐」（吸附：边缘/中心/同尺寸）。 */
   const [gridOn, setGridOn] = useState(false);
   const [snapOn, setSnapOn] = useState(true);
@@ -616,6 +617,10 @@ export function WizardScreen() {
   /* FX-2666：滑杆拖动先连续 live（不写历史）、松手 commit 才记一次撤销。记下 live 开始前的稿子，
      撤销才能回到拖动前（以前 commit 把已经 live 过的当前稿推进历史 ⇒ 撤销没有反应）。 */
   const liveHistoryBaseRef = useRef<{id: string; scope: 'light' | 'aod'; design: EditorDesign} | null>(null);
+  /* FX-2706：滑杆 onLive 连续更新时，标记最近一次实时改动时间：
+     1) 自动保存只走 900ms 防抖，不再每 2 个 tick 就整份写盘；
+     2) 连续拖动期间主预览用 1× 分辨率快速跟手，松手提交后恢复 2×。 */
+  const liveEditingAtRef = useRef(0);
   /* 自动保存计数的基准：距上次落盘累计了几次改动（≥2 次立刻存，见下面的自动保存 effect）。 */
   const editsSinceSave = useRef(0);
   /* renderCoverB64 定义在 previewUri state 之前，用 ref 取当前引擎预览图（避免 TDZ）。 */
@@ -870,6 +875,17 @@ export function WizardScreen() {
        · 否则仍然 900ms 空转后落盘（拖动滑块这种连续改动不会每帧写盘）。 */
   useEffect(() => {
     if (!design) return;
+    /* FX-2706：连续 onLive（字号/大小滑杆）期间每次 tick 都改 design，但不要累计「2 次就立刻落盘」，
+       否则每 ~80ms 写一次整份草稿（含大封面），JS/存储全被占满，滑块和画布都像卡住。 */
+    const live = Date.now() - liveEditingAtRef.current < 450;
+    if (live) {
+      editsSinceSave.current = 0;
+      const liveTimer = setTimeout(() => {
+        editsSinceSave.current = 0;
+        void saveDraft(draftOf(design, step)).then(() => setSavedAt(new Date())).catch(() => {});
+      }, 900);
+      return () => clearTimeout(liveTimer);
+    }
     editsSinceSave.current += 1;
     if (editsSinceSave.current >= AUTOSAVE_EDITS) {
       editsSinceSave.current = 0;
@@ -1087,6 +1103,8 @@ export function WizardScreen() {
 
   const patchLayer = useCallback(
     (id: string, patch: Partial<Layer>, scope: 'light' | 'aod', record: boolean) => {
+      /* FX-2706：live 拖动与提交分开记账 —— 只有松手/点按提交才恢复「2 次立刻存」。 */
+      liveEditingAtRef.current = record ? 0 : Date.now();
       /* 2026-12-15（站长：加前景图/后景图后显示空白/回退）：相册选图是异步回调，
          旧闭包里的 design 是**加图层之前**的旧快照 —— patch 打上去就把新图层冲没了。
          统一从 latest.current.design 取最新一份，并同步回写到 ref。 */
@@ -2431,7 +2449,10 @@ export function WizardScreen() {
     const runAttempt = async (n: number): Promise<void> => {
       if (!isAlive()) return;
       try {
-        const built = await buildWizardPayload(design, canvasSize * 2, {
+        /* FX-2706：滑杆连续 onLive 期间先用 1× 画布快速出帧（像素少 4 倍），松手/提交后恢复 2×；
+           否则每次 tick 都烘 720px 整帧，引擎串行队列一积压，字号拖动就明显不跟手。 */
+        const liveFrame = Date.now() - liveEditingAtRef.current < 250;
+        const built = await buildWizardPayload(design, liveFrame ? Math.max(240, Math.round(canvasSize)) : canvasSize * 2, {
           /* 静态整帧包含全部图层（含选中层）；选中层的跟手贴图由拖动管线单独出真实切片。 */
           excludeLayerId: undefined,
           /* 只「亮屏壁纸」这一步把照片从引擎里摘掉（照片由 RN 单独拖）；
@@ -2456,13 +2477,15 @@ export function WizardScreen() {
         if (built.warnings.length) mark(`wiz:warn:${built.warnings.slice(0, 3).join('|').slice(0, 120)}`);
         const out = await renderDesignPreview(built.payload);
         if (!isAlive()) return;
-        previewFrameCache.current.set(key, {uri: out.dataUrl, scopeKey: previewScopeKey});
-        while (previewFrameCache.current.size > 32) {
-          const oldest = previewFrameCache.current.keys().next().value;
-          if (oldest == null) break;
-          previewFrameCache.current.delete(oldest);
+        if (!liveFrame) {
+          previewFrameCache.current.set(key, {uri: out.dataUrl, scopeKey: previewScopeKey});
+          while (previewFrameCache.current.size > 32) {
+            const oldest = previewFrameCache.current.keys().next().value;
+            if (oldest == null) break;
+            previewFrameCache.current.delete(oldest);
+          }
         }
-        if (!stageAod && !previewOverride) brightPreviewRef.current = {key, uri: out.dataUrl};
+        if (!liveFrame && !stageAod && !previewOverride) brightPreviewRef.current = {key, uri: out.dataUrl};
         setPreviewResult({key, uri: out.dataUrl});
         setPreviewError('');
         setLastSamePageFrame({key, scopeKey: previewScopeKey, uri: out.dataUrl});
@@ -2577,11 +2600,11 @@ export function WizardScreen() {
   const [dragBaseDecodedUri, setDragBaseDecodedUri] = useState<string | null>(null);
   const [spriteDecodedUri, setSpriteDecodedUri] = useState<string | null>(null);
 
-  const renderDragBase = useCallback(async (id: string, generation?: number, keyOverride?: string) => {
+  const renderDragBase = useCallback(async (id: string, generation?: number, keyOverride?: string, screenOverride?: number) => {
     if (!design) return null;
     const keyAtStart = keyOverride ?? dragKeyFor(id);
     const gen = generation ?? dragGate.begin(keyAtStart);
-    const result = await buildWizardPayload(design, canvasSize * 2, {
+    const result = await buildWizardPayload(design, screenOverride ?? canvasSize * 2, {
       excludeLayerId: id,
       backgroundOnly: false,
       dropBackground: false,
@@ -2597,13 +2620,13 @@ export function WizardScreen() {
     return out.dataUrl;
   }, [design, canvasSize, dragGate, stageAod, previewMinutes, simDayOffset, engineValues, dragKeyFor, currentControlPage]);
 
-  const renderDragLayer = useCallback(async (id: string, generation?: number, keyOverride?: string) => {
+  const renderDragLayer = useCallback(async (id: string, generation?: number, keyOverride?: string, screenOverride?: number) => {
     if (!design) return null;
     const keyAtStart = keyOverride ?? dragKeyFor(id);
     const gen = generation ?? dragGate.begin(keyAtStart);
     /* 2026-12-19：透明切片与整帧同一份设计/时间/读数/分辨率；只保留选中层（AOD 也先投影再筛），
        不再用 filtered 简化数据重造另一套画面。 */
-    const result = await buildWizardPayload(design, canvasSize * 2, {
+    const result = await buildWizardPayload(design, screenOverride ?? canvasSize * 2, {
       transparentBackground: true,
       aod: stageAod,
       onlyLayerId: id,
@@ -2655,6 +2678,8 @@ export function WizardScreen() {
     const designChanged = preheatDesignRevRef.current !== rev;
     preheatDesignRevRef.current = rev;
     if (!editingLayer || dragging || settleDrag) return;
+    /* FX-2706：滑杆 live 期间不抢占引擎队列；松手提交（live 归零 / 新 design）后再立刻预热。 */
+    if (Date.now() - liveEditingAtRef.current < 450) return;
     const id = editingLayer;
     const baseReady = dragCache.current?.id === id && dragCache.current.key === dragBaseKey;
     const layerReady = dragLayerCache.current?.id === id && dragLayerCache.current.key === dragBaseKey;
@@ -2694,7 +2719,7 @@ export function WizardScreen() {
           .catch(() => {})
           .finally(doneOne);
       }
-    }, designChanged ? 120 : 0);
+    }, designChanged ? 60 : 0);
     return () => clearTimeout(timer);
   }, [editingLayer, dragging, settleDrag, dragBaseKey, design?.updatedAt, renderDragBase, renderDragLayer, dragGate]);
 
@@ -2722,8 +2747,10 @@ export function WizardScreen() {
     /* 同一拖动代次共享给底图与切片。分别 begin 会让后一个请求作废前一个。 */
     const preheating = dragPreheatRef.current?.id === id && dragPreheatRef.current?.key === keyAtStart;
     const gen = (!preheating && (!baseUsable || !spriteUsable)) ? dragGate.begin(keyAtStart) : null;
+    /* FX-2706：没预热到的临时拖动用 1.5×（少 ~44% 像素）先出底图/切片，起手更快；空闲预热仍 2×。 */
+    const quickScreen = Math.max(canvasSize, Math.round(canvasSize * 1.5));
     if (!preheating && !baseUsable && gen !== null) {
-      void renderDragBase(id, gen, keyAtStart)
+      void renderDragBase(id, gen, keyAtStart, quickScreen)
         .then(uri => {
           if (uri && dragGate.isCurrent(gen, keyAtStart) && dragIdRef.current === id && dragBaseKeyRef.current === keyAtStart) {
             dragUriKeys.current.base = keyAtStart;
@@ -2733,7 +2760,7 @@ export function WizardScreen() {
         .catch(() => {});
     }
     if (!preheating && !spriteUsable && gen !== null) {
-      void renderDragLayer(id, gen, keyAtStart)
+      void renderDragLayer(id, gen, keyAtStart, quickScreen)
         .then(uri => {
           if (uri && dragGate.isCurrent(gen, keyAtStart) && dragIdRef.current === id && dragBaseKeyRef.current === keyAtStart) {
             dragUriKeys.current.sprite = keyAtStart;
@@ -2742,7 +2769,7 @@ export function WizardScreen() {
         })
         .catch(() => {});
     }
-  }, [dragKeyFor, dragGate, renderDragBase, renderDragLayer]);
+  }, [canvasSize, dragKeyFor, dragGate, renderDragBase, renderDragLayer]);
 
   const cancelDrag = useCallback(() => {
     dragGate.invalidate();
@@ -3058,6 +3085,35 @@ export function WizardScreen() {
         fullscreenLayer.fontSize ? ` · 字号 ${Math.round(Number(fullscreenLayer.fontSize))}` : ''
       }`
     : '先点一个元素';
+  /* FX-2706：全屏操作面板的「大小」控制条 —— 文字类改字号；形状/图片/图标盒按比例改宽高。 */
+  const fullscreenSizeBoxKind = Boolean(fullscreenLayer && (
+    fullscreenLayer.iconOnly === true || ['shape', 'image', 'bgImage'].includes(fullscreenLayer.kind)
+  ));
+  const fullscreenSizeMin = fullscreenSizeBoxKind ? 0.04 : 8;
+  const fullscreenSizeMax = fullscreenSizeBoxKind ? 1 : 200;
+  const fullscreenSizeStep = fullscreenSizeBoxKind ? 0.01 : 1;
+  const fullscreenSizeValue = fullscreenLayer
+    ? (fullscreenSizeBoxKind
+        ? Math.max(fullscreenSizeMin, Math.min(fullscreenSizeMax, Number(fullscreenLayer.w) || 0.2))
+        : Math.max(fullscreenSizeMin, Math.min(fullscreenSizeMax, Number(fullscreenLayer.fontSize) || 24)))
+    : 40;
+  const applyFullscreenSize = (value: number, record: boolean) => {
+    if (!editingLayer || !fullscreenLayer) return;
+    if (fullscreenLayer.locked) {
+      if (record) toast.show('这个元素已锁定，先点「解锁」', 'normal');
+      return;
+    }
+    if (fullscreenSizeBoxKind) {
+      const w = Math.max(0.04, Math.min(1, Number(value) || 0.2));
+      const oldW = Math.max(0.0001, Number(fullscreenLayer.w) || 0.2);
+      const oldH = Math.max(0.04, Number(fullscreenLayer.h) || oldW);
+      const h = Math.max(0.04, Math.min(1, w * (oldH / oldW)));
+      patchLayer(editingLayer, {w, h}, dragScope, record);
+      return;
+    }
+    const fontSize = Math.max(8, Math.min(200, Math.round(Number(value) || 24)));
+    patchLayer(editingLayer, {fontSize}, dragScope, record);
+  };
   const nudgeFullscreen = (dir: 'up' | 'down' | 'left' | 'right' | 'bigger' | 'smaller') => {
     if (!editingLayer || !fullscreenLayer) {
       toast.show('先点一个元素', 'normal');
@@ -3234,9 +3290,13 @@ export function WizardScreen() {
         </View>
       </GestureDetector>
       {/* FX-2656：控件槽多页时右下角显示「下一页」，点一下切下一页，一次只画当前那一页。
-          FX-2669：外观改为两编辑器共用的 StageNextButton（Link 风格悬浮按钮，不再画拟真表键）。 */}
+          FX-2669：外观改为两编辑器共用的 StageNextButton（Link 风格悬浮按钮，不再画拟真表键）。
+          FX-2706：外面套一层上移 46px 的定位容器（按钮自身仍相对容器 bottom/right 6），
+          避开画布右下角的撤销/重做/删除按钮，不再互相压住。 */}
       {controlPagesInfo.pages.length > 1 && !stageAod && !previewOverride && !fullscreenMode ? (
-        <StageNextButton onPress={stepControlPage} />
+        <View pointerEvents="box-none" style={styles.stageNextAbove}>
+          <StageNextButton onPress={stepControlPage} />
+        </View>
       ) : null}
     </View>
   );
@@ -3358,7 +3418,11 @@ export function WizardScreen() {
                     accessibilityRole="button"
                     accessibilityLabel="全屏"
                     scaleTo={0.94}
-                    onPress={() => setFullscreen(true)}
+                    onPress={() => {
+                      /* FX-2706：进入全屏摆位默认打开四角把手；全屏里仍可点「手柄开/关」切换。 */
+                      setHandles(true);
+                      setFullscreen(true);
+                    }}
                     style={styles.stageToolPill}>
                     <Icon name="maximize" size={14} color="muted" />
                     <Text variant="label" weight="600" color="muted">全屏</Text>
@@ -3656,7 +3720,7 @@ export function WizardScreen() {
 
       <FeedbackSheet visible={feedbackOpen}
       onClose={() => setFeedbackOpen(false)}
-      feedbackProvider={() => {
+      feedbackProvider={async () => {
         const cur = latest.current.design ?? design;
         if (!cur) return null;
         const built = designJsonFromEditor(cur, {
@@ -3685,8 +3749,22 @@ export function WizardScreen() {
           && previewUri.length <= 4.2 * 1024 * 1024
           ? previewUri
           : undefined;
+        /* FX-2707：反馈附件改成高驰能读懂、能直接编译/安装的 COROS 表盘 ZIP（与网页反馈包同口径）。
+           编译失败或包太大就只带设计源包（archiveBase64 不传），不挡反馈提交。 */
+        let archiveBase64 = '';
+        try {
+          const targetId = cur.targetId || 'pace-4';
+          await prepareDesignFonts(cur as any, undefined, {silent: true});
+          const compiled = await compileSimpleDesign({...cur, targetId} as any, targetId, undefined, {includeArchive: true});
+          if (compiled.archiveZip?.length && compiled.archiveZip.length <= 12 * 1024 * 1024) {
+            archiveBase64 = encodeBase64(compiled.archiveZip);
+          }
+        } catch {
+          archiveBase64 = '';
+        }
         return {
           name: cur.name || '我的表盘',
+          ...(archiveBase64 ? {archiveBase64} : null),
           design: designPayload,
           manifest: {
             name: cur.name || '我的表盘',
@@ -3814,6 +3892,36 @@ export function WizardScreen() {
                   </Pressable>
                 ))}
               </View>
+            </View>
+
+            <View style={styles.fsGroup}>
+              <Text variant="caption" weight="700" color="muted2" style={styles.fsGroupLabel}>
+                大小
+              </Text>
+              {fullscreenLayer ? (
+                <View style={styles.fsSizeRow}>
+                  <View style={styles.fsSizeSlider}>
+                    <Slider
+                      value={fullscreenSizeValue}
+                      min={fullscreenSizeMin}
+                      max={fullscreenSizeMax}
+                      step={fullscreenSizeStep}
+                      onLive={v => applyFullscreenSize(v, false)}
+                      onCommit={v => applyFullscreenSize(v, true)}
+                      accessibilityLabel="大小"
+                    />
+                  </View>
+                  <Text variant="label" weight="700" color="text" style={styles.fsSizeValue}>
+                    {fullscreenSizeBoxKind
+                      ? `${Math.round(fullscreenSizeValue * 800)}px`
+                      : `${Math.round(fullscreenSizeValue)}px`}
+                  </Text>
+                </View>
+              ) : (
+                <Text variant="label" color="muted2" style={styles.fsSizeEmpty}>
+                  先在画布上点一个元素，再拖大小
+                </Text>
+              )}
             </View>
 
             <View style={styles.fsGroup}>
@@ -4197,6 +4305,8 @@ const styles = StyleSheet.create({
   },
   stageCornerBottomLeft: {left: 6},
   stageCornerBottomRight: {right: 6},
+  /* FX-2706：「下一页」在画布容器内上移 46px，避开右下角撤销/重做/删除（34px 高 + 6px 底距）。 */
+  stageNextAbove: {position: 'absolute', right: 0, bottom: 46, width: 48, height: 48, zIndex: 12},
   stageMiniBtn: {
     width: 34,
     height: 34,
@@ -4304,6 +4414,10 @@ const styles = StyleSheet.create({
   },
   fsGroup: {gap: 6},
   fsGroupLabel: {paddingHorizontal: 2},
+  fsSizeRow: {flexDirection: 'row', alignItems: 'center', gap: 8},
+  fsSizeSlider: {flex: 1, minWidth: 0},
+  fsSizeValue: {minWidth: 58, textAlign: 'right', fontVariant: ['tabular-nums']},
+  fsSizeEmpty: {paddingHorizontal: 2},
   fsRow: {flexDirection: 'row', alignItems: 'stretch', gap: 8},
   fsCell: {flex: 1, minWidth: 0},
   fsGridBtn: {
