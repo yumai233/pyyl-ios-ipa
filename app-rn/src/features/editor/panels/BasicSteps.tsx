@@ -392,6 +392,7 @@ export function ElementsStep({
   onSelect,
   onDelete,
   onPatch,
+  onConvertDate,
 }: {
   design: EditorDesign;
   selectedId?: string | null;
@@ -401,6 +402,8 @@ export function ElementsStep({
   onSelect: (id: string) => void;
   onDelete?: (id: string) => void;
   onPatch?: (id: string, patch: Partial<Layer>) => void;
+  /** FX-2713：旧稿「12月18日 周二」一键改成「12/22 周二」（移除锁定「日」层，月改数字）。 */
+  onConvertDate?: () => void;
 }) {
   /* 与网页 `.fw-chips` 同一套：小方块、图标 + 单行标题 + 单行提示，
      最小 132pt 自动分列（手机上两列），不再是整行长条。 */
@@ -537,23 +540,27 @@ export function ElementsStep({
       ],
     },
   ];
-  /* 新建日期默认简体中文（统一默认入口 DateLanguageDefaults）：
-     · 月份用 labels 字模 → 「12月」；月+日 → 「12月18日」（日字单独一个锁定文本层，表上/预览一致）；
-     · 星期默认短式「周二」；也可直接选完整式「星期二」（style 里仍可来回切换）；
-     · 用户仍可在样式面板换成其他语言/数字月份；导入作品已指定的语言不会被强制改写。 */
-  const dateMonth = {kind: 'date' as LayerKind, extra: {x: 0.34, y: 0.44, datePart: 'month', monthFormat: 'labels', showWeekday: false, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
-  const dateDay = {kind: 'date' as LayerKind, extra: {x: 0.48, y: 0.44, datePart: 'day', showWeekday: false, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
-  const dateDaySuffix = {kind: 'text' as LayerKind, extra: {x: 0.61, y: 0.44, text: '日', name: '日', fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE, textLocked: true}};
+  /* FX-2713（站长：12/22 周二 就好，别把「日」拆成锁定文本）：
+     · 默认/主日期预设 = 数字月 + 斜杠 + 数字日 + 星期（12/22 周二）；
+     · 月份默认 digits（12），不再默认 labels；「12月」只在用户主动选择时使用（月份帧序已修）；
+     · 不再生成锁定「日」文本层；旧稿旧预设仍在，由下方一键按钮安全转换。 */
+  const dateMonth = {kind: 'date' as LayerKind, extra: {x: 0.34, y: 0.44, datePart: 'month', monthFormat: 'digits', showWeekday: false, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
+  const dateMonthLabel = {...dateMonth, extra: {...dateMonth.extra, x: 0.5, monthFormat: 'labels'}};
+  const dateDay = {kind: 'date' as LayerKind, extra: {x: 0.57, y: 0.44, datePart: 'day', showWeekday: false, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
+  const dateSlash = {kind: 'text' as LayerKind, extra: {x: 0.455, y: 0.44, text: '/', name: '斜杠', fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE, textLocked: true}};
   const dateWeek = {kind: 'weekday' as LayerKind, extra: {x: 0.5, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', dateLabelStyle: 'upper', showWeekday: true, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
   const dateWeekFull = {kind: 'weekday' as LayerKind, extra: {x: 0.5, y: 0.44, datePart: 'weekday', dateFormat: 'weekday', dateLabelStyle: 'full', showWeekday: true, dateLanguage: DEFAULT_DATE_LANGUAGE, fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}};
   const dateWeekInline = {...dateWeek, extra: {...dateWeek.extra, x: 0.76}};
   const dateOptions: FormatOption[] = [
-    {label: '12月', parts: [dateMonth]},
-    {label: '12月18日', parts: [dateMonth, dateDay, dateDaySuffix]},
+    {label: '12/22 周二', parts: [dateMonth, dateSlash, dateDay, dateWeekInline]},
+    {label: '12/22', parts: [dateMonth, dateSlash, dateDay]},
     {label: '周二', parts: [dateWeek]},
     {label: '星期二', parts: [dateWeekFull]},
-    {label: '12月18日 周二', parts: [dateMonth, dateDay, dateDaySuffix, dateWeekInline]},
+    {label: '12月', parts: [dateMonthLabel]},
   ];
+  const hasLegacyDatePreset = design.layers.some(l =>
+    (l.kind === 'date' && l.datePart === 'month' && l.monthFormat === 'labels')
+    || (l.kind === 'text' && l.textLocked && String(l.text || '').trim() === '日'));
 
   return (
     <View style={styles.step}>
@@ -568,6 +575,14 @@ export function ElementsStep({
             正在改：{current.name}
           </Text>
         </View>
+      ) : null}
+      {hasLegacyDatePreset && onConvertDate ? (
+        <Button
+          label="把日期改成 12/22 周二"
+          onPress={onConvertDate}
+          full
+          style={styles.imageBtn}
+        />
       ) : null}
 
       <View style={styles.chipGrid}>

@@ -26,6 +26,7 @@ import {aodPreviewDesign} from '../../../../../src/watchfaces/editor/AodPreview.
 import type {EditorDesign} from '../../../domain/types';
 import type {RenderDesignPayload} from '../../../engine/bridge';
 import {materializePaintedGlyphLayers} from './paintedGlyphs';
+import {applyNestedOfficialFontSizesToPreview} from '../../../editor-core/officialFontSizing.mjs';
 import {slotIconKey, mimeOfPath, filePathOfUri, extOfUri} from '../../../../../src/watchfaces/editor/ResourceResolver.mjs';
 
 const MIME: Record<string, string> = {
@@ -588,15 +589,22 @@ async function buildSourceBackedWizardPayload(
     for (const [id, entry] of Object.entries(aodLayerFonts.entries)) mergedOfficial[id] = entry;
     finalOfficialFonts = Object.keys(mergedOfficial).length ? mergedOfficial : undefined;
   }
+  const payloadSourceScreen = Number(d.importMeta?.sourceConfig?.screen) || Number(d.importMeta?.sourceScreen) || 466;
+  /* FX-2713：源包嵌套语言/槽位/AOD 字模按源机型 px 记录 fontSize；预览按 800 母版高度交给引擎。 */
+  const sizedOfficialFonts = applyNestedOfficialFontSizesToPreview(
+    designObj,
+    finalOfficialFonts as Record<string, {kind: string; images: string[]; w?: number; h?: number}> | undefined,
+    payloadSourceScreen,
+  );
   const payload: RenderDesignPayload = {
     design: designObj,
     screen,
     mode: options.transparentBackground ? 'bright' : (options.aod ? 'aod' : 'bright'),
     roundMode: 'arc',
-    sourceScreen: Number(d.importMeta?.sourceConfig?.screen) || Number(d.importMeta?.sourceScreen) || 466,
+    sourceScreen: payloadSourceScreen,
     master: {width: 800, height: 800},
     ...(Object.keys(assets).length ? {assets} : null),
-    ...(Object.keys(finalOfficialFonts || {}).length ? {officialFonts: finalOfficialFonts} : null),
+    ...((sizedOfficialFonts && Object.keys(sizedOfficialFonts).length) ? {officialFonts: sizedOfficialFonts} : null),
     ...(Object.keys(batteryFrames).length ? {batteryFrames} : null),
     ...(Object.keys(resolved.iconFrames || {}).length ? {iconFrames: resolved.iconFrames} : null),
     /* 透传图标属于未建模的源层，不属于被选中的拖动切片；带进切片会让每个拖动元素都拖着一堆图标。 */

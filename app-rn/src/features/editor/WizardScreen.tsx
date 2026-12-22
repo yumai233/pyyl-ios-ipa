@@ -86,6 +86,7 @@ import {
   migrateSimpleDefaultSizes,
   migrateSlotIconsToIconLayers,
   migrateSplitDateDesign,
+  convertLegacyDatePresetLayers,
   placeLayer,
   placeLayerGroup,
   SINGLETON_KINDS,
@@ -1084,6 +1085,19 @@ export function WizardScreen() {
   }, [design, commit, toast]);
 
 
+  /* FX-2713：旧日期预设（12月18日 周二 + 锁定「日」）一键改为 12/22 周二；保留颜色/字号/位置中心。 */
+  const convertLegacyDate = useCallback((scope: 'light' | 'aod') => {
+    const cur = latest.current.design ?? design;
+    if (!cur) return;
+    const baseDesign = scope === 'aod' ? materializeAodDesign(cur) : cur;
+    const sourceLayers = scope === 'aod' ? baseDesign.aod.layers : baseDesign.layers;
+    const layers = convertLegacyDatePresetLayers(sourceLayers);
+    if (layers === sourceLayers) return;
+    if (scope === 'aod') commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
+    else commit({...baseDesign, layers});
+    toast.show('日期已改成 12/22 周二', 'ok');
+  }, [design, commit, toast]);
+
   const fixLayoutNow = useCallback((scope: 'light' | 'aod') => {
     if (!design) return;
     const next = fixLayout(design, scope);
@@ -2012,24 +2026,31 @@ export function WizardScreen() {
       toast.show(`这套字模只有 ${coverage} 个字形，表盘至少需要 ${needFrames} 个，换一套完整的字模`, 'err');
       return;
     }
-    patchLayer(
-      target,
-      {
-        officialFont: {
-          id: item.id,
-          kind,
-          name: item.name || frames.name || '官方字模',
-          w: first?.w ?? 0,
-          h: first?.h ?? 0,
-          frames: frames.frames,
-        },
-        fontFamily: undefined,
-        fontFile: undefined,
-        fontId: item.id,
-      } as any,
-      scope,
-      true,
-    );
+    /* FX-2713：选中的是日期数字（月/日）时，数字官方字模同时应用到月、日两段（digits 同族），
+       不会只改一个月/日导致两段字体不一致。 */
+    const scopeLayersForFont = scope === 'aod' ? (design?.aod?.layers || []) : (design?.layers || []);
+    const fontTargets: string[] = [target];
+    if (kind === 'digits' && targetLayer && targetLayer.kind === 'date'
+      && (targetLayer.datePart === 'month' || targetLayer.datePart === 'day')) {
+      for (const layer of scopeLayersForFont) {
+        if (layer && layer.kind === 'date' && (layer.datePart === 'month' || layer.datePart === 'day')
+          && layer.id && !fontTargets.includes(layer.id)) fontTargets.push(layer.id);
+      }
+    }
+    const officialPatch = {
+      officialFont: {
+        id: item.id,
+        kind,
+        name: item.name || frames.name || '官方字模',
+        w: first?.w ?? 0,
+        h: first?.h ?? 0,
+        frames: frames.frames,
+      },
+      fontFamily: undefined,
+      fontFile: undefined,
+      fontId: item.id,
+    } as any;
+    for (const tid of fontTargets) patchLayer(tid, officialPatch, scope, true);
     toast.show(`已应用官方字模：${item.name || frames.name || ''}`, 'ok');
   };
 
@@ -3580,6 +3601,7 @@ export function WizardScreen() {
             }}
             onDelete={id => removeLayer('light', id)}
             onPatch={(id, patch) => patchLayer(id, patch, 'light', true)}
+            onConvertDate={() => convertLegacyDate('light')}
           />
         ) : null}
         {step === 'style' ? (
@@ -3622,6 +3644,7 @@ export function WizardScreen() {
               onSelect={setSelectedAod}
               onDelete={id => removeLayer('aod', id)}
               onPatch={(id, patch) => patchLayer(id, patch, 'aod', true)}
+              onConvertDate={() => convertLegacyDate('aod')}
             />
           </>
         ) : null}

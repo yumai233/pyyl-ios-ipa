@@ -289,6 +289,71 @@ export function splitLegacyDateLayers(layers: Layer[]): Layer[] {
   return changed ? out : layers;
 }
 
+/**
+ * FX-2713：旧版「12月18日 周二」拆分层 → 「12/22 周二」。
+ * 保留月/日/星期层的颜色、位置中心、字号（不挤小），只把月份切回数字并移除锁定的「日」字层；
+ * 旧月份字模（kind='month'）与 digits 不匹配，一并清掉，用户可再挑数字字模。
+ * 不改动任何其它图层；不存在旧预设时原样返回同一数组（幂等，数据安全）。
+ */
+export function convertLegacyDatePresetLayers(layers: Layer[]): Layer[] {
+  const list = Array.isArray(layers) ? layers : [];
+  const legacyMonth = list.find(l => l && l.kind === 'date' && l.datePart === 'month' && l.monthFormat === 'labels');
+  const legacySuffix = list.find(l => l && l.kind === 'text' && l.textLocked && String(l.text || '').trim() === '日');
+  if (!legacyMonth && !legacySuffix) return list;
+  const removed = new Set<string>();
+  const converted: Layer[] = [];
+  for (const l of list) {
+    if (!l) continue;
+    if (l.kind === 'text' && l.textLocked && String(l.text || '').trim() === '日') {
+      removed.add(l.id);
+      continue;
+    }
+    if (l.kind === 'date' && l.datePart === 'month') {
+      const oldFont = l.officialFont;
+      const keepFont = oldFont && String(oldFont.kind || '') !== 'month' ? oldFont : undefined;
+      converted.push({
+        ...l,
+        monthFormat: 'digits',
+        ...(keepFont ? {} : {officialFont: undefined, fontId: undefined}),
+        ...(Number(l.fontSize) > 0 ? {} : {fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE}),
+      });
+      continue;
+    }
+    if ((l.kind === 'date' && l.datePart === 'day') || l.kind === 'weekday') {
+      converted.push({...l, ...(Number(l.fontSize) > 0 ? {} : {fontSize: SIMPLE_DATE_DEFAULT_FONT_SIZE})});
+      continue;
+    }
+    converted.push(l);
+  }
+  /* 没有斜杠的旧稿补一个斜杠层（沿用月层样式），保证显示为 MM/DD 而不是 1222。 */
+  const monthNow = converted.find(l => l && l.kind === 'date' && l.datePart === 'month');
+  const dayNow = converted.find(l => l && l.kind === 'date' && l.datePart === 'day');
+  const hasSlash = converted.some(l => l && l.kind === 'text' && String(l.text || '').trim() === '/');
+  if (monthNow && dayNow && !hasSlash) {
+    converted.push({
+      ...makeLayer('text', converted.length + 1),
+      id: `${String(monthNow.id || 'date')}-slash`,
+      name: '斜杠',
+      text: '/',
+      textLocked: true,
+      added: true,
+      x: (Number(monthNow.x) || 0.5) + 0.06,
+      y: Number(monthNow.y) || 0.44,
+      fontSize: Number(monthNow.fontSize) || SIMPLE_DATE_DEFAULT_FONT_SIZE,
+      color: monthNow.color,
+      ...(monthNow.shadowColor ? {shadowColor: monthNow.shadowColor, shadowBlur: monthNow.shadowBlur, shadowAlpha: monthNow.shadowAlpha} : null),
+    });
+  }
+  const dateIds = new Set(converted.filter(l => l && (
+    (l.kind === 'date' && (l.datePart === 'month' || l.datePart === 'day'))
+    || l.kind === 'weekday'
+    || (l.kind === 'text' && String(l.text || '').trim() === '/')
+  )).map(l => l.id));
+  const centerX = Number(monthNow?.x) || 0.5;
+  const laid = layoutSplitDateRow(converted, dateIds, centerX);
+  return removed.size || converted.length !== list.length || legacyMonth ? laid : list;
+}
+
 /** 把亮屏与息屏里的旧简易日期层一起迁移；没有旧层时原样返回同一对象。 */
 export function migrateSplitDateDesign(design: EditorDesign): EditorDesign {
   if (!design || typeof design !== 'object') return design;

@@ -572,12 +572,31 @@ function paintOfficialDigits(ctx, info, text, { slots = [...String(text)].length
   return { paint: { x: startX, y: topY, w: Math.max(cell.w, totalW), h: Math.max(cell.h, bottomY - topY) } };
 }
 
+/**
+ * FX-2713：COROS 官方/源包月份字模 12 帧顺序是
+ * 00=DEC, 01=JAN, 02=FEB, …, 11=NOV（`data-web/editor-fonts` 与源包 config 一致）。
+ * 日期取值 `stateIndex` 是日历月（0=JAN … 11=DEC），取月份帧必须 +1 取模；
+ * 否则 12 月会显示 11=NOV、1 月会显示 00=DEC。
+ */
+export function corosMonthSpriteIndex(monthIndex) {
+  const n = Math.trunc(Number(monthIndex) || 0);
+  return ((n + 1) % 12 + 12) % 12;
+}
+
+function isMonthRoleName(roleName) {
+  return /^month(?:$|_)/.test(String(roleName || ""));
+}
+
 /** 官方星期/月份标签：一张图贴进 rect（帧序与固件一致）。 */
 function paintOfficialLabel(ctx, info, text, roleName) {
   const entry = officialEntryOf(info);
   if (!entry || entry.kind !== roleName) return null;
   const cell = officialCell(info, entry);
-  const index = Math.max(0, Math.min(entry.images.length - 1, Number(info.value?.stateIndex) || 0));
+  let index = Math.max(0, Math.min(entry.images.length - 1, Number(info.value?.stateIndex) || 0));
+  /* FX-2713：官方字库 / 上传 / 语言替代的月份字模按 COROS DEC-first 帧序取图。 */
+  if (isMonthRoleName(roleName) || String(entry.kind || "") === "month") {
+    index = Math.min(entry.images.length - 1, corosMonthSpriteIndex(index));
+  }
   const image = entry.images[index];
   if (!image) return null;
   const align = (info.style?.align === "left") ? "left" : (info.style?.align === "right") ? "right" : "center";
@@ -659,8 +678,9 @@ function paintTemplateLabel(ctx, info, text, roleName) {
   const pack = info.templateFonts;
   const lang = String(info.binding?.language || DEFAULT_DATE_LANGUAGE);
   const frames = pack?.roles?.[roleName] ? role.frames : role.frames;
-  /* 帧序：星期 周一=0，月份 JAN=0（与固件一致）。 */
-  const index = Math.max(0, Math.min(frames.length - 1, Number(info.value?.stateIndex) || 0));
+  /* 帧序：星期 周一=0；月份 COROS 帧序 00=DEC、01=JAN…11=NOV（FX-2713 映射，覆盖模板/语言字模）。 */
+  let index = Math.max(0, Math.min(frames.length - 1, Number(info.value?.stateIndex) || 0));
+  if (isMonthRoleName(roleName)) index = Math.min(frames.length - 1, corosMonthSpriteIndex(index));
   const image = frames[index];
   if (!image) return null;
   const align = (info.style?.align === "left") ? "left" : (info.style?.align === "right") ? "right" : "center";

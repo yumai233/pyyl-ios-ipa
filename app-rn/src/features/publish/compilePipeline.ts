@@ -43,6 +43,7 @@ import {planStateIconFrame, statusFrameHeight} from '../../../../src/watchfaces/
 import {toAuthoringCoords, toEditorCoords} from '../../../../src/watchfaces/editor/EditorMaster.mjs';
 import {fetchIconsByIds} from '../../data/remote/iconLibrary';
 import {compilePackage, imageDataUrlToPng, normalizeOfficialFont, normalizeTargetId, renderDesignPreview, renderFontAssetsForPackage, renderIconPng, renderScaledPngs} from '../../engine/bridge';
+import {officialFontFrameHeight, officialFontMasterSizeForEntry} from '../../editor-core/officialFontSizing.mjs';
 import {buildWizardPayload} from '../editor/wizard/wizardPreview';
 import {materializePaintedGlyphLayers} from '../editor/wizard/paintedGlyphs';
 import {PUBLISH_PREVIEW_AT} from '../../../../src/watchfaces/editor/PreviewSamples.mjs';
@@ -60,7 +61,7 @@ export type CompileOutcome = {
   archiveZip?: Uint8Array;
 };
 
-type FontSourceMap = Record<string, {kind: string; images: string[]; prebaked?: boolean; nativeHeight?: number}>;
+type FontSourceMap = Record<string, {kind: string; images: string[]; prebaked?: boolean}>;
 
 /** FX-2708：从 PNG dataURL 头（16..24 字节）读原始帧高——预览按「官方字模原始像素格子」贴图，
  *  编译侧若按组件 fontSize 重新归一化会让画布带留白的字模缩小一圈（装表比预览小）。 */
@@ -79,9 +80,6 @@ function dataUrlPngSize(dataUrl: string): {w: number; h: number} {
   }
 }
 
-function dataUrlPngHeight(dataUrl: string): number {
-  return dataUrlPngSize(dataUrl).h;
-}
 
 type PackageFont = {id: string; frames: {name: string; bytes: Uint8Array}[]; pad?: number};
 
@@ -346,13 +344,12 @@ export async function buildFontPlan(
     byId.set(id, override);
   }
   const officialFonts: Record<string, {kind: string; dataUrls: string[]; w: number; h: number}> = {};
-  const k = targetScreen > 0 ? targetScreen / 800 : 1;
   /* FX-2655：源包导入时 langFonts/slotFonts/aodFont 里的 fontSize 记的是**源机型 px**
      （ImportCorosPackage 的 fontSizeOf 取源帧高，没跟设计稿一起放大到 800 母版）。
-     以前直接乘 targetScreen/800，390 源包的中文星期 39px → 目标 390 只剩 19px（缩了一半 ⇒ 上表像像素块、
-     800 预览封面也小一圈）。这类自己的 fontSize 要按「源机型 → 目标机型」换算。 */
+     这类自己的 fontSize 要按「源机型 → 目标机型」换算；主字模 style.fontSize 已是 800 母版。
+     FX-2713：不再用原始帧画布高 —— 与预览 engine.html 一样只认 fontSize。 */
   const sourceScreen = Number((design as any)?.importMeta?.sourceConfig?.screen) || 0;
-  const nestedK = sourceScreen > 0 && sourceScreen !== 800 ? targetScreen / sourceScreen : k;
+  const k = targetScreen > 0 ? targetScreen / 800 : 1;
   for (const key of Object.keys(sources)) {
     const src = sources[key];
     if (!src || !Array.isArray(src.images) || !src.images.length) continue;
@@ -364,33 +361,11 @@ export async function buildFontPlan(
     const official = style.officialFont && typeof style.officialFont === 'object' ? style.officialFont : null;
     /* 2026-12-15（农历1 中文版）：按语言的星期/月份字模在源稿里带自己的 fontSize
        （如中文星期整幅竖排 691px，英文 66px）；以前统一按组件 66 缩成 7×32，中文字模全糊/看不见。
-       槽位/AOD/语言字模都按各自条目里的 fontSize 归一化，与源 config 的 rect 高宽对得上。 */
-    let fontSize = Number(style.fontSize) || 40;
-    let nestedOwnSize = false;
-    if (keyParts.length >= 2 && baseId === String(component?.id || '')) {
-      const role = keyParts[1];
-      if ((role === 'high' || role === 'low') && style.slotFonts?.[role]?.fontSize) {
-        fontSize = Number(style.slotFonts[role].fontSize) || fontSize;
-        nestedOwnSize = true;
-      } else if (role === 'aod' && style.aodFont?.fontSize) {
-        fontSize = Number(style.aodFont.fontSize) || fontSize;
-        nestedOwnSize = true;
-      } else if (style.langFonts?.[role] && typeof style.langFonts[role] === 'object') {
-        const table = style.langFonts[role] as Record<string, any>;
-        const rest = keyParts.slice(2).join(':');
-        const info = table[rest] || (keyParts[2] !== undefined ? table[keyParts[2]] : null);
-        if (info && Number(info.fontSize) > 0) {
-          fontSize = Number(info.fontSize);
-          nestedOwnSize = true;
-        }
-      }
-    }
-    const nativeHeight = Number((src as {nativeHeight?: number}).nativeHeight) || 0;
-    /* FX-2708：源模板/简易层官方字模的原始帧高（800 母版像素）才是预览绘制高度；
-       以前统一按 fontSize 归一，源帧画布带透明留白时可见字形被缩小一圈（装表比预览小）。 */
-    const height = nativeHeight > 0
-      ? Math.max(8, Math.round(nativeHeight * k))
-      : Math.max(8, Math.round(fontSize * (nestedOwnSize ? nestedK : k)));
+       FX-2713：尺寸口径抽到 officialFontSizing.mjs，与预览同一份。 */
+    const sizeInfo = officialFontMasterSizeForEntry(style, key, sourceScreen);
+    const fontSize = sizeInfo.fontSize;
+    const nestedOwnSize = sizeInfo.nestedOwnSize;
+    const height = officialFontFrameHeight(fontSize, targetScreen, {nestedOwnSize, sourceScreen});
     /* 2026-12-15（对账工具 tools/watchface-recon.mjs 实测）：App 以前的 normalizeFont 只做
        「每帧各自拉高到 height」，跟网页 ensureOfficialFonts 差了三件事：
          · 导入官方稿的 mask 字模（officialFont.mask=true）没有按亮度当 alpha 并染成组件颜色
@@ -659,7 +634,6 @@ async function collectSimpleFontSources(design: EditorDesignLike): Promise<FontS
         if (url) images.push(url);
       }
       if (!images.length) continue;
-      const actual = dataUrlPngHeight(images[0]);
       /* FX-2665：简易日期层会拆成 <id>-month / -day / -weekday / 文字；官方字模键要按每个
          实际组件 id 登记、且只落到用途匹配的组件上（星期字模只给 weekday，数字字模给月/日）。
          以前只登记 layer.id：拆开的组件拿不到帧，或整层被错种类字模顶掉 → 表上退回内置小字模。 */
@@ -676,10 +650,8 @@ async function collectSimpleFontSources(design: EditorDesignLike): Promise<FontS
            息屏仍贴亮屏那套字模。 */
         const sourceKey = scope === 'aod' ? `${key}:aod` : key;
         if (scope === 'light' || !sources[sourceKey]) {
-          /* FX-2708：简易编辑器的官方字模预览按原始帧像素格子绘制（与 fontSize 无关）；
-             编译端必须沿用同一高度，否则源模板字模画布带留白时会被缩到 fontSize ⇒ 装表缩小。 */
-          const nativeHeight = actual || Number(font.h) || Number(font.frames?.[0]?.h) || 0;
-          sources[sourceKey] = {kind: fontKind, images, ...(nativeHeight > 0 ? {nativeHeight} : null)};
+          /* FX-2713：官方字库/上传/开源替代帧统一按组件 fontSize 归一（不再记录原始画布高）。 */
+          sources[sourceKey] = {kind: fontKind, images};
         }
       }
     }
@@ -968,7 +940,6 @@ export async function compileSimpleDesign(
         slotIconImages: Object.fromEntries(slotImageByKey),
         extraFontSources,
         customBatteryFrames: customBatteryFramesOfDesign(design),
-        simpleNativeOfficialFonts: true,
         ...(hybridAssets.length ? {extraAssets: hybridAssets} : null),
       });
     }
@@ -1302,7 +1273,6 @@ function collectFullFontSources(
   design: Record<string, any>,
   project: FullProject,
   extra?: {id?: string; frames?: {dataUrl?: string; w?: number; h?: number}[]},
-  nativeTemplateFonts = false,
 ): FontSourceMap {
   const sources: FontSourceMap = {};
   try {
@@ -1312,14 +1282,9 @@ function collectFullFontSources(
     for (const [key, entry] of Object.entries(resolved.officialFonts || {})) {
       const images = Array.isArray(entry?.images) ? entry.images.map(String).filter(Boolean) : [];
       if (!images.length) continue;
-      /* FX-2708：简易编辑器预览直接用源模板原始帧像素格子（entry.w/h）；编译侧同样保留原始帧高。 */
-      const nativeHeight = nativeTemplateFonts
-        ? (dataUrlPngHeight(images[0]) || Number(entry?.h) || 0)
-        : 0;
       sources[key] = {
         kind: String(entry?.kind || 'digits'),
         images,
-        ...(nativeHeight > 0 ? {nativeHeight} : null),
       };
     }
   } catch {
@@ -1328,9 +1293,6 @@ function collectFullFontSources(
   if (extra?.id && Array.isArray(extra.frames) && extra.frames.length) {
     const images = extra.frames.map(frame => String(frame?.dataUrl || '')).filter(Boolean);
     if (images.length) {
-      const nativeHeight = nativeTemplateFonts
-        ? (dataUrlPngHeight(images[0]) || Number(extra.frames[0]?.h) || 0)
-        : 0;
       for (const component of design.components || []) {
         if (String(component?.style?.officialFont?.id || '') === String(extra.id)) {
           const id = String(component.id || '');
@@ -1338,7 +1300,6 @@ function collectFullFontSources(
             sources[id] = {
               kind: String(component?.style?.officialFont?.kind || 'digits'),
               images,
-              ...(nativeHeight > 0 ? {nativeHeight} : null),
             };
           }
         }
@@ -1809,8 +1770,6 @@ export async function compileFullProject(
     customBatteryFrames?: Map<string, string[]>;
     /** FX-2707：让引擎把编译生成的 COROS 表盘 ZIP 一并回传（反馈附件用）。 */
     includeArchive?: boolean;
-    /** FX-2708：简易编辑器预览按原始帧像素贴图；开启后官方字模保留原始帧高（不按 fontSize 缩放）。 */
-    simpleNativeOfficialFonts?: boolean;
   } = {},
 ): Promise<CompileOutcome> {
   const normalizedTarget = normalizeTargetId(targetId);
@@ -1860,17 +1819,15 @@ export async function compileFullProject(
   const hasSourceTemplate = /^\d{1,20}$/.test(srcTemplateId);
 
   onProgress?.(null, '正在生成字模…');
-  const fontSources = collectFullFontSources(clean, cleanProject, options.extraOfficialFont, options.simpleNativeOfficialFonts === true);
+  const fontSources = collectFullFontSources(clean, cleanProject, options.extraOfficialFont);
   /* FX-2665：简易稿图层上最新选/换的官方字模帧优先于源稿解析结果（同键覆盖），
      这样「在官方模板里给时间/星期/步数换官方字模」预览与安装用同一套帧。 */
   if (options.extraFontSources && typeof options.extraFontSources === 'object') {
     for (const [key, entry] of Object.entries(options.extraFontSources)) {
       if (!entry || !Array.isArray(entry.images) || !entry.images.length) continue;
-      const nativeHeight = Number((entry as {nativeHeight?: number}).nativeHeight) || 0;
       fontSources[key] = {
         kind: String(entry.kind || 'digits'),
         images: entry.images.map(String),
-        ...(nativeHeight > 0 ? {nativeHeight} : null),
       };
     }
   }
