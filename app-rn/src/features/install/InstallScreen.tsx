@@ -50,6 +50,8 @@ import {
 } from './installProgress';
 import {transportPhaseToInstall} from './installPhaseMap';
 import {InstallProgressBar} from './InstallProgressBar';
+import {InstallStalledHint} from './InstallStalledHint';
+import {useInstallStall} from './useInstallStall';
 import {sha256Hex} from '../../engine/sha256';
 import {
   INSTALL_VERIFICATION,
@@ -63,9 +65,6 @@ const EMPTY = 0xffffffff;
 const slotEmpty = (id: number | undefined) => id === undefined || (id >>> 0) === EMPTY;
 
 type Stage = 'choose' | 'sending' | 'done';
-
-/** FX-2697：进度停滞超过这个时长就提示用户不要退出、正在努力传输中。 */
-const STUCK_HINT_MS = 6000;
 
 export function InstallScreen() {
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
@@ -100,10 +99,9 @@ export function InstallScreen() {
   const [verification, setVerification] = useState('');
   const [warn, setWarn] = useState('');
   const [cancelRequested, setCancelRequested] = useState(false);
-  const [stuckHint, setStuckHint] = useState(false);
-  const progressAtRef = useRef(Date.now());
+  /* FX-2702：同一个整数百分比停太久 ⇒ 显示「仍在安装中，请不要退出」+ 轻呼吸动效。 */
+  const stalled = useInstallStall(stage === 'sending' && installProgress.status === 'running', installProgress.percent);
   const lastAttemptSlotRef = useRef<number | null>(null);
-  const lastPctRef = useRef(0);
   const cancelRef = useRef(false);
   const [scanVisible, setScanVisible] = useState(false);
   const [bindOpen, setBindOpen] = useState(false);
@@ -218,9 +216,6 @@ export function InstallScreen() {
       lastAttemptSlotRef.current = slot;
       /* 从编辑器准备阶段过来：接着暂停的进度继续（不归零）；独立进安装屏则从连接准备开始。 */
       startInstallSending(route.params?.resumePrepare === true);
-      setStuckHint(false);
-      progressAtRef.current = Date.now();
-      lastPctRef.current = 0;
       const sendStartedAt = Date.now();
       let lastPhase = '';
       track('send_start', {ok: true, message: `slot=${slot};target=${trackTarget}`});
@@ -264,8 +259,6 @@ export function InstallScreen() {
             /* 阶段名只进内部埋点/日志；普通界面始终只显示「安装中」。 */
             const mapped = transportPhaseToInstall(phase);
             advanceInstallProgress(mapped.phase, mapped.ratio);
-            progressAtRef.current = Date.now();
-            setStuckHint(false);
             if (phase !== lastPhase) {
               lastPhase = phase;
               track(`phase_${phase}`, {ok: true});
@@ -274,12 +267,6 @@ export function InstallScreen() {
           onProgress: (sent, total) => {
             const ratio = total > 0 ? Math.max(0, Math.min(1, sent / total)) : 0;
             advanceInstallProgress('transfer', ratio);
-            const nextPct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
-            if (nextPct !== lastPctRef.current) {
-              lastPctRef.current = nextPct;
-              progressAtRef.current = Date.now();
-              setStuckHint(false);
-            }
           },
         });
         const resultAny = result as unknown as Record<string, any>;
@@ -342,7 +329,6 @@ export function InstallScreen() {
         failInstallProgress(failureMessage);
         setError(failureMessage);
         setStage('choose');
-        setStuckHint(false);
         setCancelRequested(false);
         /* 如果还没开始写块就失败（认证 / 槽位已变），链路还在：立即重读槽位让用户看到最新状态。 */
         if (bleSession.connected) void loadSlots();
@@ -401,7 +387,7 @@ export function InstallScreen() {
   };
 
   const title = nameReady ? `安装 ${cleanName}` : '安装表盘';
-  const sendingHint = stuckHint ? '请不要退出，正在努力传输中…' : '请保持应用打开，不要退出。';
+  const sendingHint = '请保持应用打开，不要退出。';
 
   if (stage === 'sending' || stage === 'done') {
     return (
@@ -447,22 +433,26 @@ export function InstallScreen() {
               <View style={styles.sendingProgress}>
                 <InstallProgressBar
                   percent={installProgress.percent}
-                  shimmer={installProgress.status === 'running' && installProgress.atCeiling}
+                  shimmer={installProgress.status === 'running' && (installProgress.atCeiling || stalled)}
                   height={10}
                 />
                 <Text variant="secondary" weight="700" align="center" style={styles.sendingPct}>
                   {installProgress.percent}%
                 </Text>
               </View>
-              <Text
-                variant="label"
-                color={stuckHint ? 'accent' : 'muted2'}
-                weight={stuckHint ? '700' : '400'}
-                align="center"
-                style={styles.sendingHint}
-                accessibilityLiveRegion="polite">
-                {sendingHint}
-              </Text>
+              {stalled ? (
+                <InstallStalledHint label="仍在安装中，请不要退出" style={styles.sendingHint} />
+              ) : (
+                <Text
+                  variant="label"
+                  color="muted2"
+                  weight="400"
+                  align="center"
+                  style={styles.sendingHint}
+                  accessibilityLiveRegion="polite">
+                  {sendingHint}
+                </Text>
+              )}
               <Button
                 label={cancelRequested ? '正在取消…' : '取消发送'}
                 variant="secondary"

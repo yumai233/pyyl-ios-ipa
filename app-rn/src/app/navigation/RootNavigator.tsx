@@ -337,12 +337,23 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       <Stack.Screen
         name="Wizard"
         component={WizardWithBoundary}
-        options={{presentation: 'card', animation: 'slide_from_bottom'}}
+        options={{
+          presentation: 'card',
+          animation: 'slide_from_bottom',
+          /* FX-2702：表盘编辑器不允许左滑/边缘手势返回（拖动元素时极易误触）；返回走左上角按钮二次确认。 */
+          gestureEnabled: false,
+          fullScreenGestureEnabled: false,
+        }}
       />
       <Stack.Screen
         name="EditorPro"
         component={EditorProWithBoundary}
-        options={{presentation: 'card', animation: 'slide_from_bottom'}}
+        options={{
+          presentation: 'card',
+          animation: 'slide_from_bottom',
+          gestureEnabled: false,
+          fullScreenGestureEnabled: false,
+        }}
       />
       <Stack.Screen
         name="Install"

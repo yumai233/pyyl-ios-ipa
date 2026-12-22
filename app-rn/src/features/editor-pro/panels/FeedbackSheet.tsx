@@ -97,8 +97,8 @@ export function FeedbackSheet({visible, onClose}: {visible: boolean; onClose: ()
           setMessage('请先登录引力号。');
           return;
         }
-        if (res.status !== 200 || res.body?.ok !== true) {
-          setMessage(String(res.body?.message || '提交失败，稍后再试。'));
+        if ((res.status !== 200 && res.status !== 201) || res.body?.ok === false) {
+          setMessage(String(res.body?.message || res.error || '提交失败，稍后再试。'));
           return;
         }
         setContent('');
@@ -106,7 +106,7 @@ export function FeedbackSheet({visible, onClose}: {visible: boolean; onClose: ()
         setMessage('已提交，审核通过后会在「共创中心 · Bug」出现。');
         onClose();
       })
-      .catch(error => setMessage(String((error as Error).message ?? error)))
+      .catch(error => setMessage(String((error as Error).message ?? error ?? '提交失败，请检查网络后重试。')))
       .finally(() => setBusy(''));
   };
 

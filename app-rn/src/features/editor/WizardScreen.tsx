@@ -111,6 +111,8 @@ import {
 } from '../install/installProgress';
 import {compileStageRatio} from '../install/installPhaseMap';
 import {InstallProgressBar} from '../install/InstallProgressBar';
+import {InstallStalledHint} from '../install/InstallStalledHint';
+import {useInstallStall} from '../install/useInstallStall';
 import {
   clearsAutoContrast,
   contrastDefaults,
@@ -462,12 +464,12 @@ export function WizardScreen() {
       }
       return next;
     };
-    if (!hiddenControlLayerIds.size && !metric) return design;
-    /* 2026-12-21：息屏默认 follow（第 6/7 步展示「生效息屏层」，即亮屏层镜像）——
-       EditorCanvas 的 aod 分支读 design.aod.layers；follow 时那里是空数组，叠加层没有热区，
-       用户在息屏步骤里点不到控件槽/其它元素（删除按钮也就只能删预选中的那一个）。
-       画布叠加层必须与 ElementsStep/StyleStep 使用同一份 effectiveAodLayers(design)。 */
-    const aodCanvasLayers = step === 'aodElements' || step === 'aodStyle'
+    /* FX-2700 / FX-2702：息屏默认 follow 时 design.aod.layers 是空的，而 EditorCanvas 的
+       aod 分支只读 design.aod.layers。必须始终把 effectiveAodLayers(design) 交给画布；
+       以前「没有控件分页/指标」时这里提前 return design，导致第 5/6/7 步息屏元素点不到也拖不动。 */
+    const aodCanvasStep = step === 'aodElements' || step === 'aodStyle' || step === 'aodBackground';
+    if (!hiddenControlLayerIds.size && !metric && !aodCanvasStep) return design;
+    const aodCanvasLayers = aodCanvasStep
       ? effectiveAodLayers(design)
       : (design.aod?.layers || []);
     const canvasDesignOut = {
@@ -477,10 +479,6 @@ export function WizardScreen() {
         ? {aod: {...design.aod, layers: aodCanvasLayers.map(viewLayer)}}
         : null),
     };
-    /* FX-2695：第 5 步（息屏壁纸）有元素时也走同一份 effectiveAodLayers，点选热区才对得上画面。 */
-    if (step === 'aodBackground' && canvasDesignOut.aod) {
-      canvasDesignOut.aod = {...canvasDesignOut.aod, layers: effectiveAodLayers(design).map(viewLayer)};
-    }
     return canvasDesignOut;
   }, [design, hiddenControlLayerIds, controlPagesInfo, currentControlPage, step]);
   /* 换页后若当前选中层正好被隐藏（例如从槽指标页切到电量/日期页），把选中挪到当前页那一层。 */
@@ -966,14 +964,29 @@ export function WizardScreen() {
     nav.navigate('Tabs', {screen: 'Create'});
   }, [persistDraft, nav, route.params]);
 
-  /* 任何返回路径（含 iOS 侧滑/手势）都立刻离开；落盘在后台继续，不再被封面渲染卡住。 */
+  /* FX-2702：任何返回路径（左上角按钮 / 手机返回键 / 残留的导航手势）都先二次确认；确认后再落盘离开。 */
   useEffect(() => {
     const unsub = (nav as any).addListener('beforeRemove', (event: any) => {
       if (leavingRef.current) return;
       event.preventDefault();
-      leavingRef.current = true;
-      void persistDraft(false, true).catch(() => {});
-      nav.dispatch(event.data.action);
+      Alert.alert(
+        '退出编辑？',
+        '当前修改会自动保存为草稿。确定现在返回吗？',
+        [
+          {text: '继续编辑', style: 'cancel'},
+          {
+            text: '返回',
+            style: 'destructive',
+            onPress: () => {
+              if (leavingRef.current) return;
+              leavingRef.current = true;
+              void persistDraft(false, true).catch(() => {});
+              nav.dispatch(event.data.action);
+            },
+          },
+        ],
+        {cancelable: true},
+      );
     });
     /* FX-2681：返回/取消返回后重新聚焦（例如从安装页回编辑器）恢复草稿落盘与封面刷新。 */
     const unsubFocus = (nav as any).addListener('focus', () => {
@@ -1465,6 +1478,24 @@ export function WizardScreen() {
     if (peekInstallProgress().status === 'running') resetInstallProgress();
   }, []);
 
+  /* FX-2702：顶栏左上角返回 / Android 返回键都先二次确认；原生侧滑返回已在导航器关闭。 */
+  const confirmLeaveEditor = useCallback(() => {
+    Alert.alert(
+      '退出编辑？',
+      '当前修改会自动保存为草稿。确定现在返回吗？',
+      [
+        {text: '继续编辑', style: 'cancel'},
+        {text: '返回', style: 'destructive', onPress: () => void leaveEditor()},
+      ],
+      {cancelable: true},
+    );
+  }, [leaveEditor]);
+  /* FX-2702：安装前先弹「编译中」；同一数字停太久切到「仍在编译中，请不要退出」。 */
+  const compileStalled = useInstallStall(
+    Boolean(busy) && installProgress.status === 'running',
+    installProgress.percent,
+  );
+
   /* FX-2237aq：编辑器内的手机返回键只回上一层，绝不退出软件。
      （发布页 → 回到模拟；其它步骤 → 关闭编辑器回创作中心/上一页。） */
   useEffect(() => {
@@ -1478,13 +1509,13 @@ export function WizardScreen() {
         return true;
       }
       if (nav.canGoBack()) {
-        void leaveEditor();
+        confirmLeaveEditor();
         return true;
       }
       return false;
     });
     return () => sub.remove();
-  }, [fullscreen, publishOpen, closePublishModal, nav, leaveEditor]);
+  }, [fullscreen, publishOpen, closePublishModal, nav, confirmLeaveEditor]);
 
   /* ---------------- 步骤与硬闸 ---------------- */
   const target = design ? targetById(design.targetId) : null;
@@ -2931,7 +2962,7 @@ export function WizardScreen() {
       <View style={styles.root}>
         {/* FX-2663：草稿读取/首帧期间也必须能点左上角返回 —— 以前这一屏没有顶栏和返回键。 */}
         <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
-          <BackButton onPress={() => void leaveEditor()} />
+          <BackButton onPress={confirmLeaveEditor} />
           <View style={styles.headTitle}>
             <Text variant="label" weight="700" numberOfLines={1} style={styles.headName}>
               {loadError ? '草稿没有打开' : '正在打开设计稿…'}
@@ -3166,7 +3197,7 @@ export function WizardScreen() {
   return (
     <View style={styles.root}>
       <View style={[styles.header, {paddingTop: insets.top + space.s}]}>
-        <BackButton onPress={() => void leaveEditor()} />
+        <BackButton onPress={confirmLeaveEditor} />
         <View style={styles.headTitle}>
           {/* 2026-12-15（站长）铁律：顶栏两行小字 —— 第一行表盘名，第二行绿点 + 保存时间；
               下方不再重复显示表盘名，也不显示元素数量。 */}
@@ -3211,7 +3242,7 @@ export function WizardScreen() {
           style={[styles.headerPill, styles.headerPillAccent, busy && styles.headDisabled]}>
           <Icon name="download" size={14} color="onAccent" />
           <Text variant="label" weight="700" color="onAccent">
-            {busy ? '准备中' : '安装'}
+            {busy ? '编译中' : '安装'}
           </Text>
         </Pressable>
       </View>
@@ -3245,7 +3276,7 @@ export function WizardScreen() {
             ) : null}
           </View>
           <View style={styles.stageRow}>
-            {/* FX-2695：网格 / 对齐挪到画布左上 / 右上空白角（圆外的方形角），两侧不再占列，表盘尽量放大。 */}
+            {/* FX-2695：网格 / 对齐固定在画布上方左右角；FX-2702：全屏/把手挪到左下角，撤销/重做/删除在右下角。 */}
             {isEditingStep && !previewOverride ? (
               <View style={[styles.stageCorner, styles.stageCornerLeft]}>
                 <Pressable
@@ -3263,72 +3294,73 @@ export function WizardScreen() {
               {renderDialCanvas(canvasSize)}
             </View>
             {isEditingStep && !previewOverride ? (
-              <View style={[styles.stageCorner, styles.stageCornerRight]}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="对齐"
-                  accessibilityState={{selected: snapOn}}
-                  onPress={() => setSnapOn(v => !v)}
-                  style={[styles.stageToolPill, snapOn && styles.stageToolPillOn]}>
-                  <Icon name="sliders" size={14} color={snapOn ? 'accent' : 'muted'} />
-                  <Text variant="label" weight="600" color={snapOn ? 'accent' : 'muted'}>对齐</Text>
-                </Pressable>
-              </View>
+              <>
+                <View style={[styles.stageCorner, styles.stageCornerRight]}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="对齐"
+                    accessibilityState={{selected: snapOn}}
+                    onPress={() => setSnapOn(v => !v)}
+                    style={[styles.stageToolPill, snapOn && styles.stageToolPillOn]}>
+                    <Icon name="sliders" size={14} color={snapOn ? 'accent' : 'muted'} />
+                    <Text variant="label" weight="600" color={snapOn ? 'accent' : 'muted'}>对齐</Text>
+                  </Pressable>
+                </View>
+                <View style={[styles.stageCornerBottom, styles.stageCornerBottomLeft]}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="全屏"
+                    scaleTo={0.94}
+                    onPress={() => setFullscreen(true)}
+                    style={styles.stageToolPill}>
+                    <Icon name="maximize" size={14} color="muted" />
+                    <Text variant="label" weight="600" color="muted">全屏</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="把手"
+                    accessibilityState={{selected: handles}}
+                    scaleTo={0.94}
+                    onPress={() => setHandles(v => !v)}
+                    style={[styles.stageToolPill, handles && styles.stageToolPillOn]}>
+                    <Icon name="sliders" size={14} color={handles ? 'accent' : 'muted'} />
+                    <Text variant="label" weight="600" color={handles ? 'accent' : 'muted'}>把手</Text>
+                  </Pressable>
+                </View>
+                <View style={[styles.stageCornerBottom, styles.stageCornerBottomRight]}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="撤销"
+                    accessibilityState={{disabled: !history.length}}
+                    disabled={!history.length}
+                    scaleTo={0.9}
+                    onPress={undo}
+                    style={[styles.stageMiniBtn, !history.length && styles.headCircleOff]}>
+                    <Icon name="undo" size={15} color={history.length ? 'text' : 'muted2'} />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="重做"
+                    accessibilityState={{disabled: !future.length}}
+                    disabled={!future.length}
+                    scaleTo={0.9}
+                    onPress={redo}
+                    style={[styles.stageMiniBtn, !future.length && styles.headCircleOff]}>
+                    <Icon name="redo" size={15} color={future.length ? 'text' : 'muted2'} />
+                  </Pressable>
+                  {deleteTarget ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="删除当前元素"
+                      scaleTo={0.92}
+                      onPress={() => removeLayer(deleteScope, deleteTarget)}
+                      style={[styles.stageMiniBtn, styles.stageMiniBtnDanger]}>
+                      <Icon name="trash" size={15} color="err" />
+                    </Pressable>
+                  ) : null}
+                </View>
+              </>
             ) : null}
-          </View>
-          <View style={styles.stageBottomRow}>
-            {/* FX-2695：左下角不再放亮屏/息屏切换（息屏步骤本身已明确当前模式，第 8 步顶部另有分段开关）。 */}
-            <Pressable
-              onPress={() => setFullscreen(true)}
-              accessibilityLabel="全屏"
-              scaleTo={0.94}
-              style={styles.stageActionBtn}>
-              <Icon name="maximize" size={15} color="text" />
-              <Text variant="label" weight="600" color="text">
-                全屏
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setHandles(v => !v)}
-              accessibilityLabel={handles ? '隐藏把手' : '显示把手'}
-              scaleTo={0.94}
-              style={styles.stageActionBtn}
-            >
-              <Icon name="sliders" size={14} color="muted2" />
-              <Text variant="label" weight="600" color="muted">
-                {handles ? '把手已开' : '把手已关'}
-              </Text>
-            </Pressable>
-            {/* 2026-12-15（站长）：撤销 / 重做紧跟在「亮屏 · 把手」后面，顶栏和步骤标题里不再重复放。 */}
-            <Pressable
-              onPress={undo}
-              disabled={!history.length}
-              accessibilityLabel="撤销"
-              scaleTo={0.9}
-              style={[styles.undoBtn, !history.length && styles.headCircleOff]}>
-              <Icon name="undo" size={16} color={history.length ? 'text' : 'muted2'} />
-            </Pressable>
-            <Pressable
-              onPress={redo}
-              disabled={!future.length}
-              accessibilityLabel="重做"
-              scaleTo={0.9}
-              style={[styles.undoBtn, !future.length && styles.headCircleOff]}>
-              <Icon name="redo" size={16} color={future.length ? 'text' : 'muted2'} />
-            </Pressable>
-            <View style={styles.stageBottomSpacer} />
-            {deleteTarget && !previewOverride ? (
-              <Pressable
-                onPress={() => removeLayer(deleteScope, deleteTarget)}
-                accessibilityLabel="删除当前元素"
-                scaleTo={0.92}
-                style={styles.stageActionBtn}>
-                <Icon name="trash" size={16} color="err" />
-                <Text variant="label" weight="600" color="err">删除</Text>
-              </Pressable>
-            ) : (
-              <View style={styles.stageBottomPlaceholder} />
-            )}
           </View>
         </View>
       ) : null}
@@ -3495,7 +3527,7 @@ export function WizardScreen() {
         <View style={styles.footGrow} />
         {step === 'publish' ? (
           <Button
-            label={busy ? '准备中…' : '安装'}
+            label={busy ? '编译中…' : '安装'}
             size="small"
             disabled={busy}
             onPress={() => {
@@ -3582,11 +3614,11 @@ export function WizardScreen() {
         <View style={styles.installPrepOverlay} accessibilityViewIsModal>
           <View style={styles.installPrepCard}>
             <Text variant="title" weight="800" align="center">
-              安装中
+              {prepFailed ? '编译失败' : '编译中'}
             </Text>
             <InstallProgressBar
               percent={installProgress.percent}
-              shimmer={installProgress.status === 'running' && installProgress.atCeiling}
+              shimmer={installProgress.status === 'running' && (installProgress.atCeiling || compileStalled)}
               height={10}
               style={styles.installPrepBar}
             />
@@ -3596,7 +3628,7 @@ export function WizardScreen() {
             {installProgress.status === 'failed' || prepFailed ? (
               <>
                 <Text variant="caption" color="err" align="center" style={styles.installPrepError}>
-                  {installProgress.error || publishError || '安装准备失败，请重试。'}
+                  {installProgress.error || publishError || '编译失败，请重试。'}
                 </Text>
                 <View style={styles.installPrepActions}>
                   <Button
@@ -3620,9 +3652,11 @@ export function WizardScreen() {
                   />
                 </View>
               </>
+            ) : compileStalled ? (
+              <InstallStalledHint label="仍在编译中，请不要退出" style={styles.installPrepHint} />
             ) : (
               <Text variant="caption" color="muted2" align="center" style={styles.installPrepHint}>
-                请保持应用打开
+                正在编译安装包，请保持应用打开
               </Text>
             )}
           </View>
@@ -3983,17 +4017,6 @@ const styles = StyleSheet.create({
     marginLeft: 4,
   },
   headerPillAccent: {backgroundColor: colors.accent, borderColor: colors.accent},
-  /* 表盘下方动作行里的撤销 / 重做：紧跟在亮屏、把手按钮后面。 */
-  undoBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.panel,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-  },
   handlesBtn: {
     paddingHorizontal: space.m,
     paddingVertical: 8,
@@ -4069,35 +4092,31 @@ const styles = StyleSheet.create({
   stage: {alignItems: 'center', paddingTop: 4, backgroundColor: colors.panel2},
   stageTopRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 26, gap: 6, paddingHorizontal: space.m, marginBottom: 2},
   stageRow: {position: 'relative', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', width: '100%'},
-  /* FX-2695：网格 / 对齐固定在画布上方左右空白角（圆外的方形角），不再占两侧整列。 */
+  /* FX-2695：网格 / 对齐固定在画布上方左右角；FX-2702：左下全屏/把手，右下撤销/重做/删除。 */
   stageCorner: {position: 'absolute', top: 6, zIndex: 12},
   stageCornerLeft: {left: 6},
   stageCornerRight: {right: 6},
-  stageActionBtn: {
+  stageCornerBottom: {
+    position: 'absolute',
+    bottom: 6,
+    zIndex: 12,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    minWidth: 84,
-    minHeight: 44,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 12,
+    gap: 4,
+  },
+  stageCornerBottomLeft: {left: 6},
+  stageCornerBottomRight: {right: 6},
+  stageMiniBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.panel,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  stageBottomRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    minHeight: 48,
-    gap: space.s,
-    paddingHorizontal: 16,
-    marginTop: 4,
-  },
-  stageBottomSpacer: {flex: 1},
-  stageBottomPlaceholder: {width: 84, height: 44},
-  stageBottomHandle: {width: 44, height: 44, borderRadius: 12, alignItems: 'center', justifyContent: 'center'},
+  stageMiniBtnDanger: {borderColor: 'rgba(255,90,31,0.38)'},
   canvasSlot: {alignItems: 'center', justifyContent: 'center'},
   previewWaiting: {alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.28)'},
   brandRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center'},
