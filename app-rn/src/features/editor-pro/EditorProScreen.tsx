@@ -39,6 +39,7 @@ import {FeedbackSheet} from './panels/FeedbackSheet';
 import {InstallPublishPanel, ImportPanel, AutomationPanel} from './panels/ExtrasPanels';
 import {AiPanel} from './panels/AiPanel';
 import {buildScene} from '../../editor-core';
+import {normalizeDesignForPublish} from '../../../../src/watchfaces/editor/DesignRepair.mjs';
 import {
   createGenerationGate,
   dragCacheKeyOf,
@@ -1258,7 +1259,23 @@ export function EditorProScreen() {
       </ScrollView>
 
       {/* 反馈 Bug（与网页同一个收件箱） */}
-      <FeedbackSheet visible={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
+      <FeedbackSheet visible={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+        feedbackProvider={() => {
+          const raw = editor.project.design as Record<string, any>;
+          const clean = normalizeDesignForPublish(raw).design as Record<string, any>;
+          return {
+            name: String(raw.name || editor.project.name || '我的表盘'),
+            design: clean,
+            manifest: {
+              name: String(raw.name || editor.project.name || '我的表盘'),
+              master: {width: 800, height: 800},
+              model: String(raw.model || editor.targetId || 'pace-4'),
+              createdAt: new Date().toISOString(),
+            },
+          };
+        }}
+      />
 
       {/* 添加到表盘（网页 `showAddPicker`：分组 + 搜索，不再是一排 9 个类型） */}
       <Sheet visible={addOpen} onClose={() => setAddOpen(false)} heightRatio={0.72} expandable>

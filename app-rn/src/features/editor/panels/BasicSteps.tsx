@@ -519,9 +519,9 @@ export function ElementsStep({
       suffix: 'PM',
       note: '12 小时制 · 显示上午 / 下午',
       parts: [
-        {kind: 'hours', extra: {x: 0.34, y: 0.44, timeFormat: '12', showAmPmIcon: true}},
+        {kind: 'hours', extra: {x: 0.38, y: 0.44, timeFormat: '12'}},
         colon(0.5),
-        {kind: 'minutes', extra: {x: 0.64, y: 0.44, timeFormat: '12'}},
+        {kind: 'minutes', extra: {x: 0.62, y: 0.44, timeFormat: '12', showAmPmIcon: true}},
       ],
     },
     {

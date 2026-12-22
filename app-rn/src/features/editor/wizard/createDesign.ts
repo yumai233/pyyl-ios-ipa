@@ -2,6 +2,7 @@ import type {EditorDesign, Layer, LayerKind, WatchTarget} from '../../../domain/
 import {WATCH_TARGETS} from '../../../domain/fixtures';
 import {normalizeTargetId} from '../../../engine/targetId';
 import {DEFAULT_DATE_LANGUAGE} from '../../../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
+import {normalizeTimeAmPmOwnership} from '../../../editor-core/designFromEditor.mjs';
 
 export const WALLPAPER_COLORS: [string, string][] = [
   ['#FBF8F2', '#EFE6D6'],
@@ -533,6 +534,8 @@ export function layoutSplitTimeRow(
   layers: Layer[],
   options?: {rowCenterX?: number; preserveY?: boolean; syncFont?: boolean},
 ): Layer[] {
+  /* FX-2704：旧稿把 12h 的 showAmPmIcon 挂在小时层时先迁到最后一个数字层，再按新归属排版。 */
+  layers = normalizeTimeAmPmOwnership({layers}).layers;
   const isPart = (l: Layer) =>
     l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'seconds' ||
     (l.kind === 'text' && String(l.text || '').trim() === ':');
@@ -565,7 +568,10 @@ export function layoutSplitTimeRow(
   const widthOf = (l: Layer) =>
     l.kind === 'text'
       ? Math.max(8, (Number(l.fontSize) || hoursSize) * 0.34)
-      : Math.max(20, 2 * (Number(l.fontSize) || hoursSize) * 0.58);
+      /* FX-2704：12 小时制的 AM/PM 在最后一个数字层右侧占位（半字号 × 两字 + 4px 间距），
+         不预留就会被整体居中/缩放算少、PM 探出右缘。 */
+      : Math.max(20, 2 * (Number(l.fontSize) || hoursSize) * 0.58)
+        + (l.showAmPmIcon === true ? (Number(l.fontSize) || hoursSize) * 0.48 + 4 : 0);
   const hasColon = sorted.some(l => l.kind === 'text');
   const gap = hasColon ? 2 : 10;
   const totalOf = (list: Layer[]) => list.reduce((n, l) => n + widthOf(l), 0) + gap * Math.max(0, list.length - 1);

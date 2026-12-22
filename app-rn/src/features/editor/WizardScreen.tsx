@@ -47,7 +47,7 @@ import {files} from '../../data/local/files';
 import {rememberPackage} from '../../data/local/library';
 import {enforceCacheLimit} from '../../data/local/cachePolicy';
 import {enqueuePublishFailure} from '../../data/local/outboxRunner';
-import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFontFamily, hasPreviewFont, type FontEntry} from '../../data/local/fonts';
+import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFontFamily, notePreviewFontLoaded, saveUploadedFont, type FontEntry} from '../../data/local/fonts';
 import {decodeBase64} from '../../data/local/base64';
 import {readOfficialFontFrames} from '../../data/remote/officialFonts';
 import {OfficialFontPicker} from '../../components/OfficialFontPicker';
@@ -121,7 +121,7 @@ import {
   withAutoContrast,
   type WallpaperTone,
 } from './wizard/wallpaperTone';
-import {aodFollowLightLayers, componentOfLayer, dedupeSingletonLayers, simpleAodBackgroundOverscan, simpleBackgroundOverscan, sourceDateAddConflict} from '../../editor-core/designFromEditor.mjs';
+import {aodFollowLightLayers, buildHybridDesignFromSource, componentOfLayer, dedupeSingletonLayers, designJsonFromEditor, simpleAodBackgroundOverscan, simpleBackgroundOverscan, sourceDateAddConflict} from '../../editor-core/designFromEditor.mjs';
 import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
 import {
@@ -821,15 +821,30 @@ export function WizardScreen() {
     });
   }, [wallpaperTone]);
 
-  /* 重新打开带「上传字体」的草稿：先把本地字体注册成原生字体，预览才不会退回系统族。 */
+  /* 重新打开带「上传字体 / 开源字体」的草稿：先把字体字节注册进引擎 WebView（画布与编译共用同一份已注册字体），
+     否则重启后预览退回系统族、和装表真字体不一致。上传字体另注册原生字体供 RN 文本使用。 */
   useEffect(() => {
     if (!design) return;
-    const uploaded = [...design.layers, ...design.aod.layers].filter(
-      layer => layer.fontSource === 'upload' && layer.fontFamily && layer.fontFile,
-    );
-    for (const layer of uploaded) {
-      void loadNativeFont(String(layer.fontFamily), String(layer.fontFile));
+    let alive = true;
+    const layers = [
+      ...(Array.isArray(design.layers) ? design.layers : []),
+      ...(design.aod?.mode === 'custom' && Array.isArray(design.aod.layers) ? design.aod.layers : []),
+    ];
+    for (const layer of layers) {
+      if (layer?.fontSource === 'upload' && layer.fontFamily && layer.fontFile) {
+        void loadNativeFont(String(layer.fontFamily), String(layer.fontFile));
+      }
     }
+    const needsEngineFont = layers.some(layer => layer?.fontFamily && (layer.fontFile || layer.fontSource === 'upload'));
+    if (!needsEngineFont) return () => { alive = false; };
+    void prepareDesignFonts(design as any, undefined, {silent: true})
+      .then(() => {
+        if (alive) setPreviewAttempt(value => value + 1);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [design?.id]);
 
@@ -1087,6 +1102,12 @@ export function WizardScreen() {
       const curForScope = scope === 'aod' ? materializeAodDesign(cur) : cur;
       const scopeLayers = scope === 'aod' ? curForScope.aod.layers : curForScope.layers;
       const curLayer = scopeLayers.find(l => l.id === id);
+      /* FX-2704：官方字模的帧本来就是原图；只有用户显式改颜色（文字颜色/统一颜色）时
+         才把 `officialFont.recolor` 置真，让预览/编译真的按新颜色染色，而不是「改了颜色没反应」。 */
+      if (curLayer && curLayer.officialFont && typeof nextPatch.color === 'string'
+        && nextPatch.color !== curLayer.color) {
+        nextPatch = {...nextPatch, officialFont: {...curLayer.officialFont, recolor: true}};
+      }
       let extraLayerOps: ((layers: Layer[]) => Layer[]) | null = null;
       /* FX-2682：拆分后的控件槽图标写入必须落到独立图标层（否则照片只挂在数据层，
          独立图标层仍是默认字形、也没法拖动那个图标）。 */
@@ -1873,22 +1894,43 @@ export function WizardScreen() {
       }
       const path = localUri.replace(/^file:\/\//, '');
       if (!(await RNFS.exists(path))) throw new Error('字体文件读不到（请换一个文件管理器再选一次）');
-      const family = String(picked.name || 'Uploaded')
-        .replace(/\.(ttf|otf)$/i, '')
-        .trim()
-        .slice(0, 40) || 'Uploaded';
       const b64 = await RNFS.readFile(path, 'base64');
       if (!b64) throw new Error('字体文件是空的');
-      await registerFont(family, 400, decodeBase64(b64));
-      /* 预览用原生 FontLoader 注册同一份字节；失败就如实说（装表仍用真字体）。 */
-      const previewOk = await loadNativeFont(family, localUri);
+      const bytes = decodeBase64(b64);
+      /* FX-2704：上传字体必须落到 App 私有稳定目录（fonts/uploaded/<真实家族名>-<摘要>.<ext>）。
+         以前直接把系统选择器的临时 localUri 交给原生查找（Android 常是 content:// 或缓存路径、
+         文件名还可能是 UUID），重启后文件没了 / 字体名是一串 UUID / 预览提示近似字形。 */
+      const saved = await saveUploadedFont(bytes, picked.name || 'uploaded.ttf');
+      const family = saved.family;
+      let webOk = false;
+      try {
+        await registerFont(family, 400, bytes);
+        notePreviewFontLoaded(family);
+        webOk = true;
+      } catch {
+        webOk = false;
+      }
+      /* 原生字体只服务 RN Text（字体库列表预览）；引擎画布/编译走同一份已存字节。 */
+      const previewOk = await loadNativeFont(family, saved.filePath);
       patchLayer(
         uploadTarget,
-        {fontFamily: family, fontFile: localUri, fontSource: 'upload', officialFont: undefined, fontId: undefined, autoContrast: false},
+        {
+          fontFamily: family,
+          fontFile: saved.filePath,
+          fontSource: 'upload',
+          officialFont: undefined,
+          fontId: undefined,
+          autoContrast: false,
+        } as any,
         scope,
         true,
       );
-      toast.show(previewOk ? `已应用字体：${family}` : `已应用字体：${family}（预览暂用近似字形，表盘会用真字体）`, 'ok');
+      toast.show(
+        webOk
+          ? `已应用字体：${family}${previewOk ? '' : '（预览已用真字体，随时可再选）'}`
+          : `字体已保存到本机，但预览加载失败：${family}`,
+        webOk ? 'ok' : 'err',
+      );
     } catch (e) {
       if (isErrorWithCode(e) && e.code === errorCodes.OPERATION_CANCELED) return;
       toast.show(e instanceof Error ? `上传字体失败：${e.message}` : '上传字体失败', 'err');
@@ -2016,21 +2058,26 @@ export function WizardScreen() {
       const bytes = await loadFontBytes(entry, ratio => {
         setFontProgress(current => ({...current, [entry.id]: ratio}));
       });
+      let webOk = false;
       try {
-        await registerFont(entry.family, 600, bytes);
+        /* FX-2704：固定 400 注册，与画布默认字重一致；以前写 600，渲染请求 400 时匹配不到字体，
+           界面提示「已应用成功」但预览完全没变化。 */
+        await registerFont(entry.family, 400, bytes);
+        notePreviewFontLoaded(entry.family);
+        webOk = true;
       } catch {
         /* 引擎注册失败不挡选择：编译前 prepareDesignFonts 还会再试一次。 */
       }
       patchLayer(
         target,
-        {fontFamily: entry.family, fontFile: entry.file, officialFont: undefined, fontId: undefined},
+        {fontFamily: entry.family, fontFile: entry.file, fontSource: 'open', officialFont: undefined, fontId: undefined},
         scope,
         true,
       );
       toast.show(
-        hasPreviewFont(entry.family)
+        webOk
           ? `已应用字体：${entry.nameZh || entry.family}`
-          : `已应用字体：${entry.nameZh || entry.family}（预览用近似字形，表盘会用真字体）`,
+          : `已应用字体：${entry.nameZh || entry.family}（字体已缓存，编译时会再加载一次）`,
         'ok',
       );
       setFontOpen(false);
@@ -3607,7 +3654,51 @@ export function WizardScreen() {
         recommendContext={fontRecoContext}
       />
 
-      <FeedbackSheet visible={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
+      <FeedbackSheet visible={feedbackOpen}
+      onClose={() => setFeedbackOpen(false)}
+      feedbackProvider={() => {
+        const cur = latest.current.design ?? design;
+        if (!cur) return null;
+        const built = designJsonFromEditor(cur, {
+          targetId: cur.targetId || 'pace-4',
+          name: cur.name || '我的表盘',
+          allowEmptyComponents: true,
+        }) as {ok?: boolean; design?: Record<string, any>};
+        if (!built?.ok || !built.design) return null;
+        const hybrid = (cur as any).sourceDesign ? buildHybridDesignFromSource(cur as any) as Record<string, any> | null : null;
+        const designPayload = hybrid && Array.isArray(hybrid.components) ? hybrid : built.design;
+        const assets: Record<string, string> = {};
+        const addPng = (id: string, raw: unknown) => {
+          const url = String(raw || '').trim();
+          if (!id || assets[id] || !/^data:image\/png[;,]/i.test(url) || url.length > 4.2 * 1024 * 1024) return;
+          assets[id] = url;
+        };
+        if (cur.backgroundImage) addPng('bgphoto', cur.backgroundImage);
+        if (hybrid?.background?.dataUri) addPng('bgphoto', hybrid.background.dataUri);
+        for (const layer of [...(cur.layers || []), ...(cur.aod?.layers || [])]) {
+          if (!layer) continue;
+          if (layer.imageId && layer.imageData) addPng(String(layer.imageId), layer.imageData);
+        }
+        const previewUri = brightPreviewRef.current?.uri;
+        const previewPng = typeof previewUri === 'string'
+          && /^data:image\/png[;,]/i.test(previewUri)
+          && previewUri.length <= 4.2 * 1024 * 1024
+          ? previewUri
+          : undefined;
+        return {
+          name: cur.name || '我的表盘',
+          design: designPayload,
+          manifest: {
+            name: cur.name || '我的表盘',
+            master: {width: 800, height: 800},
+            model: cur.targetId || 'pace-4',
+            createdAt: new Date().toISOString(),
+          },
+          ...(Object.keys(assets).length ? {assets} : null),
+          ...(previewPng ? {previewPng} : null),
+        };
+      }}
+    />
 
       {/* FX-2698：同一个安装进度（普通界面只保留稳定「安装中」；失败立刻停住给原因 + 重试/关闭）。 */}
       {(busy || prepFailed) && (installProgress.status === 'running' || installProgress.status === 'failed') ? (

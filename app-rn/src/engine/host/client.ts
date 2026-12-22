@@ -20,6 +20,7 @@ export type EngineKind =
   | 'bindProfile'
   | 'normalizeFont'
   | 'renderDesign'
+  | 'renderFontAssets'
   | 'renderScaledPngs'
   | 'linkRender'
   | 'renderIcon'
@@ -124,6 +125,7 @@ const FN: Record<EngineKind, string> = {
   bindProfile: '__pyylBindProfile',
   normalizeFont: '__pyylNormalizeFont',
   renderDesign: '__pyylRenderDesign',
+  renderFontAssets: '__pyylRenderFontAssets',
   renderScaledPngs: '__pyylRenderScaledPngs',
   linkRender: '__pyylLinkRender',
   renderIcon: '__pyylRenderIcon',

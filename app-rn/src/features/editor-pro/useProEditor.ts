@@ -33,7 +33,7 @@ import {getDraft, listDrafts, takeDraftTooBig, saveDraft} from '../../data/local
 import {decodeBase64} from '../../data/local/base64';
 import {registerFont, renderDesignPreview} from '../../engine/bridge';
 import {buildRenderPayload} from './renderPayload';
-import {loadFontBytesWithProgress, loadNativeFont} from '../../data/local/fonts';
+import {loadFontBytesWithProgress, loadNativeFont, notePreviewFontLoaded, prepareDesignFonts, saveUploadedFont} from '../../data/local/fonts';
 import {hasIconPaint, registerIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {fetchOfficialIconBytes} from '../../data/remote/iconLibrary';
 import {loadStoredProject, saveProProject} from '../../data/local/proProject';
@@ -341,6 +341,54 @@ export function useProEditor(options: Options = {}) {
       alive = false;
     };
   }, [options.designId, replaceProject, say]);
+
+  /* FX-2704：重新打开带开源/上传字体的工程时，先把字体字节注册进引擎 WebView 再出预览；
+     否则重启后预览退回系统族（「应用成功但字体没变」/近似字形）。注册完成后 bump 让画布重画。 */
+  const fontsPreparedKeyRef = useRef('');
+  useEffect(() => {
+    if (loading || !loadedRef.current) return;
+    const design = project.design as any;
+    const components = [
+      ...(Array.isArray(design?.components) ? design.components : []),
+      ...(Array.isArray(design?.modeOverrides?.aod?.components) ? design.modeOverrides.aod.components : []),
+      ...(Array.isArray(design?.aod?.components) ? design.aod.components : []),
+    ];
+    const layers: {fontFamily: string; fontFile: string; fontSource: string; fontWeight: number}[] = [];
+    const seen = new Set<string>();
+    for (const component of components) {
+      const style = component?.style && typeof component.style === 'object' ? component.style : {};
+      const family = String(style.fontFamily || '').trim();
+      if (!family) continue;
+      if (!(style.fontFile || style.fontSource === 'upload' || style.fontSource === 'open')) continue;
+      const layerKey = `${family}|${String(style.fontFile || '')}|${String(style.fontSource || '')}`;
+      if (seen.has(layerKey)) continue;
+      seen.add(layerKey);
+      layers.push({
+        fontFamily: family,
+        fontFile: String(style.fontFile || ''),
+        fontSource: String(style.fontSource || ''),
+        fontWeight: Number(style.fontWeight) || 400,
+      });
+    }
+    if (!layers.length) return;
+    const signature = layers.map(l => `${l.fontFamily}|${l.fontFile}|${l.fontSource}`).sort().join(';');
+    if (fontsPreparedKeyRef.current === signature) return;
+    fontsPreparedKeyRef.current = signature;
+    if (layers.every(l => engineFonts.has(l.fontFamily))) return;
+    let alive = true;
+    void prepareDesignFonts({layers}, undefined, {silent: true})
+      .then(() => {
+        if (!alive) return;
+        for (const l of layers) engineFonts.add(l.fontFamily);
+        bump();
+      })
+      .catch(() => {
+        if (alive) fontsPreparedKeyRef.current = '';
+      });
+    return () => {
+      alive = false;
+    };
+  }, [loading, version, project.design, engineFonts, bump]);
 
   const scene: Scene = useMemo(
     () =>
@@ -675,9 +723,17 @@ export function useProEditor(options: Options = {}) {
 
   /** 样式补丁：走内核 set_style（与 Web 检查器同一条路）。 */
   const setStylePatch = useCallback(
-    (id: string, patch: Record<string, unknown>, label = '改样式') =>
-      command(label, [{op: 'set_style', id, patch}]),
-    [command],
+    (id: string, patch: Record<string, unknown>, label = '改样式') => {
+      /* FX-2704：官方字模的帧是原图，只有 explicit recolor 才会染色；完整编辑器改颜色时同步置真，
+         预览/编译才不会「颜色改了没反应」。 */
+      let next = patch;
+      const found = (project.design.components ?? []).find((component: any) => String(component?.id || '') === id) as any;
+      if (found?.style?.officialFont && typeof patch?.color === 'string' && patch.color !== found.style.color) {
+        next = {...patch, officialFont: {...(found.style.officialFont as Record<string, unknown>), recolor: true}};
+      }
+      return command(label, [{op: 'set_style', id, patch: next}]);
+    },
+    [command, project.design.components],
   );
 
   /** 通用组件补丁（位置/样式/绑定都用它，保证一条撤销）。 */
@@ -1196,7 +1252,8 @@ export function useProEditor(options: Options = {}) {
             cjk: false,
             categories: [],
           });
-          await registerFont(entry.family, 600, bytes);
+          await registerFont(entry.family, 400, bytes);
+          notePreviewFontLoaded(entry.family);
           engineFonts.add(entry.family);
         } catch (error) {
           say(`字体没加载成功：${String((error as Error).message ?? error)}（仍会写进设计，装表用真字体）`);
@@ -1236,11 +1293,13 @@ export function useProEditor(options: Options = {}) {
         say('只支持 TTF / OTF / WOFF 字体文件');
         return {ok: false as const};
       }
-      const family = String(fileName || 'CustomFont').replace(/\.[^.]+$/, '').slice(0, 40) || 'CustomFont';
+      const saved = await saveUploadedFont(bytes, fileName || 'CustomFont.ttf');
+      const family = saved.family;
       try {
         await registerFont(family, 400, bytes);
+        notePreviewFontLoaded(family);
         /* FX-2237：预览也要用真实字形（原生 FontLoader 只认 TTF/OTF）。 */
-        await loadNativeFont(family, path);
+        await loadNativeFont(family, saved.filePath);
         engineFonts.add(family);
       } catch (error) {
         say(`字体注册失败：${String((error as Error).message ?? error)}`);
@@ -1252,7 +1311,7 @@ export function useProEditor(options: Options = {}) {
       setOfficialFontName(family);
       return setStylePatch(
         target.id,
-        {fontFamily: family, fontId: null, officialFont: null},
+        {fontFamily: family, fontFile: saved.filePath, fontSource: 'upload', fontId: null, officialFont: null},
         '导入字体',
       );
     },

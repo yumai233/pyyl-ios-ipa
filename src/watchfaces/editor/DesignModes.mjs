@@ -54,24 +54,33 @@ export function applyModeOverrides(design, mode) {
     }
     if (isObject(override.box)) component.box = { ...(component.box || {}), ...override.box };
     if (isObject(override.binding)) {
-      component.binding = { ...(component.binding || {}), ...override.binding };
+      const nextBinding = { ...(component.binding || {}) };
+      for (const [key, value] of Object.entries(override.binding)) {
+        if (value === null) delete nextBinding[key];
+        else nextBinding[key] = value;
+      }
+      component.binding = nextBinding;
     }
     if (isObject(override.style)) {
       const baseStyle = isObject(component.style) ? component.style : {};
-      const nextStyle = { ...baseStyle, ...override.style };
-      /* V2-14：图标映射按 metric 合并，partial override 不能把亮屏其他槽位图标抹掉。 */
-      if (isObject(baseStyle.controlIcons) || isObject(override.style.controlIcons)) {
-        nextStyle.controlIcons = {
-          ...(isObject(baseStyle.controlIcons) ? baseStyle.controlIcons : {}),
-          ...(isObject(override.style.controlIcons) ? override.style.controlIcons : {}),
-        };
-      }
-      /* 官方字模元数据同理保留基线的 sourceDir / mask 等字段。 */
-      if (isObject(baseStyle.officialFont) || isObject(override.style.officialFont)) {
-        nextStyle.officialFont = {
-          ...(isObject(baseStyle.officialFont) ? baseStyle.officialFont : {}),
-          ...(isObject(override.style.officialFont) ? override.style.officialFont : {}),
-        };
+      /* FX-2704：覆盖样式里显式写 `null` = 清掉亮屏继承来的字段（例如息屏从官方字模切到开源字体、
+         关掉描边/阴影）。以前直接 spread 合并会把旧键留下，预览/表上仍是亮屏的字体或效果。 */
+      const nextStyle = { ...baseStyle };
+      const baseIcons = isObject(baseStyle.controlIcons) ? baseStyle.controlIcons : null;
+      const baseOfficial = isObject(baseStyle.officialFont) ? baseStyle.officialFont : null;
+      for (const [key, value] of Object.entries(override.style)) {
+        if (key === "controlIcons") {
+          if (value === null) { delete nextStyle.controlIcons; continue; }
+          if (isObject(value)) nextStyle.controlIcons = { ...(baseIcons || {}), ...value };
+          continue;
+        }
+        if (key === "officialFont") {
+          if (value === null) { delete nextStyle.officialFont; continue; }
+          if (isObject(value)) nextStyle.officialFont = { ...(baseOfficial || {}), ...value };
+          continue;
+        }
+        if (value === null) { delete nextStyle[key]; continue; }
+        nextStyle[key] = value;
       }
       component.style = nextStyle;
     }

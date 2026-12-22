@@ -372,12 +372,41 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
   const warnings = [];
   const seen = new Set();
   const k = Number(screen) > 0 && Number(screen) !== 800 ? Number(screen) / 800 : 1;
-  /* FX-1661：AOD 专属组件也要出字模（否则息屏那个数字/日期在表上没字）。 */
   const baseComponents = Array.isArray(design?.components) ? design.components : [];
   const baseIds = new Set(baseComponents.map((c) => String(c?.id || "")));
-  const aodOnly = (Array.isArray(design?.modeOverrides?.aod?.components) ? design.modeOverrides.aod.components : [])
-    .filter((item) => item && typeof item.type === "string" && !baseIds.has(String(item.id || "")));
-  for (const component of [...baseComponents, ...aodOnly]) {
+  /* FX-2704：亮屏字库用亮屏组件自己的样式渲染；AOD 覆盖里换过样式/字体/颜色的同 id 组件
+     已经由 withFontIds 分配了独立 `f_aod_*` 字体 id，这里用「合并后的息屏组件」再出它自己那套帧。
+     只有 `style.fontId` 是新增的 f_aod_*（不在亮屏基础 id 集合里）才处理，避免重复。 */
+  const baseFontIds = new Set();
+  for (const comp of baseComponents) {
+    const fid = String(comp?.style?.fontId || "").trim();
+    if (fid) baseFontIds.add(fid);
+  }
+  const fontItems = baseComponents.map((component) => ({component, officialKey: String(component?.id || ""), fontIdOverride: ""}));
+  const aodOverrideComponents = Array.isArray(design?.modeOverrides?.aod?.components) ? design.modeOverrides.aod.components : [];
+  if (aodOverrideComponents.length) {
+    const baseById = new Map();
+    for (const comp of baseComponents) if (comp && comp.id) baseById.set(String(comp.id), comp);
+    for (const override of aodOverrideComponents) {
+      if (!override || typeof override !== "object" || !override.style || typeof override.style !== "object") continue;
+      const fid = String(override.style.fontId || "").trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(fid) || baseFontIds.has(fid)) continue;
+      const id = String(override.id || "");
+      const effective = deleteNullKeys({
+        ...(baseById.get(id) || {}),
+        ...override,
+        type: override.type || baseById.get(id)?.type,
+        style: {...(baseById.get(id)?.style || {}), ...override.style},
+        binding: {...(baseById.get(id)?.binding || {}), ...(override.binding || {})},
+      });
+      if (typeof effective.type !== "string" || !effective.box) continue;
+      fontItems.push({component: effective, officialKey: `${id}:aod`, fontIdOverride: fid});
+    }
+  }
+  for (const item of fontItems) {
+    const component = item.component;
+    const officialKey = item.officialKey;
+    const fontIdOverride = item.fontIdOverride;
     /* FX-1175：**不再按 visible 跳过**。`withFontIds` 不给隐藏组件免票，
        校验器也只认 design.json 里的引用 —— 跳过就会让一个隐藏图层把整单发布弄挂。 */
     if (!component) continue;
@@ -403,7 +432,7 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
     const officialId = String(official?.id || "").trim();
     if (officialId) {
       const needKind = officialKindFor(component);
-      const entry = officialFonts instanceof Map ? officialFonts.get(String(component.id)) : null;
+      const entry = officialFonts instanceof Map ? officialFonts.get(officialKey) : null;
       const frames = entry && Array.isArray(entry.dataUrls)
         ? entry.dataUrls.map((dataUrl, index) => ({ name: `${String(index).padStart(2, "0")}.png`, dataUrl }))
         : [];
@@ -411,7 +440,7 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
         warnings.push(`${component.id}: 官方字体「${official.name || officialId}」没取到（或用途不匹配），这次先用模板字体；刷新编辑器页面重选可恢复。`);
         continue;
       }
-      const baseId = fontIdForComponent(component);
+      const baseId = fontIdOverride || fontIdForComponent(component) || "";
       if (!baseId) continue;
       const roleId = needKind === "week" ? `${baseId}__week`
         : needKind === "month" ? `${baseId}__month`
@@ -428,7 +457,7 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
         for (const level of ["high", "low"]) {
           const slotInfoId = String(slotTable[level]?.id || "").trim();
           const slotEntry = slotInfoId && officialFonts instanceof Map
-            ? officialFonts.get(`${component.id}:${level}`) : null;
+            ? officialFonts.get(`${officialKey}:${level}`) : null;
           if (!Array.isArray(slotEntry?.dataUrls) || !slotEntry.dataUrls.length) continue;
           const slotFontId = `${baseId}__${level}`;
           if (seen.has(slotFontId)) continue;
@@ -443,7 +472,7 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
       /* FX-1520w：息屏字模（源包自己那套）按 aodFontId 出目录，不带 __aod 后缀 ⇒ 不压暗。 */
       {
         const aodId = String(style.aodFontId || "").trim();
-        const aodEntry = aodId && officialFonts instanceof Map ? officialFonts.get(`${component.id}:aod`) : null;
+        const aodEntry = aodId && officialFonts instanceof Map ? officialFonts.get(`${officialKey}:aod`) : null;
         if (/^[A-Za-z0-9_-]{1,64}$/.test(aodId) && Array.isArray(aodEntry?.dataUrls) && aodEntry.dataUrls.length) {
           const aodFrames = aodEntry.dataUrls.map((dataUrl, index) => ({ name: `${String(index).padStart(2, "0")}.png`, dataUrl }));
           if (!seen.has(aodId)) { fonts.push({ id: aodId, frames: aodFrames, pad: 0 }); seen.add(aodId); }
@@ -455,7 +484,7 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
       const langFonts = langTable && langTable[needKind] && typeof langTable[needKind] === "object" ? langTable[needKind] : null;
       if (langFonts) {
         for (const lang of Object.keys(langFonts)) {
-          const langFramesEntry = officialFonts instanceof Map ? officialFonts.get(`${component.id}:${needKind}:${lang}`) : null;
+          const langFramesEntry = officialFonts instanceof Map ? officialFonts.get(`${officialKey}:${needKind}:${lang}`) : null;
           const langId = String(langFonts[lang]?.id || "").trim();
           if (!/^[A-Za-z0-9_-]{1,64}$/.test(langId) || !Array.isArray(langFramesEntry?.dataUrls) || !langFramesEntry.dataUrls.length) continue;
           const langFrames = langFramesEntry.dataUrls.map((dataUrl, index) => ({ name: `${String(index).padStart(2, "0")}.png`, dataUrl }));
@@ -604,6 +633,63 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
 /** 只有这些组件会把字体写到固件（text 是烘焙，发布前已被背景吸收）。 */
 const FONT_COMPONENT_TYPES = new Set(["time", "number", "heartRate", "date", "battery", "text"]);
 
+/* FX-2704：AOD 覆盖层的同 id 组件，字体样式/字体族/颜色与亮屏不同，或息屏专属组件，
+   需要一套独立的「AOD 源字库」（`f_aod_*`）；编译期再生成 `__aod` 压暗副本，
+   否则息屏会直接贴亮屏的字模（改颜色/字号/字体全不生效），专属元素更是直接丢字。 */
+export function aodFontIdForComponent(component) {
+  const raw = String(component?.id || "");
+  if (!raw) return "";
+  const safe = raw.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 52);
+  return safe ? `f_aod_${safe}` : "";
+}
+
+function deleteNullKeys(value) {
+  const out = {};
+  for (const [key, item] of Object.entries(value || {})) {
+    if (item === null) continue;
+    out[key] = item;
+  }
+  return out;
+}
+
+function mergeOverrideComponent(base, override) {
+  const b = base && typeof base === "object" ? base : {};
+  const o = override && typeof override === "object" ? override : {};
+  const style = deleteNullKeys({...(b.style || {}), ...(o.style || {})});
+  const binding = deleteNullKeys({...(b.binding || {}), ...(o.binding || {})});
+  return {...b, ...o, type: o.type || b.type, style, binding};
+}
+
+function stableJsonValue(value) {
+  if (value === undefined) return "undefined";
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJsonValue).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableJsonValue(value[key])}`).join(",")}}`;
+}
+
+const AOD_FONT_STYLE_FIELDS = [
+  "fontFamily", "fontWeight", "fontStyle", "fontSize", "color", "letterSpacing",
+  "strokeWidth", "strokeColor", "shadowBlur", "shadowAlpha", "shadowColor", "shadowOffsetX", "shadowOffsetY",
+  "glow", "glowAlpha", "glowColor", "italicAngle", "skewX", "skewY", "gradient", "textGradient",
+  "labelStyle", "officialFont",
+];
+const AOD_FONT_BINDING_FIELDS = [
+  "part", "showSeconds", "showAmPmIcon", "timeFormat", "language", "showWeekday", "monthFormat", "dateFormat", "metric",
+];
+
+function sameFontVariant(base, current) {
+  if (!base || !current) return false;
+  if (String(base.type || "") !== String(current.type || "")) return false;
+  for (const key of AOD_FONT_STYLE_FIELDS) {
+    if (stableJsonValue(base.style?.[key]) !== stableJsonValue(current.style?.[key])) return false;
+  }
+  for (const key of AOD_FONT_BINDING_FIELDS) {
+    if (stableJsonValue(base.binding?.[key]) !== stableJsonValue(current.binding?.[key])) return false;
+  }
+  return true;
+}
+
 /**
  * 发布前给组件补稳定的 `fontId`：
  *   · 有 fontFamily 且是文字族 ⇒ `f_<组件 id>`；
@@ -623,7 +709,7 @@ const FONT_COMPONENT_TYPES = new Set(["time", "number", "heartRate", "date", "ba
 export function withFontIds(design, options = {}) {
   /* FX-1273：三类层先投影（幂等），字库 id 才能分配到精灵/背景文字/原生数据上。 */
   design = withProjectedLayers(design);
-  const components = (Array.isArray(design?.components) ? design.components : []).map((component) => {
+  const assignComponentFont = (component, fontIdOverride = '') => {
     if (!component || typeof component !== "object") return component;
     /* FX-2672：独立图标层只画图标（不写数字/不生成数字字库）；电量保留 __battery 12 帧。 */
     if (component.binding?.iconOnly === true && component.type !== "battery") {
@@ -653,19 +739,97 @@ export function withFontIds(design, options = {}) {
     if (wantsOfficial) {
       style.officialFont = { ...official, id: officialId };
       style.fontSource = "custom";
-      style.fontId = fontIdForComponent(component) || null;
+      style.fontId = fontIdOverride || fontIdForComponent(component) || null;
     } else if (wantsCustom) {
       delete style.officialFont;
       style.fontSource = "custom";
-      style.fontId = fontIdForComponent(component) || null;
+      style.fontId = fontIdOverride || fontIdForComponent(component) || null;
     } else {
       delete style.officialFont;
       if (dynamicText) style.fontSource = "template";
       style.fontId = null;
     }
     return { ...component, style };
+  };
+  const components = (Array.isArray(design?.components) ? design.components : []).map((component) => assignComponentFont(component));
+  const modeOverrides = design?.modeOverrides;
+  const aodOverrides = modeOverrides && modeOverrides.aod && Array.isArray(modeOverrides.aod.components)
+    ? modeOverrides.aod.components
+    : null;
+  if (!aodOverrides) return { ...design, components };
+  const baseRawById = new Map();
+  for (const component of (Array.isArray(design?.components) ? design.components : [])) {
+    if (component && typeof component.id === 'string') baseRawById.set(component.id, component);
+  }
+  const baseDoneById = new Map();
+  for (const component of components) {
+    if (component && typeof component.id === 'string') baseDoneById.set(component.id, component);
+  }
+  const nextAod = aodOverrides.map((rawOverride) => {
+    if (!rawOverride || typeof rawOverride !== 'object') return rawOverride;
+    const id = String(rawOverride.id || '');
+    const baseRaw = baseRawById.get(id) || null;
+    const baseDone = baseDoneById.get(id) || null;
+    /* 只有 id 的隐藏墓碑 / 孤儿覆盖保持原样。 */
+    if (!baseRaw && typeof rawOverride.type !== 'string') return rawOverride;
+    if (!baseRaw && rawOverride.visible === false && !rawOverride.style) return rawOverride;
+    const effective = mergeOverrideComponent(baseRaw, rawOverride);
+    if (!effective || typeof effective.type !== 'string') return rawOverride;
+    if (effective.visible === false) return rawOverride;
+    if (effective.binding?.iconOnly === true && effective.type !== 'battery') {
+      const style = { ...(rawOverride.style || {}) };
+      if (baseDone?.style?.fontId || baseDone?.style?.officialFont) {
+        style.fontId = null;
+        style.officialFont = null;
+      }
+      return { ...rawOverride, style };
+    }
+    const rawDone = assignComponentFont(effective);
+    const baseAssignment = baseRaw ? assignComponentFont(baseRaw) : null;
+    const wantsFont = rawDone.style?.fontSource === 'custom'
+      && (Boolean(rawDone.style?.fontId) || Boolean(rawDone.style?.officialFont?.id));
+    const needsVariant = !baseRaw || !baseDone || !sameFontVariant(baseAssignment, rawDone);
+    const style = { ...(rawOverride.style || {}) };
+    if (!wantsFont) {
+      /* 息屏这层不再用随包字库：清掉继承自亮屏的 fontId / officialFont，避免表上仍贴亮屏字体。 */
+      if (baseDone?.style?.fontId) style.fontId = null;
+      if (baseDone?.style?.officialFont || (rawOverride.style && Object.prototype.hasOwnProperty.call(rawOverride.style, 'officialFont'))) {
+        style.officialFont = null;
+      }
+      if (rawDone.style?.fontSource === 'template' && baseDone?.style?.fontSource !== 'template') {
+        style.fontSource = 'template';
+      }
+      return {...rawOverride, style};
+    }
+    if (!needsVariant) {
+      /* 息屏与亮屏字体样式完全一致：沿用亮屏 fontId（编译期会生成 __aod 压暗副本）。 */
+      if (baseDone?.style?.fontId && Object.prototype.hasOwnProperty.call(style, 'fontId')) {
+        style.fontId = baseDone.style.fontId;
+      }
+      return {...rawOverride, style};
+    }
+    const variantId = aodFontIdForComponent(effective);
+    if (rawDone.style.officialFont) {
+      style.officialFont = {...rawDone.style.officialFont};
+      style.fontSource = 'custom';
+      style.fontId = variantId || null;
+    } else {
+      if (baseDone?.style?.officialFont || Object.prototype.hasOwnProperty.call(style, 'officialFont')) {
+        style.officialFont = null;
+      }
+      style.fontSource = 'custom';
+      style.fontId = variantId || null;
+    }
+    return {...rawOverride, style};
   });
-  return { ...design, components };
+  return {
+    ...design,
+    components,
+    modeOverrides: {
+      ...modeOverrides,
+      aod: {...modeOverrides.aod, components: nextAod},
+    },
+  };
 }
 
 /** 这个语言是不是固件真的有一张表（给发布提示用）。 */

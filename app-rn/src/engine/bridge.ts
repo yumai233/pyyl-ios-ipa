@@ -413,6 +413,56 @@ export async function renderDesignPreview(payload: RenderDesignPayload): Promise
   return {dataUrl, warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : []};
 }
 
+/** FX-2704：把设计稿的全部随包位图字库（官方归一帧 + 开源/上传字体现栅格 + 自定义电量帧）
+ *  在引擎 WebView 里生成出来，供发布设计包 assets/fonts/<id>/ 随包携带。
+ *  existingFontIds：当前设计包里已经存在的字库 id（例如下载别人的作品）；本机没注册该字体族时
+ *  引擎会保留包里原帧，不让回退字体覆盖真字形。 */
+export type RenderFontAssetsResult = {
+  design: Record<string, unknown>;
+  fonts: {id: string; frames: {name: string; bytes: Uint8Array}[]; pad?: number}[];
+  preservedFontIds: string[];
+  warnings: string[];
+  missing: string[];
+};
+
+export async function renderFontAssetsForPackage(
+  design: Record<string, unknown>,
+  fontPlan: Record<string, unknown>,
+  options: {screen?: number; existingFontIds?: string[] | Record<string, boolean>} = {},
+): Promise<RenderFontAssetsResult> {
+  const res = await callEngine('renderFontAssets', {
+    design,
+    fontPlan,
+    ...(Number(options.screen) > 0 ? {screen: Number(options.screen)} : null),
+    ...(options.existingFontIds ? {existingFontIds: options.existingFontIds} : null),
+  }, 120000);
+  if (res.ok === false) throw new Error(String(res.message || '生成字库失败'));
+  const fonts: RenderFontAssetsResult['fonts'] = [];
+  for (const raw of Array.isArray(res.fonts) ? res.fonts : []) {
+    const id = String((raw as any)?.id || '');
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) continue;
+    const frames: {name: string; bytes: Uint8Array}[] = [];
+    for (const frame of Array.isArray((raw as any)?.frames) ? (raw as any).frames : []) {
+      const name = String((frame as any)?.name || '');
+      const dataUrl = String((frame as any)?.dataUrl || '');
+      const comma = dataUrl.indexOf(',');
+      if (!/^[A-Za-z0-9._-]{1,40}\.png$/i.test(name) || comma < 0) continue;
+      const bytes = decodeBase64(dataUrl.slice(comma + 1));
+      if (bytes.length) frames.push({name, bytes});
+    }
+    if (!frames.length) continue;
+    const pad = Number((raw as any)?.pad) || 0;
+    fonts.push({id, frames, ...(pad > 0 ? {pad} : null)});
+  }
+  return {
+    design: res.design && typeof res.design === 'object' ? res.design as Record<string, unknown> : design,
+    fonts,
+    preservedFontIds: Array.isArray(res.preservedFontIds) ? res.preservedFontIds.map(String) : [],
+    warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : [],
+    missing: Array.isArray(res.missing) ? res.missing.map(String) : [],
+  };
+}
+
 /** 2026-12-15：配置图标替换帧（与网页 buildConfigAssetNativeFrames 同口径：drawImage 到目标尺寸）。 */
 export async function renderScaledPngs(
   items: {dataUrl: string; width?: number; height?: number; maxSize?: number}[],

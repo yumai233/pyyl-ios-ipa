@@ -7,6 +7,7 @@
  */
 import {encodeBase64} from '../local/base64';
 import {accountCall, APP_DEVICE_NAME} from '../../web/account/client';
+import {WATCH_TARGETS} from '../../domain/fixtures';
 
 export type PublishBinInput = {
   name: string;
@@ -35,6 +36,8 @@ export type PublishPackageInput = {
   description: string;
   /** 当前编辑/安装所选机型（targetId，例如 pace-4）；服务器据此建立 机型→包 映射。 */
   targetId: string;
+  /** FX-2704：设计包里位图字库帧的原生屏宽（默认按 targetId 推导）；服务端/其它设备重编时据此缩放，避免 466×800 缩小。 */
+  fontsScreen?: number;
   /** 这个设计包声明支持的机型（targetId 列表；缺省 = [targetId]）。 */
   models?: string[];
   /** 设计源包 ZIP（R01：manifest.json + design.json + assets/preview）。 */
@@ -70,11 +73,16 @@ export async function publishPackage(input: PublishPackageInput): Promise<Publis
   const rawPackages = Array.isArray(input.packages) && input.packages.length
     ? input.packages
     : [{zip: input.zip, targetId: input.targetId}];
+  const target = WATCH_TARGETS.find(t => t.id === input.targetId);
+  const fontsScreen = Number(input.fontsScreen) > 0
+    ? Number(input.fontsScreen)
+    : Number(target?.screen ?? target?.width) || 0;
   const packages = rawPackages
     .filter(p => p && p.zip && p.zip.length)
     .map(p => ({
       zipBase64: encodeBase64(p.zip),
       ...(p.name ? {name: p.name} : null),
+      ...(fontsScreen > 0 ? {fontsScreen} : null),
     }));
   if (!packages.length) throw new Error('设计包为空，先编译一次');
   const body = {
@@ -84,6 +92,7 @@ export async function publishPackage(input: PublishPackageInput): Promise<Publis
     tags: input.tags ?? [],
     coverBase64,
     packages,
+    ...(fontsScreen > 0 ? {fontsScreen} : null),
     /* 2026-12-16：App 发布显式打来源端/设备标识（后台作品管理可筛「来自 App」并按设备细分）。 */
     sourcePlatform: 'app',
     sourceDevice: APP_DEVICE_NAME,

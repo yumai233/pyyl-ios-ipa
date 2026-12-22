@@ -116,8 +116,8 @@ export function resolveComponentValue(component, context = {}) {
     const part = b.part === "hours" || b.part === "minutes" || b.part === "seconds" ? b.part : "hourMinute";
     /* FX-2695：简易编辑器可选 24 / 12 小时显示。12 小时只改变预览/排版阅读（小时按 12 小时制取模），
        手表固件侧的 12/24 仍由手表系统设置决定；这里同时把 AM/PM 作为文字后缀展示。 */
-    const want12 = b.timeFormat === "12" && (part === "hours" || part === "hourMinute");
-    const hourValue = want12 ? (h % 12 || 12) : h;
+    const want12Hour = b.timeFormat === "12" && (part === "hours" || part === "hourMinute");
+    const hourValue = want12Hour ? (h % 12 || 12) : h;
     const hh = pad2(hourValue), mm = pad2(m), ss = pad2(s);
     let text;
     if (part === "hours") text = hh;
@@ -126,8 +126,10 @@ export function resolveComponentValue(component, context = {}) {
     else text = b.showSeconds ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`;
     /* 12/24 是手表设置，不是层属性（doc :407-408 只有 AM/PM 精灵）⇒ 固件只认 AM/PM 图标；
        预览里选了 12 小时也显示 AM/PM，才能看出 24 / 12 的区别。 */
-    const showAmPm = b.showAmPmIcon || want12;
-    const ampm = showAmPm && (part === "hours" || part === "hourMinute") ? (h < 12 ? "AM" : "PM") : null;
+    const showAmPm = b.showAmPmIcon === true || (b.timeFormat === "12" && (part === "hours" || part === "hourMinute"));
+    const ampm = showAmPm && (part === "hours" || part === "minutes" || part === "seconds" || part === "hourMinute")
+      ? (h < 12 ? "AM" : "PM")
+      : null;
     return { text: ampm ? `${text} ${ampm}` : text, value: null, stateIndex: null, warnings };
   }
 

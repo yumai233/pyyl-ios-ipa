@@ -565,6 +565,29 @@ async function buildSourceBackedWizardPayload(
       if (!fonts[family]) warnings.push(`FONT_FILE_MISSING:${family}`);
     }
   }
+  /* FX-2704：源稿导入的自建息屏（custom AOD）里换了官方字模/换成开源字体时，
+     预览官方字模也要用息屏层这份，不能继续用亮屏源稿解析出的字模。 */
+  let finalOfficialFonts = previewOfficialFonts;
+  if (options.aod && d.aod && d.aod.mode === 'custom' && Array.isArray(d.aod.layers)) {
+    const aodLayerFonts = await layerOfficialFontEntries(
+      d.aod.layers.filter((layer: any) => layer && layer.visible !== false),
+      toDataUrl,
+    );
+    const affectedIds = new Set<string>();
+    for (let i = 0; i < d.aod.layers.length; i += 1) {
+      const layer = d.aod.layers[i];
+      if (!layer || layer.visible === false) continue;
+      for (const built of componentsOfLayer(layer, i)) {
+        const id = String((built as any)?.id || '').replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 80);
+        if (id) affectedIds.add(id);
+      }
+    }
+    const mergedOfficial: Record<string, any> = {...(previewOfficialFonts || {})};
+    for (const id of affectedIds) delete mergedOfficial[id];
+    for (const id of aodLayerFonts.mismatched) delete mergedOfficial[id];
+    for (const [id, entry] of Object.entries(aodLayerFonts.entries)) mergedOfficial[id] = entry;
+    finalOfficialFonts = Object.keys(mergedOfficial).length ? mergedOfficial : undefined;
+  }
   const payload: RenderDesignPayload = {
     design: designObj,
     screen,
@@ -573,7 +596,7 @@ async function buildSourceBackedWizardPayload(
     sourceScreen: Number(d.importMeta?.sourceConfig?.screen) || Number(d.importMeta?.sourceScreen) || 466,
     master: {width: 800, height: 800},
     ...(Object.keys(assets).length ? {assets} : null),
-    ...(Object.keys(previewOfficialFonts || {}).length ? {officialFonts: previewOfficialFonts} : null),
+    ...(Object.keys(finalOfficialFonts || {}).length ? {officialFonts: finalOfficialFonts} : null),
     ...(Object.keys(batteryFrames).length ? {batteryFrames} : null),
     ...(Object.keys(resolved.iconFrames || {}).length ? {iconFrames: resolved.iconFrames} : null),
     /* 透传图标属于未建模的源层，不属于被选中的拖动切片；带进切片会让每个拖动元素都拖着一堆图标。 */
@@ -690,6 +713,12 @@ export async function buildWizardPayload(
   const assetLayers = onlyId
     ? assetLayersAll.filter(layer => layer && String((layer as {id?: string}).id ?? '') === onlyId)
     : assetLayersAll;
+  /* FX-2704：预览息屏的官方字模/字体样式取「息屏自己的层」。
+     以前 custom AOD 把亮屏层也一起送进 layerOfficialFontEntries，同 id 时亮屏的官方字模
+     会留在表里 → 息屏换字模/换字体预览不生效；这里按当前模式只取真正参与绘制的层。 */
+  const fontSourceLayers = options.aod && customAod
+    ? aodLayers.filter(layer => layer && (!onlyId || String((layer as {id?: string}).id ?? '') === onlyId))
+    : assetLayers;
 
   const assets: Record<string, string[]> = {};
   if (source.backgroundImage) {
@@ -735,7 +764,7 @@ export async function buildWizardPayload(
      否则第 8 步的预览会退回系统字体（看起来「两套字体」、字母/数字都不对）。 */
   const fonts: Record<string, {dataUrl: string}> = {};
   if (!backgroundOnly) {
-    for (const layer of assetLayers) {
+    for (const layer of fontSourceLayers) {
       const family = String((layer as {fontFamily?: string}).fontFamily || '').trim();
       const file = String((layer as {fontFile?: string}).fontFile || '').trim();
       if (!family || !file || fonts[family] || (layer as {officialFont?: unknown}).officialFont) continue;
@@ -768,18 +797,21 @@ export async function buildWizardPayload(
 
   /* 官方字模：整帧交给引擎（键 = 实际组件 id，日期拆分后的月/日/星期各自匹配）。 */
   const layerFonts = await layerOfficialFontEntries(assetLayers, toDataUrl);
-  for (const layer of assetLayers) {
+  const activeLayerFonts = fontSourceLayers === assetLayers
+    ? layerFonts
+    : await layerOfficialFontEntries(fontSourceLayers, toDataUrl);
+  for (const layer of fontSourceLayers) {
     const font = (layer as {officialFont?: {id?: string; frames?: unknown[]}}).officialFont;
     if (!font?.frames?.length) continue;
     for (const built of componentsOfLayer(layer, 0)) {
       const id = String((built as any)?.id || '');
-      if (!id || layerFonts.mismatched.has(id)) continue;
-      if (!layerFonts.entries[id] && !warnings.some(w => w.includes(`FONT_MISSING:${String(font.id || '')}`))) {
+      if (!id || activeLayerFonts.mismatched.has(id)) continue;
+      if (!activeLayerFonts.entries[id] && !warnings.some(w => w.includes(`FONT_MISSING:${String(font.id || '')}`))) {
         warnings.push(`FONT_MISSING:${String(font.id || '')}`);
       }
     }
   }
-  const officialFonts = layerFonts.entries;
+  const officialFonts = activeLayerFonts.entries;
 
   /* FX-2633：自建稿的息屏预览也必须真正切到 AOD 视图（以前只交了带 modeOverrides 的亮屏
      design，引擎不会替我们 applyModeOverrides ⇒ 点息屏预览画面完全不变/仍显示亮屏元素）。

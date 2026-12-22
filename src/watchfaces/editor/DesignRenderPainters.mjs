@@ -1344,7 +1344,9 @@ export const RENDER_PAINTERS = {
     const digits = raw.replace(/[^\d]/g, "");
     const part = b.part === "hours" || b.part === "minutes" || b.part === "seconds" ? b.part : "hourMinute";
     const slots = part === "hourMinute" ? (b.showSeconds ? 6 : 4) : 2;
-    const suffix = (b.showAmPmIcon || (b.timeFormat === "12" && (part === "hours" || part === "hourMinute")))
+    /* FX-2704：12 小时制的 AM/PM 跟着 `showAmPmIcon` 所在层画（拆分后是最后一层），
+       拆分布局才会显示成 `03:08 PM` 而不是挤在小时后的 `03PM08`。 */
+    const suffix = (b.showAmPmIcon === true || (b.timeFormat === "12" && part === "hourMinute"))
       ? (/\b(AM|PM)\b/i.exec(raw)?.[1] || "")
       : "";
     const painted = paintFirmwareDigits(ctx, info, digits.slice(0, slots), {

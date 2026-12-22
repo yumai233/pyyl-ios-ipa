@@ -339,6 +339,7 @@ export function componentOfLayer(layer, index) {
       /* 2026-12-15：mask/source 必须随设计稿保留，否则编译链判断不出这是导入的蒙版官方字模，
          不会按亮度转 alpha 再染成组件颜色 → 装到表上黑字/像素块。 */
       ...(layer.officialFont.mask === true ? {mask: true} : null),
+      ...(layer.officialFont.recolor === true ? {recolor: true} : null),
       ...(layer.officialFont.source ? {source: String(layer.officialFont.source)} : null),
       ...(layer.officialFont.sourceDir ? {sourceDir: String(layer.officialFont.sourceDir)} : null),
     };
@@ -506,6 +507,53 @@ export function componentOfLayer(layer, index) {
 }
 
 /**
+ * FX-2704：12 小时制的 AM/PM 后缀只属于「整段时间的最后一个数字部件」
+ * （秒 > 分 > 时；单层 hourMinute 不动）。旧稿把 showAmPmIcon 写在 hours 上，
+ * 预览/编译就会把 PM 画在小时后面、压住冒号/分钟（真机与预览都出现 `03PM08`）。
+ * 这里纯函数幂等迁移：小时只保留 12 小时取模，标记与 timeFormat 一起移到最后一层。
+ */
+export function normalizeTimeAmPmOwnership(design) {
+  if (!design || typeof design !== 'object') return design;
+  const normalizeList = (layers) => {
+    if (!Array.isArray(layers)) return layers;
+    const parts = layers.filter((layer) => layer && ['hours', 'minutes', 'seconds'].includes(String(layer.kind || '')));
+    if (!parts.some((layer) => layer.kind === 'hours') || !parts.some((layer) => layer.kind === 'minutes')) return layers;
+    const flagged = parts.filter((layer) => layer.showAmPmIcon === true);
+    const has12 = parts.some((layer) => layer.timeFormat === '12');
+    if (!flagged.length && !has12) return layers;
+    const ownerKind = parts.some((layer) => layer.kind === 'seconds') ? 'seconds' : 'minutes';
+    const owner = parts.find((layer) => layer.kind === ownerKind);
+    if (!owner) return layers;
+    let changed = false;
+    const nextLayers = layers.map((layer) => {
+      if (!layer || !parts.includes(layer)) return layer;
+      const isOwner = layer === owner;
+      const wantFlag = isOwner ? (flagged.length > 0 || layer.showAmPmIcon === true) : false;
+      const wantFormat = has12 ? '12' : layer.timeFormat;
+      const flagSame = Boolean(layer.showAmPmIcon === true) === wantFlag;
+      const formatSame = layer.timeFormat === wantFormat;
+      if (flagSame && formatSame) return layer;
+      changed = true;
+      const next = {...layer, timeFormat: wantFormat};
+      if (wantFlag) next.showAmPmIcon = true;
+      else delete next.showAmPmIcon;
+      return next;
+    });
+    return changed ? nextLayers : layers;
+  };
+  const layers = normalizeList(design.layers);
+  const aodLayers = design.aod && typeof design.aod === 'object' ? normalizeList(design.aod.layers) : undefined;
+  if (layers === design.layers && aodLayers === design.aod?.layers) return design;
+  return {
+    ...design,
+    layers,
+    ...(design.aod && typeof design.aod === 'object'
+      ? {aod: {...design.aod, ...(aodLayers !== undefined ? {layers: aodLayers} : null)}}
+      : null),
+  };
+}
+
+/**
  * FX-2666（站长：「添加年月日为什么要后面加上月/日那种中文？逻辑完全跟 Link 一致」）：
  * Link 的日期样式只有数字月/日 + 分隔符 + 星期文字（如 12/07、周日、12/07 周日），
  * 不会在画面里塞「月」「日」中文字面层。旧简易稿的 MM月DD日 / YYYY年MM月DD日 统一按
@@ -657,6 +705,7 @@ function raiseControlSlotsAboveTime(list) {
  */
 export function designJsonFromEditor(design, options = {}) {
   if (!design || !Array.isArray(design.layers)) return {ok: false, message: '没有可发布的设计'};
+  design = normalizeTimeAmPmOwnership(design);
 
   const components = [];
   const imageIds = [];
@@ -720,6 +769,30 @@ export function designJsonFromEditor(design, options = {}) {
       if (builtList.length) {
         for (const built of builtList) {
           if (built.binding?.imageId && !imageIds.includes(built.binding.imageId)) imageIds.push(built.binding.imageId);
+          /* FX-2704：同 id 的 AOD 覆盖是完整一层；亮屏组件有、这层没有的 style/binding 键
+             必须写成 null 显式清掉（例如息屏换掉官方字模/开源字体、关掉描边）。
+             否则 applyModeOverrides 合并时会从亮屏继承回来，预览和真机都还是旧样式/旧字体。 */
+          const baseComp = components.find((c) => String(c?.id || '') === String(built.id || ''));
+          if (baseComp) {
+            const nextStyle = {...(built.style || {})};
+            let styleChanged = false;
+            for (const key of Object.keys(baseComp.style || {})) {
+              if (!Object.prototype.hasOwnProperty.call(nextStyle, key)) {
+                nextStyle[key] = null;
+                styleChanged = true;
+              }
+            }
+            if (styleChanged) built.style = nextStyle;
+            const nextBinding = {...(built.binding || {})};
+            let bindingChanged = false;
+            for (const key of Object.keys(baseComp.binding || {})) {
+              if (!Object.prototype.hasOwnProperty.call(nextBinding, key)) {
+                nextBinding[key] = null;
+                bindingChanged = true;
+              }
+            }
+            if (bindingChanged) built.binding = nextBinding;
+          }
           aodComponents.push(built);
         }
       } else if (isKnown) {
@@ -947,6 +1020,7 @@ function mergeLegacyComponent(comp, layer, index, styleKeys) {
 export function buildHybridDesignFromSource(design) {
   const src = design && typeof design === 'object' ? design.sourceDesign : null;
   if (!src || typeof src !== 'object' || !Array.isArray(src.components)) return null;
+  design = normalizeTimeAmPmOwnership(design);
   const hybrid = JSON.parse(JSON.stringify(src));
   const modelVersion = Number(design?.sourceEditModel?.version || 0);
   const hasV2 = modelVersion >= SOURCE_EDIT_MODEL_VERSION;

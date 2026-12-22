@@ -10,6 +10,7 @@ import {NativeModules, Platform} from 'react-native';
 import {decodeBase64, encodeBase64} from './base64';
 import {registerFont} from '../../engine/bridge';
 import {PREVIEW_FONT_FAMILIES} from './previewFonts.generated';
+import {fontFamilyNameFromBytes} from '../../../../src/watchfaces/editor/FontNameParse.mjs';
 import {
   beginDownloadProgress,
   endDownloadProgress,
@@ -153,6 +154,50 @@ export async function listFontPage(
   }
 }
 
+const UPLOAD_DIR = `${DIR}/uploaded`;
+function shortHashHex(bytes: Uint8Array): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i += 1) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+function safeStem(value: string): string {
+  const cleaned = String(value || '').replace(/[^A-Za-z0-9\u4e00-\u9fff._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 36);
+  return cleaned || 'font';
+}
+
+/**
+ * 上传字体落盘到 App 私有稳定目录（DocumentDirectory/fonts/uploaded/）：
+ *   · 文件名用「字体真实家族名 + 内容摘要」—— 不会因为选择器给 UUID / 临时缓存路径而在重启后失效；
+ *   · 返回家族名（从 TTF/OTF name 表解析）和可长期引用的本地路径；
+ *   · 草稿里存这个路径，预览（WebView FontFace）、原生预览、再次编译都读同一份字节。
+ */
+export async function saveUploadedFont(
+  bytes: Uint8Array,
+  originalName: string,
+): Promise<{family: string; filePath: string; uri: string}> {
+  if (!bytes?.length) throw new Error('字体字节为空');
+  const extMatch = /\.(ttf|otf)$/i.exec(String(originalName || ''));
+  const ext = extMatch ? extMatch[1].toLowerCase() : 'ttf';
+  const baseName = String(originalName || '').replace(/\.(ttf|otf)$/i, '').trim();
+  const family = fontFamilyNameFromBytes(bytes, baseName || 'Uploaded');
+  const hash = shortHashHex(bytes);
+  const filename = `${safeStem(family)}-${hash}.${ext}`;
+  const filePath = `${UPLOAD_DIR}/${filename}`;
+  if (!(await RNFS.exists(UPLOAD_DIR))) await RNFS.mkdir(UPLOAD_DIR);
+  let reuse = false;
+  try {
+    if (await RNFS.exists(filePath)) {
+      const stat = await RNFS.stat(filePath);
+      reuse = Number(stat.size) === bytes.length;
+    }
+  } catch { reuse = false; }
+  if (!reuse) await RNFS.writeFile(filePath, encodeBase64(bytes), 'base64');
+  return {family, filePath, uri: `file://${filePath}`};
+}
+
 export function fontUrl(file: string): string {
   return `${BASE}${file.replace(/^\/+/, '')}`;
 }
@@ -257,6 +302,16 @@ export async function fontCacheBytes(): Promise<{files: number; bytes: number}> 
  */
 const BUNDLED = new Set<string>(PREVIEW_FONT_FAMILIES as unknown as string[]);
 const loadedFamilies = new Set<string>();
+/* 引擎 WebView 里成功注册成 FontFace 的 family（开源 / 上传）。预览走的是引擎图，
+   不是 RN Text，所以「有没有真实字形」不能只看原生字库。 */
+const webLoadedFamilies = new Set<string>();
+
+export function notePreviewFontLoaded(family?: string): void {
+  const name = String(family || '').trim();
+  if (!name) return;
+  webLoadedFamilies.add(name);
+  loadedFamilies.add(name);
+}
 
 /** 类别代表：保证每个类别都能加载到一张真实 TTF（没有随包原字体时才用）。 */
 const CATEGORY_FALLBACK = {
@@ -313,7 +368,7 @@ export async function loadNativeFont(family: string, filePath: string): Promise<
 export function hasPreviewFont(family?: string): boolean {
   const name = String(family || '').trim();
   if (!name) return false;
-  return BUNDLED.has(name) || loadedFamilies.has(name);
+  return BUNDLED.has(name) || loadedFamilies.has(name) || webLoadedFamilies.has(name);
 }
 
 export function previewFontFamily(family?: string): string | undefined {
@@ -340,7 +395,7 @@ type FontUser = {fontFamily?: string; fontFile?: string; fontWeight?: number; fo
  * 返回失败清单（空 = 全部就绪）；调用方决定是否阻断（当前策略：提示后继续，回退内置字体）。
  */
 export async function prepareDesignFonts(
-  design: {layers: FontUser[]},
+  design: {layers?: FontUser[]; aod?: {layers?: FontUser[]}},
   onProgress?: (label: string) => void,
   options: {
     /** true = 不驱动全局 DownloadProgressBar（安装流程自己用统一进度条，不再弹第二个窗口）。 */
@@ -351,7 +406,13 @@ export async function prepareDesignFonts(
 ): Promise<string[]> {
   const seen = new Set<string>();
   const jobs: FontUser[] = [];
-  for (const layer of design.layers) {
+  /* FX-2704：息屏专属层也可能选开源/上传字体（mode=follow 时 layer 在亮屏里，custom 时还在 aod.layers）。
+     以前只扫 design.layers ⇒ 只在息屏换的字体编译时没注册进引擎，表上直接退回系统字形。 */
+  const designLayers = [
+    ...(Array.isArray(design.layers) ? design.layers : []),
+    ...(design.aod && Array.isArray(design.aod.layers) ? design.aod.layers : []),
+  ];
+  for (const layer of designLayers) {
     const family = String(layer.fontFamily || '').trim();
     if (!family || !(layer.fontFile || layer.fontSource === 'upload')) continue;
     if (seen.has(family)) continue;
@@ -363,7 +424,9 @@ export async function prepareDesignFonts(
     options.onRatio?.(1);
     return [];
   }
-  const catalog = await listFonts();
+  /* 上传字体直接从本机文件注册，不需要先拉字体库目录（离线/目录接口慢时不拖住预览） */
+  const isLocalUpload = (layer: FontUser) => layer.fontSource === 'upload' || /^(file:|\/)/.test(String(layer.fontFile || ''));
+  const catalog = jobs.some(layer => !isLocalUpload(layer)) ? await listFonts() : [];
   const failed: string[] = [];
   const total = jobs.length;
   let done = 0;
@@ -385,9 +448,10 @@ export async function prepareDesignFonts(
         try {
           const path = local.replace(/^file:\/\//, '');
           /* 原生预览注册（Android Typeface / iOS CoreText 持久字体），与引擎舱共用同一份字节。 */
-          await loadNativeFont(family, local);
+          await loadNativeFont(family, path);
           const b64 = await RNFS.readFile(path, 'base64');
-          await registerFont(family, layer.fontWeight || 400, decodeBase64(b64));
+          await registerFont(family, 400, decodeBase64(b64));
+          notePreviewFontLoaded(family);
         } catch (e) {
           failed.push(`${family}（上传文件读不到：${e instanceof Error ? e.message : '未知错误'}）`);
         }
@@ -406,7 +470,11 @@ export async function prepareDesignFonts(
         const bytes = await loadFontBytes(entry, ratio =>
           report((done + (ratio ?? 0)) / total, `正在下载 ${entry.nameZh || entry.family}`),
         );
-        await registerFont(entry.family, layer.fontWeight || 600, bytes);
+        /* FX-2704：固定按 400 注册，和画布/字模渲染的默认字重（makeLayer fontWeight=400）对齐；
+           以前用 `layer.fontWeight || 600` 或 600 注册，预览/编译请求 400 时 FontFace 匹配不到，
+           用户看到「已应用字体」但画面还是回退字体。 */
+        await registerFont(entry.family, 400, bytes);
+        notePreviewFontLoaded(entry.family);
       } catch (e) {
         failed.push(`${family}（${e instanceof Error ? e.message : '注册失败'}）`);
       }

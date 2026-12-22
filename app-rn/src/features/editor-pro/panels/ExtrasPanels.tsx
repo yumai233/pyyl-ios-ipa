@@ -198,12 +198,19 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
     try {
       const targetId = model.targetId;
       /* 字体库：编译前把用到的字体下载并注册进引擎（与网页 prepareDesignFonts 同一条）。 */
+      const designForFonts = editor.project.design as any;
+      const fontLayerOf = (component: any) => ({
+        fontFamily: component?.style?.fontFamily,
+        fontFile: component?.style?.fontFile,
+        fontSource: component?.style?.fontSource,
+        fontWeight: Number(component?.style?.fontWeight) || 400,
+      });
       const fontFailures = await prepareDesignFonts({
-        layers: (editor.project.design.components ?? []).map((component: any) => ({
-          fontFamily: component.style?.fontFamily,
-          fontFile: component.style?.fontFile,
-          fontWeight: Number(component.style?.fontWeight) || 400,
-        })),
+        layers: [
+          ...((designForFonts.components ?? []) as any[]).map(fontLayerOf),
+          ...((designForFonts.modeOverrides?.aod?.components ?? []) as any[]).map(fontLayerOf),
+          ...((designForFonts.aod?.components ?? []) as any[]).map(fontLayerOf),
+        ],
       });
       if (!alive()) return null;
       const officialFrames = (editor as unknown as {officialFontFrames?: {dataUrl: string; w: number; h: number}[]}).officialFontFrames;

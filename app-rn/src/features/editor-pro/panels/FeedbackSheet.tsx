@@ -18,7 +18,24 @@ import {decodeBase64} from '../../../data/local/base64';
 import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
 import {openLoginPrompt} from '../../../app/loginPrompt';
 
-export function FeedbackSheet({visible, onClose}: {visible: boolean; onClose: () => void}) {
+export type FeedbackPackagePayload = {
+  name?: string;
+  design: Record<string, unknown>;
+  manifest?: Record<string, unknown>;
+  assets?: Record<string, string>;
+  fonts?: {id: string; frames: {name: string; dataUrl: string}[]}[];
+  previewPng?: string;
+  sourceFiles?: {name: string; dataUrl: string}[];
+};
+
+export type FeedbackSheetProps = {
+  visible: boolean;
+  onClose: () => void;
+  /** FX-2704：提交反馈前先把当前草稿打成 ZIP 附到 Bug（后台可下载草稿包）。 */
+  feedbackProvider?: () => FeedbackPackagePayload | null | Promise<FeedbackPackagePayload | null>;
+};
+
+export function FeedbackSheet({visible, onClose, feedbackProvider}: FeedbackSheetProps) {
   const [content, setContent] = useState('');
   const [images, setImages] = useState<string[]>([]);
   const [busy, setBusy] = useState('');
@@ -89,23 +106,71 @@ export function FeedbackSheet({visible, onClose}: {visible: boolean; onClose: ()
       return;
     }
     setBusy('send');
-    setMessage('正在提交…');
-    void accountCall('POST', '/api/account/bugs', {content: text, images, source: 'editor'})
-      .then(res => {
-        if (res.status === 401) {
-          openLoginPrompt('登录后才能提交 Bug（和主站同一个账号）');
-          setMessage('请先登录引力号。');
-          return;
+    setMessage('正在打包草稿并提交…');
+    void (async () => {
+      let attach = '';
+      let attachName = '';
+      let packageNote = '';
+      if (feedbackProvider) {
+        try {
+          const draft = await Promise.resolve(feedbackProvider());
+          if (draft && draft.design && typeof draft.design === 'object') {
+            const pkgRes = await accountCall(
+              'POST',
+              '/api/editor/feedback-package?for=editor',
+              {
+                name: String(draft.name || '草稿'),
+                design: draft.design,
+                ...(draft.manifest ? {manifest: draft.manifest} : null),
+                ...(draft.assets && Object.keys(draft.assets).length ? {assets: draft.assets} : null),
+                ...(Array.isArray(draft.fonts) && draft.fonts.length ? {fonts: draft.fonts} : null),
+                ...(draft.previewPng ? {previewPng: draft.previewPng} : null),
+                ...(Array.isArray(draft.sourceFiles) && draft.sourceFiles.length ? {sourceFiles: draft.sourceFiles} : null),
+              },
+              30000,
+            );
+            const pkg = pkgRes.body?.feedbackPackage as {ok?: boolean; file?: string; name?: string; message?: string} | undefined;
+            if (pkgRes.status === 200 && pkg?.ok === true && pkg.file) {
+              attach = String(pkg.file);
+              attachName = String(pkg.name || draft.name || '草稿').replace(/\.zip$/i, '');
+            } else {
+              packageNote = String(pkg?.message || pkgRes.body?.message || pkgRes.error || '草稿包没打出来');
+            }
+          } else {
+            packageNote = '草稿还没生成';
+          }
+        } catch (error) {
+          packageNote = String((error as Error)?.message || error || '草稿包上传失败');
         }
-        if ((res.status !== 200 && res.status !== 201) || res.body?.ok === false) {
-          setMessage(String(res.body?.message || res.error || '提交失败，稍后再试。'));
-          return;
-        }
-        setContent('');
-        setImages([]);
-        setMessage('已提交，审核通过后会在「共创中心 · Bug」出现。');
-        onClose();
-      })
+      }
+      setMessage(attach ? '正在提交（已附草稿包 ZIP）…' : '正在提交…');
+      const res = await accountCall('POST', '/api/account/bugs', {
+        content: text,
+        images,
+        source: 'editor',
+        ...(attach ? {attach, attachName} : null),
+      });
+      if (res.status === 401) {
+        openLoginPrompt('登录后才能提交 Bug（和主站同一个账号）');
+        setMessage('请先登录引力号。');
+        return;
+      }
+      if ((res.status !== 200 && res.status !== 201) || res.body?.ok === false) {
+        setMessage(String(res.body?.message || res.error || '提交失败，稍后再试。'));
+        return;
+      }
+      setContent('');
+      setImages([]);
+      const savedAttach = res.body?.attachFile || attach;
+      setMessage(
+        savedAttach
+          ? '已提交（草稿 ZIP 已随 Bug 上传，后台可下载）。'
+          : packageNote
+            ? `已提交，但草稿包没有附上：${packageNote}`
+            : '已提交。',
+      );
+      onClose();
+    })()
       .catch(error => setMessage(String((error as Error).message ?? error ?? '提交失败，请检查网络后重试。')))
       .finally(() => setBusy(''));
   };
