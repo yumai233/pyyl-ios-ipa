@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Pressable as RNPressable, RefreshControl, ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {Pressable as RNPressable, RefreshControl, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {colors, radius, shadow, space} from '../../design/tokens';
@@ -7,7 +7,13 @@ import {dur, motionMs} from '../../design/motion';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Icon, type IconName} from '../../ui/Icon';
-import {Skeleton} from '../../ui/Skeleton';
+import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
+import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
+import type {RootStackParamList} from '../../app/navigation/types';
+import {CardSkeleton} from '../../ui/CardSkeleton';
+import {gridCardWidth} from '../../ui/cardGeometry';
+import {OfflineBanner} from '../../ui/OfflineBanner';
+import {LoadHelpActions} from '../../ui/LoadHelpActions';
 import {EmptyState} from '../../ui/EmptyState';
 import {ErrorState} from '../../ui/ErrorState';
 import {Button} from '../../ui/Button';
@@ -19,6 +25,7 @@ import {openLoginPrompt} from '../../app/loginPrompt';
 import {accountCall} from '../../web/account/client';
 import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
+import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {WATCH_TARGETS} from '../../domain/fixtures';
 import {communityPublishAction} from '../../../../src/shared/CommunityPublish.mjs';
 
@@ -95,6 +102,9 @@ const FILTERS: {id: Filter; label: string}[] = [
 
 export function EngageScreen() {
   const insets = useSafeAreaInsets();
+  const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+  const {width: windowWidth} = useWindowDimensions();
+  const {offline} = useDataSource();
   const site = useSiteConfig();
   const account = useAccount();
   const toast = useToast();
@@ -266,6 +276,7 @@ export function EngageScreen() {
      模糊层在滚动内容之上、顶栏之下；列表从顶栏下方起步、滚动时从模糊层下面穿过）。 */
   const headerH = 52 + 58 + space.s;
   const barHeight = insets.top + headerH;
+  const cardWidth = gridCardWidth(windowWidth);
 
   return (
     <Animated.View style={styles.root}>
@@ -302,6 +313,10 @@ export function EngageScreen() {
         })}
         </View>
       </View>
+      {/* FX-2711：社区断网/加载失败的提示与表盘页保持同一套（同位置、同组件、同原因文案）。 */}
+      <View style={[styles.offlineFloat, {top: barHeight}]}>
+        <OfflineBanner visible={offline} />
+      </View>
 
       <ScrollView
         ref={scrollRef}
@@ -313,21 +328,35 @@ export function EngageScreen() {
           <RefreshControl
             refreshing={refreshing}
             onRefresh={onRefresh}
-            tintColor={colors.accent}
+            tintColor="transparent"
             colors={[colors.accent]}
+            progressBackgroundColor={colors.panel}
           />
         }>
         {/* FX-2176：切 tab 立即换内容（不再让整块内容做 opacity/位移动画；
             数据没到时由上面的 Skeleton 负责）。 */}
         <View style={{width: '100%'}}>
         {loading ? (
-          <View style={styles.pad}>
-            <Skeleton height={92} borderRadius={radius.xl} />
-            <Skeleton height={160} style={styles.gap} borderRadius={radius.xl} />
-            <Skeleton height={120} style={styles.gap} borderRadius={radius.xl} />
+          /* 与表盘页完全一致的 2×2 卡片骨架。 */
+          <View style={styles.loadingGrid}>
+            <View style={styles.skeletonRow}>
+              <CardSkeleton width={cardWidth} />
+              <CardSkeleton width={cardWidth} />
+            </View>
+            <View style={styles.skeletonRow}>
+              <CardSkeleton width={cardWidth} />
+              <CardSkeleton width={cardWidth} />
+            </View>
           </View>
         ) : error ? (
-          <ErrorState reason={error} onRetry={() => void load()} />
+          <View style={styles.errorWrap}>
+            <ErrorState reason={`请求失败：${error}`} onRetry={() => void load()} />
+            <LoadHelpActions
+              onCreate={() => nav.navigate('Tabs', {screen: 'Create'})}
+              onDevice={() => nav.navigate('Tabs', {screen: 'Device'})}
+              onRetry={() => void load()}
+            />
+          </View>
         ) : closed[tab] ? (
           <EmptyState title="暂未开放" body={closed[tab]} />
         ) : tab === 'wishes' ? (
@@ -631,6 +660,10 @@ function VoteButton({
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+  offlineFloat: {position: 'absolute', left: 0, right: 0, zIndex: 4},
+  loadingGrid: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
+  skeletonRow: {flexDirection: 'row', gap: 8, marginBottom: 8},
+  errorWrap: {alignItems: 'center', paddingBottom: space.xl},
   topbar: {
     height: 52,
     flexDirection: 'row',

@@ -4,8 +4,8 @@
  * 2026-12-15（对齐 CorosLink 0.1.76 / C-LINK 的 `corosBleAuth` + `authenticateSystem`）：
  *   · challenge 必须是干净的 17 字节、状态位=5、flags 低 3 位=5；不再猜 18/20 字节切片
  *     （切错 nonce 去签名，手表会拒绝认证，甚至清掉它自己保存的账号密钥）；
- *   · 签名前由 ble-account 比对 challenge 字节 7-8 的手表 key ID（PACE 4 为 0000 代表无密钥，
- *     必须先让官方 App 连一次）；
+ *   · 只有 PACE 4 保证 challenge 字节 7-8 是手表存储密钥的校验和：对它才做 0000 / 不一致的
+ *     签名前拦截；其它机型（PACE Pro 等）按官方高驰 App 与 C-LINK 的口径直接签名，交给手表验签；
  *   · 认证响应必须是 17 字节且 byte0&7=1；不是就按 Link 的口径把状态/原因/16 进制响应说清。
  */
 import {BleTransport, initialPayload} from './transport';
@@ -83,7 +83,7 @@ export async function authenticateWatch(
   const reportedHex = keyIdHex(reportedKeyId);
   const ownHex = auth.keyIdHex();
   let mismatchNoted = false;
-  if (reportedKeyId !== 0 && ownHex && reportedHex !== ownHex) {
+  if (keyIdReported && reportedKeyId !== 0 && ownHex && reportedHex !== ownHex) {
     mismatchNoted = true;
     void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
   }
@@ -95,7 +95,7 @@ export async function authenticateWatch(
     if (/COROS_LOGIN_REQUIRED/.test(reason)) {
       throw new Error('装表盘需要先登录高驰账号（手表绑定认证）。');
     }
-    if (!mismatchNoted && /不一致/.test(reason) && ownHex) {
+    if (keyIdReported && !mismatchNoted && /不一致/.test(reason) && ownHex) {
       void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
     }
     throw new Error(`手表认证失败：${reason}`);

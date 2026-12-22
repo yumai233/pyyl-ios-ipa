@@ -47,6 +47,8 @@ import {
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
+import {openLoginPrompt} from '../../app/loginPrompt';
+import {readShowFullEditor} from '../../data/local/uiPrefs';
 import {accountCall} from '../../web/account/client';
 import {API_BASE, fetchInstallCounts} from '../../data/remote/RemoteMarketRepository';
 import {mark} from '../../app/breadcrumb';
@@ -207,6 +209,8 @@ export function DetailScreen() {
   const [remixProgress, setRemixProgress] = useState<number | null | undefined>(undefined);
   const [remixStage, setRemixStage] = useState('');
   const [remixPrepared, setRemixPrepared] = useState<MarketRemixPrepared | null>(null);
+  /* FX-2711：完整编辑器默认隐藏，只有开发者在设置里手动打开才在改编选择中出现。 */
+  const [showFullEditor, setShowFullEditor] = useState(false);
   /* FX-2661：同步防连点 + 等「用哪个编辑器改编？」的 Modal 退场后再导航。 */
   const remixOpeningRef = useRef(false);
   const remixSheetClosedRef = useRef<(() => void) | null>(null);
@@ -234,19 +238,18 @@ export function DetailScreen() {
 
   const toggleLike = useCallback(async () => {
     if (!design) return;
+    /* FX-2711：点赞必须登录引力号（不再允许匿名走 /api/public/like）。 */
+    if (!account.user) {
+      openLoginPrompt('登录后才能点赞');
+      return;
+    }
     const next = !liked;
     playReaction(likePulse);
     setLiked(next);
     setLikes(v => Math.max(0, v + (next ? 1 : -1)));
     try {
       const key = encodeURIComponent(design.key || design.id);
-      const res = account.user
-        ? await accountCall('POST', `/api/account/designs/${key}/like`, {action: next ? 'like' : 'unlike'})
-        : await fetch(`${API_BASE}/api/public/like`, {
-            method: 'POST',
-            headers: {accept: 'application/json', 'Content-Type': 'application/json', 'X-App-Client': 'pyyl-app'},
-            body: JSON.stringify({designKey: design.key || design.id, action: next ? 'like' : 'unlike'}),
-          }).then(async r => ({status: r.status, body: await r.json().catch(() => null)}));
+      const res = await accountCall('POST', `/api/account/designs/${key}/like`, {action: next ? 'like' : 'unlike'});
       const body = (res as {body?: Record<string, unknown> | null})?.body ?? null;
       const count = Number(body?.likeCount ?? (body?.data as Record<string, unknown> | undefined)?.likeCount);
       const isLiked = body?.liked ?? (body?.data as Record<string, unknown> | undefined)?.liked;
@@ -407,7 +410,7 @@ export function DetailScreen() {
       try {
         await openMarketRemixInEditor(nav, prepared, mode);
       } catch (e) {
-        if (mode !== 'simple') throw e;
+        if (mode !== 'simple' || !showFullEditor) throw e;
         setRemixStage('正在打开完整编辑器…');
         await openMarketRemixInEditor(nav, prepared, 'full');
       }
@@ -424,19 +427,22 @@ export function DetailScreen() {
         setRemixStage('');
       }
     }
-  }, [nav, remixBusy, remixPrepared, toast, waitForRemixSheetClosed]);
+  }, [nav, remixBusy, remixPrepared, showFullEditor, toast, waitForRemixSheetClosed]);
 
   const toggleFavorite = useCallback(async () => {
     if (!design) return;
+    /* FX-2711：收藏也必须登录引力号。 */
+    if (!account.user) {
+      openLoginPrompt('登录后才能收藏表盘');
+      return;
+    }
     const adding = !isFavorite(design.id);
     playReaction(favPulse);
     await toggle(design.id);
-    if (account.user) {
-      const key = encodeURIComponent(design.key || design.id);
-      void accountCall('POST', `/api/account/designs/${key}/favorite`, {action: adding ? 'add' : 'remove'}).catch(
-        () => {},
-      );
-    }
+    const key = encodeURIComponent(design.key || design.id);
+    void accountCall('POST', `/api/account/designs/${key}/favorite`, {action: adding ? 'add' : 'remove'}).catch(
+      () => {},
+    );
   }, [design, isFavorite, toggle, account.user, playReaction, favPulse]);
 
   /* FX-2237cm：更多改成自己的面板（不再用系统 Alert 菜单）。 */
@@ -462,12 +468,16 @@ export function DetailScreen() {
     setShareOpen(true);
   }, [playReaction, sharePulse]);
   const shareKey = String(design?.key || design?.id || '');
-  const shareUrl = `${API_BASE}/user#d=${encodeURIComponent(shareKey)}`;
+  /* FX-2709：走 /face/<key> 短地址，服务端按作品真实标题/封面生成分享卡片。 */
+  const shareUrl = `${API_BASE}/face/${encodeURIComponent(shareKey)}`;
 
   useFocusEffect(
     useCallback(() => {
       /* FX-2320：如果冷启动恢复还没完成/上次失败，这里用本机已存密钥再恢复一次（会按需挂引擎）。 */
       if (!auth.isLoggedIn()) void auth.restore().catch(() => false);
+      void readShowFullEditor().then(v => {
+        if (mountedRef.current) setShowFullEditor(v);
+      });
       if (design?.id) {
         void files
           .hasPackage(design.id)
@@ -886,10 +896,11 @@ export function DetailScreen() {
           finish?.();
         }}>
         <View style={styles.remixSheet}>
-          <Text variant="headline" weight="700">用哪个编辑器改编？</Text>
+          <Text variant="headline" weight="700">{showFullEditor ? '用哪个编辑器改编？' : '开始改编'}</Text>
           <Text variant="caption" color="muted" style={styles.remixLead}>
             {remixPrepared ? `已下载「${remixPrepared.name}」并放进创作中心；改编稿从原表盘原样开始。` : ''}
           </Text>
+          {showFullEditor ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="用完整编辑器改编"
@@ -910,6 +921,7 @@ export function DetailScreen() {
             </View>
             <Icon name="chevronRight" size={16} color="muted2" />
           </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="用简易编辑器改编"

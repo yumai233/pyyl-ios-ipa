@@ -15,6 +15,7 @@ import {EmptyState} from '../../ui/EmptyState';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import {accountCall} from '../../web/account/client';
 import {DesignCard} from '../market/DesignCard';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -99,15 +100,17 @@ export function FavoritesScreen() {
               favorite={isFavorite(d.id)}
               onPress={() => nav.navigate('Detail', {designId: d.id})}
               onToggleFavorite={() => {
+                if (!account.user) {
+                  openLoginPrompt('登录后才能收藏表盘');
+                  return;
+                }
                 const adding = !isFavorite(d.id);
                 void toggle(d.id);
-                if (account.user) {
-                  void accountCall('POST', '/api/account/favorites', {
-                    targetType: 'design',
-                    targetId: d.key || d.id,
-                    action: adding ? 'add' : 'remove',
-                  }).catch(() => {});
-                }
+                void accountCall('POST', '/api/account/favorites', {
+                  targetType: 'design',
+                  targetId: d.key || d.id,
+                  action: adding ? 'add' : 'remove',
+                }).catch(() => {});
               }}
             />
           ))}

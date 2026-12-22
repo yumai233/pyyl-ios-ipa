@@ -21,6 +21,7 @@ import {colors, radius, shadow, space} from '../design/tokens';
 import {Text} from '../ui/Text';
 import {Icon} from '../ui/Icon';
 import {Button} from '../ui/Button';
+import {HeaderPill} from '../ui/HeaderPill';
 import {Pressable} from '../ui/Pressable';
 import {useAccount} from '../app/providers/AccountProvider';
 import {useSafeNavigation as useNavigation} from '../app/navigation/useSafeNavigation';
@@ -82,15 +83,7 @@ export function AccountLoginSheet({
             <Text variant="headline" weight="700" style={styles.title}>
               登录引力号
             </Text>
-            <Pressable
-              onPress={close}
-              scaleTo={0.9}
-              accessibilityLabel="关闭"
-              style={styles.headSide}>
-              <View style={styles.closeCircle}>
-                <Icon name="close" size={16} color="muted" />
-              </View>
-            </Pressable>
+            <HeaderPill label="关闭" onPress={close} />
           </View>
 
           {/* 提示放中间：说明「为什么现在要登录」 */}
@@ -183,7 +176,7 @@ const styles = StyleSheet.create({
     ...shadow.card,
   },
   head: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
-  headSide: {width: 36, height: 36, alignItems: 'center', justifyContent: 'center'},
+  headSide: {width: 56, height: 36, alignItems: 'center', justifyContent: 'center'},
   title: {flex: 1, textAlign: 'center'},
   closeCircle: {
     width: 30,

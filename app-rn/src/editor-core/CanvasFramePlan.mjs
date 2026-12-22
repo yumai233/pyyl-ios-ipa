@@ -227,10 +227,31 @@ function canonicalScene(scene) {
 export function wizardScopeKeyOf({designId, mode, size, page, resourceDigest, controlPage}) {
   /* FX-2658：控件槽「下一页」属于同一张表盘的预览切页，不是换页/换模式；
      scopeKey 不因控制槽页变化而作废上一帧，避免点下键时先闪加载态
-     （控件槽各页整帧另按 previewKey 缓存/预取，画面不会显示错页）。 */
+     （控件槽各页整帧另按 previewKey 缓存/预取，画面不会显示错页）。
+     FX-2712：资源摘要（换字体/换官方字模/换字库）只用于精确帧缓存 key，不再进 scopeKey；
+     同一 design / 模式 / 尺寸 / 页面下，旧帧继续兜底显示，直到新帧解码完成再无缝替换，
+     避免换字体时旧帧被判成不可复用而闪整块灰罩。 */
   void controlPage;
-  return ['wiz-scope', designId || '', mode || 'bright', size ?? '', page || '', resourceDigest || ''].join('|');
+  void resourceDigest;
+  return ['wiz-scope', designId || '', mode || 'bright', size ?? '', page || ''].join('|');
 }
+
+/** FX-2712：样式/字体改动先出的 1× 快速帧尺寸（与当前画布同尺寸）。 */
+export function previewFastSizeOf(canvasSize) {
+  const n = Number(canvasSize);
+  if (!Number.isFinite(n) || n <= 0) return 240;
+  return Math.max(1, Math.round(n));
+}
+
+/** FX-2712：只有「没有可显示帧」时才允许盖 previewWaiting 灰罩；有旧帧/新帧时绝不盖。 */
+export function shouldShowPreviewWaiting(uri, waiting) {
+  return !uri && Boolean(waiting);
+}
+
+/** FX-2712：样式/字体改动合并窗口（毫秒，60–120ms 区间）。 */
+export const PREVIEW_STYLE_DEBOUNCE_MS = 80;
+/** FX-2712：1× 快速帧出完后等待空闲、再补 2× 最终帧的时间（毫秒）。 */
+export const PREVIEW_FINAL_SETTLE_MS = 120;
 
 /** FX-2691：这一次图层 patch 是否只是纯位移（x/y 变了，其它尺寸/缩放/旋转/字号都没变）。
  *  纯位移不影响「挖掉选中层」的底图，也不改变透明切片的像素；可以沿用上一份底图+切片，

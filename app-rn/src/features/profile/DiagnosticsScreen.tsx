@@ -126,10 +126,6 @@ export function DiagnosticsScreen() {
       <PageHeader title="诊断日志" onBack={() => nav.goBack()} />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
-        <Text variant="label" color="muted" style={styles.hint}>
-          只记本机的 JS 异常与未处理的 Promise，不上传。原生闪退（内存被杀等）要看 iOS 的 .ips 文件。
-        </Text>
-
         {!loading && !hasAnything ? (
           <EmptyState title="还没有记录" body="如果 App 出过错，这里会出现最近的异常、卡死与退出记录。" />
         ) : null}
@@ -137,9 +133,6 @@ export function DiagnosticsScreen() {
         {hasAnything ? (
           <View style={styles.shareAll}>
             <Button label="一键分享全部日志" onPress={shareAll} />
-            <Text variant="label" color="muted2" style={styles.shareHint}>
-              会把面包屑、系统退出原因、原生堆栈和 JS 异常合成一份文本，走系统分享面板；不联网、不上传。
-            </Text>
           </View>
         ) : null}
 

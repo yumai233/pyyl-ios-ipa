@@ -92,5 +92,7 @@ export async function fetchAuthorPage(slug: string): Promise<AuthorPageResult> {
 
 /** 站点上的作者主页地址（分享用；与网页同一个 hash 路由）。 */
 export function authorPageUrl(slug: string): string {
-  return `https://pyyl.club/user#/author/${encodeURIComponent(String(slug || ''))}`;
+  /* FX-2709：分享链接走 /@slug 短地址（服务端能按 slug 注入作者真实姓名 + 头像的分享卡片）；
+     微信外仍由服务端 302 收敛到 /user#/author/<slug>。 */
+  return `https://pyyl.club/@${encodeURIComponent(String(slug || ''))}`;
 }

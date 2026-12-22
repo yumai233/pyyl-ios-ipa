@@ -86,7 +86,7 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         </View>
 
         <Text variant="title" weight="700" align="center" style={styles.title}>
-          {ready ? '手表密钥已就绪' : '登录高驰'}
+          {ready ? '连接手表' : '登录高驰'}
         </Text>
         <Text variant="caption" color="muted" align="center" style={styles.subtitle}>
           {ready
@@ -95,41 +95,31 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         </Text>
 
         {ready ? (
-          conn.connected ? (
-            /* 站长 2026-12-12：连上不自动跳，给一个「大功告成」，让用户自己点进去。 */
-            <View style={styles.connectCard}>
-              <View style={styles.connectIcon}>
-                <Icon name="check" size={34} color={colors.accent} strokeWidth={2.6} />
-              </View>
-              <Text variant="title" weight="700" align="center">
-                大功告成
-              </Text>
-              <Text variant="caption" color="muted" align="center" style={styles.connectHint}>
-                {conn.connected.target?.label || conn.connected.name} 已经连上。
-                以后在设备页或装机页点一下「连接上次的手表」就能连回，登录也不会掉。
-              </Text>
-              <Button label="进入软件" full onPress={onDone} />
+          /* FX-2709：连接成功不再跳到旧的「手表密钥已就绪」页 —— 放大居中的手表
+             连同「大功告成 / 进入软件」一起留在连接悬浮页里。这里只留连接前的入口；
+             如果已经连上而悬浮页被关掉，就给一个「进入软件」按钮。 */
+          <View style={styles.connectCard}>
+            <View style={styles.connectIcon}>
+              <Icon name={conn.connected ? 'check' : 'bluetooth'} size={conn.connected ? 34 : 30} color={colors.accent} strokeWidth={conn.connected ? 2.6 : undefined} />
             </View>
-          ) : (
-            <View style={styles.connectCard}>
-              <View style={styles.connectIcon}>
-                <Icon name="bluetooth" size={30} color={colors.accent} />
-              </View>
-              <Text variant="secondary" weight="700" align="center">
-                {conn.connectingId ? '正在连接…' : '把手机和手表放在一起'}
+            <Text variant="secondary" weight="700" align="center">
+              {conn.connected ? `已连接 · ${conn.connected.target?.label || conn.connected.name}` : conn.connectingId ? '正在连接…' : '把手机和手表放在一起'}
+            </Text>
+            <Text variant="caption" color="muted" align="center" style={styles.connectHint}>
+              {conn.connected ? '手表已经连上，可以进入软件了。' : '点下面的按钮就能找到附近的手表。'}
+            </Text>
+            {conn.error && !conn.connected ? (
+              <Text variant="label" color="err" align="center" style={styles.connectError}>
+                {conn.error}
               </Text>
-              <Text variant="caption" color="muted" align="center" style={styles.connectHint}>
-                点下面的按钮就能找到附近的手表。
-              </Text>
-              {conn.error ? (
-                <Text variant="label" color="err" align="center" style={styles.connectError}>
-                  {conn.error}
-                </Text>
-              ) : null}
-              <Button label="查找我的手表" full onPress={() => setScanVisible(true)} />
-              <Button label="先逛逛" variant="ghost" size="small" onPress={onDone} />
-            </View>
-          )
+            ) : null}
+            <Button
+              label={conn.connected ? '进入软件' : '查找我的手表'}
+              full
+              onPress={() => (conn.connected ? onDone() : setScanVisible(true))}
+            />
+            {conn.connected ? null : <Button label="先逛逛" variant="ghost" size="small" onPress={onDone} />}
+          </View>
         ) : (
           <View style={styles.card}>
             <View style={styles.field}>
@@ -244,7 +234,15 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
         scanOnOpen
         inline
         onClose={() => setScanVisible(false)}
-        onConnected={() => setScanVisible(false)}
+        connectedStay={{
+          title: '大功告成',
+          subtitle: '手表已经连上，可以进入软件了',
+          buttonLabel: '进入软件',
+          onPress: () => {
+            setScanVisible(false);
+            onDone();
+          },
+        }}
       />
     </View>
   );

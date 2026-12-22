@@ -109,7 +109,13 @@ export type OfficialFontFramesResult =
   | {ok: true; id: string; kind: string; name: string; frames: GlyphFrame[]}
   | {ok: false; code: string; message: string; needLogin: boolean};
 
+/* FX-2712：同一套官方字模反复应用不再重复请求/解析字模帧（只保留最近 12 套）。 */
+const framesCache = new Map<string, OfficialFontFramesResult>();
+
 export async function readOfficialFontFrames(id: string): Promise<OfficialFontFramesResult> {
+  const cacheKey = String(id || '');
+  const hit = framesCache.get(cacheKey);
+  if (hit) return hit;
   let res = await accountCall('GET', `/api/editor/official-font?id=${encodeURIComponent(id)}`, undefined, 60000);
   if (res.status === 0) {
     await new Promise(resolve => setTimeout(resolve, 320));
@@ -124,11 +130,18 @@ export async function readOfficialFontFrames(id: string): Promise<OfficialFontFr
     };
   }
   const frames = Array.isArray(res.body.frames) ? res.body.frames.map(String) : [];
-  return {
+  const result: OfficialFontFramesResult = {
     ok: true,
     id: String(res.body.id ?? id),
     kind: String(res.body.kind ?? ''),
     name: String(res.body.name ?? ''),
     frames: framesFromDataUrls(frames),
   };
+  framesCache.set(cacheKey, result);
+  while (framesCache.size > 12) {
+    const oldest = framesCache.keys().next().value;
+    if (oldest == null) break;
+    framesCache.delete(oldest);
+  }
+  return result;
 }

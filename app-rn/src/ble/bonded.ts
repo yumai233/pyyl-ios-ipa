@@ -40,3 +40,18 @@ export async function listBondedDevices(): Promise<BondedDevice[]> {
     return [];
   }
 }
+
+/**
+ * FX-2712：Android 上尽力尝试解除系统配对（BluetoothDevice.removeBond 是隐藏 API，原生侧用反射）。
+ * 失败/没有模块（iOS 没有公开解绑 API）都安静返回 false，绝不阻止本地遗忘。
+ */
+export async function unpairBondedDevice(id: string): Promise<boolean> {
+  try {
+    const mod = (NativeModules as Record<string, any>).BondedBle;
+    if (!mod || typeof mod.removeBond !== 'function') return false;
+    const ok = await mod.removeBond(String(id || ''));
+    return ok === true;
+  } catch {
+    return false;
+  }
+}

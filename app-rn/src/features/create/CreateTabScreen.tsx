@@ -11,6 +11,8 @@ import type {Draft, EditorDesign} from '../../domain/types';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Button} from '../../ui/Button';
+import {HeaderPill} from '../../ui/HeaderPill';
+import {openFollowTarget, DEFAULT_FOLLOW_CONFIG} from '../../app/follow-links';
 import {Icon} from '../../ui/Icon';
 import {Sheet} from '../../ui/Sheet';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
@@ -31,10 +33,11 @@ import {legacyLayersToEditorDesign} from '../../engine/packageFormat.mjs';
 import {saveSourceSnapshot} from '../../data/local/sourceSnapshot';
 import {downloadBytesWithProgress} from '../../data/local/downloadBytes';
 import {decodeBase64} from '../../data/local/base64';
-import {isFullDesign, openDraftInEditor, openMarketDesignAsDraft} from '../editor/openAsEditor';
+import {isFullDesign, openDraftInEditor} from '../editor/openAsEditor';
 import {mark} from '../../app/breadcrumb';
 import {materializeDesignAssets} from '../../data/local/materialize';
-import {useDataSource} from '../../app/providers/DataSourceProvider';
+import {useAccount} from '../../app/providers/AccountProvider';
+import {readShowFullEditor} from '../../data/local/uiPrefs';
 import {entriesFromSourceFiles, dataUrlBytes} from '../../data/remote/officialEntries';
 import {bleSession} from '../../ble/session';
 import {PUBLISH_MODELS} from '../../domain/publishModels';
@@ -149,61 +152,67 @@ const DraftCard = React.memo(function DraftCard({
   const advanced = d.editorMode === 'advanced';
   const elementCount = d.elements ?? 0;
   return (
-    <Pressable
-      onPress={() => {
-        if (selectMode) {
-          onToggleSelect(d.id);
-          return;
-        }
-        onOpen(d);
-      }}
-      onLongPress={() => onLongPress(d.id)}
-      scaleTo={0.985}
-      style={[styles.draftCard, {width: cardWidth}, selectMode && selected && {borderWidth: 2, borderColor: colors.accent}]}>
-      {selectMode ? (
-        <View style={[styles.selectMark, selected && styles.selectMarkOn]}>
-          {selected ? <Icon name="check" size={15} color="onAccent" /> : null}
-        </View>
-      ) : null}
-      <View style={styles.draftPreview}>
-        {d.coverUri ? (
-          <Image
-            source={{uri: d.coverUri}}
-            style={{width: previewSize, height: previewSize, borderRadius: previewSize / 2}}
-            resizeMode="cover"
-            fadeDuration={0}
-          />
-        ) : (
-          <View
-            style={{
-              width: previewSize,
-              height: previewSize,
-              borderRadius: previewSize / 2,
-              backgroundColor: colors.panel2,
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}>
-            <Icon name={advanced ? 'sliders' : 'dial'} size={26} color="muted2" />
+    /* FX-2708：卡片本体与「⋯」改成兄弟节点（不再嵌套 Pressable）——
+       以前「⋯」嵌在卡片 Pressable 里，点它时常连同外层卡片一起触发 onPress，
+       直接进了编辑器，菜单根本打不开。 */
+    <View style={{width: cardWidth}}>
+      <Pressable
+        onPress={() => {
+          if (selectMode) {
+            onToggleSelect(d.id);
+            return;
+          }
+          onOpen(d);
+        }}
+        onLongPress={() => onLongPress(d.id)}
+        scaleTo={0.985}
+        style={[styles.draftCard, selectMode && selected && {borderWidth: 2, borderColor: colors.accent}]}>
+        {selectMode ? (
+          <View style={[styles.selectMark, selected && styles.selectMarkOn]}>
+            {selected ? <Icon name="check" size={15} color="onAccent" /> : null}
           </View>
-        )}
-      </View>
+        ) : null}
+        <View style={styles.draftPreview}>
+          {d.coverUri ? (
+            <Image
+              source={{uri: d.coverUri}}
+              style={{width: previewSize, height: previewSize, borderRadius: previewSize / 2}}
+              resizeMode="cover"
+              fadeDuration={0}
+            />
+          ) : (
+            <View
+              style={{
+                width: previewSize,
+                height: previewSize,
+                borderRadius: previewSize / 2,
+                backgroundColor: colors.panel2,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}>
+              <Icon name={advanced ? 'sliders' : 'dial'} size={26} color="muted2" />
+            </View>
+          )}
+        </View>
+        <Text variant="secondary" weight="600" numberOfLines={1} style={styles.draftName}>
+          {d.name}
+        </Text>
+        <Text variant="label" color="muted2" numberOfLines={1}>
+          {advanced ? '完整编辑器' : '简易编辑器'} · {elementCount} 个元素
+        </Text>
+        <Text variant="label" color="muted2">
+          {dateText(d.updatedAt)} · {target.label}
+        </Text>
+      </Pressable>
       <Pressable
         onPress={() => openMenu(d)}
         scaleTo={0.9}
+        hitSlop={10}
         style={styles.draftMore}
         accessibilityLabel="草稿菜单：重命名 / 编辑 / 删除">
         <Icon name="more" size={16} color="muted2" />
       </Pressable>
-      <Text variant="secondary" weight="600" numberOfLines={1} style={styles.draftName}>
-        {d.name}
-      </Text>
-      <Text variant="label" color="muted2" numberOfLines={1}>
-        {advanced ? '完整编辑器' : '简易编辑器'} · {elementCount} 个元素
-      </Text>
-      <Text variant="label" color="muted2">
-        {dateText(d.updatedAt)} · {target.label}
-      </Text>
-    </Pressable>
+    </View>
   );
 });
 
@@ -220,7 +229,9 @@ export function CreateTabScreen({
   const nav = useNavigation<Nav>();
   const insets = useSafeAreaInsets();
   const {width, height} = useWindowDimensions();
-  const {repo} = useDataSource();
+  const account = useAccount();
+  /* FX-2711：完整编辑器默认隐藏，只有开发者模式里手动打开后才在创作中心显示入口。 */
+  const [showFullEditor, setShowFullEditor] = useState(false);
   const [drafts, setDrafts] = useState<DraftMeta[]>([]);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<'recent' | 'name'>('recent');
@@ -250,6 +261,8 @@ export function CreateTabScreen({
     }
   }, [embedded, onClose]);
   const [galleryOpen, setGalleryOpen] = useState(false);
+  /* M 屏官方表盘强制移植到 A 屏前的说明弹窗（FX-2709）。 */
+  const [mipWarnFor, setMipWarnFor] = useState<GalleryItem | null>(null);
   /* FX-2308：模板/官方表盘打开统一进简易编辑器的第 1 步（选表）。 */
   type EditorChoice = {
     id: string;
@@ -284,6 +297,8 @@ export function CreateTabScreen({
   const [openingEditor, setOpeningEditor] = useState(false);
   const openingEditorRef = useRef(false);
   const galleryReq = useRef(0);
+  /* FX-2711：未登录时点官方模板/官方表盘不读接口，直接弹登录；登录成功后自动打开刚才点的那个目录。 */
+  const pendingGalleryRef = useRef<'editable' | 'official' | null>(null);
   /* 2026-12-15（站长）：恢复机型切换 —— 官方模板/官方表盘下载前可以切机型（默认已连接手表，没有用 PACE 4）。
      FX-2706：列表展示 PUBLISH_MODELS 全部机型；同分辨率共用链接/内容的机型也各占一枚 chip，
      用 label 区分当前选中项（只按 targetId 高亮会把 PACE 3 / PACE 2 同时点亮）。 */
@@ -314,10 +329,14 @@ export function CreateTabScreen({
 
   useFocusEffect(
     useCallback(() => {
+      let alive = true;
+      void readShowFullEditor().then(v => {
+        if (alive) setShowFullEditor(v);
+      });
       /* FX-2676：浮层自己会在 visible 变 true 时刷新一次，这里不再重复读索引/对账。 */
-      if (embedded) return undefined;
+      if (embedded) return () => { alive = false; };
       void listDrafts().then(setDrafts);
-      return undefined;
+      return () => { alive = false; };
     }, [embedded]),
   );
 
@@ -345,6 +364,13 @@ export function CreateTabScreen({
 
   const openGallery = useCallback(
     async (kind: 'editable' | 'official', modelId = activeModelId, retried = false) => {
+      /* FX-2711：官方模板 / 官方表盘必须先登录引力号；未登录连目录都不请求。 */
+      if (!account.user) {
+        pendingGalleryRef.current = kind;
+        setLoginHint('请先登录引力号，再使用官方模板和官方表盘');
+        setLoginOpen(true);
+        return;
+      }
       const req = galleryReq.current + 1;
       galleryReq.current = req;
       /* 新一轮目录：丢掉上一轮的预览队列/半成品，避免旧请求继续占并发。 */
@@ -373,6 +399,7 @@ export function CreateTabScreen({
           if (needAccount) {
             /* 站长 2026-12-12：提示「请登录引力号后使用」，并直接弹登录卡片。 */
             setGalleryOpen(false);
+            pendingGalleryRef.current = kind;
             setLoginHint(String(res?.body?.message || '请登录引力号后使用'));
             setLoginOpen(true);
             return;
@@ -408,7 +435,7 @@ export function CreateTabScreen({
         if (req === galleryReq.current) setGalleryLoading(false);
       }
     },
-    [activeModelId],
+    [activeModelId, account.user],
   );
 
   /* 预览要带 Bearer：<Image> 不会带 token，滚到可见时才取。
@@ -476,6 +503,15 @@ export function CreateTabScreen({
   );
   const fetchPreviewRef = useRef(fetchPreview);
   fetchPreviewRef.current = fetchPreview;
+  /* FX-2709：封面空白根因 —— 官方目录 FlatList 放在全屏 Sheet 里时，onViewableItemsChanged
+     在部分机型上首次铺开不回调，预览队列一张都没入队，所有卡片永远停在骨架。
+     这里跟随当前已铺出的条目主动入队（仍受 4 并发 + 去重保护），不再单靠可见性回调。 */
+  useEffect(() => {
+    if (!galleryOpen || galleryLoading) return;
+    for (const item of galleryItems.slice(0, Math.min(galleryShown, 30))) {
+      fetchPreview(item);
+    }
+  }, [galleryOpen, galleryLoading, galleryItems, galleryShown, fetchPreview]);
   const viewabilityConfig = useRef({itemVisiblePercentThreshold: 10}).current;
   const onViewableItemsChanged = useRef(
     (info: {viewableItems: Array<{item: GalleryItem; isViewable?: boolean}>}) => {
@@ -498,6 +534,35 @@ export function CreateTabScreen({
         fonts: choice.fonts,
         aodBackgroundDataUrl: choice.aodBackgroundDataUrl,
       });
+      /* FX-2709：M 屏设备官方表盘原本没有息屏（AOD 覆盖全是隐藏墓碑）。
+         强制移植到 A 屏时必须真的有一份可编译的息屏文件：这里补一个默认息屏时间层 +
+         纯黑底，后续编译会照常产出 AODconfig / AODbg；用户仍可在第 5–7 步手动调整。 */
+      const convTarget = targetById(choice.targetId);
+      if (convTarget?.mip && !(Array.isArray(converted.aod?.layers) && converted.aod.layers.length)) {
+        converted.aod = {
+          ...(converted.aod || {}),
+          mode: 'custom',
+          backgroundColor: '#000000',
+          layers: [
+            {
+              id: 'aod-time-default',
+              kind: 'time',
+              name: '息屏时间',
+              x: 0.5,
+              y: 0.5,
+              scale: 1,
+              rotation: 0,
+              opacity: 1,
+              visible: true,
+              fontSize: 64,
+              color: '#FFFFFF',
+              align: 'center',
+              strokeWidth: 0,
+              text: 'HH:mm',
+            } as any,
+          ],
+        };
+      }
       /* FX-2237ba：转出来的字模帧还是 data URI —— 落成本机文件，避免几十 MB 在 JS 堆里。 */
       const simple = await materializeDesignAssets(converted);
       simple.id = choice.id;
@@ -505,6 +570,17 @@ export function CreateTabScreen({
       if (choice.coverUri) simple.coverUri = choice.coverUri;
       /* 一个元素都还原不出来时，别把用户丢进一张空白简易稿：直接进完整编辑器并说明原因。 */
       if (!simple.layers?.length) {
+        /* FX-2711：完整编辑器默认隐藏时，不再自动把普通用户丢进完整编辑器。 */
+        if (!showFullEditor) {
+          toast.show('这款表盘暂时无法用简易编辑器打开，请换一款试试。', 'err');
+          setGalleryOpen(false);
+          setModeOpen(false);
+          setEditorChoice(null);
+          setOpeningEditor(false);
+          openingEditorRef.current = false;
+          setImportingKey('');
+          return;
+        }
         toast.show('这款官方表盘的元素没法在简易编辑器里还原，已改用完整编辑器打开。', 'normal');
         setGalleryOpen(false);
         setModeOpen(false);
@@ -556,10 +632,17 @@ export function CreateTabScreen({
         toast.show(e instanceof Error ? `打开编辑器失败：${e.message}` : '打开编辑器失败', 'err');
       }
     })();
-  }, [afterClose, leaveOverlay, nav, toast]);
+  }, [afterClose, leaveOverlay, nav, showFullEditor, toast]);
 
-  const importItem = useCallback(
+  const runImportItem = useCallback(
     async (item: GalleryItem) => {
+      if (!account.user) {
+        pendingGalleryRef.current = catalog;
+        setGalleryOpen(false);
+        setLoginHint('请先登录引力号，再使用官方模板和官方表盘');
+        setLoginOpen(true);
+        return;
+      }
       setImportingKey(item.key);
       setImportingStage('download');
       try {
@@ -762,8 +845,26 @@ export function CreateTabScreen({
         if (!openingEditorRef.current) setImportingKey('');
       }
     },
-    [activeModelId, catalog, nav, targetLabel, toast, openChoiceInSimpleEditor],
+    [activeModelId, account.user, catalog, nav, targetLabel, toast, openChoiceInSimpleEditor],
   );
+
+  /* FX-2709：选了 M 屏（MIP）机型下载官方表盘时，先说明这是强制移植：
+     原表盘没有息屏，A 屏用户需要手动加/调整息屏，可能有 bug，并给「请联系我」。 */
+  const importItem = useCallback(
+    (item: GalleryItem) => {
+      if (targetById(activeModelId)?.mip) {
+        setMipWarnFor(item);
+        return;
+      }
+      void runImportItem(item);
+    },
+    [activeModelId, runImportItem],
+  );
+  const contactMe = useCallback(() => {
+    void openFollowTarget('douyin', DEFAULT_FOLLOW_CONFIG).then(result => {
+      if (!result.ok) toast.show(result.hint || '未能打开抖音', 'normal');
+    });
+  }, [toast]);
 
   const chooseFullEditor = useCallback(() => {
     const choice = editorChoice;
@@ -803,39 +904,75 @@ export function CreateTabScreen({
     openChoiceInSimpleEditor(choice);
   }, [editorChoice, openChoiceInSimpleEditor]);
 
-  /* 「外部链接」= 作品 key：草稿就继续草稿，市场作品就生成一份底稿，两条都只进简易 / 完整两个编辑器。 */
+  /* FX-2711：外部链接只接受高驰 COROS 官方表盘分享页（faq.coros.com/share/watchface?type=2…），
+     把链接交给服务端 import-share 下载并解析成设计稿；不再支持本站作品 key / 市场作品链接。 */
   const commitImportLink = useCallback(async () => {
     const raw = importText.trim();
     if (!raw) return;
-    const m = raw.match(/[#&]d=([^&]+)/);
-    let key = raw;
-    if (m) {
-      try { key = decodeURIComponent(m[1]); } catch {}
+    const cleaned = raw.replaceAll('\\&', '&');
+    const markdownUrl = /^\[[^\]]*\]\((https:\/\/[^\s)]+)\)$/.exec(cleaned)?.[1];
+    const candidate = markdownUrl ?? cleaned;
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(candidate);
+    } catch {
+      toast.show('只支持粘贴高驰 COROS 官方表盘分享链接', 'err');
+      return;
+    }
+    const validCorosLink =
+      parsedUrl.protocol === 'https:' &&
+      parsedUrl.hostname === 'faq.coros.com' &&
+      parsedUrl.pathname.replace(/\/$/, '') === '/share/watchface' &&
+      parsedUrl.searchParams.get('type') === '2';
+    if (!validCorosLink) {
+      toast.show('只支持粘贴高驰 COROS 官方表盘分享链接', 'err');
+      return;
+    }
+    if (!account.user) {
+      setImportLinkOpen(false);
+      setLoginHint('登录后才能从外部链接导入表盘');
+      setLoginOpen(true);
+      return;
     }
     setImportLinkOpen(false);
     setImportText('');
-    const draft = await drafts.find(d => d.id === key);
-    if (draft) {
-      leaveOverlay();
-      mark(`nav:${draft.editorMode === 'advanced' ? 'EditorPro' : 'Wizard'}:${draft.id}`);
-      nav.navigate(draft.editorMode === 'advanced' ? 'EditorPro' : 'Wizard', {designId: draft.id, fromCreate: true});
-      return;
-    }
     setImportBusy(true);
     try {
-      const remote = await repo.getDesign(key);
-      if (!remote) {
-        toast.show('没有找到这个作品', 'err');
-        return;
+      const res = await accountCall('POST', '/api/editor/import-share', {shareUrl: parsedUrl.toString()}, 120000);
+      if (res.status !== 200 || res.body?.ok !== true) {
+        throw new Error(String(res.body?.message || res.body?.code || '这份分享链接没读出来。'));
       }
-      leaveOverlay();
-      await openMarketDesignAsDraft(nav, remote);
+      const body = res.body as any;
+      const designRaw = body?.design as Record<string, any> | undefined;
+      if (!designRaw) throw new Error('返回里没有设计数据。');
+      const targetId = bleSession.connected?.target?.id || activeModelId || 'pace-4';
+      const bgDataUrl = typeof body?.background?.dataUrl === 'string' ? body.background.dataUrl : '';
+      const design = bgDataUrl
+        ? {...designRaw, targetId, background: {...(designRaw.background ?? {}), dataUri: bgDataUrl}}
+        : {...designRaw, targetId};
+      const aodBackgroundDataUrl =
+        typeof body?.aodBackground?.dataUrl === 'string' ? body.aodBackground.dataUrl : '';
+      const choice: EditorChoice = {
+        id: `coros-${Date.now().toString(36)}`,
+        targetId,
+        name: String(body?.name || designRaw.name || '导入的表盘'),
+        design,
+        sourceFiles: Array.isArray(body?.sourceFiles) ? (body.sourceFiles as any[]) : [],
+        fonts: Array.isArray(body?.fonts) ? (body.fonts as any[]) : [],
+        aodBackgroundDataUrl: aodBackgroundDataUrl || undefined,
+      };
+      openingEditorRef.current = true;
+      setOpeningEditor(true);
+      setImportingStage('prepare');
+      afterClose(() => openChoiceInSimpleEditor(choice));
     } catch (e) {
+      openingEditorRef.current = false;
+      setOpeningEditor(false);
       toast.show(e instanceof Error ? `导入失败：${e.message}` : '导入失败', 'err');
     } finally {
       setImportBusy(false);
     }
-  }, [drafts, importText, nav, repo, toast]);
+  }, [account.user, activeModelId, afterClose, openChoiceInSimpleEditor, toast]);
 
   /* FX-2175：ZIP 在创作中心里导入，这里直接解析，
      完整设计 → 完整编辑器，简易设计 → 简易编辑器；不再经过第三个编辑器。
@@ -1084,6 +1221,19 @@ export function CreateTabScreen({
     />
   ), [cardWidth, previewSize, selectMode, selected, openDraft, toggleSelectDraft, longPressDraft, openDraftMenu]);
 
+  /* FX-2711：点「开始创作」默认直接进简易编辑器（Wizard），不再先弹编辑器选择；
+     只有开发者在设置 → 开发者模式里手动打开「显示完整编辑器」后，才弹出含完整编辑器的选择。 */
+  const startCreate = useCallback(() => {
+    if (showFullEditor) {
+      setModeOpen(true);
+      return;
+    }
+    leaveOverlay();
+    mark('nav:Wizard:new');
+    /* FX-2667：新建空白简易稿也带上当前选的机型（发布默认机型跟表盘自己的目标走）。 */
+    nav.navigate('Wizard', {fromCreate: true, targetId: bleSession.connected?.target?.id || activeModelId});
+  }, [showFullEditor, leaveOverlay, nav, activeModelId]);
+
   const headH = 58;
   return (
     <Animated.View style={{flex: 1}}>
@@ -1098,37 +1248,29 @@ export function CreateTabScreen({
             </Text>
           </View>
           {selectMode ? (
-            <View style={{flexDirection: 'row', gap: 8}}>
-              <Pressable
+            <View style={styles.headActions}>
+              <HeaderPill
+                label={selected.length === list.length ? '取消全选' : '全选'}
                 onPress={() => {
                   const ids = list.map(d => d.id);
                   setSelected(prev => (prev.length === ids.length ? [] : ids));
                 }}
-                style={styles.homePill}>
-                <Text variant="label" weight="600" color="muted">
-                  {selected.length === list.length ? '取消全选' : '全选'}
-                </Text>
-              </Pressable>
-              <Pressable onPress={() => {setSelectMode(false); setSelected([]);}} style={styles.homePill}>
-                <Text variant="label" weight="600" color="muted">取消</Text>
-              </Pressable>
-              <Pressable
+              />
+              <HeaderPill label="取消" onPress={() => {setSelectMode(false); setSelected([]);}} />
+              <HeaderPill
+                label={`删除 ${selected.length}`}
+                tone="danger"
                 onPress={() => confirmDelete(selected, `已选的 ${selected.length} 份草稿`)}
-                style={styles.homePill}>
-                <Text variant="label" weight="700" color="err">删除 {selected.length}</Text>
-              </Pressable>
+              />
             </View>
           ) : (
-            <View style={{flexDirection: 'row', gap: 8}}>
+            <View style={styles.headActions}>
               {drafts.length ? (
-                <Pressable onPress={() => setSelectMode(true)} scaleTo={0.94} style={styles.homePill}>
-                  <Icon name="check" size={14} color="muted" />
-                  <Text variant="label" weight="600" color="muted" style={styles.homePillText}>
-                    选择
-                  </Text>
-                </Pressable>
+                <HeaderPill label="选择" icon="check" onPress={() => setSelectMode(true)} />
               ) : null}
-              <Pressable
+              <HeaderPill
+                label={embedded ? '关闭' : '回表盘页'}
+                icon={embedded ? 'close' : 'dial'}
                 onPress={() => {
                   if (embedded) {
                     onClose?.();
@@ -1136,13 +1278,7 @@ export function CreateTabScreen({
                   }
                   nav.navigate('Tabs', {screen: 'Home'});
                 }}
-                scaleTo={0.94}
-                style={styles.homePill}>
-                <Icon name={embedded ? 'close' : 'dial'} size={14} color="muted" />
-                <Text variant="label" weight="600" color="muted" style={styles.homePillText}>
-                  {embedded ? '关闭' : '回表盘页'}
-                </Text>
-              </Pressable>
+              />
             </View>
           )}
       </View>
@@ -1164,10 +1300,10 @@ export function CreateTabScreen({
           <>
 
         <Pressable
-          onPress={() => setModeOpen(true)}
+          onPress={startCreate}
           scaleTo={0.985}
           style={styles.startBanner}
-          accessibilityLabel="开始创作：简易编辑器或完整编辑器">
+          accessibilityLabel="开始创作">
           <View style={styles.startIcon}>
             <Icon name="plus" size={22} color="onAccent" strokeWidth={2.2} />
           </View>
@@ -1176,7 +1312,7 @@ export function CreateTabScreen({
               开始创作
             </Text>
             <Text variant="label" color="onAccent" style={styles.startSub}>
-              简易编辑器 / 完整编辑器
+              选机型、挑元素，马上做一块表盘
             </Text>
           </View>
         </Pressable>
@@ -1226,18 +1362,16 @@ export function CreateTabScreen({
             <Text variant="caption" color="muted2" align="center">
               {query ? '没有匹配的草稿。' : '还没有草稿。点上面的「开始创作」做第一块表。'}
             </Text>
-            <Button label="开始创作" variant="secondary" onPress={() => setModeOpen(true)} />
+            <Button label="开始创作" variant="secondary" onPress={startCreate} />
           </View>
         }
         renderItem={renderDraft}
       />
 
-      {/* 「新建表盘」只有两套编辑器：简易编辑器 / 完整编辑器。
-          「从空白一步一步开始」「从模板开始」「修改官方表盘」这些说法全部去掉 ——
-          模板与官方表盘是**素材来源**，放在下面的「从外部导入 → 官方模板与表盘」里，
-          挑完再用「用哪个编辑器打开？」问一次，全 App 也只有那两套。 */}
-      <Sheet visible={modeOpen} onClose={() => setModeOpen(false)} heightRatio={0.52}>
-        {modeOpen ? (
+      {/* FX-2711：完整编辑器默认隐藏，只有开发者在设置里打开开关才会弹这个选择；
+          否则「开始创作」直接进简易编辑器（Wizard）。 */}
+      <Sheet visible={modeOpen && showFullEditor} onClose={() => setModeOpen(false)} heightRatio={0.52}>
+        {modeOpen && showFullEditor ? (
           <>
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">
@@ -1320,7 +1454,7 @@ export function CreateTabScreen({
             从哪里开始
           </Text>
           <Text variant="caption" color="muted" style={styles.sheetHint}>
-            选好来源后，用简易 / 完整编辑器打开。
+            选好来源后，直接进编辑器打开。
           </Text>
           <View style={styles.importPickList}>
             {[
@@ -1349,7 +1483,7 @@ export function CreateTabScreen({
               {
                 key: 'link',
                 label: '外部链接',
-                hint: '分享链接 / 作品 key',
+                hint: '高驰官方分享链接',
                 icon: 'cloud' as const,
                 run: () => {
                   setImportPickOpen(false);
@@ -1445,12 +1579,12 @@ export function CreateTabScreen({
             从外部链接导入
           </Text>
           <Text variant="caption" color="muted" style={styles.sheetHint}>
-            粘贴 COROS 分享链接，或本站作品 key（例如 https://pyyl.club/#d=xxx）。
+            粘贴高驰 COROS 官方表盘分享链接（faq.coros.com/share/watchface），其他链接不支持。
           </Text>
           <TextInput
             value={importText}
             onChangeText={setImportText}
-            placeholder="作品链接 / key"
+            placeholder="粘贴 COROS 分享链接"
             placeholderTextColor={colors.muted2}
             autoCapitalize="none"
             style={styles.importLinkInput}
@@ -1481,10 +1615,10 @@ export function CreateTabScreen({
                 <Text variant="label" weight="700" color="muted2" style={styles.betaText}>beta 版</Text>
               </View>
               <Text variant="label" color="muted2">
-                挑完再用简易 / 完整编辑器打开
+                挑完直接进编辑器打开
               </Text>
             </View>
-            <Button label="关闭" variant="ghost" size="small" onPress={() => setGalleryOpen(false)} />
+            <HeaderPill label="关闭" onPress={() => setGalleryOpen(false)} />
           </View>
           {/* 2026-12-15（站长）：恢复官方目录的机型切换 —— 切机型后按该机型重新拉官方模板/官方表盘。 */}
           <View style={styles.galleryModelBar}>
@@ -1573,7 +1707,15 @@ export function CreateTabScreen({
                   style={[styles.galleryCard, {width: galleryTile}]}>
                   <View style={[styles.galleryImgBox, {height: galleryTile - 12}]}>
                     {item.previewUrl ? (
-                      <Image source={{uri: item.previewUrl}} style={styles.galleryImg} resizeMode="contain" />
+                      <Image
+                        source={{uri: item.previewUrl}}
+                        style={styles.galleryImg}
+                        resizeMode="contain"
+                        onError={() => {
+                          previewPending.current.set(item.key, {previewFailed: true});
+                          setGalleryItems(prev => prev.map(it => (it.key === item.key ? {...it, previewUrl: '', previewFailed: true} : it)));
+                        }}
+                      />
                     ) : item.previewFailed ? (
                       <View style={styles.galleryImgEmpty}>
                         <Icon name="dial" size={24} color="muted2" />
@@ -1609,8 +1751,9 @@ export function CreateTabScreen({
         <View style={styles.sheetBody}>
           <Text variant="headline" weight="700">用哪个编辑器打开？</Text>
           <Text variant="caption" color="muted" style={styles.sheetHint}>
-            简易编辑器是 8 步向导，逐步改这块表盘；完整编辑器直接进画布，所有键都能调。
+            简易编辑器是 8 步向导，逐步改这块表盘{showFullEditor ? '；完整编辑器直接进画布，所有键都能调' : ''}。
           </Text>
+          {showFullEditor ? (
           <Pressable
             onPress={chooseFullEditor}
             scaleTo={0.98}
@@ -1629,6 +1772,7 @@ export function CreateTabScreen({
             </View>
             <Icon name="chevronRight" size={16} color="muted2" />
           </Pressable>
+          ) : null}
           <Pressable
             onPress={chooseSimpleEditor}
             scaleTo={0.98}
@@ -1716,13 +1860,32 @@ export function CreateTabScreen({
           </>
         ) : null}
       </Sheet>
+      <Sheet visible={Boolean(mipWarnFor)} onClose={() => setMipWarnFor(null)} heightRatio={0.5}>
+        {mipWarnFor ? (
+          <View style={styles.sheetBody}>
+            <Text variant="headline" weight="700">这块表盘来自 M 屏设备</Text>
+            <Text variant="secondary" color="muted" style={styles.mipWarnText}>
+              如果你的手表是 A 屏，它原本没有息屏，需要你在编辑器里手动添加或调整息屏，不然表盘是没有息屏的。{'\n\n'}
+              这块表盘是通过强制移植的方式实现的，可能会出现各种 bug；如果有问题，请联系我。
+            </Text>
+            <View style={styles.importPickList}>
+              <Button label="继续导入" full onPress={() => { const it = mipWarnFor; setMipWarnFor(null); if (it) void runImportItem(it); }} />
+              <Button label="请联系我" variant="secondary" full onPress={contactMe} />
+              <Button label="取消" variant="ghost" full onPress={() => setMipWarnFor(null)} />
+            </View>
+          </View>
+        ) : null}
+      </Sheet>
       <AccountLoginSheet
         visible={loginOpen}
         hint={loginHint}
         onClose={() => setLoginOpen(false)}
         onLoggedIn={() => {
           setLoginOpen(false);
-          void openGallery(catalog, activeModelId);
+          const pending = pendingGalleryRef.current;
+          pendingGalleryRef.current = null;
+          /* 登录态刷新 + 登录卡片退场后再打开刚才点的官方目录（避免 iOS 连续 present 被吞）。 */
+          if (pending) setTimeout(() => void openGallery(pending, activeModelId), 560);
         }}
       />
       {openingEditor ? (
@@ -1772,6 +1935,7 @@ const styles = StyleSheet.create({
     borderColor: colors.line2,
   },
   selectMarkOn: {backgroundColor: colors.accent, borderColor: colors.accent},
+  headActions: {flexDirection: 'row', alignItems: 'center', gap: 8},
   homePill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1887,7 +2051,7 @@ const styles = StyleSheet.create({
   },
   /* FX-2237ap：没有封面时用静态占位，不再在列表里现算一张表盘。 */
   draftProEmpty: {backgroundColor: colors.panel2},
-  draftMore: {position: 'absolute', top: space.s, right: space.s, width: 28, height: 28, alignItems: 'center', justifyContent: 'center'},
+  draftMore: {position: 'absolute', top: space.s, right: space.s, width: 28, height: 28, alignItems: 'center', justifyContent: 'center', zIndex: 2},
   draftName: {marginBottom: 2},
   empty: {paddingVertical: space.xxl, alignItems: 'center', gap: space.m},
   sheetBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
@@ -1895,6 +2059,7 @@ const styles = StyleSheet.create({
   galleryBody: {flex: 1},
   sheetHint: {marginTop: 4, marginBottom: space.m},
   sheetGap: {marginTop: space.m},
+  mipWarnText: {marginTop: space.m, lineHeight: 21},
   importRow: {
     flexDirection: 'row',
     alignItems: 'center',

@@ -60,7 +60,28 @@ export type CompileOutcome = {
   archiveZip?: Uint8Array;
 };
 
-type FontSourceMap = Record<string, {kind: string; images: string[]; prebaked?: boolean}>;
+type FontSourceMap = Record<string, {kind: string; images: string[]; prebaked?: boolean; nativeHeight?: number}>;
+
+/** FX-2708：从 PNG dataURL 头（16..24 字节）读原始帧高——预览按「官方字模原始像素格子」贴图，
+ *  编译侧若按组件 fontSize 重新归一化会让画布带留白的字模缩小一圈（装表比预览小）。 */
+function dataUrlPngSize(dataUrl: string): {w: number; h: number} {
+  try {
+    const b64 = dataUrlBase64(String(dataUrl || ''));
+    if (!b64) return {w: 0, h: 0};
+    const bytes = decodeBase64(b64.slice(0, 40));
+    if (!bytes || bytes.length < 24) return {w: 0, h: 0};
+    if (!(bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47)) return {w: 0, h: 0};
+    const w = (((bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19]) >>> 0) || 0;
+    const h = (((bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23]) >>> 0) || 0;
+    return {w, h};
+  } catch {
+    return {w: 0, h: 0};
+  }
+}
+
+function dataUrlPngHeight(dataUrl: string): number {
+  return dataUrlPngSize(dataUrl).h;
+}
 
 type PackageFont = {id: string; frames: {name: string; bytes: Uint8Array}[]; pad?: number};
 
@@ -364,7 +385,12 @@ export async function buildFontPlan(
         }
       }
     }
-    const height = Math.max(8, Math.round(fontSize * (nestedOwnSize ? nestedK : k)));
+    const nativeHeight = Number((src as {nativeHeight?: number}).nativeHeight) || 0;
+    /* FX-2708：源模板/简易层官方字模的原始帧高（800 母版像素）才是预览绘制高度；
+       以前统一按 fontSize 归一，源帧画布带透明留白时可见字形被缩小一圈（装表比预览小）。 */
+    const height = nativeHeight > 0
+      ? Math.max(8, Math.round(nativeHeight * k))
+      : Math.max(8, Math.round(fontSize * (nestedOwnSize ? nestedK : k)));
     /* 2026-12-15（对账工具 tools/watchface-recon.mjs 实测）：App 以前的 normalizeFont 只做
        「每帧各自拉高到 height」，跟网页 ensureOfficialFonts 差了三件事：
          · 导入官方稿的 mask 字模（officialFont.mask=true）没有按亮度当 alpha 并染成组件颜色
@@ -373,6 +399,19 @@ export async function buildFontPlan(
          · 整族格子没有按源字形盒等比缩放（宽窄/字距和网页不一样）。
        现在这些参数逐项交给引擎，与网页 normalizeOfficialFont 同一条算式。 */
     const prebaked = src.prebaked === true;
+    /* FX-2708：随包已烘焙帧本身就是目标屏像素（FX-2707 写入），再按 fontSize 归一会被二次缩小。 */
+    if (prebaked) {
+      const size = dataUrlPngSize(src.images[0]);
+      if (size.h > 0 && size.w > 0) {
+        officialFonts[key] = {
+          kind: String(official?.kind || src.kind || 'digits'),
+          dataUrls: src.images,
+          w: size.w,
+          h: size.h,
+        };
+        continue;
+      }
+    }
     const importedFont = !prebaked && String(official?.source || '') === 'zip-import';
     const colorOk = /^#[0-9a-f]{6}$/i.test(String(style.color || ''));
     const wantsRecolor = !prebaked && (official?.recolor === true || (importedFont && official?.mask === true));
@@ -620,6 +659,7 @@ async function collectSimpleFontSources(design: EditorDesignLike): Promise<FontS
         if (url) images.push(url);
       }
       if (!images.length) continue;
+      const actual = dataUrlPngHeight(images[0]);
       /* FX-2665：简易日期层会拆成 <id>-month / -day / -weekday / 文字；官方字模键要按每个
          实际组件 id 登记、且只落到用途匹配的组件上（星期字模只给 weekday，数字字模给月/日）。
          以前只登记 layer.id：拆开的组件拿不到帧，或整层被错种类字模顶掉 → 表上退回内置小字模。 */
@@ -636,7 +676,10 @@ async function collectSimpleFontSources(design: EditorDesignLike): Promise<FontS
            息屏仍贴亮屏那套字模。 */
         const sourceKey = scope === 'aod' ? `${key}:aod` : key;
         if (scope === 'light' || !sources[sourceKey]) {
-          sources[sourceKey] = {kind: fontKind, images};
+          /* FX-2708：简易编辑器的官方字模预览按原始帧像素格子绘制（与 fontSize 无关）；
+             编译端必须沿用同一高度，否则源模板字模画布带留白时会被缩到 fontSize ⇒ 装表缩小。 */
+          const nativeHeight = actual || Number(font.h) || Number(font.frames?.[0]?.h) || 0;
+          sources[sourceKey] = {kind: fontKind, images, ...(nativeHeight > 0 ? {nativeHeight} : null)};
         }
       }
     }
@@ -925,6 +968,7 @@ export async function compileSimpleDesign(
         slotIconImages: Object.fromEntries(slotImageByKey),
         extraFontSources,
         customBatteryFrames: customBatteryFramesOfDesign(design),
+        simpleNativeOfficialFonts: true,
         ...(hybridAssets.length ? {extraAssets: hybridAssets} : null),
       });
     }
@@ -1258,16 +1302,25 @@ function collectFullFontSources(
   design: Record<string, any>,
   project: FullProject,
   extra?: {id?: string; frames?: {dataUrl?: string; w?: number; h?: number}[]},
+  nativeTemplateFonts = false,
 ): FontSourceMap {
   const sources: FontSourceMap = {};
   try {
     const resolved = resolveImportSourceAssets({design, entries: project.entries as any}) as {
-      officialFonts?: Record<string, {kind?: string; images?: string[]}>;
+      officialFonts?: Record<string, {kind?: string; images?: string[]; w?: number; h?: number}>;
     };
     for (const [key, entry] of Object.entries(resolved.officialFonts || {})) {
       const images = Array.isArray(entry?.images) ? entry.images.map(String).filter(Boolean) : [];
       if (!images.length) continue;
-      sources[key] = {kind: String(entry?.kind || 'digits'), images};
+      /* FX-2708：简易编辑器预览直接用源模板原始帧像素格子（entry.w/h）；编译侧同样保留原始帧高。 */
+      const nativeHeight = nativeTemplateFonts
+        ? (dataUrlPngHeight(images[0]) || Number(entry?.h) || 0)
+        : 0;
+      sources[key] = {
+        kind: String(entry?.kind || 'digits'),
+        images,
+        ...(nativeHeight > 0 ? {nativeHeight} : null),
+      };
     }
   } catch {
     /* 没有源包素材就继续用外部字模（例如编辑器里选的官方字库）。 */
@@ -1275,10 +1328,19 @@ function collectFullFontSources(
   if (extra?.id && Array.isArray(extra.frames) && extra.frames.length) {
     const images = extra.frames.map(frame => String(frame?.dataUrl || '')).filter(Boolean);
     if (images.length) {
+      const nativeHeight = nativeTemplateFonts
+        ? (dataUrlPngHeight(images[0]) || Number(extra.frames[0]?.h) || 0)
+        : 0;
       for (const component of design.components || []) {
         if (String(component?.style?.officialFont?.id || '') === String(extra.id)) {
           const id = String(component.id || '');
-          if (id && !sources[id]) sources[id] = {kind: String(component?.style?.officialFont?.kind || 'digits'), images};
+          if (id && !sources[id]) {
+            sources[id] = {
+              kind: String(component?.style?.officialFont?.kind || 'digits'),
+              images,
+              ...(nativeHeight > 0 ? {nativeHeight} : null),
+            };
+          }
         }
       }
     }
@@ -1747,6 +1809,8 @@ export async function compileFullProject(
     customBatteryFrames?: Map<string, string[]>;
     /** FX-2707：让引擎把编译生成的 COROS 表盘 ZIP 一并回传（反馈附件用）。 */
     includeArchive?: boolean;
+    /** FX-2708：简易编辑器预览按原始帧像素贴图；开启后官方字模保留原始帧高（不按 fontSize 缩放）。 */
+    simpleNativeOfficialFonts?: boolean;
   } = {},
 ): Promise<CompileOutcome> {
   const normalizedTarget = normalizeTargetId(targetId);
@@ -1796,13 +1860,18 @@ export async function compileFullProject(
   const hasSourceTemplate = /^\d{1,20}$/.test(srcTemplateId);
 
   onProgress?.(null, '正在生成字模…');
-  const fontSources = collectFullFontSources(clean, cleanProject, options.extraOfficialFont);
+  const fontSources = collectFullFontSources(clean, cleanProject, options.extraOfficialFont, options.simpleNativeOfficialFonts === true);
   /* FX-2665：简易稿图层上最新选/换的官方字模帧优先于源稿解析结果（同键覆盖），
      这样「在官方模板里给时间/星期/步数换官方字模」预览与安装用同一套帧。 */
   if (options.extraFontSources && typeof options.extraFontSources === 'object') {
     for (const [key, entry] of Object.entries(options.extraFontSources)) {
       if (!entry || !Array.isArray(entry.images) || !entry.images.length) continue;
-      fontSources[key] = {kind: String(entry.kind || 'digits'), images: entry.images.map(String)};
+      const nativeHeight = Number((entry as {nativeHeight?: number}).nativeHeight) || 0;
+      fontSources[key] = {
+        kind: String(entry.kind || 'digits'),
+        images: entry.images.map(String),
+        ...(nativeHeight > 0 ? {nativeHeight} : null),
+      };
     }
   }
   const fontPlan = await buildFontPlan(clean, fontSources, screen, !hasSourceTemplate, options.customBatteryFrames);

@@ -24,9 +24,10 @@
 import {bleSession, type ConnectedWatch} from './session';
 import type {ScannedDevice} from './transport';
 import {hasBlePermissions, requestBlePermissions} from './permissions';
-import {listKnownDevices, rememberDevice, type KnownDevice} from './knownDevices';
-import {listBondedDevices, isCorosLike} from './bonded';
-import {decideIdentity, rotatedSerialMatches} from './watchIdentity';
+import {listKnownDevices, rememberDevice, forgetDevice, type KnownDevice} from './knownDevices';
+import {unpairBondedDevice} from './bonded';
+import {decideIdentity, normalizeIdentity, normalizeSerial, rotatedSerialMatches} from './watchIdentity';
+import {forgetDeviceSlotFaces} from '../data/local/slotFaces';
 import {isCorosLoginRequiredError} from './protocol';
 
 /**
@@ -43,11 +44,30 @@ export function friendlyConnectError(error: unknown, deviceName = ''): string {
   if (/powered off|bluetooth.*(off|disabled)|BLE.*off|state.*off/i.test(raw)) {
     return `手机蓝牙没打开，连不上${label}。请先打开手机蓝牙，再点「重试上次的手表」。`;
   }
-  if (/COROS_LOGIN|AUTH_REQUIRED|没登录|需要先登录/i.test(raw)) {
+  if (/引擎舱|WebView|EngineHost/i.test(raw)) {
+    return `没连上${label}：本机认证引擎还没准备好或加载失败。请检查网络后重试；如果还不行，重启 App 再连。`;
+  }
+  if (/COROS_LOGIN|AUTH_REQUIRED|没登录|没有登录|需要先登录|未登录/i.test(raw)) {
     return `连接${label}需要先登录高驰账号（手表绑定认证）。请登录绑定这只手表的高驰账号，再重试。`;
   }
-  if (/AUTH_FAILED|认证|key|账号不|different|otherAccount|rejected/i.test(raw)) {
-    return `${label}没有通过高驰账号认证：它可能绑定了另一个高驰账号。请登录那只表绑定的账号；如果刚换过账号，先打开高驰 App 连一次这只表，再回来重试。`;
+  /* 0xA5 没回应/挑战超时先于「认证」兜底：文案里带「认证挑战」，以前会被误做成「绑定了另一个账号」。 */
+  if (/没有返回.*挑战|没有回应认证结果|A5\s*超时/i.test(raw)) {
+    return `没连上${label}：手表没有回应账号认证（0xA5 超时）。可能没开机、离手机太远，或正被另一台手机/高驰 App 占用。请把手表放在手机旁边，退出高驰 App、关掉另一台手机的蓝牙，再点「重试上次的手表」；如果还不行，点「扫描附近手表」重新找。`;
+  }
+  if (/另一个高驰账号|绑定的是另一个|otherAccount/i.test(raw)) {
+    return `${label}绑定了另一个高驰账号，没有通过高驰账号认证。请登录那只表绑定的账号；如果刚换过账号，先打开高驰 App 连一次这只表，再回来重试。`;
+  }
+  if (/没有保存账号密钥|还没有保存|0000|无密钥|noKey/i.test(raw)) {
+    return `${label}里还没有保存高驰账号密钥，暂时无法通过认证。请先用高驰 App 连接一次这只表，再回来重新登录高驰账号并重试。`;
+  }
+  if (/不一致|key\s*mismatch|密钥.*不同/i.test(raw)) {
+    return `${label}里保存的账号密钥和当前登录账号不一致。请重新登录这只表绑定的高驰账号；如果仍不行，先用高驰 App 连接一次这只表再回来重试。`;
+  }
+  if (/拒绝认证|不接受|拒绝了这个账号|signature|rejected|过期|失效|需要更新/i.test(raw)) {
+    return `${label}没有接受这次高驰账号认证：请先用高驰 App 连接一次这只表，确认登录的是绑定这只表的高驰账号，再回来重试。`;
+  }
+  if (/AUTH_FAILED|认证/i.test(raw)) {
+    return `${label}没有通过高驰账号认证。请确认手机里登录的是绑定这只手表的高驰账号；如果刚换过账号，先打开高驰 App 连一次这只表，再回来重试。`;
   }
   if (/超时|timeout|timed out/i.test(raw)) {
     return `没连上${label}：可能没开机、离手机太远，或正被另一台手机/高驰 App 占用。请把手表放在手机旁边，退出高驰 App、关掉另一台手机的蓝牙，再点「重试上次的手表」；如果还不行，点「扫描附近手表」重新找。`;
@@ -84,7 +104,8 @@ export type ConnectionSnapshot = {
 
 type Listener = () => void;
 
-const SCAN_WINDOW_MS = 12_000;
+/** FX-2712（对齐 C-LINK）：每轮扫描固定 8 秒，只认实时广播的 COROS 设备。 */
+const SCAN_WINDOW_MS = 8_000;
 /** FX-2667：静默自动重连的冷却窗口（启动 / 回前台 / 进设备页不重复轰炸蓝牙）。 */
 const SILENT_COOLDOWN_MS = 60_000;
 
@@ -105,6 +126,8 @@ class WatchConnection {
   private scanTimer: ReturnType<typeof setTimeout> | null = null;
   /* FX-2236：扫描结果批量刷新（每台设备一次 setState 会把扫描页卡死）。 */
   private pendingScanDevices: ScannedDevice[] = [];
+  /** FX-2712：本轮扫描实时广播结果（按 deviceId 去重，只存本轮的 COROS 设备）。 */
+  private scanDevices = new Map<string, ScannedDevice>();
   private scanFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastScanTap = 0;
   private lastSilentAt = 0;
@@ -164,6 +187,8 @@ class WatchConnection {
     if (!last) return null;
     const allowed = await hasBlePermissions().catch(() => false);
     if (!allowed) return null;
+    /* FX-2712：等权限期间如果用户刚「忘记这只表」，这里绝不能又把旧的闭包设备自动连回来。 */
+    if (!this.snapshot.known.some(k => normalizeIdentity(k.id) === normalizeIdentity(last.id))) return null;
     this.lastSilentAt = now;
     this.patch({autoConnecting: true, error: ''});
     try {
@@ -204,25 +229,37 @@ class WatchConnection {
       void bleSession.transport.disconnect().catch(() => {});
     }
 
+    if (this.scanFlushTimer) {
+      clearTimeout(this.scanFlushTimer);
+      this.scanFlushTimer = null;
+    }
+    this.pendingScanDevices = [];
+    this.scanDevices.clear();
     try {
       bleSession.transport.stopScan();
     } catch {}
     this.patch({scanning: true, scanElapsed: false, devices: [], error: '', identityMismatch: null});
+    const sortScanned = (rows: ScannedDevice[]) => rows
+      .slice()
+      .sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999))
+      .slice(0, 40);
     try {
       bleSession.transport.scan(
         d => {
-          if (this.snapshot.devices.some(x => x.id === d.id)) return;
-          if (this.pendingScanDevices.some(x => x.id === d.id)) return;
-          this.pendingScanDevices.push(d);
+          /* FX-2712（对齐 C-LINK）：只收本轮实时广播里名字以 COROS 开头的设备，
+             按 deviceId 去重并更新 RSSI；扫描列表不混系统 bonded / 历史 known。 */
+          if (!this.snapshot.scanning) return;
+          const name = String(d.name || '').trim();
+          if (!/^coros/i.test(name)) return;
+          this.scanDevices.set(d.id, {...d, name, coros: true, bonded: undefined});
+          this.pendingScanDevices.push({...d, name, coros: true});
           if (this.scanFlushTimer) return;
           this.scanFlushTimer = setTimeout(() => {
             this.scanFlushTimer = null;
-            const add = this.pendingScanDevices;
+            if (!this.snapshot.scanning) return;
+            const ordered = sortScanned([...this.scanDevices.values()]);
             this.pendingScanDevices = [];
-            if (!add.length) return;
-            const cur = this.snapshot;
-            const merged = [...cur.devices, ...add.filter(x => !cur.devices.some(y => y.id === x.id))];
-            this.patch({devices: merged});
+            this.patch({devices: ordered});
           }, 180);
         },
         msg => {
@@ -240,31 +277,6 @@ class WatchConnection {
       return true;
     }
 
-    /* FX-2226：已配对 / 正被高驰 App 连着的手表**不会广播**，扫描永远看不到。
-       把系统配对表补进来（带 MAC，可直接连），与 Link / 朋友那款软件同一做法。 */
-    void listBondedDevices().then(rows => {
-      if (!this.snapshot.scanning) return;
-      const cur = this.snapshot;
-      const next = [...cur.devices];
-      for (const d of rows) {
-        /* FX-2237ap：以前「已配对 + 当前连着」一律标成高驰 —— 站长那里一串乱码
-           蓝牙名（D3B8008236DC0002580700WP0）就混进了「只看高驰」。
-           现在只有名字真的像高驰（PACE / APEX / VERTIX / NOMAD / DURA / COROS）才算高驰；
-           其它已配对设备只在「显示全部」里出现。 */
-        const coros = isCorosLike(d.name);
-        if (!d.connected && !coros) continue;
-        if (next.some(x => x.id === d.id)) continue;
-        next.push({id: d.id, name: d.name || '已配对的手表', rssi: null, coros, bonded: true} as ScannedDevice);
-      }
-      /* FX-2232：附近设备可能上百个 —— 只看高驰优先，最多保留 40 条，避免列表卡死/闪退。 */
-      const ordered = next.slice().sort((x, y) => {
-        const bx = x.bonded || x.coros ? 1 : 0; const by = y.bonded || y.coros ? 1 : 0;
-        if (bx !== by) return by - bx;
-        return (y.rssi ?? -999) - (x.rssi ?? -999);
-      }).slice(0, 40);
-      if (ordered.length !== cur.devices.length || next.length !== cur.devices.length) this.patch({devices: ordered});
-    }).catch(() => {});
-
     if (this.scanTimer) clearTimeout(this.scanTimer);
     this.scanTimer = setTimeout(() => {
       this.scanTimer = null;
@@ -277,10 +289,25 @@ class WatchConnection {
   stopScan({elapsed = false}: {elapsed?: boolean} = {}): void {
     if (this.scanTimer) clearTimeout(this.scanTimer);
     this.scanTimer = null;
+    if (this.scanFlushTimer) {
+      clearTimeout(this.scanFlushTimer);
+      this.scanFlushTimer = null;
+    }
     try {
       bleSession.transport.stopScan();
     } catch {}
-    this.patch({scanning: false, scanElapsed: elapsed || this.snapshot.scanElapsed});
+    const finalDevices = elapsed
+      ? [...this.scanDevices.values()]
+          .slice()
+          .sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999))
+          .slice(0, 40)
+      : undefined;
+    this.pendingScanDevices = [];
+    this.patch({
+      scanning: false,
+      scanElapsed: elapsed || this.snapshot.scanElapsed,
+      ...(finalDevices ? {devices: finalDevices} : null),
+    });
   }
 
   /**
@@ -422,6 +449,100 @@ class WatchConnection {
 
   cancelIdentityMismatch(): void {
     this.patch({identityMismatch: null, error: ''});
+  }
+
+  /**
+   * FX-2712：真正的「停止连接」。
+   *   · 作废 connectSeq（正在等待的 connect() 回来会看到 stale()，不写 error/不弹失败）；
+   *   · 清 connectingId / connected / identityMismatch / error；
+   *   · stopScan + transport.cancelConnect()（cancelDeviceConnection 打断 connectToDevice 最长 15s 等待）
+   *     + bleSession.disconnect() 清会话；无论原生回调多晚回来，stale 门闸都会丢弃它。
+   */
+  cancelConnect(): void {
+    this.connectSeq += 1;
+    this.lastSilentAt = Date.now();
+    try {
+      this.stopScan();
+    } catch {}
+    if (this.scanFlushTimer) {
+      clearTimeout(this.scanFlushTimer);
+      this.scanFlushTimer = null;
+    }
+    this.pendingScanDevices = [];
+    this.scanDevices.clear();
+    this.patch({
+      connectingId: null,
+      autoConnecting: false,
+      identityMismatch: null,
+      error: '',
+      connected: null,
+    });
+    try {
+      void bleSession.transport.cancelConnect().catch(() => {});
+    } catch {}
+    void bleSession.disconnect().catch(() => {});
+  }
+
+  /**
+   * FX-2712：统一的「忘记这只手表」入口 —— 不只是删 known 一条：
+   *   取消连接/扫描 → 清 known（按 id + 归一化 serial）→ 清 conn.devices / identityMismatch / error / connected
+   *   → 清 slotFaces 缓存 → Android 尽力 removeBond（失败不影响本地遗忘）。
+   */
+  async forgetWatch(id: string, serial?: string): Promise<void> {
+    const rawId = String(id || '').trim();
+    const normId = normalizeIdentity(rawId);
+    const normSerial = normalizeSerial(serial || '');
+    const matches = (devId?: string, devSerial?: string) => {
+      const di = normalizeIdentity(devId || '');
+      return Boolean(
+        (normId && di && di === normId) ||
+        (normSerial && normalizeSerial(devSerial || '') === normSerial),
+      );
+    };
+    this.connectSeq += 1;
+    this.lastSilentAt = Date.now();
+    try {
+      this.stopScan();
+    } catch {}
+    if (this.scanFlushTimer) {
+      clearTimeout(this.scanFlushTimer);
+      this.scanFlushTimer = null;
+    }
+    this.pendingScanDevices = [];
+    this.scanDevices.clear();
+    const snap = this.snapshot;
+    const matchedKnown = snap.known.filter(k => matches(k.id, k.serialNumber));
+    const matchedDevices = snap.devices.filter(d => matches(d.id));
+    const ids = new Set<string>();
+    if (rawId) ids.add(rawId);
+    for (const k of matchedKnown) ids.add(k.id);
+    for (const d of matchedDevices) ids.add(d.id);
+    if (snap.connectingId && matches(snap.connectingId)) ids.add(snap.connectingId);
+    if (snap.connected && matches(snap.connected.id, snap.connected.info?.serialNumber)) ids.add(snap.connected.id);
+    /* 先同步内存态：设备页/连接面板/扫描列表点完立即消失。 */
+    this.patch({
+      devices: snap.devices.filter(d => !matches(d.id)),
+      known: snap.known.filter(k => !matches(k.id, k.serialNumber)),
+      connectingId: null,
+      autoConnecting: false,
+      identityMismatch: null,
+      error: '',
+      connected: null,
+    });
+    if (snap.connected || snap.connectingId || bleSession.connected || bleSession.transport.isConnected) {
+      try {
+        void bleSession.transport.cancelConnect().catch(() => {});
+      } catch {}
+      await bleSession.disconnect().catch(() => {});
+    }
+    const nextKnown = await forgetDevice(rawId, serial).catch(() => [] as KnownDevice[]);
+    this.patch({known: nextKnown});
+    await forgetDeviceSlotFaces([...ids]).catch(() => {});
+    /* Android：尽力尝试系统解除配对（隐藏 API 反射，失败静默）；iOS 无公开解绑 API，不调用。 */
+    for (const one of ids) {
+      if (!/^[0-9A-F:]{17}$/i.test(one)) continue;
+      void unpairBondedDevice(one).catch(() => {});
+    }
   }
 
   async disconnect(): Promise<void> {

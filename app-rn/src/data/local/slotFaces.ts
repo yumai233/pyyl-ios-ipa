@@ -124,9 +124,23 @@ export async function rememberSlotFace(
   return entry;
 }
 
-/** 断开/忘记这只表时清掉（目前 UI 没有入口，留给以后）。 */
-export async function forgetDeviceSlotFaces(deviceId: string): Promise<void> {
+/** FX-2712：断开/忘记这只表时彻底清掉槽位缓存（含同身份不同大小写/冒号的 key 与封面文件）。 */
+export async function forgetDeviceSlotFaces(deviceIds: string | string[]): Promise<void> {
+  const ids = (Array.isArray(deviceIds) ? deviceIds : [deviceIds])
+    .map(id => String(id || '').replace(/[^a-zA-Z0-9]/g, '').toLowerCase())
+    .filter(Boolean);
+  if (!ids.length) return;
   const all = await readAll();
-  delete all[deviceId];
-  await kv.set(KEY, all);
+  let changed = false;
+  for (const key of Object.keys(all)) {
+    const norm = key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    if (!ids.includes(norm)) continue;
+    const list = Array.isArray(all[key]) ? all[key] : [];
+    for (const item of list) {
+      if (item?.coverPath) await RNFS.unlink(item.coverPath).catch(() => {});
+    }
+    delete all[key];
+    changed = true;
+  }
+  if (changed) await kv.set(KEY, all);
 }

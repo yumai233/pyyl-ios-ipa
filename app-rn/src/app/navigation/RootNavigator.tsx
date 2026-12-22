@@ -27,7 +27,6 @@ import {WizardScreen} from '../../features/editor/WizardScreen';
 import {DeviceScreen} from '../../features/device/DeviceScreen';
 import {InstallScreen} from '../../features/install/InstallScreen';
 import {ProfileScreen} from '../../features/profile/ProfileScreen';
-import {CreateOverlay} from '../../features/create/CreateOverlay';
 import {CreateTabScreen} from '../../features/create/CreateTabScreen';
 import {IosNativeTabBar} from './NativeTabBar';
 import {DraftsScreen} from '../../features/drafts/DraftsScreen';
@@ -110,7 +109,7 @@ const FLOATING_BAR_HEIGHT = nav.height;
  * FX-2700：iOS 已完全换成原生 UITabBar（见 NativeTabBar.tsx / PyylNativeTabBar.m），
  * 这一段只在 Android 上渲染，不再保留 iOS 自绘分支。
  */
-function AndroidAppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps & {onOpenCreate: () => void}) {
+function AndroidAppTabBar({state, navigation}: BottomTabBarProps) {
   const insets = useSafeAreaInsets();
   const {width} = useWindowDimensions();
   const [tabPulse, setTabPulse] = React.useState(0);
@@ -167,7 +166,7 @@ function AndroidAppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps &
       <View pointerEvents="box-none" style={[styles.barFabSlot, {bottom: fabBottom}]}>
         {textChildren(
           <Pressable
-            onPress={onOpenCreate}
+            onPress={() => navigation.navigate('Create' as never)}
             containerStyle={styles.centerFab}
             style={styles.centerFabInner}
             accessibilityLabel="创作">
@@ -180,9 +179,9 @@ function AndroidAppTabBar({state, navigation, onOpenCreate}: BottomTabBarProps &
 }
 
 /** 底栏入口：iOS = 原生 UITabBar；Android = 原自绘胶囊（Android 外观不变）。 */
-function AppTabBar(props: BottomTabBarProps & {onOpenCreate: () => void}) {
+function AppTabBar(props: BottomTabBarProps) {
   if (Platform.OS === 'ios') {
-    return <IosNativeTabBar state={props.state} navigation={props.navigation} onOpenCreate={props.onOpenCreate} />;
+    return <IosNativeTabBar state={props.state} navigation={props.navigation} />;
   }
   return <AndroidAppTabBar {...props} />;
 }
@@ -226,8 +225,9 @@ function SettingsScreenWithVersion() {
 /* FX-2676（站长：点加号 / 创作中心卡死）：底栏导航器与加号浮层状态彻底拆开。
    以前 launch 状态放在 Tabs 里，点加号 setLaunch 会让 Tabs 重渲染 ⇒ Tab.Navigator 的
    tabBar / screenOptions 全部换新引用 ⇒ 所有常驻 tab 页跟着重渲染，首页大列表同步阻塞 JS 3~4 秒。
-   现在 TabShell 用 React.memo + 稳定回调，launch 变化只渲染 CreateOverlay，不动任何 tab 页。 */
-const TabShell = React.memo(function TabShell({initialTab, onOpenCreate}: {initialTab?: keyof TabParamList; onOpenCreate: () => void}) {
+   现在 TabShell 用 React.memo + 稳定导航：FX-2709 起创作中心就是真实 Create tab，
+   不再有浮层或 launch 状态，切换只更新选中路由，不动其它常驻 tab 页。 */
+const TabShell = React.memo(function TabShell({initialTab}: {initialTab?: keyof TabParamList}) {
   return (
       <Tab.Navigator
         initialRouteName={initialTab}
@@ -241,7 +241,7 @@ const TabShell = React.memo(function TabShell({initialTab, onOpenCreate}: {initi
           lazy: false,
           freezeOnBlur: false,
         }}
-        tabBar={props => <AppTabBar {...props} onOpenCreate={onOpenCreate} />}>
+        tabBar={props => <AppTabBar {...props} />}>
         <Tab.Screen name="Home" component={HomeTab} options={{title: '表盘'}} />
         <Tab.Screen name="Engage" component={EngageTab} options={{title: '社区'}} />
         <Tab.Screen
@@ -258,15 +258,9 @@ const TabShell = React.memo(function TabShell({initialTab, onOpenCreate}: {initi
 });
 
 function Tabs({initialTab}: {initialTab?: keyof TabParamList}) {
-  const [launch, setLaunch] = React.useState(false);
-  const openCreate = React.useCallback(() => setLaunch(true), []);
-  const closeCreate = React.useCallback(() => setLaunch(false), []);
-  return (
-    <>
-      <TabShell initialTab={initialTab} onOpenCreate={openCreate} />
-      <CreateOverlay visible={launch} onClose={closeCreate} />
-    </>
-  );
+  /* FX-2709：创作中心不再走独立浮层（旧浮层没有底部 tab 栏，形态和 tab 页两套）。
+     任何入口都直接切到真实的 Create tab —— 底部 tab 栏始终在，画面统一。 */
+  return <TabShell initialTab={initialTab} />;
 }
 
 /* FX-2676：Tabs 屏幕组件必须是模块级常量 —— 以前写成内联 render 回调，

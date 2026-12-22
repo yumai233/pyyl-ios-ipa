@@ -181,10 +181,6 @@ export function CorosAccountCard() {
             {summary.problem.watch} · {whenOf(summary.problem.at)}
           </Text>
         </View>
-      ) : summary?.hasWatchKey ? (
-        <Text variant="label" color="muted2" style={styles.note}>
-          手表密钥保存在本机，不会过期；在 COROS App 里重新配对或重置手表后，需要重新登录获取新密钥。退出账号不会删它。
-        </Text>
       ) : null}
 
       <Modal transparent visible={menuOpen || open} animationType="fade" onRequestClose={closeOverlay}>

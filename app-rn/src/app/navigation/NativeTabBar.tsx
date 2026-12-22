@@ -45,8 +45,7 @@ export const NATIVE_TAB_BAR_CONTENT_HEIGHT = 49;
 export function IosNativeTabBar({
   state,
   navigation,
-  onOpenCreate,
-}: Pick<BottomTabBarProps, 'state' | 'navigation'> & {onOpenCreate: () => void}) {
+}: Pick<BottomTabBarProps, 'state' | 'navigation'>) {
   const insets = useSafeAreaInsets();
   const selectedKey = String(state.routes[state.index]?.name || 'Home');
 
@@ -54,10 +53,7 @@ export function IosNativeTabBar({
     (event: {nativeEvent: {key: string}}) => {
       const key = String(event?.nativeEvent?.key || '');
       if (!key) return;
-      if (key === 'Create') {
-        onOpenCreate();
-        return;
-      }
+      /* FX-2709：创作也切到真实 Create tab（不再弹无底栏的创作浮层）。 */
       const route = state.routes.find(item => item.name === key);
       if (!route) return;
       const tabEvent = navigation.emit({
@@ -69,7 +65,7 @@ export function IosNativeTabBar({
         navigation.navigate(route.name as never);
       }
     },
-    [navigation, onOpenCreate, state.routes],
+    [navigation, state.routes],
   );
 
   const items = useMemo(() => NATIVE_TAB_ITEMS, []);

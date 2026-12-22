@@ -1,6 +1,7 @@
+import {useFocusEffect} from '@react-navigation/native';
 import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Alert, BackHandler, Clipboard, Image, ScrollView, StyleSheet, View} from 'react-native';
+import {Alert, BackHandler, Clipboard, Image, ScrollView, StyleSheet, Switch, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -22,11 +23,14 @@ import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../.
 import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
 import {enforceCacheLimit, getCacheLimitMb} from '../../data/local/cachePolicy';
 import {photoDataUrl} from '../editor/panels/photoData';
+import {readShowFullEditor, writeShowFullEditor} from '../../data/local/uiPrefs';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
 const LIMIT_KEY = 'settings:cacheLimitMb';
-const DEV_KEY = 'settings:developerMode';
+/* FX-2711：完整编辑器默认不对用户开放，只有开发者模式里手动打开「显示完整编辑器」开关才显示。
+   开关 key 与读取/写入统一在 data/local/uiPrefs.ts；这里 re-export 给旧测试引用。 */
+export {SHOW_FULL_EDITOR_KEY} from '../../data/local/uiPrefs';
 
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 export function SettingsScreen({version}: {version: string}) {
@@ -37,19 +41,40 @@ export function SettingsScreen({version}: {version: string}) {
   const [usage, setUsage] = useState({files: 0, bytes: 0});
   const [devMode, setDevMode] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
+  const [showFullEditor, setShowFullEditor] = useState(false);
   const versionTapsRef = useRef(0);
   const lastVersionTapRef = useRef(0);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
   const [guide, setGuide] = useState(false);
 
-  useEffect(() => {
-    void kv.get<boolean>(DEV_KEY).then(v => setDevMode(v === true));
-  }, []);
+  /* FX-2709：开发者模式不再持久化 —— 每次进设置都要重新连续点版本号 5 次才出现，
+     离开设置页就收回入口（避免旧版本留下的已开启状态一直露在外面）。 */
+  useFocusEffect(
+    useCallback(() => {
+      setDevMode(false);
+      setDevOpen(false);
+      versionTapsRef.current = 0;
+      return () => {
+        setDevMode(false);
+        versionTapsRef.current = 0;
+      };
+    }, []),
+  );
 
   useEffect(() => {
     void getCacheLimitMb().then(setLimit);
     void files.storageUsage().then(setUsage);
+    void readShowFullEditor().then(setShowFullEditor);
   }, []);
+
+  const toggleFullEditor = useCallback(
+    (next: boolean) => {
+      setShowFullEditor(next);
+      void writeShowFullEditor(next).catch(() => {});
+      toast.show(next ? '已开启完整编辑器入口' : '已隐藏完整编辑器入口', 'ok');
+    },
+    [toast],
+  );
 
   const mb = (usage.bytes / (1024 * 1024)).toFixed(1);
   /* 2026-12-16（FX-2330）：按钮写着「复制公众号名」就真的写进剪贴板，不再只打开系统分享面板。 */
@@ -80,7 +105,6 @@ export function SettingsScreen({version}: {version: string}) {
     if (versionTapsRef.current >= 5) {
       versionTapsRef.current = 0;
       setDevMode(true);
-      void kv.set(DEV_KEY, true);
       toast.show('开发者模式已开启', 'ok');
     }
   }, [toast]);
@@ -134,30 +158,47 @@ export function SettingsScreen({version}: {version: string}) {
     return <OnboardingScreen onDone={() => setGuide(false)} />;
   }
   if (devOpen) {
+    const rowOptions: {id: FollowTargetId; label: string}[] = [
+      {id: 'wechat', label: '打开微信'},
+      {id: 'wechat-oa', label: '微信公众号（引导关注）'},
+      {id: 'douyin', label: '抖音主页'},
+    ];
     return (
       <View style={[styles.root, {paddingTop: insets.top}]}>
         <PageHeader title="开发者模式" onBack={() => setDevOpen(false)} />
         <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
-          <View style={styles.card}>
+          <Text variant="label" color="muted2" style={styles.devTopHint}>
+            仅在当前设置页临时可见；离开设置后会重新隐藏。
+          </Text>
+          <View style={styles.devCard}>
+            <View style={styles.devRowItem}>
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
+                  显示完整编辑器
+                </Text>
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
+                  默认关闭：关闭时点「开始创作」直接进简易编辑器；打开后才会出现完整编辑器入口
+                </Text>
+              </View>
+              <Switch
+                value={showFullEditor}
+                onValueChange={toggleFullEditor}
+                trackColor={{false: colors.line, true: colors.accent}}
+                thumbColor="#FFFFFF"
+                accessibilityLabel="显示完整编辑器"
+              />
+            </View>
             <Pressable
               onPress={() => {
-                const options: {id: FollowTargetId; label: string}[] = [
-                  {id: 'wechat', label: '打开微信' },
-                  {id: 'wechat-oa', label: '微信公众号（引导关注）'},
-                  {id: 'douyin', label: '抖音主页'},
-                ];
-                const copyName = {
-                  text: '复制公众号名称',
-                  onPress: () => {
-                    copyWechatName();
-                  },
-                };
                 Alert.alert(
                   '测试关注跳转',
                   '选择一个目标：会按 App 深链 → 通用 scheme → 网页 依次尝试，并显示每一步能不能打开。',
                   [
-                    copyName,
-                    ...options.map(option => ({
+                    {
+                      text: '复制公众号名称',
+                      onPress: () => copyWechatName(),
+                    },
+                    ...rowOptions.map(option => ({
                       text: option.label,
                       onPress: () => {
                         void openFollowTarget(option.id, DEFAULT_FOLLOW_CONFIG).then(result => {
@@ -173,13 +214,14 @@ export function SettingsScreen({version}: {version: string}) {
                 );
               }}
               scaleTo={0.98}
-              style={styles.themeRow}>
-              <View style={styles.themeMeta}>
-                <Text variant="secondary" weight="600">
+              style={styles.devRowItem}
+              accessibilityRole="button">
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
                   测试关注跳转
                 </Text>
-                <Text variant="label" color="muted2">
-                  微信 / 公众号 / 抖音：看能不能打开，不能打开会给出降级原因
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
+                  微信 / 公众号 / 抖音：检查能否打开以及降级原因
                 </Text>
               </View>
               <Icon name="chevronRight" size={18} color="muted2" />
@@ -192,12 +234,13 @@ export function SettingsScreen({version}: {version: string}) {
                 setGuide(true);
               }}
               scaleTo={0.98}
-              style={styles.themeRow}>
-              <View style={styles.themeMeta}>
-                <Text variant="secondary" weight="600">
+              style={styles.devRowItem}
+              accessibilityRole="button">
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
                   重走蓝牙引导
                 </Text>
-                <Text variant="label" color="muted2">
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
                   断开当前手表并重新扫描，用来验收引导流程
                 </Text>
               </View>
@@ -207,14 +250,14 @@ export function SettingsScreen({version}: {version: string}) {
             <Pressable
               onPress={() => void importWechatQr()}
               scaleTo={0.98}
-              style={styles.themeRow}
+              style={[styles.devRowItem, styles.devRowLast]}
               accessibilityRole="button"
               accessibilityLabel="导入公众号二维码">
-              <View style={styles.themeMeta}>
-                <Text variant="secondary" weight="600">
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
                   导入公众号二维码
                 </Text>
-                <Text variant="label" color="muted2">
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
                   从相册选一张二维码，只保存在这台手机上
                 </Text>
               </View>
@@ -270,29 +313,7 @@ export function SettingsScreen({version}: {version: string}) {
           <Button label={`清空缓存（释放约 ${mb} MB）`} variant="danger" onPress={confirmClear} full />
         </View>
 
-        <View style={styles.card}>
-          <Text variant="caption" weight="600" style={styles.cardTitle}>
-            关注我们
-          </Text>
-          <Text variant="label" color="muted2" style={styles.note}>
-            {DEFAULT_FOLLOW_CONFIG.wechatName} · 微信扫一扫，关注公众号
-          </Text>
-          {wechatQr ? (
-            <Image source={{uri: wechatQr}} style={styles.qrImage} resizeMode="contain" />
-          ) : (
-            <Text variant="label" color="muted2" style={styles.note}>
-              二维码未导入：开发者模式里可以「导入公众号二维码」；也可以在微信搜「{DEFAULT_FOLLOW_CONFIG.wechatName}」。
-            </Text>
-          )}
-          <View style={styles.followRow}>
-            <Button label="打开微信" variant="secondary" onPress={() => void openFollowTarget('wechat', DEFAULT_FOLLOW_CONFIG)} />
-            <Button
-              label="复制公众号名"
-              variant="ghost"
-              onPress={copyWechatName}
-            />
-          </View>
-        </View>
+        <View style={styles.gap} />
 
         <View style={styles.card}>
           <Text variant="caption" weight="600" style={styles.cardTitle}>
@@ -375,8 +396,29 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingVertical: space.s,
   },
-  themeRow: {flexDirection: 'row', alignItems: 'center'},
-  themeMeta: {flex: 1, marginLeft: space.m},
+  themeRow: {flexDirection: 'row', alignItems: 'center', paddingVertical: space.s},
+  themeMeta: {flex: 1, minWidth: 0, gap: 3},
+  devTopHint: {lineHeight: 18},
+  devCard: {
+    backgroundColor: colors.panel,
+    borderRadius: radius.lg,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    overflow: 'hidden',
+  },
+  devRowItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.m,
+    paddingHorizontal: space.l,
+    paddingVertical: 15,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.line,
+  },
+  devRowLast: {borderBottomWidth: 0},
+  devRowMeta: {flex: 1, minWidth: 0, gap: 4},
+  devRowTitle: {lineHeight: 20},
+  devRowDesc: {lineHeight: 18},
   qrImage: {width: 180, height: 180, alignSelf: 'center', marginVertical: space.m, borderRadius: radius.md, backgroundColor: colors.panel},
   followRow: {flexDirection: 'row', gap: space.s, marginTop: space.s},
   devRow: {paddingVertical: space.s, gap: 2},

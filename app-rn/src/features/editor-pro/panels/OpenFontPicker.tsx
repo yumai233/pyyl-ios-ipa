@@ -13,9 +13,12 @@ import {Sheet} from '../../../ui/Sheet';
 import {Text} from '../../../ui/Text';
 import {Pressable} from '../../../ui/Pressable';
 import {Button} from '../../../ui/Button';
+import {HeaderPill} from '../../../ui/HeaderPill';
 import {Icon} from '../../../ui/Icon';
 import {colors, radius, space} from '../../../design/tokens';
 import {kv} from '../../../data/local/kv';
+import {useAccount} from '../../../app/providers/AccountProvider';
+import {openLoginPrompt} from '../../../app/loginPrompt';
 import {fetchFontManifest, listFontPage, previewFontFamily, type FontEntry, type FontManifest} from '../../../data/local/fonts';
 import {
   recommendOpenFonts,
@@ -47,6 +50,9 @@ export function OpenFontPicker({
   /** FX-2695：按当前背景 / 元素用途做轻量推荐（只看已加载的元数据，不额外下载、不猜风格）。 */
   recommendContext?: FontRecommendContext;
 }) {
+  /* FX-2711：开源字体只对已登录引力号的用户开放；未登录不拉目录、不显示列表。 */
+  const account = useAccount();
+  const locked = !account.user;
   const [manifest, setManifest] = useState<FontManifest | null>(null);
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('');
@@ -66,10 +72,11 @@ export function OpenFontPicker({
   const [recoPool, setRecoPool] = useState<FontEntry[]>([]);
 
   useEffect(() => {
+    if (!visible || locked) return;
     void kv.get<string[]>(FAV_KEY).then(value => setFavs(Array.isArray(value) ? value.map(String) : []));
     void kv.get<string[]>(RECENT_KEY).then(value => setRecent(Array.isArray(value) ? value.map(String) : []));
-    void fetchFontManifest().then(setManifest);
-  }, []);
+    void fetchFontManifest().then(setManifest).catch(() => {});
+  }, [visible, locked]);
 
   const saveFavs = (next: string[]) => {
     setFavs(next);
@@ -135,7 +142,7 @@ export function OpenFontPicker({
 
   /* 打开 / 换条件 ⇒ 从第一页读。 */
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || locked) return;
     setOffset(0);
     setPreviewId('');
     setPreviewFont(null);
@@ -145,14 +152,14 @@ export function OpenFontPicker({
 
   /* 收藏集合变了（在「收藏」页里取消收藏）⇒ 重读。 */
   useEffect(() => {
-    if (!visible || !favMode) return;
+    if (!visible || locked || !favMode) return;
     void load(0, {fav: true});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [favs.length]);
 
   /* 搜索防抖。 */
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || locked) return;
     const timer = setTimeout(() => {
       setFavMode(false);
       setRecentMode(false);
@@ -176,6 +183,33 @@ export function OpenFontPicker({
     for (const item of manifest?.categories ?? []) list.push({id: item.id, label: item.id, count: item.count});
     return list;
   }, [manifest, total]);
+
+  if (locked) {
+    return (
+      <Sheet visible={visible} onClose={onClose} heightRatio={0.44}>
+        <View style={styles.locked}>
+          <View style={styles.lockedIcon}>
+            <Icon name="lock" size={24} color="accent" />
+          </View>
+          <Text variant="headline" weight="800" align="center">
+            登录后才能使用开源字体
+          </Text>
+          <Text variant="secondary" color="muted" align="center" style={styles.lockedDesc}>
+            开源字体库只对已登录引力号的用户开放，请先登录后再来挑选字体。
+          </Text>
+          <Button
+            label="去登录"
+            full
+            onPress={() => {
+              onClose();
+              openLoginPrompt('登录后才能使用开源字体');
+            }}
+          />
+          <Button label="取消" variant="ghost" full onPress={onClose} />
+        </View>
+      </Sheet>
+    );
+  }
 
   const setMode = (mode: '' | 'fav' | 'recent') => {
     setFavMode(mode === 'fav');
@@ -364,7 +398,7 @@ export function OpenFontPicker({
               }}
             />
           ) : null}
-          <Button label="关闭" variant="ghost" size="small" onPress={onClose} />
+          <HeaderPill label="关闭" onPress={onClose} />
         </View>
       </View>
     </Sheet>
@@ -372,6 +406,16 @@ export function OpenFontPicker({
 }
 
 const styles = StyleSheet.create({
+  locked: {paddingHorizontal: space.xl, paddingTop: space.xl, alignItems: 'center', gap: space.m},
+  lockedIcon: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lockedDesc: {lineHeight: 21, marginBottom: space.s, maxWidth: 300},
   head: {flexDirection: 'row', alignItems: 'flex-start', gap: space.m, paddingHorizontal: space.l},
   tools: {paddingHorizontal: space.l, paddingTop: 6},
   search: {

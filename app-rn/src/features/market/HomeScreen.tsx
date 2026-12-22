@@ -39,12 +39,15 @@ import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Button} from '../../ui/Button';
+import {LoadHelpActions} from '../../ui/LoadHelpActions';
 import {Icon} from '../../ui/Icon';
 import {VerifiedBadge} from '../../ui/VerifiedBadge';
 import {useToast} from '../../ui/Toast';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
+import {useAccount} from '../../app/providers/AccountProvider';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import {DesignCard} from './DesignCard';
 import {bannerLoopList, nextBannerSlot, resolveBannerSlot, bannerSlotOf} from './bannerLoop';
 import {AnnouncementDialog} from '../../components/AnnouncementDialog';
@@ -123,10 +126,14 @@ export function HomeScreen() {
   const {repo, offline, firstPage, setFirstPage, refreshSource} = useDataSource();
   const site = useSiteConfig();
   const {favorites, isFavorite, toggle} = useFavorites();
+  const account = useAccount();
 
   const [items, setItems] = useState<Design[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  /* FX-2711：默认进表盘页后很久都没加载出来（服务器拥堵/卡死），不能一直让用户看骨架图，
+     10 秒后改成「服务器可能有问题」并引导去创作 / 设备页。 */
+  const [slowLoad, setSlowLoad] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<HomeTab>('featured');
   const [sort, setSort] = useState<HomeSort>('recommend');
@@ -199,6 +206,14 @@ export function HomeScreen() {
   useEffect(() => {
     itemsRef.current = items;
   }, [items]);
+  useEffect(() => {
+    if (!loading || items.length) {
+      setSlowLoad(false);
+      return;
+    }
+    const timer = setTimeout(() => setSlowLoad(true), 10_000);
+    return () => clearTimeout(timer);
+  }, [loading, items.length]);
 
   const load = useCallback(
     async (refresh = false) => {
@@ -347,6 +362,16 @@ export function HomeScreen() {
     (id: string) => nav.navigate('Detail', {designId: id, ids: itemsRef.current.map(d => d.id)}),
     [nav],
   );
+  const toggleFavoriteWithLogin = useCallback(
+    (id: string) => {
+      if (!account.user) {
+        openLoginPrompt('登录后才能收藏表盘');
+        return;
+      }
+      void toggle(id);
+    },
+    [account.user, toggle],
+  );
 
   /* 只有「精选 / 全部表盘」是网格，其余几个 Tab 是少量块，直接放进表头。
      2026-12-15（站长）：「表盘页快速上下滑动非常卡」—— 以前 500 款一次全挂进 FlatList。
@@ -379,10 +404,10 @@ export function HomeScreen() {
         width={cardWidth}
         favorite={isFavorite(item.id)}
         onPress={() => openDetail(item.id)}
-        onToggleFavorite={() => void toggle(item.id)}
+        onToggleFavorite={() => toggleFavoriteWithLogin(item.id)}
       />
     ),
-    [cardWidth, isFavorite, toggle, openDetail],
+    [cardWidth, isFavorite, toggleFavoriteWithLogin, openDetail],
   );
 
   /* 2026-12-15（站长）：顶部渐进式模糊真正落位 —— 顶栏悬浮在列表之上（zIndex 3），
@@ -434,6 +459,27 @@ export function HomeScreen() {
         {tab === 'ranking' ? <SegmentedControl items={RANK_SEGMENTS} value={rankBy} onChange={setRankBy} /> : null}
 
         {loading ? (
+          slowLoad ? (
+            <View style={styles.slowWrap}>
+              <View style={styles.slowIcon}>
+                <Icon name="info" size={26} color="accent" />
+              </View>
+              <Text variant="headline" weight="700" align="center">
+                服务器暂时有点忙
+              </Text>
+              <Text variant="secondary" color="muted" align="center" style={styles.slowText}>
+                当前使用人数较多或服务器暂时有问题，内容没能加载出来。可以先到创作或设备页看看，稍后再回来刷新。
+              </Text>
+              <LoadHelpActions
+                onCreate={() => nav.navigate('Tabs', {screen: 'Create'})}
+                onDevice={() => nav.navigate('Tabs', {screen: 'Device'})}
+                onRetry={() => {
+                  setSlowLoad(false);
+                  void load(true);
+                }}
+              />
+            </View>
+          ) : (
           <View style={styles.loading}>
             <View style={styles.skeletonRow}>
               <CardSkeleton width={cardWidth} />
@@ -444,8 +490,16 @@ export function HomeScreen() {
               <CardSkeleton width={cardWidth} />
             </View>
           </View>
+          )
         ) : error ? (
-          <ErrorState reason={`请求失败：${error}`} onRetry={() => void load(true)} />
+          <View style={styles.errorWrap}>
+            <ErrorState reason={`请求失败：${error}`} onRetry={() => void load(true)} />
+            <LoadHelpActions
+              onCreate={() => nav.navigate('Tabs', {screen: 'Create'})}
+              onDevice={() => nav.navigate('Tabs', {screen: 'Device'})}
+              onRetry={() => void load(true)}
+            />
+          </View>
         ) : !items.length ? (
           <EmptyState
             title="还没有表盘"
@@ -1054,6 +1108,19 @@ const styles = StyleSheet.create({
   title: {fontWeight: '700', color: colors.text, letterSpacing: 0},
   subtitle: {marginTop: space.xs, fontSize: 13, lineHeight: 19, color: colors.muted},
   /* 加载骨架用与真实网格（gridRow）完全相同的左右留白与行距，卡片不会左右/上下错位。 */
+  errorWrap: {alignItems: 'center', paddingBottom: space.xl},
+  slowWrap: {paddingHorizontal: space.screenPadding, paddingTop: 72, alignItems: 'center'},
+  slowIcon: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: space.l,
+  },
+  slowText: {marginTop: space.s, lineHeight: 21, maxWidth: 300},
+  slowActions: {width: '100%', maxWidth: 280, gap: space.s, marginTop: space.xl},
   loading: {paddingHorizontal: CARD_GEOMETRY.rowPadH, paddingTop: space.l},
   skeletonRow: {
     flexDirection: 'row',

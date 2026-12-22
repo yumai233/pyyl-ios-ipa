@@ -8,7 +8,9 @@ import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {colors, radius, space} from '../../design/tokens';
 import {easing, motionMs} from '../../design/motion';
 import {Text} from '../../ui/Text';
-import {PageHeader} from '../../ui/PageHeader';
+import {DynamicBrand} from '../../ui/DynamicBrand';
+import {BackButton} from '../../ui/BackButton';
+import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
@@ -22,7 +24,6 @@ import {useWatchConnection} from '../../ble/useWatchConnection';
 import {watchConnection} from '../../ble/connection';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
 import {useToast} from '../../ui/Toast';
-import {forgetDevice} from '../../ble/knownDevices';
 import {accountCall, accountGetDataUrl} from '../../web/account/client';
 import {listSlotFaces, type SlotFace} from '../../data/local/slotFaces';
 import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
@@ -37,6 +38,7 @@ import type {RootStackParamList} from '../../app/navigation/types';
  */
 export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const insets = useSafeAreaInsets();
+  const site = useSiteConfig();
   const {width: windowWidth} = useWindowDimensions();
   /* FX-2697：设备页顶部表盘机模放大（窄屏仍留在卡片内）。 */
   const heroWatchSize = Math.max(240, Math.min(316, Math.round(windowWidth - 72)));
@@ -101,19 +103,28 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
     if (!last) return;
     Alert.alert(
       '忘记这只手表？',
-      `只会删掉本机记录的「${last.name || last.id}」，不会解绑手表或删除表盘。`,
+      `会断开并移除本机这只表（${last.name || last.id}）的所有记录和缓存，之后要重新配对连接。`,
       [
         {text: '取消', style: 'cancel'},
         {
           text: '忘记',
           style: 'destructive',
           onPress: () => {
-            void forgetDevice(last.id).then(() => watchConnection.refreshKnown());
+            /* FX-2712：统一忘掉入口 —— known/连接态/扫描列表/slotFaces/自动重连一起清。 */
+            setSlots(null);
+            setSlotsUnknown(false);
+            setSlotMeta({});
+            setSlotPreview({});
+            setSavedFaces({});
+            void watchConnection
+              .forgetWatch(last.id, last.serialNumber)
+              .then(() => toast.show('已忘记这只手表', 'ok'))
+              .catch(() => toast.show('已忘记这只手表', 'ok'));
           },
         },
       ],
     );
-  }, [conn.known]);
+  }, [conn.known, toast]);
 
   /* FX-2201：只列**真的读到**的字段；读不到就不出现（不再显示一排「—」）。
      常用三个（固件/软件/电量）常驻，其余收在「更多」里。 */
@@ -298,15 +309,18 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   return (
     <View style={styles.root}>
       <TopBarBackdrop height={insets.top + 52} />
-      <View style={[styles.headerOverlay, {paddingTop: insets.top}]}>
-        <PageHeader
-          title="设备"
-          onBack={
-            asTab
-              ? undefined
-              : () => (nav.canGoBack() ? nav.goBack() : nav.navigate('Tabs', {screen: 'Profile'}))
-          }
-        />
+      {/* FX-2711：设备页也要有「引力表盘」品牌字（左）+ 页面名 / 返回（右）。 */}
+      <View style={[styles.header, styles.headerOverlay, {paddingTop: insets.top, height: insets.top + 52, marginBottom: 0}]}>
+        <DynamicBrand brand={site.brand} height={34} />
+        {asTab ? (
+          <Text variant="label" weight="600" color="muted2">
+            设备
+          </Text>
+        ) : (
+          <BackButton
+            onPress={() => (nav.canGoBack() ? nav.goBack() : nav.navigate('Tabs', {screen: 'Profile'}))}
+          />
+        )}
       </View>
 
       <ScrollView
@@ -358,11 +372,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           ) : null}
           {!hasWatch ? (
             <>
-              <Text variant="caption" color="muted" align="center" style={styles.pairHint}>
-                {conn.known[0]
-                  ? '上次连接过的手表就在下面，点一下直接连回，不用重新扫描。'
-                  : '把手表放在手机旁边，点下面的按钮就能找到它。'}
-              </Text>
               {conn.autoConnecting || conn.connectingId ? (
                 <Button
                   label="正在连接上次的手表…"
@@ -437,7 +446,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           </View>
         ) : null}
 
-        {/* 手表上的表盘：如实列出 10 个位置。 */}
+        {/* 手表上的表盘：如实列出 10 个位置；未连接时整张卡片隐藏。 */}
+        {hasWatch ? (
         <View style={styles.card}>
           <View style={styles.cardHead}>
             <Icon name="dial" size={17} color="accent" />
@@ -445,14 +455,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               手表上的表盘
             </Text>
           </View>
-
-          {!hasWatch ? (
-            <Text variant="caption" color="muted2" style={styles.cardHint}>
-              连接手表后，这里会显示它现在装了哪些表盘。
-            </Text>
-          ) : (
-            <>
-              {slotMetaNote ? (
+          {slotMetaNote ? (
                 <Text variant="label" color="muted2" style={styles.cardHint}>
                   {slotMetaNote}
                 </Text>
@@ -498,9 +501,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               })}
               </View>
               ) : null}
-            </>
-          )}
         </View>
+        ) : null}
 
         {/* 基本信息：只列能确认的字段，认不出就写认不出。 */}
         {hasWatch ? (
@@ -565,6 +567,16 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
                 setTimeout(() => setScanVisible(true), 360);
               }}
             />
+            {conn.known[0] && !hasWatch ? (
+              <MenuRow
+                label="忘记这只手表"
+                danger
+                onPress={() => {
+                  setMenuOpen(false);
+                  forgetLastWatch();
+                }}
+              />
+            ) : null}
             {hasWatch ? (
               <MenuRow
                 label="断开连接"

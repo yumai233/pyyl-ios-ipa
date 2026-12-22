@@ -27,6 +27,8 @@ import {OfflineBanner} from '../../ui/OfflineBanner';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
+import {useAccount} from '../../app/providers/AccountProvider';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import {DesignCard} from './DesignCard';
 import {useDesignList} from './useDesignList';
 import {devFlags, type MarketEmptyMode} from './devFlags';
@@ -43,6 +45,7 @@ export function MarketScreen() {
   const route = useRoute<RouteProp<RootStackParamList, 'Market'>>();
   const {repo, isExample, offline} = useDataSource();
   const {isFavorite, toggle} = useFavorites();
+  const account = useAccount();
 
   const [q, setQ] = useState(route.params?.q ?? '');
   const [emptyMode, setEmptyMode] = useState<MarketEmptyMode>(devFlags.emptyMode);
@@ -56,6 +59,16 @@ export function MarketScreen() {
     (id: string) => nav.navigate('Detail', {designId: id, ids: list.items.map(d => d.id)}),
     [nav, list.items],
   );
+  const toggleFavorite = useCallback(
+    (id: string) => {
+      if (!account.user) {
+        openLoginPrompt('登录后才能收藏表盘');
+        return;
+      }
+      void toggle(id);
+    },
+    [account.user, toggle],
+  );
 
   const renderItem: ListRenderItem<Design> = useCallback(
     ({item, index}) => (
@@ -65,10 +78,10 @@ export function MarketScreen() {
         width={cardWidth}
         favorite={isFavorite(item.id)}
         onPress={() => openDetail(item.id)}
-        onToggleFavorite={() => void toggle(item.id)}
+        onToggleFavorite={() => toggleFavorite(item.id)}
       />
     ),
-    [cardWidth, isFavorite, toggle, openDetail],
+    [cardWidth, isFavorite, toggleFavorite, openDetail],
   );
 
   const blank = emptyMode !== 'off';

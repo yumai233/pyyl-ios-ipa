@@ -14,6 +14,8 @@ import {gridCardWidth} from '../../ui/cardGeometry';
 import {EmptyState} from '../../ui/EmptyState';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
+import {useAccount} from '../../app/providers/AccountProvider';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import {DesignCard} from '../market/DesignCard';
 import type {RootStackParamList} from '../../app/navigation/types';
 
@@ -29,6 +31,7 @@ export function GroupDetailScreen() {
   const {width} = useWindowDimensions();
   const {repo} = useDataSource();
   const {isFavorite, toggle} = useFavorites();
+  const account = useAccount();
   const [group, setGroup] = useState<MarketGroup | null>(null);
   const [items, setItems] = useState<Design[]>([]);
   const [loading, setLoading] = useState(true);
@@ -85,7 +88,13 @@ export function GroupDetailScreen() {
                 width={cardWidth}
                 favorite={isFavorite(d.id)}
                 onPress={() => nav.navigate('Detail', {designId: d.key || d.id})}
-                onToggleFavorite={() => void toggle(d.id)}
+                onToggleFavorite={() => {
+                  if (!account.user) {
+                    openLoginPrompt('登录后才能收藏表盘');
+                    return;
+                  }
+                  void toggle(d.id);
+                }}
               />
             ))}
           </View>

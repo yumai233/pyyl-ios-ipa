@@ -313,6 +313,12 @@ export function notePreviewFontLoaded(family?: string): void {
   loadedFamilies.add(name);
 }
 
+/** FX-2712：这个字体是否已经注册进引擎 WebView（已注册就不重复下载字节/重复 registerFont）。 */
+export function hasWebPreviewFont(family?: string): boolean {
+  const name = String(family || '').trim();
+  return Boolean(name) && webLoadedFamilies.has(name);
+}
+
 /** 类别代表：保证每个类别都能加载到一张真实 TTF（没有随包原字体时才用）。 */
 const CATEGORY_FALLBACK = {
   serif: 'Lora',

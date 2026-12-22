@@ -90,9 +90,16 @@ export async function rememberDevice(
   return next;
 }
 
-export async function forgetDevice(id: string): Promise<KnownDevice[]> {
+export async function forgetDevice(id: string, serial?: string): Promise<KnownDevice[]> {
   const prev = await listKnownDevices();
-  const next = prev.filter(d => d.id !== String(id || ''));
+  const rawId = String(id || '');
+  const normId = normalizeIdentity(rawId);
+  const normSerial = normalizeSerial(serial || '');
+  const next = prev.filter(d => {
+    const sameId = normId ? normalizeIdentity(d.id) === normId : d.id === rawId;
+    const sameSerial = Boolean(normSerial) && normalizeSerial(d.serialNumber) === normSerial;
+    return !sameId && !sameSerial;
+  });
   try {
     await kv.set(KEY, next);
   } catch {}

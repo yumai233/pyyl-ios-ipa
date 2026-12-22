@@ -28,6 +28,7 @@ import {buildRenderPayload, hydrateProjectFileUris, payloadKb} from './renderPay
 import {Text} from '../../ui/Text';
 import {Sheet} from '../../ui/Sheet';
 import {Button} from '../../ui/Button';
+import {HeaderPill} from '../../ui/HeaderPill';
 import {ProCanvas} from './ProCanvas';
 import {CanvasStage} from '../editor/canvas/CanvasStage';
 import {StageNextButton} from '../../components/StageNextButton';
@@ -1316,7 +1317,7 @@ export function EditorProScreen() {
       <Sheet visible={addOpen} onClose={() => setAddOpen(false)} heightRatio={0.72} expandable>
         <View style={styles.sheetHead}>
           <Text variant="headline" weight="800">添加到表盘</Text>
-          <Pressable onPress={() => setAddOpen(false)} style={styles.headerBtn}><Icon name="close" size={20} color="text" /></Pressable>
+          <HeaderPill label="关闭" onPress={() => setAddOpen(false)} />
         </View>
         <View style={styles.addSearch}>
           <Icon name="search" size={18} color="muted2" />
@@ -1371,9 +1372,7 @@ export function EditorProScreen() {
         <View style={[styles.publishPage, {paddingTop: insets.top}]}>
           <View style={styles.publishHead}>
             <Text variant="body" weight="800" style={{flex: 1}}>安装表盘</Text>
-            <Pressable accessibilityRole="button" accessibilityLabel="关闭安装" onPress={() => setSheet(null)} style={styles.headerBtn}>
-              <Icon name="close" size={20} color="text" />
-            </Pressable>
+            <HeaderPill label="关闭" onPress={() => setSheet(null)} />
           </View>
           <InstallPublishPanel editor={editor} onClose={() => setSheet(null)} resubmitWorkKey={String(route.params?.resubmitWorkKey || '')} />
         </View>
@@ -1382,7 +1381,7 @@ export function EditorProScreen() {
       <Sheet visible={Boolean(sheet) && sheet !== 'install'} onClose={() => setSheet(null)} heightRatio={0.66} expandable>
         <View style={styles.sheetHead}>
           <Text variant="headline" weight="800">{sheetTitle}</Text>
-          <Pressable onPress={() => setSheet(null)} style={styles.headerBtn}><Icon name="close" size={20} color="text" /></Pressable>
+          <HeaderPill label="关闭" onPress={() => setSheet(null)} />
         </View>
         {sheet === 'guides' ? (
           <ScrollView contentContainerStyle={styles.moreList}>

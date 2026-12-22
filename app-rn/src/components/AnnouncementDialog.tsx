@@ -9,6 +9,7 @@ import React, {useEffect, useState} from 'react';
 import {Image, Modal, ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
 import {colors, radius, shadow, space} from '../design/tokens';
 import {Button} from '../ui/Button';
+import {HeaderPill} from '../ui/HeaderPill';
 import {Icon} from '../ui/Icon';
 import {Pressable} from '../ui/Pressable';
 import {Text} from '../ui/Text';
@@ -59,16 +60,7 @@ export function AnnouncementDialog({
             <Text variant="headline" weight="800" style={styles.title} numberOfLines={2}>
               {cleanTitle}
             </Text>
-            <Pressable
-              onPress={onClose}
-              accessibilityLabel="关闭"
-              accessibilityRole="button"
-              hitSlop={8}
-              style={styles.closeBtn}>
-              <View style={styles.closeCircle}>
-                <Icon name="close" size={15} color="muted" />
-              </View>
-            </Pressable>
+            <HeaderPill label="关闭" onPress={onClose} />
           </View>
 
           {showImage ? (

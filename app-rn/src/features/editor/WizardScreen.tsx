@@ -47,7 +47,7 @@ import {files} from '../../data/local/files';
 import {rememberPackage} from '../../data/local/library';
 import {enforceCacheLimit} from '../../data/local/cachePolicy';
 import {enqueuePublishFailure} from '../../data/local/outboxRunner';
-import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFontFamily, notePreviewFontLoaded, saveUploadedFont, type FontEntry} from '../../data/local/fonts';
+import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFontFamily, notePreviewFontLoaded, saveUploadedFont, hasWebPreviewFont, type FontEntry} from '../../data/local/fonts';
 import {decodeBase64, encodeBase64} from '../../data/local/base64';
 import {readOfficialFontFrames} from '../../data/remote/officialFonts';
 import {OfficialFontPicker} from '../../components/OfficialFontPicker';
@@ -125,12 +125,16 @@ import {aodFollowLightLayers, buildHybridDesignFromSource, componentOfLayer, ded
 import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
 import {
+  PREVIEW_FINAL_SETTLE_MS,
+  PREVIEW_STYLE_DEBOUNCE_MS,
   createGenerationGate,
   isPureMovePatch,
   layerStateSignature,
+  previewFastSizeOf,
   resourceDigestOf,
   resolveDrawPlan,
   resolveDragPlan,
+  shouldShowPreviewWaiting,
   wizardScopeKeyOf,
 } from '../../editor-core/CanvasFramePlan.mjs';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -1920,13 +1924,18 @@ export function WizardScreen() {
          文件名还可能是 UUID），重启后文件没了 / 字体名是一串 UUID / 预览提示近似字形。 */
       const saved = await saveUploadedFont(bytes, picked.name || 'uploaded.ttf');
       const family = saved.family;
-      let webOk = false;
-      try {
-        await registerFont(family, 400, bytes);
+      let webOk = hasWebPreviewFont(family);
+      if (webOk) {
+        /* FX-2712：同一个上传字体（family 带内容摘要）已注册进引擎，不再重复 registerFont。 */
         notePreviewFontLoaded(family);
-        webOk = true;
-      } catch {
-        webOk = false;
+      } else {
+        try {
+          await registerFont(family, 400, bytes);
+          notePreviewFontLoaded(family);
+          webOk = true;
+        } catch {
+          webOk = false;
+        }
       }
       /* 原生字体只服务 RN Text（字体库列表预览）；引擎画布/编译走同一份已存字节。 */
       const previewOk = await loadNativeFont(family, saved.filePath);
@@ -2073,18 +2082,23 @@ export function WizardScreen() {
     setFontApplying(entry.id);
     setFontProgress(current => ({...current, [entry.id]: 0}));
     try {
-      const bytes = await loadFontBytes(entry, ratio => {
-        setFontProgress(current => ({...current, [entry.id]: ratio}));
-      });
-      let webOk = false;
-      try {
-        /* FX-2704：固定 400 注册，与画布默认字重一致；以前写 600，渲染请求 400 时匹配不到字体，
-           界面提示「已应用成功」但预览完全没变化。 */
-        await registerFont(entry.family, 400, bytes);
+      let webOk = hasWebPreviewFont(entry.family);
+      if (webOk) {
+        /* FX-2712：已注册过的字体不再重复下载字节/registerFont，直接提交样式走 1× 快速首帧。 */
         notePreviewFontLoaded(entry.family);
-        webOk = true;
-      } catch {
-        /* 引擎注册失败不挡选择：编译前 prepareDesignFonts 还会再试一次。 */
+      } else {
+        const bytes = await loadFontBytes(entry, ratio => {
+          setFontProgress(current => ({...current, [entry.id]: ratio}));
+        });
+        try {
+          /* FX-2704：固定 400 注册，与画布默认字重一致；以前写 600，渲染请求 400 时匹配不到字体，
+             界面提示「已应用成功」但预览完全没变化。 */
+          await registerFont(entry.family, 400, bytes);
+          notePreviewFontLoaded(entry.family);
+          webOk = true;
+        } catch {
+          /* 引擎注册失败不挡选择：编译前 prepareDesignFonts 还会再试一次。 */
+        }
       }
       patchLayer(
         target,
@@ -2446,51 +2460,82 @@ export function WizardScreen() {
     }
     const job = previewJobRef.current;
     const isAlive = () => alive && previewGate.isCurrent(seq, key);
+    const buildAt = (screenSize: number) => buildWizardPayload(design, screenSize, {
+      /* 静态整帧包含全部图层（含选中层）；选中层的跟手贴图由拖动管线单独出真实切片。 */
+      excludeLayerId: undefined,
+      /* 只「亮屏壁纸」这一步把照片从引擎里摘掉（照片由 RN 单独拖）；
+         息屏壁纸不能摘 —— 息屏底色/照片就存在同一份背景里，摘了就成黑屏。 */
+      dropBackground: step === 'background',
+      aod: stageAod,
+      /* 只有壁纸步骤只出纯壁纸；元素/样式步骤引擎出完整设计稿（元素像素由引擎给，叠加层不重画）。 */
+      backgroundOnly: step === 'background' || step === 'aodBackground' && !aodShowElements,
+      /* 息屏壁纸步骤同理：只出息屏底，不出息屏元素；照片由 RN 叠加层拖动，引擎底不再画第二张。
+         FX-2695：已有息屏元素时改出完整息屏（含壁纸），这样元素可见、可点选直接进样式。 */
+      aodWallpaperOnly: step === 'aodBackground' && !aodShowElements,
+      dropAodBackground: step === 'aodBackground' && !aodShowElements,
+      at: isoAtLocalMinutes(previewMinutes, simDayOffset),
+      /* 测试步骤也走引擎渲染 —— 与前面几步/网页/编译同一条渲染链。 */
+      values: engineValues,
+      controlPage: currentControlPage,
+    });
+    const commitFrame = (uri: string, final: boolean) => {
+      if (final) {
+        previewFrameCache.current.set(key, {uri, scopeKey: previewScopeKey});
+        while (previewFrameCache.current.size > 32) {
+          const oldest = previewFrameCache.current.keys().next().value;
+          if (oldest == null) break;
+          previewFrameCache.current.delete(oldest);
+        }
+        if (!stageAod && !previewOverride) brightPreviewRef.current = {key, uri};
+      }
+      setPreviewResult({key, uri});
+      setPreviewError('');
+      setLastSamePageFrame({key, scopeKey: previewScopeKey, uri});
+      if (step === 'publish') setLastPublishPreview({designId: design.id, uri});
+      if (step === 'publish') lastPublishKeyRef.current = key;
+    };
+    const renderAt = async (screenSize: number): Promise<string> => {
+      const built = await buildAt(screenSize);
+      if (!isAlive()) return '';
+      /* 生成失败/null 不能静默 return（以前会一直停在加载转圈）；交给 catch 重试 + 显式报错。 */
+      if (!built) throw new Error('预览生成失败');
+      /* FX-2237cb：把「素材缺什么 / 渲染成没成」记进面包屑（诊断页可查）。 */
+      if (built.warnings.length) mark(`wiz:warn:${built.warnings.slice(0, 3).join('|').slice(0, 120)}`);
+      const out = await renderDesignPreview(built.payload);
+      if (!isAlive()) return '';
+      return out.dataUrl;
+    };
     const runAttempt = async (n: number): Promise<void> => {
       if (!isAlive()) return;
       try {
-        /* FX-2706：滑杆连续 onLive 期间先用 1× 画布快速出帧（像素少 4 倍），松手/提交后恢复 2×；
-           否则每次 tick 都烘 720px 整帧，引擎串行队列一积压，字号拖动就明显不跟手。 */
-        const liveFrame = Date.now() - liveEditingAtRef.current < 250;
-        const built = await buildWizardPayload(design, liveFrame ? Math.max(240, Math.round(canvasSize)) : canvasSize * 2, {
-          /* 静态整帧包含全部图层（含选中层）；选中层的跟手贴图由拖动管线单独出真实切片。 */
-          excludeLayerId: undefined,
-          /* 只「亮屏壁纸」这一步把照片从引擎里摘掉（照片由 RN 单独拖）；
-             息屏壁纸不能摘 —— 息屏底色/照片就存在同一份背景里，摘了就成黑屏。 */
-          dropBackground: step === 'background',
-          aod: stageAod,
-          /* 只有壁纸步骤只出纯壁纸；元素/样式步骤引擎出完整设计稿（元素像素由引擎给，叠加层不重画）。 */
-          backgroundOnly: step === 'background' || step === 'aodBackground' && !aodShowElements,
-          /* 息屏壁纸步骤同理：只出息屏底，不出息屏元素；照片由 RN 叠加层拖动，引擎底不再画第二张。
-             FX-2695：已有息屏元素时改出完整息屏（含壁纸），这样元素可见、可点选直接进样式。 */
-          aodWallpaperOnly: step === 'aodBackground' && !aodShowElements,
-          dropAodBackground: step === 'aodBackground' && !aodShowElements,
-          at: isoAtLocalMinutes(previewMinutes, simDayOffset),
-          /* 测试步骤也走引擎渲染 —— 与前面几步/网页/编译同一条渲染链。 */
-          values: engineValues,
-          controlPage: currentControlPage,
-        });
-        if (!isAlive()) return;
-        /* 生成失败/null 不能静默 return（以前会一直停在加载转圈）；交给 catch 重试 + 显式报错。 */
-        if (!built) throw new Error('预览生成失败');
-        /* FX-2237cb：把「素材缺什么 / 渲染成没成」记进面包屑（诊断页可查）。 */
-        if (built.warnings.length) mark(`wiz:warn:${built.warnings.slice(0, 3).join('|').slice(0, 120)}`);
-        const out = await renderDesignPreview(built.payload);
-        if (!isAlive()) return;
-        if (!liveFrame) {
-          previewFrameCache.current.set(key, {uri: out.dataUrl, scopeKey: previewScopeKey});
-          while (previewFrameCache.current.size > 32) {
-            const oldest = previewFrameCache.current.keys().next().value;
-            if (oldest == null) break;
-            previewFrameCache.current.delete(oldest);
+        /* FX-2712：样式/字体改动「先快后清」——
+           先按 1× 当前画布尺寸快速出首帧（≤500ms 内看到更新），
+           空闲 PREVIEW_FINAL_SETTLE_MS 后若没有新改动，再补 2× 最终帧并无缝替换；
+           换字体（resourceDigest 变化）时旧帧已在 scopeKey 里继续兜底，不会闪灰罩。 */
+        if (step !== 'publish') {
+          const fastUri = await renderAt(previewFastSizeOf(canvasSize));
+          if (!isAlive() || !fastUri) return;
+          commitFrame(fastUri, false);
+          mark('wiz:preview:fast:ok');
+          await new Promise<void>(resolve => setTimeout(resolve, PREVIEW_FINAL_SETTLE_MS));
+          if (!isAlive()) return;
+          try {
+            const finalUri = await renderAt(canvasSize * 2);
+            if (!isAlive() || !finalUri) return;
+            commitFrame(finalUri, true);
+            mark('wiz:preview:ok');
+          } catch (finalError) {
+            if (!isAlive()) return;
+            /* 最终 2× 帧失败不回滚已上屏的 1× 快速帧，避免画布被清空。 */
+            mark(`wiz:preview:final-fail:${String((finalError as Error)?.message ?? finalError).slice(0, 80)}`);
           }
+          return;
         }
-        if (!liveFrame && !stageAod && !previewOverride) brightPreviewRef.current = {key, uri: out.dataUrl};
-        setPreviewResult({key, uri: out.dataUrl});
-        setPreviewError('');
-        setLastSamePageFrame({key, scopeKey: previewScopeKey, uri: out.dataUrl});
-        if (step === 'publish') setLastPublishPreview({designId: design.id, uri: out.dataUrl});
-        if (step === 'publish') lastPublishKeyRef.current = key;
+        /* 第 8 步滑杆连续 onLive 仍保留 1× 快速帧；松手后 2×。 */
+        const liveFrame = Date.now() - liveEditingAtRef.current < 250;
+        const uri = await renderAt(liveFrame ? Math.max(240, Math.round(canvasSize)) : canvasSize * 2);
+        if (!isAlive() || !uri) return;
+        commitFrame(uri, !liveFrame);
         mark('wiz:preview:ok');
       } catch (error) {
         if (!isAlive()) return;
@@ -2532,14 +2577,14 @@ export function WizardScreen() {
       });
     };
     job.pending = task;
-    /* FX-2666：编辑步骤不再固定等 80ms（那 80ms 就是每次点 −/+ 的纯延迟）；第 8 步保留 24ms 合并滑杆抖动。
-       真正连续改动的稳态由上面的单槽队列保证：最多一个在渲染 + 最新一份排队。 */
+    /* FX-2712：样式/字体改动合并窗口 80ms（只保留最新一份）；第 8 步保留 24ms 合并滑杆抖动。
+       真正连续改动的稳态由上面的单槽队列保证：最多一个在渲染 + 最新一份排队，旧结果一律丢弃。 */
     const timer = setTimeout(() => {
       if (!isAlive() || job.busy) return;
       const queued = job.pending;
       job.pending = null;
       if (queued && queued.alive()) launch(queued);
-    }, step === 'publish' ? 24 : 0);
+    }, step === 'publish' ? 24 : PREVIEW_STYLE_DEBOUNCE_MS);
     return () => {
       alive = false;
       clearTimeout(timer);
@@ -3253,8 +3298,8 @@ export function WizardScreen() {
                 })()}
               </View>
             ) : null}
-            {!canvasRenderUri && canvasFrameWaiting ? (
-              /* 缺帧统一进等待态：保留上一张真实帧/草稿封面由上层兜底；这里不再盖转圈圈。 */
+            {shouldShowPreviewWaiting(canvasRenderUri, canvasFrameWaiting) ? (
+              /* FX-2712：只有真的没有任何可显示画面时才盖等待罩；有同页旧帧时继续显示旧帧，不闪灰。 */
               <View
                 pointerEvents="none"
                 accessibilityLabel="canvas-content:waiting"

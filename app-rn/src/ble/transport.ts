@@ -45,7 +45,7 @@ import {
   decodeSlotsForModel,
 } from '../../../src/watchfaces/editor/InstallHandoff.mjs';
 import {assertWatchfaceBin} from '../engine/bridge';
-import {friendlyScanError, isCorosDevice} from './scanMatch';
+import {friendlyScanError} from './scanMatch';
 import {resolveWatchModel, watchSupportsClockFormat} from './models';
 
 export type ScannedDevice = {id: string; name: string; rssi: number | null; coros?: boolean; /** FX-2226：系统已配对（不广播，靠配对表拿到） */ bonded?: boolean};
@@ -202,6 +202,12 @@ export class BleTransport {
   private opChain: Promise<unknown> = Promise.resolve();
   /** 2026-12-18：最近一次申请「高连接优先级」的结果（high / failed / unknown），埋点用。 */
   private linkPriority: 'high' | 'failed' | 'unknown' = 'unknown';
+  /**
+   * 控制通道单帧可写上限（对齐官方 App/FX-2198 老壳：`min(240, mtu - 3)`）。
+   * 认证第二包 293 字节按这个上限分帧；以前固定写 240 字节，MTU 没协商到 243 以上时第二包直接写失败，
+   * 表现成「认证失败/绑定另一个账号」。
+   */
+  private maxWriteBytes = 20;
   /** 链路被主动关闭/断开时通知会话层把 connected 状态清掉。 */
   onLost?: () => void;
   info: WatchInfo | null = null;
@@ -289,7 +295,7 @@ export class BleTransport {
       try {
         /* iOS 26：null 会穿过 Fabric interop 变成 nil 参数（ble-plx #1278 的崩溃路径），
            空数组 = 扫全部，语义完全一致。 */
-        const starting = this.mgr().startDeviceScan([], {allowDuplicates: false, scanMode: ScanMode.LowLatency}, (error, device) => {
+        const starting = this.mgr().startDeviceScan([], {allowDuplicates: true, scanMode: ScanMode.LowLatency}, (error, device) => {
           if (token !== this.scanToken) return;
           if (error) {
             this.scanning = false;
@@ -298,16 +304,18 @@ export class BleTransport {
             return;
           }
           if (!device) return;
-          const name = (device.localName || device.name || '').trim();
-          /* 不再只放行 COROS：先按名字/服务 UUID 认，但所有有名字的设备都交给 UI，
-             UI 把 COROS 排最前并打标 —— 否则一旦广播里没有服务 UUID，
-             用户会看到「一台设备都扫不出来」，连下一步都进不去。 */
+          /* FX-2712（对齐 C-LINK）：只保留本轮实时广播里 local_name / advertisement_name
+             以 "COROS" 开头的设备；同名不混系统 bonded，也不把其它蓝牙设备交给上层。 */
+          const localName = String((device as any).localName || '').trim();
+          const advName = String((device as any).advertisementName || (device as any).name || '').trim();
+          const name = /^coros/i.test(localName) ? localName : /^coros/i.test(advName) ? advName : '';
+          if (!name) return;
           try {
             onDevice({
               id: device.id,
-              name: name || '未命名设备',
-              rssi: device.rssi ?? null,
-              coros: isCorosDevice(name, device.serviceUUIDs),
+              name,
+              rssi: typeof device.rssi === 'number' ? device.rssi : null,
+              coros: true,
             });
           } catch {
             /* UI 已卸载：吞掉，绝不让异常穿回原生回调 */
@@ -408,7 +416,12 @@ export class BleTransport {
       /* 顺序与原生 App 一致：先发现服务，再要 MTU（反过来的话部分机型会把 MTU 协商吞掉）。 */
       await device.discoverAllServicesAndCharacteristics();
       /* FX-2210：尽量要更大的 MTU（失败就维持默认，不影响连接）。 */
-      await device.requestMTU(517).catch(() => {});
+      this.maxWriteBytes = 20;
+      const withMtu = await device.requestMTU(517).catch(() => device);
+      const negotiatedMtu = Number((withMtu as unknown as {mtu?: number | null})?.mtu ?? 0);
+      if (Number.isFinite(negotiatedMtu) && negotiatedMtu >= 23) {
+        this.maxWriteBytes = Math.max(20, Math.min(240, Math.floor(negotiatedMtu) - 3));
+      }
       if (this.connectingId !== id) {
         await this.mgr().cancelDeviceConnection(id).catch(() => {});
         this.connectingId = null;
@@ -447,6 +460,7 @@ export class BleTransport {
         this.queue = [];
         this.authenticated = false;
         this.authPromise = null;
+        this.maxWriteBytes = 20;
         /* 第 16 轮：断线时立刻叫醒正在等 ACK / 槽位响应的请求，让上层区分「断线」而不是干等 15~20s 超时。 */
         this.failPending(new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。'));
         try {
@@ -511,6 +525,11 @@ export class BleTransport {
     }
   }
 
+  /** FX-2712：显式取消正在连接/已连接的设备（作废 connectingId 并让原生 cancelDeviceConnection 打断等待）。 */
+  cancelConnect(): Promise<void> {
+    return this.disconnect();
+  }
+
   async disconnect(): Promise<void> {
     this.notifySub?.remove();
     this.extraSubs.forEach(s => {
@@ -529,6 +548,7 @@ export class BleTransport {
     this.info = null;
     this.authenticated = false;
     this.authPromise = null;
+    this.maxWriteBytes = 20;
     const device = this.device;
     const pendingId = this.connectingId;
     this.device = null;
@@ -706,7 +726,8 @@ export class BleTransport {
   /* ---------------- 控制通道 ---------------- */
   async controlExchange(payload: Uint8Array, opcode: number, maximum = 20, timeoutMs = 15000): Promise<Uint8Array | null> {
     if (!this.device) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。');
-    const frames = frameMessage(opcode, payload, maximum);
+    const frameMax = Math.max(3, Math.min(maximum, this.maxWriteBytes));
+    const frames = frameMessage(opcode, payload, frameMax);
     this.queue = [];
     /* 2026-12-18（提速，对齐 C-LINK native/ble/src/worker.rs:620 `write()`）：
        参考实现是一次 for 循环连续写完全部控制帧、**帧间没有任何 sleep**；我们原来每帧 sleep(30ms)。

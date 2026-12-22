@@ -148,10 +148,11 @@ function previewKey(path: string): string {
  */
 export async function accountGetImageUri(path: string): Promise<string> {
   const dir = `${RNFS.CachesDirectoryPath}/preview-images`;
-  const file = `${dir}/${previewKey(path)}`;
+  /* FX-2709：缓存键加版本前缀，绕开旧版可能写入的坏缓存（0 字节/错误页）——旧文件不再命中。 */
+  const file = `${dir}/${previewKey(`v2|${path}`)}`;
   try {
     const info = await RNFS.stat(file);
-    if (Number(info.size) > 0) return `file://${file}`;
+    if (Number(info.size) > 16) return `file://${file}`;
   } catch {
     /* 没缓存，下面下载 */
   }

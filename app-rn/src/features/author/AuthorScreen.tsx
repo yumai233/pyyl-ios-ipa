@@ -32,6 +32,8 @@ import {CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
 import {VerifiedBadge} from '../../ui/VerifiedBadge';
 import {ShareSheet} from '../../components/ShareSheet';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
+import {useAccount} from '../../app/providers/AccountProvider';
+import {openLoginPrompt} from '../../app/loginPrompt';
 import {fetchAuthorPage, authorPageUrl, type AuthorPageResult, type PublicAuthor, type AuthorStats} from '../../data/remote/authorPage';
 import {fetchInstallCounts} from '../../data/remote/RemoteMarketRepository';
 import {douyinConfigFromUrl, openFollowTarget} from '../../app/follow-links';
@@ -60,6 +62,7 @@ export function AuthorScreen() {
   const toast = useToast();
   const {width} = useWindowDimensions();
   const {isFavorite, toggle} = useFavorites();
+  const account = useAccount();
   const slug = String(route.params?.slug || '');
 
   const cached = authorPageCache.get(slug);
@@ -289,7 +292,13 @@ export function AuthorScreen() {
               width={cardWidth}
               favorite={isFavorite(item.id)}
               onPress={() => openDesign(item)}
-              onToggleFavorite={() => void toggle(item.id)}
+              onToggleFavorite={() => {
+                if (!account.user) {
+                  openLoginPrompt('登录后才能收藏表盘');
+                  return;
+                }
+                void toggle(item.id);
+              }}
             />
           )}
         />

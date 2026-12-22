@@ -392,6 +392,50 @@ function friendly(message: string): string {
  * FX-2200：把本机固化的高驰 accessToken 交给服务器，建立这个用户自己的服务器侧会话。
  * 官方模板 / 官方表盘目录需要它；没有引力号登录（401）时静默失败，等用户登录后再调。
  */
+function credentialForEngine(wk: CorosWatchKey | null, cs: CorosCloudSession | null): Record<string, unknown> {
+  return {
+    userId: wk?.userId || cs?.userId || '',
+    unit: wk?.unit ?? 0,
+    dataCollectSwitch: wk?.dataCollectSwitch ?? 0,
+    accountType: wk?.accountType ?? 2,
+    privateKeyDer: wk?.privateKeyDer || '',
+    accessToken: cs?.accessToken || '',
+    region: cs?.region || 'cn',
+    ...(wk?.issuedAt ? {issuedAt: wk.issuedAt} : null),
+  };
+}
+
+/**
+ * 引擎舱（隐藏 WebView）重载/崩溃后内存里的 CRED 会丢，但 JS 这边 session/watchKey 还在：
+ * 不上报「没登录」就不会再走 restore()，于是每次签名都报「还没有登录 COROS 账号」并又被翻成
+ * 「绑定了另一个高驰账号」。签名/取 profile 失败时用本机固化的密钥把引擎重新灌一次再重试。
+ */
+async function reseedEngineCredential(): Promise<boolean> {
+  const wk = watchKey;
+  if (!wk?.privateKeyDer) return false;
+  const stored = await loadStoredState().catch(() => ({watchKey: null, cloudSession: null}));
+  const cs = cloudSession ?? stored.cloudSession;
+  if (!(await waitEngine())) return false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const saved = credentialForEngine(wk, cs);
+      const res = await callEngine('restoreCredential', {credential: saved}, 20000);
+      const userId = String(res.userId ?? saved.userId ?? '');
+      if (!userId) throw new Error('恢复手表密钥失败');
+      const restoredKeyId = normalizeKeyId(res.keyIdHex ?? res.keyId);
+      watchKey = {...wk, ...(restoredKeyId ? {keyId: restoredKeyId} : null)};
+      session = {userId: watchKey.userId, unit: watchKey.unit};
+      if (watchKey.keyId && watchKey.keyId !== wk.keyId) await saveWatchKey(watchKey);
+      return true;
+    } catch {
+      if (attempt === 0) await sleep(600);
+    }
+  }
+  return false;
+}
+
+const ENGINE_CREDENTIAL_LOST = /还没有登录\s*COROS|没有登录\s*COROS|not logged|未登录|引擎舱加载失败|引擎舱还没挂上/i;
+
 async function adoptBackendOnce(): Promise<boolean> {
   try {
     const saved = await readSavedCredential();
@@ -561,16 +605,7 @@ export const auth = {
       const cs = stored.cloudSession;
       if (!wk && !cs) return false;
       if (!(await waitEngine())) return false;
-      const saved = {
-        userId: wk?.userId || cs?.userId || '',
-        unit: wk?.unit ?? 0,
-        dataCollectSwitch: wk?.dataCollectSwitch ?? 0,
-        accountType: wk?.accountType ?? 2,
-        privateKeyDer: wk?.privateKeyDer || '',
-        accessToken: cs?.accessToken || '',
-        region: cs?.region || 'cn',
-        ...(wk?.issuedAt ? {issuedAt: wk.issuedAt} : null),
-      };
+      const saved = credentialForEngine(wk, cs);
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
           if (epoch !== authEpoch) return session !== null;
@@ -682,14 +717,20 @@ export const auth = {
        先用本机固化凭据恢复一次，真的没有才报 COROS_LOGIN_REQUIRED。 */
     if (!session) await this.restore().catch(() => false);
     if (!session) throw new Error('COROS_LOGIN_REQUIRED');
-    return bindProfile(deviceName);
+    try {
+      return await bindProfile(deviceName);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!ENGINE_CREDENTIAL_LOST.test(msg) || !(await reseedEngineCredential())) throw e;
+      return await bindProfile(deviceName);
+    }
   },
 
   /** 手表挑战签名：返回可直接写回控制通道的完整 payload 字节。 */
   async signBytes(base: Uint8Array, challenge: Uint8Array, options?: {keyIdReported?: boolean}): Promise<Uint8Array> {
     if (!session) await this.restore().catch(() => false);
     if (!session) throw new Error('COROS_LOGIN_REQUIRED');
-    const res = await callEngine(
+    const signOnce = () => callEngine(
       'sign',
       {
         base: encodeBase64(base),
@@ -698,6 +739,14 @@ export const auth = {
       },
       20000,
     );
+    let res: Record<string, unknown>;
+    try {
+      res = await signOnce();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (!ENGINE_CREDENTIAL_LOST.test(msg) || !(await reseedEngineCredential())) throw e;
+      res = await signOnce();
+    }
     const out = String(res.base64 ?? '');
     if (!out) throw new Error('签名失败：引擎没有返回 payload');
     return decodeBase64(out);
