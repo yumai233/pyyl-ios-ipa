@@ -1,4 +1,50 @@
 import {SERVICE_BULK, SERVICE_CONTROL} from './protocol';
+import {decodeBase64} from '../data/local/base64';
+
+/**
+ * 2026-12-23（对齐 C-LINK `cl2.java`）：C-LINK 自己拆原始广播包，读 AD Type 0x09（完整名）
+ * / 0x08（短名），再判断名字里是否包含 "COROS"。Android ble-plx 的 localName 有时为空，
+ * 直接读 rawScanRecord 才能和 C-LINK 站在同一条起跑线上。
+ */
+export function localNameFromRawScanRecord(rawScanRecord: string | null | undefined): string {
+  try {
+    const raw = String(rawScanRecord || '').trim();
+    if (!raw) return '';
+    const bytes = decodeBase64(raw);
+    let shortName = '';
+    let completeName = '';
+    let i = 0;
+    while (i < bytes.length) {
+      const len = bytes[i];
+      if (len === 0) break;
+      if (i + len >= bytes.length) break;
+      const type = bytes[i + 1];
+      if (type === 0x08 || type === 0x09) {
+        let name = '';
+        for (let j = i + 2; j < i + 1 + len; j += 1) name += String.fromCharCode(bytes[j]);
+        if (type === 0x09 && !completeName) completeName = name;
+        if (type === 0x08 && !shortName) shortName = name;
+      }
+      i += len + 1;
+    }
+    return (completeName || shortName).trim();
+  } catch {
+    return '';
+  }
+}
+
+/** C-LINK 的过滤口径：名字包含 COROS（忽略大小写）；rawScanRecord 优先，再退回系统/localName。 */
+export function scanAdvertisedName(
+  rawScanRecord: string | null | undefined,
+  candidates: Array<string | null | undefined>,
+): string {
+  const rawName = localNameFromRawScanRecord(rawScanRecord);
+  for (const candidate of [rawName, ...candidates]) {
+    const text = String(candidate || '').trim();
+    if (text && text.toUpperCase().includes('COROS')) return text;
+  }
+  return '';
+}
 
 /**
  * 网页端 requestDevice 的过滤器是：

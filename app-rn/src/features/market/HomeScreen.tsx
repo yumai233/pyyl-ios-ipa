@@ -199,10 +199,14 @@ export function HomeScreen() {
   const [bannerDialog, setBannerDialog] = useState<BannerDialogModel | null>(null);
 
   const firstPageRef = useRef(firstPage);
+  const offlineRef = useRef(offline);
   const itemsRef = useRef<Design[]>([]);
   useEffect(() => {
     firstPageRef.current = firstPage;
   }, [firstPage]);
+  useEffect(() => {
+    offlineRef.current = offline;
+  }, [offline]);
   useEffect(() => {
     itemsRef.current = items;
   }, [items]);
@@ -249,7 +253,9 @@ export function HomeScreen() {
             .sort((a, b) => b.works - a.works),
         );
       } catch (e) {
-        if (firstPageRef.current.length) setItems(firstPageRef.current);
+        /* 2026-12-23（站长）：离线就正常显示离线引导，不再把上次同步的缓存卡片
+           （点不开的旧内容）硬顶出来；只有在线请求失败时才保留已有列表。 */
+        if (!offlineRef.current && firstPageRef.current.length) setItems(firstPageRef.current);
         else setError(e instanceof Error ? e.message : '请求失败');
       } finally {
         setLoading(false);
@@ -262,13 +268,21 @@ export function HomeScreen() {
   const lastFocusLoad = useRef(0);
   useFocusEffect(
     useCallback(() => {
+      /* 离线时不发请求、不显示骨架：直接进入离线引导态；恢复联网后由依赖变化重新加载。 */
+      if (offline) {
+        lastFocusLoad.current = 0;
+        setSlowLoad(false);
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
       /* 从详情返回不该整页重载：60 秒内且有数据就跳过；
          真正需要刷新（下拉、上架后回来）走 RefreshControl / 手动。
          FX-2172：不再 clearCache —— 清掉目录会让「详情页找设计」重新拉 500 条。 */
       if (itemsRef.current.length && Date.now() - lastFocusLoad.current < 60_000) return;
       lastFocusLoad.current = Date.now();
       void load();
-    }, [repo, load]),
+    }, [repo, load, offline]),
   );
 
   useEffect(() => {
@@ -419,7 +433,7 @@ export function HomeScreen() {
     <Animated.View style={styles.root}>
       <View style={[styles.fill, styles.fillZ0]}>
         <FlatList
-          data={gridItems}
+          data={offline ? [] : gridItems}
           numColumns={2}
           keyExtractor={d => d.id}
           extraData={favorites}
@@ -430,11 +444,9 @@ export function HomeScreen() {
         {/* Banner 与网页一致：首页浏览区顶部的普通内容，跟着页面一起滚走（不是固定挂件）。 */}
         <BannerCarousel banners={site.banners} loading={site.loading} width={width} onOpenWork={openDetail} onOpenDialog={setBannerDialog} />
 
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.chipRow}
-          style={styles.chipScroll}>
+        {/* 2026-12-23（站长）：四个入口平分整行、两端对齐（对齐网页 FX-1076 的 flex:1 规则）；
+            旧版用 horizontal ScrollView + 自然宽，安卓上「优质作者」右边会空一大片。 */}
+        <View style={[styles.chipRow, styles.chipScroll]}>
           <Animated.View pointerEvents="none" style={[styles.chipPill, chipPillStyle]} />
           {HOME_TABS.map(t => (
             <HomeTabChip
@@ -452,13 +464,32 @@ export function HomeScreen() {
               }}
             />
           ))}
-        </ScrollView>
+        </View>
 
         {tab === 'all' ? <SegmentedControl items={HOME_SORTS} value={sort} onChange={setSort} /> : null}
 
         {tab === 'ranking' ? <SegmentedControl items={RANK_SEGMENTS} value={rankBy} onChange={setRankBy} /> : null}
 
-        {loading ? (
+        {offline ? (
+          <View style={styles.slowWrap}>
+            <View style={styles.slowIcon}>
+              <Icon name="offline" size={26} color="accent" />
+            </View>
+            <Text variant="headline" weight="700" align="center">
+              当前处于离线状态
+            </Text>
+            <Text variant="secondary" color="muted" align="center" style={styles.slowText}>
+              联网后再刷新表盘内容；现在也可以先去创作或设备页看看。
+            </Text>
+            <LoadHelpActions
+              onCreate={() => nav.navigate('Tabs', {screen: 'Create'})}
+              onDevice={() => nav.navigate('Tabs', {screen: 'Device'})}
+              onRetry={() => {
+                void Promise.resolve(refreshSource()).then(() => load(true));
+              }}
+            />
+          </View>
+        ) : loading ? (
           slowLoad ? (
             <View style={styles.slowWrap}>
               <View style={styles.slowIcon}>
@@ -647,6 +678,7 @@ export function HomeScreen() {
           onEndReached={hasMoreGrid ? loadMoreGrid : undefined}
           onEndReachedThreshold={0.5}
           ListFooterComponent={
+            offline ? null : (
             <View style={styles.loadMoreWrap}>
               {hasMoreGrid ? (
                 <Pressable
@@ -663,13 +695,13 @@ export function HomeScreen() {
                 </Text>
               ) : null}
             </View>
+            )
           }
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
               onRefresh={() => {
-                void refreshSource();
-                void load(true);
+                void Promise.resolve(refreshSource()).then(() => load(true));
               }}
               tintColor="transparent"
               colors={[colors.accent]}
@@ -690,7 +722,7 @@ export function HomeScreen() {
         </Pressable>
       </View>
       <View style={[styles.offlineFloat, {top: insets.top + 52}]}>
-        <OfflineBanner visible={offline} />
+        <OfflineBanner visible={offline} text="离线 · 内容暂时无法加载" />
       </View>
       <AnnouncementDialog
         visible={Boolean(bannerDialog)}
@@ -759,18 +791,18 @@ function HomeTabChip({
       onPress={onPress}
       scaleTo={0.97}
       ripple
-      containerStyle={styles.chipClip}
+      containerStyle={[styles.chipClip, styles.chipFill]}
       onLayout={onLayoutChip}
       style={[styles.chip, on ? styles.chipClear : null]}>
       <Animated.View style={[styles.chipLayer, offStyle]}>
         <Icon name={item.icon} size={13} color="cocoa" />
-        <Text variant="label" weight="700" color="cocoa">
+        <Text variant="label" weight="700" color="cocoa" numberOfLines={1}>
           {item.label}
         </Text>
       </Animated.View>
       <Animated.View pointerEvents="none" style={[styles.chipLayer, styles.chipLayerOn, onStyle]}>
         <Icon name={item.icon} size={13} color="onAccent" />
-        <Text variant="label" weight="700" color="onAccent">
+        <Text variant="label" weight="700" color="onAccent" numberOfLines={1}>
           {item.label}
         </Text>
       </Animated.View>
@@ -977,16 +1009,18 @@ const styles = StyleSheet.create({
   },
   chipClear: {backgroundColor: 'transparent'},
   chipRow: {flexDirection: 'row', gap: 8, paddingHorizontal: space.screenPadding, paddingBottom: 2},
+  chipFill: {flex: 1, minWidth: 0},
   chip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    justifyContent: 'center',
+    gap: 4,
     height: 32,
-    paddingHorizontal: space.m,
+    paddingHorizontal: 2,
     borderRadius: radius.pill,
     backgroundColor: colors.sand,
   },
-  chipLayer: {flexDirection: 'row', alignItems: 'center', gap: 5},
+  chipLayer: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 4},
   chipLayerOn: {position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, justifyContent: 'center'},
   chipOn: {backgroundColor: colors.accent},
   chipClip: {borderRadius: 16, overflow: 'hidden'},  cardClip: {borderRadius: radius.card, overflow: 'hidden'},

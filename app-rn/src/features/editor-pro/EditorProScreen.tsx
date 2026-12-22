@@ -397,6 +397,8 @@ export function EditorProScreen() {
   const dragGate = useRef(createGenerationGate()).current;
   const dragUriKeys = useRef<{base: string; sprite: string}>({base: '', sprite: ''});
   const dragCache = useRef<{id: string; key: string; uri: string} | null>(null);
+  /* FX-2716：选中预热也按 1× 出图，起手拖动直接复用进行中的预热代次（不再重开一版）。 */
+  const dragPreheatRef = useRef<{id: string; key: string; gen: number; pending: number; base: boolean; layer: boolean} | null>(null);
   const leavingRef = useRef(false);
   const settleRef = useRef(false);
   const settleFromKeyRef = useRef('');
@@ -430,6 +432,7 @@ export function EditorProScreen() {
   /* 第 13 轮：切页/切模式/切尺寸/资源变化立即作废进行中的拖动代次与旧切片。 */
   useEffect(() => {
     dragGate.invalidate();
+    dragPreheatRef.current = null;
     dragCache.current = null;
     dragLayerCache.current = null;
     dragIdRef.current = '';
@@ -454,6 +457,7 @@ export function EditorProScreen() {
     const baseProject = await hydrateProjectFileUris({...previewProjectRaw, design: baseDesign});
     if (!dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKey) return null;
     const result = await renderDesignPreview(
+      /* FX-2237bw：放大预览不模糊，拖动底图仍按 2× 目标渲染（FX-2716 只把空闲预热提前到 0ms + 复用同一代次）。 */
       buildRenderPayload(baseProject, editor.target * 2, renderMode, editor.sample),
     );
     if (!dragGate.isCurrent(gen, keyAtStart)) return null;
@@ -494,27 +498,45 @@ export function EditorProScreen() {
     if (baseReady && layerReady) return;
     const timer = setTimeout(() => {
       const gen = dragGate.begin(dragBaseKey);
+      let pending = (baseReady ? 0 : 1) + (layerReady ? 0 : 1);
+      dragPreheatRef.current = {id, key: dragBaseKey, gen, pending, base: !baseReady, layer: !layerReady};
+      const doneOne = () => {
+        const pre = dragPreheatRef.current;
+        if (!pre || pre.gen !== gen) return;
+        pre.pending -= 1;
+        if (pre.pending <= 0) dragPreheatRef.current = null;
+      };
       /* 预渲染完成就写进 state：隐藏 Image 提前解码，起手拖动不再换 URI 才加载而闪一下。 */
       if (!baseReady) {
         void renderDragBase(id, gen)
           .then(uri => {
-            if (uri && !settleRef.current && selectionRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+            if (uri && !settleRef.current && dragGate.isCurrent(gen, dragBaseKey) && selectionRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+              /* FX-2716：预热晚到时也挂键（起手拖动复用同一代次时 resolveDragPlan 才能认出底图/切片）。 */
+              dragUriKeys.current.base = dragBaseKey;
               setDragBaseUri(uri);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(doneOne);
       }
       if (!layerReady) {
         void renderDragLayer(id, gen)
           .then(uri => {
-            if (uri && !settleRef.current && selectionRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+            if (uri && !settleRef.current && dragGate.isCurrent(gen, dragBaseKey) && selectionRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+              dragUriKeys.current.sprite = dragBaseKey;
               setDragSpriteUri(uri);
             }
           })
-          .catch(() => {});
+          .catch(() => {})
+          .finally(doneOne);
       }
-    }, 60);
-    return () => clearTimeout(timer);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      if (dragPreheatRef.current && dragPreheatRef.current.id === id && dragPreheatRef.current.key === dragBaseKey) {
+        dragPreheatRef.current = null;
+      }
+    };
   }, [editor.selection, dragging, settleDrag, dragBaseKey, renderDragBase, renderDragLayer, dragGate]);
   const startDrag = useCallback((id: string) => {
     setDragging(true);
@@ -522,7 +544,10 @@ export function EditorProScreen() {
     setSettleDrag(null);
     dragIdRef.current = id;
     const gem = dragGate;
-    const gen = gem.begin(dragBaseKey);
+    const preheat = dragPreheatRef.current;
+    const preheating = Boolean(preheat && preheat.id === id && preheat.key === dragBaseKey);
+    /* FX-2716：预热还在跑就直接接上它的代次，不再 begin 新代次把已发出的底图/切片请求作废。 */
+    const gen = preheating && preheat ? preheat.gen : gem.begin(dragBaseKey);
     dragSeq.current = gen;
     /* 只复用当前设计键的透明贴图。改文字、图标或资源后，旧贴图不能伪装成新内容。 */
     const layer = dragLayerCache.current;
@@ -542,7 +567,7 @@ export function EditorProScreen() {
     } else {
       setDragBaseUri(null);
     }
-    if (!baseFresh) {
+    if (!baseFresh && !(preheating && preheat && preheat.base)) {
       void renderDragBase(id, gen)
         .then(uri => {
           if (uri && gem.isCurrent(gen, dragBaseKey) && dragIdRef.current === id) {
@@ -553,7 +578,7 @@ export function EditorProScreen() {
         .catch(() => {});
     }
     /* 透明底贴图没备好就现渲一张；回来之前保留完整上一帧（不矢量自绘、不重复内容）。 */
-    if (!spriteFresh) {
+    if (!spriteFresh && !(preheating && preheat && preheat.layer)) {
       void renderDragLayer(id, gen)
         .then(uri => {
           if (uri && gem.isCurrent(gen, dragBaseKey) && dragIdRef.current === id) {
@@ -566,6 +591,7 @@ export function EditorProScreen() {
   }, [dragBaseKey, dragGate, renderDragBase, renderDragLayer]);
   const cancelDrag = useCallback(() => {
     dragGate.invalidate();
+    dragPreheatRef.current = null;
     dragIdRef.current = '';
     settleRef.current = false;
     dragUriKeys.current = {base: '', sprite: ''};

@@ -410,11 +410,29 @@ function ampmCellSize(info, role) {
    挑的另一套。两者都是现成 PNG，所以落点共用同一套「槽宽 = 帧宽、整块居中」。
    预览/发布共用 `ensureOfficialFonts()` 归一化后的同一份格子。
    ------------------------------------------------------------------ */
+/* FX-2721：息屏（AOD）若源稿/覆盖里带了独立字模 `style.aodFont`，预览必须与
+   DesignCorosCompile 同口径 —— AOD 用 `${id}:aod` 那一套（编译端 aod 角色 digits
+   走 `aodFont` / `aodFontId`），不能继续贴亮屏的 `style.officialFont`。
+   否则「亮屏一套、息屏另一套字模」的源包（如 466 Vertix）预览与编译/真机像素不一致。 */
+function aodOfficialEntryOf(info) {
+  if (String(info.mode || "") !== "aod") return null;
+  const style = { ...DEFAULT_TEXT_STYLE, ...(info.style || {}) };
+  const aodFont = style?.aodFont && typeof style.aodFont === "object" ? style.aodFont : null;
+  if (!aodFont || !String(aodFont.id || "").trim()) return null;
+  const entry = info.officialFonts instanceof Map
+    ? info.officialFonts.get(`${String(info.component?.id || "")}:aod`)
+    : null;
+  if (!entry || !Array.isArray(entry.images) || !entry.images.length) return null;
+  if (String(entry.kind || "") !== officialKindFor(info.component)) return null;
+  return entry;
+}
+
 function officialEntryOf(info) {
   const style = { ...DEFAULT_TEXT_STYLE, ...(info.style || {}) };
   const id = String(style?.officialFont?.id || "").trim();
   if (!id) return null;
-  const entry = info.officialFonts instanceof Map ? info.officialFonts.get(String(info.component?.id || "")) : null;
+  const entry = aodOfficialEntryOf(info)
+    || (info.officialFonts instanceof Map ? info.officialFonts.get(String(info.component?.id || "")) : null);
   if (!entry || !Array.isArray(entry.images) || !entry.images.length) return null;
   if (String(entry.kind || "") !== officialKindFor(info.component)) return null;
   return entry;
@@ -488,8 +506,11 @@ function paintOfficialDigits(ctx, info, text, { slots = [...String(text)].length
   const cell = officialCell(info, entry);
   const count = Math.max(1, slots);
   /* FX-1967：十位 / 个位可以是两套源字模（style.slotFonts + officialFonts 的 `${cid}:high|low`）。
-     有就按槽位各贴各的：2 槽 = high/low；4/6 槽 = high,low,high,low…。 */
-  const slotFonts = info.style?.slotFonts && typeof info.style.slotFonts === "object" ? info.style.slotFonts : null;
+     有就按槽位各贴各的：2 槽 = high/low；4/6 槽 = high,low,high,low…。
+     FX-2721：AOD 用独立 `style.aodFont` 时编译端把 high/low 都指向同一套 AOD 字模
+     （DesignCorosCompile `aod && role === 'digits'`），预览不再混用亮屏槽位字模。 */
+  const aodEntry = aodOfficialEntryOf(info);
+  const slotFonts = !aodEntry && info.style?.slotFonts && typeof info.style.slotFonts === "object" ? info.style.slotFonts : null;
   const componentKey = String(info.component?.id || "");
   const entryAt = (index) => {
     if (!slotFonts) return entry;

@@ -200,3 +200,9 @@ export const applyConfigEdits = configText.applyConfigEdits as (text: string, ed
 export const diffConfigText = configText.diffConfigText as (before: string, after: string) => {changed: Array<{key: string; before: string | null; after: string | null}>; identical: boolean};
 export const valueShapeOf = configText.valueShapeOf as (value: string) => string;
 export const configKeysInText = configText.configKeysInText as (text: string) => string[];
+
+import * as legacyDateMigrationModule from './legacyDateMigration.mjs';
+const legacyDateMigration = legacyDateMigrationModule as any;
+export const migrateLegacyProDateDesign = legacyDateMigration.migrateLegacyProDateDesign as (design: Record<string, any>) => Record<string, any>;
+export const restoreLegacyProDateDesign = legacyDateMigration.restoreLegacyProDateDesign as (design: Record<string, any>) => Record<string, any>;
+export const hasLegacyProDateIssues = legacyDateMigration.hasLegacyProDateIssues as (design: Record<string, any>) => boolean;

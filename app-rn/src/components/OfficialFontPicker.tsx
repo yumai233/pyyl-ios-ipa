@@ -21,6 +21,7 @@ import {
   officialFontRecommendReason,
   type FontRecommendContext,
 } from '../features/editor/wizard/fontRecommend';
+import {newFontShuffleSeed} from '../../../src/watchfaces/editor/FontOrderShuffle.mjs';
 
 export type OfficialFontKind = 'digits' | 'week' | 'month';
 
@@ -105,6 +106,8 @@ export function OfficialFontPicker({
   /* FX-2681：列表滚动自动补页 —— 用 ref 防同一帧内多次 onScroll 重复发请求。 */
   const loadingRef = useRef(false);
   const prevQueryRef = useRef(query);
+  /* FX-2714：每次打开弹窗生成一个新 seed（同一次打开翻页保持不变），服务端按 seed 全量乱序。 */
+  const shuffleSeedRef = useRef('');
   const modelOptions = MODEL_OPTIONS;
   const hasOwnBucket = screen === 0 || screens.some(item => item.screen === screen);
 
@@ -145,6 +148,7 @@ export function OfficialFontPicker({
           limit: PAGE,
           thumb: true,
           ids: favOnly ? favs : undefined,
+          seed: shuffleSeedRef.current,
         });
       let result = await request(queryScreen);
       if (seq !== loadSeq.current) return;
@@ -211,6 +215,8 @@ export function OfficialFontPicker({
   /* 打开 / 切机型：默认回到当前设计的机型桶（与网页一致）。 */
   useEffect(() => {
     if (!visible) return;
+    /* FX-2714：每次打开官方字库彻底换一次顺序（推荐区单独计算，不受影响）。 */
+    shuffleSeedRef.current = newFontShuffleSeed();
     setScreen(Number(initialScreen) || 0);
   }, [visible, initialScreen]);
 
@@ -247,7 +253,8 @@ export function OfficialFontPicker({
   /* 2026-12-15（站长）：「官方字模一列不是 4 个而是两个」——
      页面上的 items 已经按两列算宽（48.5%），但被直接铺进 flexWrap 容器时外层约束让
      一行溢出成 4 个。这里显式按每行 2 个分组，保证永远两列。 */
-  const sortedFonts = [...items].sort((a, b) => Number(favs.includes(b.id)) - Number(favs.includes(a.id)));
+  /* FX-2714：列表由服务端按 seed 全量乱序；不再按收藏把固定几套顶到最前（星标照常显示）。 */
+  const sortedFonts = items;
   const fontRows: OfficialFontItem[][] = [];
   for (let i = 0; i < sortedFonts.length; i += 2) fontRows.push(sortedFonts.slice(i, i + 2));
   const recoCtx = useMemo(

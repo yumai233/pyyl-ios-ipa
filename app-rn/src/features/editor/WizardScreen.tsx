@@ -87,6 +87,8 @@ import {
   migrateSlotIconsToIconLayers,
   migrateSplitDateDesign,
   convertLegacyDatePresetLayers,
+  restoreLegacySimpleDateDesign,
+  withSimpleLegacyDateBackup,
   placeLayer,
   placeLayerGroup,
   SINGLETON_KINDS,
@@ -123,6 +125,7 @@ import {
   type WallpaperTone,
 } from './wizard/wallpaperTone';
 import {aodFollowLightLayers, buildHybridDesignFromSource, componentOfLayer, dedupeSingletonLayers, designJsonFromEditor, simpleAodBackgroundOverscan, simpleBackgroundOverscan, sourceDateAddConflict} from '../../editor-core/designFromEditor.mjs';
+import {outlineAodLayers} from '../../editor-core/aodOutline.mjs';
 import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
 import {
@@ -389,6 +392,8 @@ export function WizardScreen() {
   const [step, setStep] = useState<StepId>('model');
   const [selectedLight, setSelectedLight] = useState<string | null>(null);
   const [selectedAod, setSelectedAod] = useState<string | null>(null);
+  /* FX-2714：只有用户明确点选了隐藏控件槽图标层时才允许它保持选中；进步骤自动选择仍只挑可见层。 */
+  const aodHiddenPickRef = useRef('');
   const [history, setHistory] = useState<EditorDesign[]>([]);
   const [future, setFuture] = useState<EditorDesign[]>([]);
   /* 2026-12-15（站长）：向导只能一步一步往后走（不能从第 4 步直接跳第 7 步）；
@@ -769,9 +774,12 @@ export function WizardScreen() {
     if (!design) return;
     if (step !== 'aodStyle' && step !== 'aodElements') return;
     const aodLayersNow = effectiveAodLayers(design);
+    /* FX-2714：手动选中的隐藏控件槽图标层（visible:false）也要保持选中 ——
+       否则一选就被重置，界面看起来「完全没法选定/删除」。进步骤时的自动选择仍只挑可见层。 */
     if (selectedAod && aodLayersNow.some(l => l.id === selectedAod && l.visible !== false)) return;
+    if (selectedAod && aodHiddenPickRef.current === selectedAod && aodLayersNow.some(l => l.id === selectedAod)) return;
     const first = aodLayersNow.find(l => l.visible !== false);
-    if (first) setSelectedAod(first.id);
+    if (first) { aodHiddenPickRef.current = ''; setSelectedAod(first.id); }
     else if (selectedAod) setSelectedAod(null);
   }, [design, step, selectedAod]);
 
@@ -1093,10 +1101,48 @@ export function WizardScreen() {
     const sourceLayers = scope === 'aod' ? baseDesign.aod.layers : baseDesign.layers;
     const layers = convertLegacyDatePresetLayers(sourceLayers);
     if (layers === sourceLayers) return;
-    if (scope === 'aod') commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
-    else commit({...baseDesign, layers});
-    toast.show('日期已改成 12/22 周二', 'ok');
+    const backed = withSimpleLegacyDateBackup(baseDesign);
+    if (scope === 'aod') commit({...backed, aod: {...backed.aod, mode: 'custom', layers}});
+    else commit({...backed, layers});
+    toast.show('日期已改成 12/22 周二（已保留原稿备份）', 'ok');
   }, [design, commit, toast]);
+
+  /* FX-2721：旧日期迁移后用原稿备份回退（只还原日期相关层，保留之后其它编辑）。 */
+  const restoreLegacyDate = useCallback(() => {
+    const cur = latest.current.design ?? design;
+    if (!cur) return;
+    if (!cur.legacyDateBackup) {
+      toast.show('没有可恢复的旧日期备份', 'normal');
+      return;
+    }
+    const restored = restoreLegacySimpleDateDesign(cur);
+    if (restored === cur) return;
+    commit(restored);
+    toast.show('已恢复旧日期写法（已使用原稿备份）', 'ok');
+  }, [design, commit, toast]);
+
+  /* FX-2714（站长）：第 7 步一键把所有息屏元素描边化 —— 外层描原色边、内部填息屏背景色（默认纯黑）。 */
+  const outlineAllAodElements = useCallback(() => {
+    const cur = latest.current.design ?? design;
+    if (!cur) return;
+    const baseDesign = materializeAodDesign(cur);
+    const sourceLayers = baseDesign.aod.layers;
+    if (!sourceLayers.length) {
+      toast.show('息屏还没有元素，先在第 6 步添加或迁移', 'normal');
+      return;
+    }
+    const layers = outlineAodLayers(sourceLayers, baseDesign.aod.backgroundColor || '#000000');
+    commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
+    toast.show('已把所有息屏元素描边化（内部填充为背景色）', 'ok');
+  }, [design, commit, toast]);
+
+  /* FX-2714：息屏面板点选入口（包含隐藏的控件槽图标层）；点可见层时清掉隐藏选中豁免。 */
+  const selectAodLayer = useCallback((id: string | null) => {
+    const layersNow = design ? effectiveAodLayers(design) : [];
+    const hit = layersNow.find(l => l.id === id);
+    aodHiddenPickRef.current = hit && hit.visible === false ? String(id) : '';
+    setSelectedAod(id);
+  }, [design]);
 
   const fixLayoutNow = useCallback((scope: 'light' | 'aod') => {
     if (!design) return;
@@ -1407,11 +1453,20 @@ export function WizardScreen() {
     /* 2026-12-21：拆分指标的「数据层 + 独立图标层」是一个逻辑元素（如控件槽）。
        同 kind 的配对唯一时，删任一半一起删掉两半，避免删完只剩图标/只剩数字、看起来「删不掉」。 */
     let sibling: Layer | null = null;
+    const siblingIds: string[] = [];
     if (one && SPLIT_METRIC_KINDS.includes(one.kind)) {
       const opposite = source.filter(l => l && l.kind === one.kind && Boolean(l.iconOnly) !== Boolean(one.iconOnly));
       if (opposite.length === 1) sibling = opposite[0];
+      /* FX-2714：控件槽在源稿覆盖/拆分后可能不止两块（隐藏源槽 + 新槽 + 图标层）。
+         删控件槽时把同 kind 的数据层与图标层一起清掉，避免删掉一块还剩一块「删不干净」。 */
+      if (one.kind === 'slot') {
+        for (const l of source) {
+          if (l && l.kind === 'slot' && l.id && !siblingIds.includes(String(l.id))) siblingIds.push(String(l.id));
+        }
+      }
     }
     const removeIds = new Set<string>([id, ...(sibling ? [String(sibling.id)] : [])]);
+    for (const sibId of siblingIds) removeIds.add(sibId);
     if (scope === 'aod') {
       if (selectedAod && removeIds.has(selectedAod)) setSelectedAod(null);
       commit({...base, aod: {...base.aod, mode: 'custom', layers: base.aod.layers.filter(l => !removeIds.has(l.id))}});
@@ -2722,6 +2777,19 @@ export function WizardScreen() {
     patchLayer(id, patch, dragScope, true);
   }, [design, dragScope, patchLayer]);
 
+  /* FX-2716：画布点选回调保持稳定 identity，拖动中切片就绪重渲时不重建手势对象。 */
+  const goAodStyleRef = useRef<(id: string) => void>(() => {});
+  goAodStyleRef.current = goAodStyleWithSelection;
+  const handleCanvasSelect = useCallback((id: string | null) => {
+    if (dragScope === 'aod') setSelectedAod(id);
+    else setSelectedLight(id);
+    /* FX-2695：第 5/6 步（息屏壁纸 / 息屏元素）点任意画布元素直接进入第 7 步样式。
+       2026-12-19：第 3 步点/拖元素只选中，不自动跳去第 4 步（拖动中途换步会让框和元素脱节）。 */
+    if (dragScope === 'aod' && id && (step === 'aodElements' || step === 'aodBackground')) {
+      goAodStyleRef.current(id);
+    }
+  }, [dragScope, step]);
+
   /* 纯位移提交后：把同一份底图/切片缓存改挂到新键（updatedAt 变了，像素没变）。 */
   useEffect(() => {
     const move = lastMoveCommitRef.current;
@@ -2735,6 +2803,12 @@ export function WizardScreen() {
     dragCache.current = {...base, key: dragBaseKey};
     dragLayerCache.current = {...sprite, key: dragBaseKey};
   }, [dragBaseKey, editingLayer, dragScope, dragBaseUri, dragSpriteUri]);
+
+  /* FX-2716：空闲预热和临时拖动共用 1.5×（少 ~44% 像素），选中后很快铺好底图+真实切片，起手拖动/缩放不用等引擎。 */
+  const quickScreen = Math.max(canvasSize, Math.round(canvasSize * 1.5));
+
+  const preheatStillWanted = (uri: string | null, id: string, key: string) =>
+    Boolean(uri && !settleRef.current && editingLayerRef.current === id && dragBaseKeyRef.current === key && (dragIdRef.current === '' || dragIdRef.current === id));
 
   /* 选中后空闲预热底图 + 贴图；同一元素缓存复用，键不匹配后台刷新一版。
      FX-2691：只是换选中元素（设计稿 updatedAt 没变）时不再等 120ms；改样式后才让位 120ms，
@@ -2766,9 +2840,11 @@ export function WizardScreen() {
       /* 预渲染完成也写进 state：画布上隐藏挂载的 Image 立刻开始解码，
          真正起手拖动时底图/切片已经解码完成，不会换 URI 才去加载而闪一下。 */
       if (!baseReady) {
-        void renderDragBase(id, gen)
+        void renderDragBase(id, gen, dragBaseKey, quickScreen)
           .then(uri => {
-            if (uri && !settleRef.current && editingLayerRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+            if (preheatStillWanted(uri, id, dragBaseKey)) {
+              /* FX-2716：预热结果晚到（已经起手拖动）时也要把键挂上，否则 resolveDragPlan 永远判 baseKey 不匹配，画面只剩选框在走。 */
+              dragUriKeys.current.base = dragBaseKey;
               setDragBaseUri(uri);
             }
           })
@@ -2776,9 +2852,10 @@ export function WizardScreen() {
           .finally(doneOne);
       }
       if (!layerReady) {
-        void renderDragLayer(id, gen)
+        void renderDragLayer(id, gen, dragBaseKey, quickScreen)
           .then(uri => {
-            if (uri && !settleRef.current && editingLayerRef.current === id && (dragIdRef.current === '' || dragIdRef.current === id)) {
+            if (preheatStillWanted(uri, id, dragBaseKey)) {
+              dragUriKeys.current.sprite = dragBaseKey;
               setDragSpriteUri(uri);
             }
           })
@@ -2787,7 +2864,7 @@ export function WizardScreen() {
       }
     }, designChanged ? 60 : 0);
     return () => clearTimeout(timer);
-  }, [editingLayer, dragging, settleDrag, dragBaseKey, design?.updatedAt, renderDragBase, renderDragLayer, dragGate]);
+  }, [editingLayer, dragging, settleDrag, dragBaseKey, design?.updatedAt, canvasSize, renderDragBase, renderDragLayer, dragGate]);
 
   const startDrag = useCallback((id: string) => {
     setDragging(true);
@@ -2813,8 +2890,8 @@ export function WizardScreen() {
     /* 同一拖动代次共享给底图与切片。分别 begin 会让后一个请求作废前一个。 */
     const preheating = dragPreheatRef.current?.id === id && dragPreheatRef.current?.key === keyAtStart;
     const gen = (!preheating && (!baseUsable || !spriteUsable)) ? dragGate.begin(keyAtStart) : null;
-    /* FX-2706：没预热到的临时拖动用 1.5×（少 ~44% 像素）先出底图/切片，起手更快；空闲预热仍 2×。 */
-    const quickScreen = Math.max(canvasSize, Math.round(canvasSize * 1.5));
+    /* FX-2706：没预热到的临时拖动用 1.5×（少 ~44% 像素）先出底图/切片，起手更快。
+       FX-2716：quickScreen 与空闲预热共用，预热到一半起手时直接复用同一代次，不再重开一版。 */
     if (!preheating && !baseUsable && gen !== null) {
       void renderDragBase(id, gen, keyAtStart, quickScreen)
         .then(uri => {
@@ -2839,6 +2916,7 @@ export function WizardScreen() {
 
   const cancelDrag = useCallback(() => {
     dragGate.invalidate();
+    dragPreheatRef.current = null;
     dragIdRef.current = '';
     settleRef.current = false;
     dragUriKeys.current = {base: '', sprite: ''};
@@ -3282,15 +3360,7 @@ export function WizardScreen() {
                 onDragStart={startDrag}
                 onDragEnd={endDrag}
                 onDragCancel={cancelDrag}
-                onSelect={id => {
-                  if (dragScope === 'aod') setSelectedAod(id);
-                  else setSelectedLight(id);
-                  /* FX-2695：第 5/6 步（息屏壁纸 / 息屏元素）点任意画布元素直接进入第 7 步样式。
-                     2026-12-19：第 3 步点/拖元素只选中，不自动跳去第 4 步（拖动中途换步会让框和元素脱节）。 */
-                  if (dragScope === 'aod' && id && (step === 'aodElements' || step === 'aodBackground')) {
-                    goAodStyleWithSelection(id);
-                  }
-                }}
+                onSelect={handleCanvasSelect}
                 onChange={handleCanvasChange}
               />
             ) : null}
@@ -3602,6 +3672,7 @@ export function WizardScreen() {
             onDelete={id => removeLayer('light', id)}
             onPatch={(id, patch) => patchLayer(id, patch, 'light', true)}
             onConvertDate={() => convertLegacyDate('light')}
+            onRestoreLegacyDate={restoreLegacyDate}
           />
         ) : null}
         {step === 'style' ? (
@@ -3641,10 +3712,12 @@ export function WizardScreen() {
               selectedId={selectedAod}
               onAdd={(kind, extra) => addLayer(kind, extra, 'aod')}
               onAddMany={entries => addLayers(entries, 'aod')}
-              onSelect={setSelectedAod}
+              onSelect={selectAodLayer}
               onDelete={id => removeLayer('aod', id)}
               onPatch={(id, patch) => patchLayer(id, patch, 'aod', true)}
               onConvertDate={() => convertLegacyDate('aod')}
+              onRestoreLegacyDate={restoreLegacyDate}
+              onFollowLight={followLightInAod}
             />
           </>
         ) : null}
@@ -3658,7 +3731,7 @@ export function WizardScreen() {
               }}
               scope="aod"
               selectedId={selectedAod}
-              onSelect={setSelectedAod}
+              onSelect={selectAodLayer}
               onLive={(id, patch) => patchLayer(id, patch, 'aod', false)}
               onCommit={(id, patch) => patchLayer(id, patch, 'aod', true)}
               onOpenFonts={kind => chooseFontKind(kind, 'aod')}
@@ -3666,6 +3739,7 @@ export function WizardScreen() {
               onToggleVisible={id => toggleVisible('aod', id)}
               onMove={(id, dir) => moveLayer('aod', id, dir)}
               onFixLayout={() => fixLayoutNow('aod')}
+              onOutlineAll={outlineAllAodElements}
               slotPreviewOverride={currentControlPage.startsWith('slot:') ? currentControlPage.slice(5) : ''}
             />
           ) : (

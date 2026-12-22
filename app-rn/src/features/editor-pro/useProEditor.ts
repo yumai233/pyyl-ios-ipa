@@ -20,6 +20,8 @@ import {
   setConfig as writeConfig,
   starterDesign,
   validateProject,
+  migrateLegacyProDateDesign,
+  restoreLegacyProDateDesign,
   type CommandHost,
   type EditorProject,
   type PanelField,
@@ -27,6 +29,7 @@ import {
   type Scene,
 } from '../../editor-core';
 import RNFS from 'react-native-fs';
+import {movedBoxBy} from '../../editor-core/BoxMove.mjs';
 import {mark} from '../../app/breadcrumb';
 import {normalizeTargetId} from '../../engine/targetId';
 import {getDraft, listDrafts, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
@@ -42,7 +45,8 @@ import {takePendingProProject} from '../../data/local/pendingProProject';
 import {buildClockStyleCommands, buildSplitTimeCommands} from '../../../../src/watchfaces/editor/EditorClock.mjs';
 import {TEMPLATE_CHOICES, buildTemplate} from '../../../../src/watchfaces/editor/EditorTemplates.mjs';
 import {arrangeDataValues} from '../../../../src/watchfaces/editor/EditorLayout.mjs';
-import {framesFromDataUrls, glyphBlockSize, readOfficialFontFrames, type GlyphFrame} from '../../data/remote/officialFonts';
+import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
+import {framesFromDataUrls, readOfficialFontFrames, dataUrlToBytes, type GlyphFrame} from '../../data/remote/officialFonts';
 import type {Draft} from '../../domain/types';
 
 /** FX-2688（完整编辑器 parity 审计）：实时数据菜单/旧稿里的短名统一成 DESIGN_METRICS 的规范名。
@@ -68,6 +72,11 @@ const LIVE_METRIC_LABELS: Record<string, string> = {
   today_run: '今日跑步', today_bike: '今日骑行', today_swim: '今日游泳', today_elev: '今日爬升',
   week_run: '本周跑步', week_bike: '本周骑行', date_year: '年份',
 };
+function prepareLoadedProDesign(design: any): any {
+  const normalized = normalizeDesignLiveMetricAliases(design);
+  return migrateLegacyProDateDesign(normalized);
+}
+
 function normalizeDesignLiveMetricAliases(design: any): any {
   if (!design || typeof design !== 'object') return design;
   let changed = false;
@@ -281,7 +290,7 @@ export function useProEditor(options: Options = {}) {
           }
           if (!alive) return;
           mark('editorpro:load:pending');
-          const pendingDesign = normalizeDesignLiveMetricAliases(pendingProject.design);
+          const pendingDesign = prepareLoadedProDesign(pendingProject.design);
           replaceProject(pendingDesign === pendingProject.design ? pendingProject : {...pendingProject, design: pendingDesign});
           loadedRef.current = true;
           setLoadError('');
@@ -305,7 +314,7 @@ export function useProEditor(options: Options = {}) {
             path: entry.path || entry.name,
             data: entry.data,
           }));
-          const next = createProject({entries, design: normalizeDesignLiveMetricAliases(stored.design), manifest: stored.manifest, name: stored.name});
+          const next = createProject({entries, design: prepareLoadedProDesign(stored.design), manifest: stored.manifest, name: stored.name});
           for (const saved of stored.configs) {
             const doc = next.configs.get(saved.path);
             if (!doc) continue;
@@ -321,7 +330,7 @@ export function useProEditor(options: Options = {}) {
             path: entry.path || entry.name,
             data: entry.data,
           }));
-          replaceProject(createProject({design: normalizeDesignLiveMetricAliases(draft.design), name: draft.name, entries}));
+          replaceProject(createProject({design: prepareLoadedProDesign(draft.design), name: draft.name, entries}));
           loadedRef.current = true;
           setLoadError('');
         } else {
@@ -446,16 +455,19 @@ export function useProEditor(options: Options = {}) {
   const moveSelectedBy = useCallback(
     (dx: number, dy: number, label = '移动') => {
       if (!selectedLayer) return;
-      const scale = 800 / scene.target;
-      const box = {
-        x: Math.round(selectedLayer.box.x + dx) * scale,
-        y: Math.round(selectedLayer.box.y + dy) * scale,
-        w: Math.round(selectedLayer.box.w) * scale,
-        h: Math.round(selectedLayer.box.h) * scale,
-      };
+      const found = findLayer(project, selectedLayer.id);
+      const currentBox = found?.component?.box as Record<string, any> | undefined;
+      const box = currentBox
+        ? movedBoxBy(currentBox, dx, dy, scene.target)
+        : {
+            x: Math.round(selectedLayer.box.x + dx) * (800 / scene.target),
+            y: Math.round(selectedLayer.box.y + dy) * (800 / scene.target),
+            w: Math.round(selectedLayer.box.w) * (800 / scene.target),
+            h: Math.round(selectedLayer.box.h) * (800 / scene.target),
+          };
       command(label, [{op: 'update_component', id: selectedLayer.id, patch: {box}}]);
     },
-    [selectedLayer, scene.target, command],
+    [selectedLayer, project, scene.target, command],
   );
 
   const setSelectedBox = useCallback(
@@ -475,9 +487,17 @@ export function useProEditor(options: Options = {}) {
 
   const centerSelected = useCallback(() => {
     if (!selectedLayer) return;
+    const found = findLayer(project, selectedLayer.id);
+    const currentBox = found?.component?.box as Record<string, any> | undefined;
+    if (currentBox) {
+      const w = Number(currentBox.w) || 0;
+      const box = {...currentBox, x: Math.round(((800 - w) / 2) * 10000) / 10000};
+      command('居中', [{op: 'update_component', id: selectedLayer.id, patch: {box}}]);
+      return;
+    }
     const x = (scene.target - selectedLayer.box.w) / 2;
     setSelectedBox({...selectedLayer.box, x}, '居中');
-  }, [selectedLayer, scene.target, setSelectedBox]);
+  }, [selectedLayer, project, scene.target, setSelectedBox, command]);
 
   const toggleVisible = useCallback(
     (id: string) => {
@@ -941,83 +961,166 @@ export function useProEditor(options: Options = {}) {
   const [installedOnce, setInstalledOnce] = useState(false);
   const markInstalled = useCallback(() => setInstalledOnce(true), []);
 
-  /** 应用官方字模：写 style.officialFont（网页端同字段），并取整帧做画布预览。 */
+  const officialFontPartOf = useCallback((component: any): string => {
+    if (!component || component.type !== 'date') return '';
+    return component.binding?.showWeekday === true ? 'weekday' : String(component.binding?.part || '');
+  }, []);
+
+  /** FX-2721：应用官方字模（完整编辑器对齐简易编辑器 / CorosLink）。
+   *  · style.officialFont 扁平写入（旧代码把 style 套进 set_style，实际写成 style.style.officialFont）；
+   *  · 日期 digits 同 scope 月/日一起应用；月份 kind=month 写 binding.monthFormat='labels'；
+   *  · 帧写进工程 entries（__official_fonts__/<id>），完整编辑器预览/编译从 entries 解析；
+   *  · 不改 box（Link onComponentRasterFontChange 只改 rasterFont/nativeSize/monthFormat）。 */
   const applyOfficialFont = useCallback(
     async (font: {id: string; name?: string; kind?: string}, componentId?: string | null) => {
-        /* FX-2192：优先落到**当前选中的那个元素**（时间/数字/日期都行），
-           没选才退回时间层 —— 以前无论选谁都改时间层。 */
-        const picked = componentId ? findLayer(project, componentId)?.component : null;
-        const target = picked && ['time', 'number', 'heartRate', 'battery', 'date', 'text'].includes(String(picked.type))
-          ? picked
-          : timeComponent();
-        if (!target) {
-          say('先选中一个文字元素');
-          return {ok: false as const};
+      /* FX-2192：优先落到当前选中的元素，没选才退回时间层。 */
+      const picked = componentId ? findLayer(project, componentId)?.component : null;
+      const targetComp = picked && ['time', 'number', 'heartRate', 'battery', 'date'].includes(String(picked.type))
+        ? picked
+        : timeComponent();
+      if (!targetComp) {
+        say('先选中一个文字元素');
+        return {ok: false as const};
+      }
+      if (targetComp.locked === true) {
+        say('这个图层已锁定，请先解锁再应用官方字模');
+        return {ok: false as const};
+      }
+      const targetPart = officialFontPartOf(targetComp);
+      const fontKindInput = String(font.kind || '');
+      const kindFor = (kind: string): string => {
+        if (targetComp.type === 'date' && targetPart === 'month') {
+          return kind === 'month' || kind === 'digits' ? kind : '';
         }
-        const frames = await readOfficialFontFrames(font.id);
-        if (!frames.ok) {
-          say(frames.message);
-          return {ok: false as const};
+        return officialKindFor(targetComp);
+      };
+      const expected = targetComp.type === 'date' && targetPart === 'month'
+        ? (fontKindInput === 'month' || fontKindInput === 'digits' ? fontKindInput : '')
+        : officialKindFor(targetComp);
+      if (!expected) {
+        say(targetComp.type === 'date'
+          ? (targetPart === 'month' ? '当前月份只支持月份字模或数字字模' : '这个日期元素不支持这种官方字模')
+          : '这个元素不支持官方字模，请用开源字体或上传字体');
+        return {ok: false as const};
+      }
+      const mismatchMessage = (got: string) => (
+        expected === 'week'
+          ? (got === 'digits' ? '这套是数字字模，不能用在星期元素上' : '当前元素是星期，请切到「星期」分类里挑字模')
+          : expected === 'month'
+            ? (got === 'digits' ? '这套是数字字模，不能用在月份标签上' : '当前元素是月份标签，请切到「月份」分类里挑字模')
+            : (got === 'week' ? '这套是星期字模，不能用在时间/数字/日期数字元素上'
+              : got === 'month' ? '这套是月份字模，不能用在时间/数字/日期数字元素上'
+                : '当前元素要数字字模，请切到「数字」分类里挑字模')
+      );
+      if (fontKindInput && fontKindInput !== expected) {
+        say(mismatchMessage(fontKindInput));
+        return {ok: false as const};
+      }
+      const frames = await readOfficialFontFrames(font.id);
+      if (!frames.ok) {
+        say(frames.message);
+        return {ok: false as const};
+      }
+      const kind = String(frames.kind || fontKindInput || expected);
+      if (!kindFor(kind) || kind !== expected) {
+        say(mismatchMessage(kind));
+        return {ok: false as const};
+      }
+      const coverage = frames.frames.length;
+      const needFrames = kind === 'week' ? 7 : kind === 'month' ? 12 : kind === 'digits' ? 10 : 0;
+      if (needFrames && (coverage === 0 || coverage < needFrames)) {
+        say(`这套字模只有 ${coverage} 个字形，表盘至少需要 ${needFrames} 个，换一套完整的字模`);
+        return {ok: false as const};
+      }
+      const liveProject = hostRef.current?.project ?? project;
+      const safeId = String(font.id || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) || 'font';
+      const resDir = String(liveProject.resolutionDir || '').replace(/^\/+|\/+$/g, '')
+        || `watchface_${Number(target) || 466}x${Number(target) || 466}`;
+      const relDir = `__official_fonts__/${safeId}`;
+      const entryPrefix = `${resDir}/${relDir}/`;
+      const entries = liveProject.entries.filter(entry => !String(entry.path || '').startsWith(entryPrefix))
+        .concat(frames.frames
+          .map((frame, index) => ({path: `${entryPrefix}${String(index).padStart(2, '0')}.png`, data: dataUrlToBytes(frame.dataUrl)}))
+          .filter(entry => entry.data?.length));
+      liveProject.entries = entries;
+      if (!liveProject.resolutionDir) liveProject.resolutionDir = resDir;
+      setOfficialFontFrames(frames.frames);
+      setOfficialFontId(font.id);
+      setOfficialFontKind(kind);
+      setOfficialFontName(font.name || frames.name || '官方字模');
+      const scopeComponents: any[] = Array.isArray((liveProject.design as any)?.components)
+        ? (liveProject.design as any).components
+        : [];
+      const targetId = String(targetComp.id);
+      const fontTargets: any[] = [targetComp];
+      if (kind === 'digits' && targetComp.type === 'date' && (targetPart === 'month' || targetPart === 'day')) {
+        for (const candidate of scopeComponents) {
+          if (!candidate || candidate.type !== 'date' || candidate.id === targetId) continue;
+          if (candidate.locked === true) continue;
+          const part = officialFontPartOf(candidate);
+          if ((part === 'month' || part === 'day') && officialKindFor(candidate) === 'digits') fontTargets.push(candidate);
         }
-        setOfficialFontFrames(frames.frames);
-        setOfficialFontId(font.id);
-        setOfficialFontKind(String(font.kind || frames.kind || ""));
-        setOfficialFontName(font.name || frames.name);
-        const applied = setStylePatch(
-          target.id,
-          {
-            style: {
-              ...(target.style ?? {}),
-              officialFont: {id: font.id, kind: font.kind || frames.kind, name: font.name || frames.name, source: 'asset-library', recolor: false},
-              fontFamily: null,
-              fontId: null,
-            },
+      }
+      const fontName = font.name || frames.name || '官方字模';
+      const commands: Record<string, any>[] = [];
+      for (const comp of fontTargets) {
+        const part = officialFontPartOf(comp);
+        if (comp.type === 'date' && part === 'month' && (kind === 'digits' || kind === 'month')) {
+          commands.push({
+            op: 'update_component',
+            id: comp.id,
+            patch: {binding: {...(comp.binding || {}), monthFormat: kind === 'month' ? 'labels' : 'digits'}},
+          });
+        }
+        commands.push({
+          op: 'set_style',
+          id: comp.id,
+          patch: {
+            officialFont: {id: font.id, kind, name: fontName, source: 'asset-library', sourceDir: relDir, recolor: false},
+            fontFamily: null,
+            fontFile: null,
+            fontId: null,
+            fontSource: 'custom',
           },
-          `官方字模：${font.name || font.id}`,
-        );
-        /* FX-2237bk（站长：「应用字模之后位置偏移、把手对不上」）：
-           字模是按「帧宽 × 字号」现算的，组件盒子还是原来的宽度 ⇒ 选中框和字对不上。
-           这里按同一套逐字宽度把盒子改成字形块大小（中心不动）。 */
-        try {
-          const scale = scene.target / 800 || 1;
-          const text = String(
-            (target as any).text
-            ?? (target.type === 'time' ? '10:24' : target.type === 'date' ? '12/31' : '8888'),
-          );
-          const height = Math.max(8, Number(target.style?.fontSize ?? 40));
-          const block = glyphBlockSize(text, frames.frames, height);
-          const box = (target as any).box ?? {x: 0, y: 0, w: 800, h: 200};
-          void scale;
-          command('字模尺寸', [
-            {
-              op: 'update_component',
-              id: target.id,
-              patch: {
-                box: {
-                  x: Math.round(box.x + box.w / 2 - block.w / 2),
-                  y: Math.round(box.y + box.h / 2 - block.h / 2),
-                  w: Math.round(block.w),
-                  h: Math.round(block.h),
-                },
-              },
-            },
-          ]);
-        } catch {
-          /* 尺寸算不出来就保持原盒子（不影响字体本人应用） */
-        }
-        return applied;
-      },
-    [timeComponent, setStylePatch, say, command, scene.target],
+        });
+      }
+      const applied = command(`官方字模：${fontName}`, commands);
+      if (applied.ok) say(`已应用官方字模：${fontName}`);
+      return applied;
+    },
+    [timeComponent, command, say, project, officialFontPartOf, target],
   );
 
   const clearOfficialFont = useCallback(() => {
-    const target = timeComponent();
+    const picked = selection ? findLayer(project, selection)?.component : null;
+    const targetComp = picked && ['time', 'number', 'heartRate', 'battery', 'date'].includes(String(picked.type))
+      ? picked
+      : timeComponent();
     setOfficialFontFrames(null);
     setOfficialFontName('');
     setOfficialFontId('');
     setOfficialFontKind('');
-    if (target) setStylePatch(target.id, {officialFont: null}, '恢复系统字体');
-  }, [timeComponent, setStylePatch]);
+    if (targetComp) {
+      if (targetComp.locked === true) {
+        say('这个图层已锁定，请先解锁再恢复系统字体');
+        return;
+      }
+      setStylePatch(String(targetComp.id), {officialFont: null}, '恢复系统字体');
+    }
+  }, [selection, project, timeComponent, setStylePatch, say]);
+
+  const hasLegacyDateBackup = Boolean((project.design as any)?.legacyDateBackup && typeof (project.design as any).legacyDateBackup === 'object');
+  const restoreLegacyDateBackup = useCallback(() => {
+    const cur = project.design as Record<string, any>;
+    const restored = restoreLegacyProDateDesign(cur);
+    if (restored === cur) {
+      say('没有可恢复的旧日期备份');
+      return {ok: false as const};
+    }
+    const result = command('恢复旧日期写法', [{op: 'replace_design', design: restored}]);
+    if (result.ok) say('已恢复旧日期写法（已使用原稿备份）');
+    return result;
+  }, [project, command, say]);
 
   /** 电池图标风格（简约=默认 / 描边 / 分段 / 填充）→ binding.batteryStyle。 */
   const setBatteryStyle = useCallback(
@@ -1557,6 +1660,8 @@ export function useProEditor(options: Options = {}) {
     timeComponent,
     applyOfficialFont,
     clearOfficialFont,
+    restoreLegacyDateBackup,
+    hasLegacyDateBackup,
     officialFontFrames,
     officialFontName,
     officialFontId,

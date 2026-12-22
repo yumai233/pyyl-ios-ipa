@@ -25,7 +25,7 @@ import {bleSession, type ConnectedWatch} from './session';
 import type {ScannedDevice} from './transport';
 import {hasBlePermissions, requestBlePermissions} from './permissions';
 import {listKnownDevices, rememberDevice, forgetDevice, type KnownDevice} from './knownDevices';
-import {unpairBondedDevice} from './bonded';
+import {listBondedDevices, unpairBondedDevice} from './bonded';
 import {decideIdentity, normalizeIdentity, normalizeSerial, rotatedSerialMatches} from './watchIdentity';
 import {forgetDeviceSlotFaces} from '../data/local/slotFaces';
 import {isCorosLoginRequiredError} from './protocol';
@@ -129,7 +129,6 @@ class WatchConnection {
   /** FX-2712：本轮扫描实时广播结果（按 deviceId 去重，只存本轮的 COROS 设备）。 */
   private scanDevices = new Map<string, ScannedDevice>();
   private scanFlushTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastScanTap = 0;
   private lastSilentAt = 0;
   /** FX-2689：连接/扫描互斥令牌 —— 开始扫描或手动断开会让正在进行的连接立刻作废，防止两套 BLE 操作并发卡死。 */
   private connectSeq = 0;
@@ -201,9 +200,6 @@ class WatchConnection {
   /** 开始扫描。返回 false = 没有蓝牙权限。 */
   async startScan(): Promise<boolean> {
     if (this.snapshot.scanning) return true;
-    const now = Date.now();
-    if (now - this.lastScanTap < 500) return true;
-    this.lastScanTap = now;
 
     const ok = await requestBlePermissions();
     this.patch({permissionDenied: !ok});
@@ -229,30 +225,66 @@ class WatchConnection {
       void bleSession.transport.disconnect().catch(() => {});
     }
 
+    const sortScanned = (rows: ScannedDevice[]) => rows
+      .slice()
+      .sort((a, b) => {
+        /* C-LINK `bl2.f()`：系统已经连着的表先列出（不再广播），其余按信号强度排序。 */
+        const connected = Number(Boolean(b.connected)) - Number(Boolean(a.connected));
+        if (connected !== 0) return connected;
+        return (b.rssi ?? -999) - (a.rssi ?? -999);
+      })
+      .slice(0, 40);
+
     if (this.scanFlushTimer) {
       clearTimeout(this.scanFlushTimer);
       this.scanFlushTimer = null;
     }
     this.pendingScanDevices = [];
     this.scanDevices.clear();
+    /* 2026-12-23（站长：C-LINK 能直接连到，我们死活扫不到；完全改一样）：
+       C-LINK `cl2.f()` 在 startScan 之前先枚举系统 GATT 已连接的设备并立刻放进列表，
+       这些表被系统/官方 App 连着时不再广播，只靠广播永远找不到。 */
+    const systemDevices = await listBondedDevices().catch(() => []);
+    for (const d of systemDevices) {
+      if (!d.connected) continue;
+      if (!/coros/i.test(String(d.name || ''))) continue;
+      this.scanDevices.set(d.id, {
+        id: d.id,
+        name: d.name || d.id,
+        rssi: null,
+        coros: true,
+        bonded: true,
+        connected: true,
+      });
+    }
     try {
       bleSession.transport.stopScan();
     } catch {}
-    this.patch({scanning: true, scanElapsed: false, devices: [], error: '', identityMismatch: null});
-    const sortScanned = (rows: ScannedDevice[]) => rows
-      .slice()
-      .sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999))
-      .slice(0, 40);
+    this.patch({
+      scanning: true,
+      scanElapsed: false,
+      devices: sortScanned([...this.scanDevices.values()]),
+      error: '',
+      identityMismatch: null,
+    });
     try {
       bleSession.transport.scan(
         d => {
-          /* FX-2712（对齐 C-LINK）：只收本轮实时广播里名字以 COROS 开头的设备，
-             按 deviceId 去重并更新 RSSI；扫描列表不混系统 bonded / 历史 known。 */
+          /* 2026-12-23（对齐 C-LINK）：名字包含 COROS 即收；系统已连接的设备保留
+             bonded/connected 标记，扫描到同一只时只更新 RSSI，不从列表里弄丢。 */
           if (!this.snapshot.scanning) return;
           const name = String(d.name || '').trim();
-          if (!/^coros/i.test(name)) return;
-          this.scanDevices.set(d.id, {...d, name, coros: true, bonded: undefined});
-          this.pendingScanDevices.push({...d, name, coros: true});
+          if (!/coros/i.test(name)) return;
+          const prev = this.scanDevices.get(d.id);
+          const row: ScannedDevice = {
+            ...d,
+            name,
+            coros: true,
+            bonded: prev?.bonded ?? d.bonded,
+            connected: prev?.connected ?? d.connected,
+          };
+          this.scanDevices.set(d.id, row);
+          this.pendingScanDevices.push(row);
           if (this.scanFlushTimer) return;
           this.scanFlushTimer = setTimeout(() => {
             this.scanFlushTimer = null;
@@ -299,7 +331,11 @@ class WatchConnection {
     const finalDevices = elapsed
       ? [...this.scanDevices.values()]
           .slice()
-          .sort((a, b) => (b.rssi ?? -999) - (a.rssi ?? -999))
+          .sort((a, b) => {
+            const connected = Number(Boolean(b.connected)) - Number(Boolean(a.connected));
+            if (connected !== 0) return connected;
+            return (b.rssi ?? -999) - (a.rssi ?? -999);
+          })
           .slice(0, 40)
       : undefined;
     this.pendingScanDevices = [];

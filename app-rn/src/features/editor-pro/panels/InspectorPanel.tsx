@@ -297,8 +297,8 @@ export function InspectorPanel({editor, layer, embedded = false, onPickIcon, onP
           </FieldRow>
           <FieldRow label="月份">
             <Segmented
-              value={String(component.binding?.monthFormat ?? 'digits')}
-              options={['digits', 'words']}
+              value={String(component.binding?.monthFormat ?? 'digits') === 'words' ? 'labels' : String(component.binding?.monthFormat ?? 'digits')}
+              options={['digits', 'labels']}
               labels={['数字', '单词']}
               onCommit={value => editor.setBindingValue(layer.id, 'monthFormat', value)}
             />

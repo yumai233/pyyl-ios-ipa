@@ -842,6 +842,33 @@ export function designJsonFromEditor(design, options = {}) {
 }
 
 const DELETE_FIELD = Symbol('delete-field');
+/* FX-2714：源稿组件可能继承一整套多语言/槽位/AOD 字模（langFonts / slotFonts / aodFont…）。
+   用户换了新官方字模或开源字体后，这些旧 fontId / sourceDir / 角色字体继续留着，
+   预览会按旧 langFonts 合并、编译又把 *_font 换回旧 sourceDir，表现就是
+   「预览是新字体、装到表上变回源模板小字」。只清字体引用，保留 langRects 等布局字段。 */
+const INHERITED_ROLE_FONT_KEYS = ['langFonts', 'slotFonts', 'slotFontDirs', 'aodFont', 'aodFontId'];
+function clearInheritedRoleFonts(style) {
+  if (!style || typeof style !== 'object') return;
+  for (const key of INHERITED_ROLE_FONT_KEYS) delete style[key];
+}
+function mergeOfficialFont(style, compStyle, nextOfficial) {
+  const prev = compStyle?.officialFont && typeof compStyle.officialFont === 'object'
+    ? compStyle.officialFont : null;
+  if (nextOfficial && typeof nextOfficial === 'object') {
+    const prevId = String(prev?.id || '');
+    const nextId = String(nextOfficial.id || '');
+    const sameId = Boolean(prev && prevId && prevId === nextId);
+    const out = {...(sameId ? prev : {}), ...nextOfficial};
+    /* FX-2714：只有还是同一套源字模时才继承旧 sourceDir；换了字库 id 必须丢掉旧目录，
+       否则编译在源/目标同分辨率时会把新字模换回源模板那套小字。 */
+    if (!sameId) delete out.sourceDir;
+    style.officialFont = out;
+    if (!sameId) clearInheritedRoleFonts(style);
+    return;
+  }
+  delete style.officialFont;
+  clearInheritedRoleFonts(style);
+}
 
 function sameJsonValue(a, b) {
   if (a === b) return true;
@@ -915,12 +942,13 @@ function applyExplicitPatch(comp, patch) {
     if (typeof patch.style.iconAssetId === 'string' && patch.style.iconAssetId &&
         patch.style.iconAssetId !== DELETE_FIELD) delete merged.style.iconGlyph;
     for (const [key, value] of Object.entries(patch.style)) {
-      if (value === DELETE_FIELD) { delete merged.style[key]; continue; }
+      if (value === DELETE_FIELD) {
+        if (key === 'officialFont') mergeOfficialFont(merged.style, comp.style, null);
+        else delete merged.style[key];
+        continue;
+      }
       if (key === 'officialFont') {
-        merged.style.officialFont = {...(comp.style?.officialFont || {}), ...(value || {})};
-        if (comp.style?.officialFont?.sourceDir && String(comp.style?.officialFont?.id || '') === String(value?.id || '')) {
-          merged.style.officialFont.sourceDir = comp.style.officialFont.sourceDir;
-        }
+        mergeOfficialFont(merged.style, comp.style, value);
       } else if (key === 'controlIcons') {
         merged.style.controlIcons = {
           ...(comp.style?.controlIcons && typeof comp.style.controlIcons === 'object' ? comp.style.controlIcons : {}),
@@ -929,6 +957,12 @@ function applyExplicitPatch(comp, patch) {
       } else {
         merged.style[key] = value;
       }
+    }
+    /* FX-2714：切到开源/上传字体后，不能再留着源组件的官方字模/角色字模/字库 id。 */
+    if (patch.style.fontSource === 'open' || patch.style.fontSource === 'upload'
+      || (!merged.style.officialFont && (patch.style.officialFont === DELETE_FIELD || patch.style.fontId === DELETE_FIELD))) {
+      clearInheritedRoleFonts(merged.style);
+      if (merged.style.fontSource === 'open' || merged.style.fontSource === 'upload') delete merged.style.fontId;
     }
   }
   if (patch.binding) {
@@ -960,15 +994,12 @@ function mergeLegacyInto(comp, layer, index, styleKeys) {
   if (simp.style && typeof simp.style === 'object') {
     for (const key of styleKeys) if (key in simp.style) merged.style[key] = simp.style[key];
     if (simp.style.officialFont) {
-      merged.style.officialFont = {...(comp.style?.officialFont || {}), ...simp.style.officialFont};
-      /* 源稿字模的 sourceDir 原样保留（旧 AOD 合并不按 id 匹配也留底），
-         避免合并后编译链拿不到源帧目录、退回默认字模。 */
-      if (comp.style?.officialFont?.sourceDir) {
-        merged.style.officialFont.sourceDir = comp.style.officialFont.sourceDir;
-      }
-      /* AOD 源覆盖自己的息屏字模（aodFont/aodFontId）原样保留，不被亮屏字模合并覆盖。 */
-      if (comp.style?.aodFont) merged.style.aodFont = comp.style.aodFont;
-      if (comp.style?.aodFontId) merged.style.aodFontId = comp.style.aodFontId;
+      /* FX-2714：同一套源字模才保留 sourceDir；换字库 id 时丢掉旧目录并清掉旧
+         langFonts/slotFonts/aodFont，预览和编译都只认新字模。 */
+      mergeOfficialFont(merged.style, comp.style, simp.style.officialFont);
+    } else if (simp.style.fontSource === 'open' || simp.style.fontSource === 'upload') {
+      mergeOfficialFont(merged.style, comp.style, null);
+      delete merged.style.fontId;
     }
     if (simp.style.controlIcons && typeof simp.style.controlIcons === 'object') {
       merged.style.controlIcons = {

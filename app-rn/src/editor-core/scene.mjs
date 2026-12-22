@@ -116,7 +116,11 @@ export function buildScene(project, options = {}) {
     const kind = String(official.kind || "");
     const part = binding.showWeekday === true ? "weekday" : String(binding.part || "");
     if (kind === "week" && part === "weekday") return { index: weekdayIndex, kind };
-    if (kind === "month" && part === "month" && String(binding.monthFormat || "") === "words") return { index: monthIndex, kind };
+    /* FX-2721：renderer/compile 只认 labels（旧值 words 兼容）。COROS 官方月份帧 00=DEC，
+       日历月 11（12 月）→ 帧 00；与 DesignRenderPainters.corosMonthSpriteIndex 同一映射。 */
+    if (kind === "month" && part === "month" && ["labels", "words"].includes(String(binding.monthFormat || ""))) {
+      return { index: ((monthIndex + 1) % 12 + 12) % 12, kind };
+    }
     return null;
   }
   const layers = scene.layers.map((layer) => {

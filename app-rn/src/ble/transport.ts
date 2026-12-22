@@ -45,10 +45,10 @@ import {
   decodeSlotsForModel,
 } from '../../../src/watchfaces/editor/InstallHandoff.mjs';
 import {assertWatchfaceBin} from '../engine/bridge';
-import {friendlyScanError} from './scanMatch';
+import {friendlyScanError, scanAdvertisedName} from './scanMatch';
 import {resolveWatchModel, watchSupportsClockFormat} from './models';
 
-export type ScannedDevice = {id: string; name: string; rssi: number | null; coros?: boolean; /** FX-2226：系统已配对（不广播，靠配对表拿到） */ bonded?: boolean};
+export type ScannedDevice = {id: string; name: string; rssi: number | null; coros?: boolean; /** FX-2226：系统已配对 */ bonded?: boolean; /** 2026-12-23：系统 GATT 已连接（C-LINK 会先列出，无需广播） */ connected?: boolean};
 
 type NativeBulkWriter = {
   writeCharacteristicBatch?: (deviceId: string, serviceUuid: string, characteristicUuid: string, framesBase64: string[]) => Promise<void>;
@@ -260,18 +260,12 @@ export class BleTransport {
 
   private scanToken = 0;
   private scanStarted = false;
-  private lastScanAt = 0;
 
-  /** 只扫 COROS：网页端 `requestDevice({namePrefix:"COROS"})` 的等价物。 */
   /**
-   * 扫描：网页端 requestDevice 用的是
-   *   filters: [{ services: [SERVICE_CONTROL, SERVICE_BULK] }]
-   * 所以手表**必须**按服务 UUID 认，不能只看名字 —— Android 上很多 BLE 外设
-   * 的 localName 在扫描阶段是 null，只看名字会一台都扫不到。
-   *
-   * 重扫的坑：Android 同一时刻只允许一个 scan；在旧 scan 还没停干净时再 start
-   * 会在原生层抛错（release 包直接闪退）。这里先 stop → 等 250ms → 再 start，
-   * 并用 token 丢弃旧回调。
+   * 2026-12-23（站长要求完全对齐 C-LINK）：C-LINK `cl2.java` 直接用
+   * BluetoothLeScanner.startScan(null, {scanMode: LOW_LATENCY, callbackType: ALL_MATCHES}, cb)，
+   * 不加 650/1600ms 人为延迟、不强制 legacy 广播，名字从 rawScanRecord 0x08/0x09 取，
+   * 只要包含 "COROS" 就收（不再限定必须以 COROS 开头）。
    */
   scan(onDevice: (d: ScannedDevice) => void, onError: (message: string) => void): void {
     const token = ++this.scanToken;
@@ -287,15 +281,16 @@ export class BleTransport {
     }
 
     const start = async () => {
-      // Android 扫描有频率限制（30 秒内最多 5 次）；重扫太密会直接 SCAN_FAILED。
-      const wait = Math.max(650, 1600 - (Date.now() - this.lastScanAt));
-      await sleep(wait);
       if (token !== this.scanToken || !this.scanning) return;
-      this.lastScanAt = Date.now();
       try {
         /* iOS 26：null 会穿过 Fabric interop 变成 nil 参数（ble-plx #1278 的崩溃路径），
-           空数组 = 扫全部，语义完全一致。 */
-        const starting = this.mgr().startDeviceScan([], {allowDuplicates: true, scanMode: ScanMode.LowLatency}, (error, device) => {
+           空数组 = 扫全部，语义完全一致。
+           参数对齐 C-LINK `ScanSettings`：LOW_LATENCY(2) + CALLBACK_TYPE_ALL_MATCHES(1)，
+           并关闭 ble-plx 默认的 legacyScan，否则部分新广播包会被原生过滤掉。 */
+        const starting = this.mgr().startDeviceScan(
+          [],
+          {allowDuplicates: true, scanMode: ScanMode.LowLatency, callbackType: 1, legacyScan: false} as any,
+          (error, device) => {
           if (token !== this.scanToken) return;
           if (error) {
             this.scanning = false;
@@ -304,11 +299,13 @@ export class BleTransport {
             return;
           }
           if (!device) return;
-          /* FX-2712（对齐 C-LINK）：只保留本轮实时广播里 local_name / advertisement_name
-             以 "COROS" 开头的设备；同名不混系统 bonded，也不把其它蓝牙设备交给上层。 */
-          const localName = String((device as any).localName || '').trim();
-          const advName = String((device as any).advertisementName || (device as any).name || '').trim();
-          const name = /^coros/i.test(localName) ? localName : /^coros/i.test(advName) ? advName : '';
+          /* FX-2712 的「只认实时广播」保留；识别方式改成 C-LINK 同款：
+             rawScanRecord(0x08/0x09) 优先，名字包含 COROS 即可。 */
+          const name = scanAdvertisedName((device as any).rawScanRecord, [
+            (device as any).localName,
+            (device as any).advertisementName,
+            device.name,
+          ]);
           if (!name) return;
           try {
             onDevice({
@@ -1250,21 +1247,18 @@ function ackProblem(ack: Uint8Array): string {
   return '';
 }
 
-/** COROS 协议里所有“秒”都以 2014-01-01 为基准（C-LINK 的解析端会 +1388534400）。 */
-export const COROS_EPOCH_BASE = 1388534400;
-
 /**
- * bindProfile 之后补「当前时间 - 2014 基准」的秒数。
+ * bindProfile 之后补「当前完整 Unix 秒」（SystemBind 0xA5 初始包）。
  *
- * FX-2237w：以前写的是**完整 Unix 秒**。官方 watchface 工具里也是完整 Unix，但 C-LINK
- * （站长实测从不改手表设置的那一套）发的是 `unix - 1388534400`，而且 C-LINK 的解析端
- * 明确 `+1388534400`。手表把这 4 字节当成「时间同步」：发完整 Unix ⇒ 时间/日期被写成
- * 很久以后，同时触发固件「同步后把 24 小时制改回 12 小时」的老问题。
- * 现在与 C-LINK 逐字节同口径（时间仍然是它解析端认可的那个基准）。
+ * FX-2720（对齐官方 App / CorosLink）：官方 `CorosAccountAuth.initialPayload` 写的是
+ * `System.currentTimeMillis() / 1000` 完整 Unix 秒；CorosLink 0.1.76 `initialPayload`
+ * 同样是 `writeUInt32LE(floor(Date.now()/1000), 5)`。C-LINK 的「Unix 减 2014 基准」
+ * 只属于另一条协议（0x8C SYNC_TIME 的 `encodeSyncTime`，在 protocol.ts 单独保留
+ * COROS 2014 基准），不能混到这 17 字节里。
  */
 export function initialPayload(profile: Uint8Array): Uint8Array {
   const p = new Uint8Array(profile);
-  const t = (Math.floor(Date.now() / 1000) - COROS_EPOCH_BASE) >>> 0;
+  const t = Math.floor(Date.now() / 1000) >>> 0;
   p[5] = t & 0xff;
   p[6] = (t >>> 8) & 0xff;
   p[7] = (t >>> 16) & 0xff;

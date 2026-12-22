@@ -351,6 +351,12 @@ function DraggableLayer({
   const resizeSy = useSharedValue(1);
   /* 0 = idle；1 = 拖动；2 = 改尺寸（切片晚到好时按当前手势补上位移/缩放） */
   const gestureMode = useSharedValue(0);
+  /* FX-2716：同一时刻只让一个手势驱动父层拖动状态（单指拖/双指缩放/旋转/四角把手互不打架）。
+     0 = 无；1 = 拖动；2 = 改尺寸；3 = 双指缩放；4 = 旋转。 */
+  const gestureOwner = useSharedValue(0);
+  /* 双指缩放/旋转可能同时进行：谁先松手先别结束拖动会话，等另一个也松手再一次性提交。 */
+  const pinchActive = useSharedValue(0);
+  const rotateActive = useSharedValue(0);
   /* FX-2706：手势已经开始更新 x/y 或 liveW/H（不再等切片就绪才动框）。 */
   const gestureLive = useSharedValue(0);
   /* FX-2658：吸附参考线（画布 px；-1 = 不显示）。 */
@@ -524,8 +530,14 @@ function DraggableLayer({
         .minDistance(1)
         .onBegin(() => {
       try {
+          runOnJS(onSelect)(layerId);
+        } catch {}
+    })
+        .onStart(() => {
+      try {
           dragging.value = true;
           gestureMode.value = 2;
+          gestureOwner.value = 2;
           gestureLive.value = 0;
           guideV.value = -1;
           guideH.value = -1;
@@ -544,7 +556,6 @@ function DraggableLayer({
           resizeRawX.value = 0;
           resizeRawY.value = 0;
           runOnJS(beginTransform)();
-          runOnJS(onSelect)(layerId);
           runOnJS(onDragStart)(layerId);
         } catch {}
     })
@@ -637,8 +648,10 @@ function DraggableLayer({
           }
         } catch {}
     })
-        .onEnd(e => {
+        .onEnd((e, success) => {
       try {
+          if (!success) return;
+          gestureOwner.value = 0;
           dragging.value = false;
           gestureMode.value = 0;
           guideV.value = -1;
@@ -685,13 +698,38 @@ function DraggableLayer({
             runOnJS(finishResize)(patch, {boxW: startBoxW.value, boxH: startBoxH.value, kx: k, ky: k, nx: ncx, ny: ncy});
           }
         } catch {}
+    })
+        .onFinalize((_e, success) => {
+      try {
+          if (!success && gestureOwner.value === 2) {
+            gestureOwner.value = 0;
+            dragging.value = false;
+            gestureMode.value = 0;
+            guideV.value = -1;
+            guideH.value = -1;
+            liveW.value = 1;
+            liveH.value = 1;
+            liveFont.value = 1;
+            liveShiftX.value = 0;
+            liveShiftY.value = 0;
+            runOnJS(onDragCancel)();
+          }
+        } catch {}
     });
 
     const pan = Gesture.Pan()
+      .minDistance(1)
+      .maxPointers(1)
       .onBegin(() => {
+      try {
+        runOnJS(onSelect)(layerId);
+      } catch {}
+    })
+      .onStart(() => {
       try {
         dragging.value = true;
         gestureMode.value = 1;
+        gestureOwner.value = 1;
         gestureLive.value = 0;
         guideV.value = -1;
         guideH.value = -1;
@@ -709,7 +747,6 @@ function DraggableLayer({
         liveShiftY.value = 0;
         dragRawX.value = 0;
         dragRawY.value = 0;
-        runOnJS(onSelect)(layerId);
         runOnJS(onDragStart)(layerId);
       } catch {}
     })
@@ -719,6 +756,7 @@ function DraggableLayer({
         dragRawY.value = e.translationY;
         /* FX-2706：拖动不再等切片解码才走框 —— 第一帧手指位移就更新 x/y，切片晚到会按同一份
            shared value 绘制；以前没预热好时整段拖动框和元素都不动，主观就是「很卡」。 */
+        if (gestureOwner.value !== 1) return;
         gestureLive.value = 1;
         {
           let nx = startX.value + e.translationX;
@@ -792,15 +830,17 @@ function DraggableLayer({
         }
       } catch {}
     })
-      .onEnd(() => {
+      .onEnd((_e, success) => {
       try {
+        if (!success || gestureOwner.value !== 1) return;
+        gestureOwner.value = 0;
         dragging.value = false;
         gestureMode.value = 0;
         guideV.value = -1;
         guideH.value = -1;
         const dx = (x.value - startX.value) / size;
         const dy = (y.value - startY.value) / size;
-        const moved = Math.abs(dx) > 0.4 / size || Math.abs(dy) > 0.4 / size;
+        const moved = Math.abs(dx) > 2.5 / size || Math.abs(dy) > 2.5 / size;
         if (moved) {
           const sizeTouched = Math.abs(liveW.value - 1) > 1e-4
             || Math.abs(liveH.value - 1) > 1e-4
@@ -820,43 +860,142 @@ function DraggableLayer({
           runOnJS(onDragCancel)();
         }
       } catch {}
+    })
+      .onFinalize((_e, success) => {
+      try {
+        if (!success && gestureOwner.value === 1) {
+          gestureOwner.value = 0;
+          dragging.value = false;
+          gestureMode.value = 0;
+          guideV.value = -1;
+          guideH.value = -1;
+          liveW.value = 1;
+          liveH.value = 1;
+          liveFont.value = 1;
+          liveShiftX.value = 0;
+          liveShiftY.value = 0;
+          runOnJS(onDragCancel)();
+        }
+      } catch {}
     });
 
     const pinch = Gesture.Pinch()
-      .onBegin(() => {
+      .onStart(() => {
       try {
         startScale.value = scale.value;
-        dragging.value = true;
+        pinchActive.value = 1;
+        if (gestureOwner.value === 0) {
+          gestureOwner.value = 3;
+          gestureMode.value = 3;
+          gestureLive.value = 1;
+          dragging.value = true;
+          runOnJS(onSelect)(layerId);
+          runOnJS(onDragStart)(layerId);
+        } else if (gestureOwner.value === 1) {
+          gestureOwner.value = 3;
+          gestureMode.value = 3;
+          gestureLive.value = 1;
+          dragging.value = true;
+        }
       } catch {}
     })
       .onUpdate(e => {
       try {
-        scale.value = Math.min(3, Math.max(0.5, startScale.value * e.scale));
+        if (gestureOwner.value === 3 || gestureOwner.value === 4) {
+          scale.value = Math.min(3, Math.max(0.5, startScale.value * e.scale));
+        }
       } catch {}
     })
-      .onEnd(() => {
+      .onEnd((_e, success) => {
       try {
+        if (!success || gestureOwner.value !== 3) return;
+        if (rotateActive.value === 1) {
+          gestureOwner.value = 4;
+          return;
+        }
+        gestureOwner.value = 0;
+        gestureMode.value = 0;
         dragging.value = false;
+        runOnJS(onDragEnd)(0, 0);
         runOnJS(commit)();
+      } catch {}
+    })
+      .onFinalize((_e, success) => {
+      try {
+        pinchActive.value = 0;
+        if (!success && gestureOwner.value === 3) {
+          if (rotateActive.value === 1) {
+            gestureOwner.value = 4;
+            scale.value = layer.scale;
+          } else {
+            gestureOwner.value = 0;
+            gestureMode.value = 0;
+            dragging.value = false;
+            scale.value = layer.scale;
+            runOnJS(onDragCancel)();
+          }
+        }
       } catch {}
     });
 
     const rotate = Gesture.Rotation()
-      .onBegin(() => {
+      .onStart(() => {
       try {
         startRotation.value = rotation.value;
+        rotateActive.value = 1;
+        if (gestureOwner.value === 0) {
+          gestureOwner.value = 4;
+          gestureMode.value = 4;
+          gestureLive.value = 1;
+          dragging.value = true;
+          runOnJS(onSelect)(layerId);
+          runOnJS(onDragStart)(layerId);
+        } else if (gestureOwner.value === 1) {
+          gestureOwner.value = 4;
+          gestureMode.value = 4;
+          gestureLive.value = 1;
+          dragging.value = true;
+        }
       } catch {}
     })
       .onUpdate(e => {
       try {
-        const raw = startRotation.value + (e.rotation * 180) / Math.PI;
-        const snapped = Math.round(raw / 15) * 15;
-        rotation.value = Math.abs(raw - snapped) < 6 ? snapped : raw;
+        if (gestureOwner.value === 3 || gestureOwner.value === 4) {
+          const raw = startRotation.value + (e.rotation * 180) / Math.PI;
+          const snapped = Math.round(raw / 15) * 15;
+          rotation.value = Math.abs(raw - snapped) < 6 ? snapped : raw;
+        }
       } catch {}
     })
-      .onEnd(() => {
+      .onEnd((_e, success) => {
       try {
+        if (!success || gestureOwner.value !== 4) return;
+        if (pinchActive.value === 1) {
+          gestureOwner.value = 3;
+          return;
+        }
+        gestureOwner.value = 0;
+        gestureMode.value = 0;
+        dragging.value = false;
+        runOnJS(onDragEnd)(0, 0);
         runOnJS(commit)();
+      } catch {}
+    })
+      .onFinalize((_e, success) => {
+      try {
+        rotateActive.value = 0;
+        if (!success && gestureOwner.value === 4) {
+          if (pinchActive.value === 1) {
+            gestureOwner.value = 3;
+            rotation.value = layer.rotation;
+          } else {
+            gestureOwner.value = 0;
+            gestureMode.value = 0;
+            dragging.value = false;
+            rotation.value = layer.rotation;
+            runOnJS(onDragCancel)();
+          }
+        }
       } catch {}
     });
 
@@ -886,9 +1025,10 @@ function DraggableLayer({
     normW, normH, renderBoxW, renderBoxH, snap, snapInfo, guideV, guideH,
     dragging, startW, startH, startFont, startBoxW, startBoxH, liveW, liveH, liveFont,
     liveShiftX, liveShiftY, sliceReady, dragRawX, dragRawY, resizeRawX, resizeRawY,
-    resizeSx, resizeSy, gestureMode,
+    resizeSx, resizeSy, gestureMode, gestureOwner, pinchActive, rotateActive,
     startX, startY, x, y, startScale, scale, startRotation, rotation,
-    onSelect, onDragStart, onDragCancel, commit, beginTransform, finishResize, finishDragSnap,
+    layer.scale, layer.rotation,
+    onSelect, onDragStart, onDragEnd, onDragCancel, commit, beginTransform, finishResize, finishDragSnap,
   ]);
   const {gesture, gTL, gTR, gBL, gBR} = gestures;
 

@@ -249,10 +249,10 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
     const next: 'digits' | 'week' | 'month' = component.type === 'date'
       ? (part === 'weekday' || part === 'week' || component.binding?.showWeekday === true
         ? 'week'
-        : (part === 'month' && component.style?.monthFormat === 'labels' ? 'month' : 'digits'))
+        : (part === 'month' && (component.binding?.monthFormat === 'labels' || component.binding?.monthFormat === 'words') ? 'month' : 'digits'))
       : 'digits';
     setFontKind(next);
-  }, [component?.id, component?.type, component?.binding?.part, component?.binding?.showWeekday, component?.style?.monthFormat]);
+  }, [component?.id, component?.type, component?.binding?.part, component?.binding?.showWeekday, component?.binding?.monthFormat]);
   const [animPlaying, setAnimPlaying] = useState(false);
   const [iconSource, setIconSource] = useState<'builtin' | 'open' | 'official'>('builtin');
   /* 2026-12-15（站长）：网页有几个开源图标库（Bootstrap / Phosphor…）可下载可选 —— App 也接同一套接口。 */
@@ -857,8 +857,13 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
               <Text variant="caption" weight="700" color="muted" style={styles.sub}>月份</Text>
               <View style={styles.chipRow}>
                 <Chip label="数字" active={String(dateComponent.binding?.monthFormat ?? 'digits') === 'digits'} onPress={() => editor.setBindingValue(dateComponent.id, 'monthFormat', 'digits')} />
-                <Chip label="单词" active={String(dateComponent.binding?.monthFormat) === 'words'} onPress={() => editor.setBindingValue(dateComponent.id, 'monthFormat', 'words')} />
+                <Chip label="单词" active={['labels', 'words'].includes(String(dateComponent.binding?.monthFormat ?? ''))} onPress={() => editor.setBindingValue(dateComponent.id, 'monthFormat', 'labels')} />
               </View>
+              {editor.hasLegacyDateBackup ? (
+                <View style={styles.chipRow}>
+                  <Chip label="恢复旧日期写法" onPress={() => editor.restoreLegacyDateBackup()} />
+                </View>
+              ) : null}
             </>
           )}
         </Card>

@@ -16,7 +16,7 @@ export function OfflineBanner({visible, text}: {visible: boolean; text?: string}
       accessibilityRole="alert">
       <Icon name="offline" size={14} color="warn" />
       <Text variant="label" color="warn" style={styles.text}>
-        {text ?? '离线 · 显示上次同步的内容'}
+        {text ?? '离线 · 内容暂时无法加载'}
       </Text>
     </Animated.View>
   );

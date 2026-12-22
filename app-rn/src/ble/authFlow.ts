@@ -4,8 +4,10 @@
  * 2026-12-15（对齐 CorosLink 0.1.76 / C-LINK 的 `corosBleAuth` + `authenticateSystem`）：
  *   · challenge 必须是干净的 17 字节、状态位=5、flags 低 3 位=5；不再猜 18/20 字节切片
  *     （切错 nonce 去签名，手表会拒绝认证，甚至清掉它自己保存的账号密钥）；
- *   · 只有 PACE 4 保证 challenge 字节 7-8 是手表存储密钥的校验和：对它才做 0000 / 不一致的
- *     签名前拦截；其它机型（PACE Pro 等）按官方高驰 App 与 C-LINK 的口径直接签名，交给手表验签；
+ *   · 官方高驰 App `CorosAccountAuth.authenticatedPayload`（反编译 496-515 行）只校验
+ *     challenge 17 字节、status=5、flags 低 3 位=5，随后直接签名，从不拿字节 7-8 做签名前拒绝；
+ *     CorosLink 的 keyId 比对只保留为日志 / `recordWatchKeyCheck` 诊断记录，绝不改变是否发送签名
+ *     （由手表验签并返回真正原因）；
  *   · 认证响应必须是 17 字节且 byte0&7=1；不是就按 Link 的口径把状态/原因/16 进制响应说清。
  */
 import {BleTransport, initialPayload} from './transport';
@@ -64,6 +66,7 @@ export async function authenticateWatch(
   log: (line: string) => void,
   modelNumber = '',
 ): Promise<void> {
+  void modelNumber; /* FX-2720：签名/校验只跟官方 App 口径，不再按机型名做 keyId 拦截 */
   const profile = await auth.profile(deviceName);
   const first = initialPayload(profile);
   log('SystemBind：发送 0xA5 初始包');
@@ -77,26 +80,22 @@ export async function authenticateWatch(
     throw new Error(`手表拒绝认证：${describeBindReply(challenge)}。${BIND_MESSAGES.keyUpdate}`);
   }
 
-  /* CorosLink `watchReportsKeyId`：模型是 PACE 4 时手表必定报 key checksum，0000=无密钥。 */
-  const keyIdReported = /\bPACE\s*4\b/i.test(`${deviceName} ${modelNumber}`);
+  /* FX-2720：keyId 只做 CorosLink 同口径诊断记录（不阻止签名）。
+     官方 App 完全忽略 challenge 字节 7-8，PACE Pro 等机型这两位也不保证是校验和。 */
   const reportedKeyId = (challenge[7] & 0xff) | ((challenge[8] & 0xff) << 8);
   const reportedHex = keyIdHex(reportedKeyId);
   const ownHex = auth.keyIdHex();
-  let mismatchNoted = false;
-  if (keyIdReported && reportedKeyId !== 0 && ownHex && reportedHex !== ownHex) {
-    mismatchNoted = true;
+  if (reportedKeyId !== 0 && ownHex && reportedHex !== ownHex) {
+    log(`challenge keyId ${reportedHex} 与本地 ${ownHex} 不同（仅诊断记录，照常发送签名由手表验签）`);
     void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
   }
   let signed: Uint8Array;
   try {
-    signed = await auth.signBytes(first, challenge, {keyIdReported});
+    signed = await auth.signBytes(first, challenge);
   } catch (e) {
     const reason = e instanceof Error ? e.message : String(e);
     if (/COROS_LOGIN_REQUIRED/.test(reason)) {
       throw new Error('装表盘需要先登录高驰账号（手表绑定认证）。');
-    }
-    if (keyIdReported && !mismatchNoted && /不一致/.test(reason) && ownHex) {
-      void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
     }
     throw new Error(`手表认证失败：${reason}`);
   }

@@ -6,6 +6,7 @@ import {Text} from '../../../ui/Text';
 import {Pressable} from '../../../ui/Pressable';
 import {Icon} from '../../../ui/Icon';
 import {Chip} from '../../../ui/Chip';
+import {Button} from '../../../ui/Button';
 import {StyleControls} from './StyleControls';
 import {SPLIT_METRIC_KINDS, targetById} from '../wizard/createDesign';
 
@@ -26,6 +27,8 @@ type Props = {
   onMove: (id: string, dir: -1 | 1) => void;
   onOpenFonts?: (kind: 'official' | 'open' | 'upload') => void;
   onFixLayout?: () => void;
+  /** FX-2714：第 7 步一键把所有息屏元素描边化（内填背景色）。 */
+  onOutlineAll?: () => void;
   slotPreviewOverride?: string;
 };
 
@@ -41,6 +44,7 @@ export function StyleStep({
   onMove,
   onOpenFonts,
   onFixLayout,
+  onOutlineAll,
   slotPreviewOverride = '',
 }: Props) {
   const layers = scope === 'aod' ? design.aod.layers : design.layers;
@@ -55,8 +59,21 @@ export function StyleStep({
         && (selected.iconOnly === true ? l.iconOnly !== true : l.iconOnly === true)) ?? null)
     : null;
 
+  const splitLayers = selected && SPLIT_METRIC_KINDS.includes(selected.kind)
+    ? layers.filter(l => l && l.kind === selected.kind)
+    : [];
+
   return (
     <View style={styles.root}>
+      {scope === 'aod' && onOutlineAll ? (
+        <Button
+          label="所有息屏元素描边化"
+          variant="secondary"
+          full
+          onPress={onOutlineAll}
+          style={styles.outlineBtn}
+        />
+      ) : null}
       {selected ? (
         <View style={styles.currentRow}>
           <Text variant="caption" color="muted2" numberOfLines={1} style={styles.currentName}>
@@ -68,6 +85,30 @@ export function StyleStep({
           先在画布上点一个元素。
         </Text>
       )}
+
+      {/* FX-2714：控件槽数据层 / 独立图标层（含隐藏图标）都能在这里直接点选，选中后即可改样式或删除。 */}
+      {selected && splitLayers.length > 1 ? (
+        <View style={styles.partRow}>
+          {splitLayers.map(layer => {
+            const on = layer.id === selectedId;
+            return (
+              <Pressable
+                key={`part-${layer.id}`}
+                onPress={() => onSelect(layer.id)}
+                accessibilityRole="button"
+                accessibilityLabel={layer.iconOnly ? `选中${selected.kind}图标` : `选中${selected.kind}`}
+                accessibilityState={{selected: on}}
+                style={[styles.partChip, on && styles.partChipOn]}>
+                <Text variant="label" weight="700" color={on ? 'accent' : 'text'}>
+                  {selected.kind === 'slot'
+                    ? (layer.iconOnly ? '控件槽图标' : '控件槽')
+                    : (layer.iconOnly ? '图标' : '数据')}{layer.visible === false ? '（隐藏）' : ''}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
 
       {selected && scope === 'light' && selected.autoContrast ? (
         <Text variant="label" color="muted2" style={styles.autoHint}>
@@ -95,6 +136,17 @@ export function StyleStep({
 
 const styles = StyleSheet.create({
   root: {paddingHorizontal: 12, paddingTop: 10},
+  outlineBtn: {marginBottom: space.m},
+  partRow: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: space.m},
+  partChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.line2,
+    backgroundColor: colors.panel2,
+  },
+  partChipOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
   chips: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginBottom: space.l},
   currentRow: {flexDirection: 'row', alignItems: 'center', marginBottom: space.m},
   currentName: {flex: 1, minWidth: 0},

@@ -11,6 +11,7 @@ import {decodeBase64, encodeBase64} from './base64';
 import {registerFont} from '../../engine/bridge';
 import {PREVIEW_FONT_FAMILIES} from './previewFonts.generated';
 import {fontFamilyNameFromBytes} from '../../../../src/watchfaces/editor/FontNameParse.mjs';
+import {seededShuffle} from '../../../../src/watchfaces/editor/FontOrderShuffle.mjs';
 import {
   beginDownloadProgress,
   endDownloadProgress,
@@ -116,9 +117,9 @@ export type FontPage = {total: number; families: FontEntry[]; hasMore: boolean};
 
 /** 服务端分页（q / category / coverage / offset / limit），与网页同一条接口。 */
 export async function listFontPage(
-  params: {q?: string; category?: string; coverage?: string; offset?: number; limit?: number} = {},
+  params: {q?: string; category?: string; coverage?: string; offset?: number; limit?: number; seed?: string} = {},
 ): Promise<FontPage> {
-  const {q = '', category = '', coverage = '', offset = 0, limit = 24} = params;
+  const {q = '', category = '', coverage = '', offset = 0, limit = 24, seed = ''} = params;
   const query = [
     'for=editor',
     `limit=${encodeURIComponent(String(limit))}`,
@@ -126,6 +127,8 @@ export async function listFontPage(
     q ? `q=${encodeURIComponent(q)}` : '',
     category ? `category=${encodeURIComponent(category)}` : '',
     coverage ? `coverage=${encodeURIComponent(coverage)}` : '',
+    /* FX-2714：每次打开字体库带新 seed，服务端全量洗牌（搜索时保留相关度）。 */
+    seed ? `seed=${encodeURIComponent(seed)}` : '',
   ].filter(Boolean).join('&');
   try {
     const res = await fetch(`${API}?${query}`, {headers: {Accept: 'application/json'}});
@@ -149,6 +152,7 @@ export async function listFontPage(
     if (coverage === 'cjk') list = list.filter(font => font.cjk);
     else if (coverage === 'non-cjk') list = list.filter(font => !font.cjk);
     if (needle) list = list.filter(font => `${font.id} ${font.family} ${font.nameZh}`.toLowerCase().includes(needle));
+    if (seed && !needle) list = seededShuffle(list, seed);
     const sliced = list.slice(offset, offset + limit);
     return {total: list.length, families: sliced, hasMore: offset + sliced.length < list.length};
   }

@@ -261,7 +261,7 @@ export function splitLegacyDateLayers(layers: Layer[]): Layer[] {
     } else {
       const month: Layer = {
         ...layer, ...common, id: `${baseId}-month`, kind: 'date', name: `${layer.name || '日期'}·月`,
-        datePart: 'month', dateFormat: undefined, showWeekday: false, text: undefined,
+        datePart: 'month', monthFormat: 'digits', dateFormat: undefined, showWeekday: false, text: undefined,
       };
       const slash: Layer = {
         ...layer, ...common, id: `${baseId}-slash`, kind: 'text', name: '斜杠', text: '/', textLocked: true,
@@ -297,14 +297,15 @@ export function splitLegacyDateLayers(layers: Layer[]): Layer[] {
  */
 export function convertLegacyDatePresetLayers(layers: Layer[]): Layer[] {
   const list = Array.isArray(layers) ? layers : [];
-  const legacyMonth = list.find(l => l && l.kind === 'date' && l.datePart === 'month' && l.monthFormat === 'labels');
-  const legacySuffix = list.find(l => l && l.kind === 'text' && l.textLocked && String(l.text || '').trim() === '日');
+  const legacyMonth = list.find(l => l && l.kind === 'date' && l.datePart === 'month' && (l.monthFormat === 'labels' || l.monthFormat === 'words'));
+  const isLegacySuffixLayer = (l: Layer) => l && l.kind === 'text' && (l.textLocked || l.locked) && String(l.text || '').trim() === '日';
+  const legacySuffix = list.find(isLegacySuffixLayer);
   if (!legacyMonth && !legacySuffix) return list;
   const removed = new Set<string>();
   const converted: Layer[] = [];
   for (const l of list) {
     if (!l) continue;
-    if (l.kind === 'text' && l.textLocked && String(l.text || '').trim() === '日') {
+    if (isLegacySuffixLayer(l)) {
       removed.add(l.id);
       continue;
     }
@@ -354,6 +355,76 @@ export function convertLegacyDatePresetLayers(layers: Layer[]): Layer[] {
   return removed.size || converted.length !== list.length || legacyMonth ? laid : list;
 }
 
+/** FX-2721：旧简易稿日期相关层快照（仅日期/星期/文字层，不复制图片大字段）。 */
+function legacySimpleDateLayerSnapshot(layers: Layer[] | undefined): Layer[] {
+  return (Array.isArray(layers) ? layers : [])
+    .filter(l => l && (l.kind === 'date' || l.kind === 'weekday' || l.kind === 'text'))
+    .map(l => JSON.parse(JSON.stringify(l)));
+}
+
+/** 首次迁移前保留原稿日期部分；已有备份则不覆盖（重复打开不重复改写/不丢最早原稿）。 */
+export function withSimpleLegacyDateBackup(design: EditorDesign): EditorDesign {
+  if (!design || typeof design !== 'object') return design;
+  if (design.legacyDateBackup && (design.legacyDateBackup as any).version === 1) return design;
+  return {
+    ...design,
+    legacyDateBackup: {
+      version: 1,
+      kind: 'simple',
+      bright: {original: legacySimpleDateLayerSnapshot(design.layers), order: (design.layers || []).map(l => l?.id)},
+      aod: design.aod?.mode === 'custom' ? {original: legacySimpleDateLayerSnapshot(design.aod.layers), order: (design.aod.layers || []).map(l => l?.id)} : null,
+    },
+  };
+}
+
+/** 回退旧简易稿日期迁移：只还原日期/星期/文字层，其它新编辑保留。 */
+export function restoreLegacySimpleDateDesign(design: EditorDesign): EditorDesign {
+  if (!design || typeof design !== 'object') return design;
+  const backup = design.legacyDateBackup as any;
+  if (!backup || backup.version !== 1 || backup.kind !== 'simple') return design;
+  const restoreScope = (layers: Layer[] | undefined, info: any): Layer[] => {
+    const list = Array.isArray(layers) ? layers : [];
+    if (!info || !Array.isArray(info.original)) return list;
+    const restoredById = new Map<string, Layer>();
+    for (const l of info.original) {
+      if (l && l.id) restoredById.set(String(l.id), JSON.parse(JSON.stringify(l)));
+    }
+    const currentById = new Map<string, Layer>();
+    for (const l of list) if (l && l.id) currentById.set(String(l.id), l);
+    const out: Layer[] = [];
+    const used = new Set<string>();
+    const order: any[] = Array.isArray(info.order) ? info.order : [];
+    if (order.length) {
+      for (const rawId of order) {
+        const id = String(rawId || '');
+        if (!id || used.has(id)) continue;
+        if (restoredById.has(id)) { out.push(restoredById.get(id)!); used.add(id); }
+        else if (currentById.has(id)) { out.push(currentById.get(id)!); used.add(id); }
+      }
+      /* 迁移后新增的层保留（迁移拆出来的日期/星期层与补的斜杠除外，回退时要还原成原日期层） */
+      for (const l of list) {
+        if (!l || !l.id || used.has(String(l.id))) continue;
+        const id = String(l.id);
+        if ((l.kind === 'date' || l.kind === 'weekday') && !restoredById.has(id)) continue;
+        if (l.kind === 'text' && l.added === true && String(l.text || '') === '/' && !restoredById.has(id)) continue;
+        out.push(l); used.add(id);
+      }
+      return out;
+    }
+    const keep = list.filter(l => l && !(l.kind === 'date' || l.kind === 'weekday' || l.kind === 'text'));
+    return [...info.original.map((l: Layer) => JSON.parse(JSON.stringify(l))), ...keep];
+  };
+  const next: EditorDesign = {
+    ...design,
+    layers: restoreScope(design.layers, backup.bright),
+    ...(backup.aod && design.aod
+      ? {aod: {...design.aod, layers: restoreScope(design.aod.layers, backup.aod)}}
+      : null),
+  };
+  delete (next as any).legacyDateBackup;
+  return next;
+}
+
 /** 把亮屏与息屏里的旧简易日期层一起迁移；没有旧层时原样返回同一对象。 */
 export function migrateSplitDateDesign(design: EditorDesign): EditorDesign {
   if (!design || typeof design !== 'object') return design;
@@ -362,8 +433,9 @@ export function migrateSplitDateDesign(design: EditorDesign): EditorDesign {
     ? splitLegacyDateLayers(design.aod.layers)
     : design.aod?.layers;
   if (layers === design.layers && aodLayers === design.aod?.layers) return design;
+  const backed = withSimpleLegacyDateBackup(design);
   return {
-    ...design,
+    ...backed,
     layers,
     ...(aodLayers && aodLayers !== design.aod?.layers
       ? {aod: {...design.aod, mode: 'custom', layers: aodLayers}}

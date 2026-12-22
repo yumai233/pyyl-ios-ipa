@@ -66,7 +66,7 @@ export function AodStep({design, selectedId, onAddAodLayer, onSelect, onFollowLi
       ) : null}
 
       {onFollowLight ? (
-        <Button label="跟随亮屏：把亮屏元素铺到息屏" variant="secondary" full onPress={onFollowLight} style={styles.followBtn} />
+        <Button label="将亮屏元素迁移至息屏" accessibilityHint="跟随亮屏：把亮屏元素铺到息屏" variant="secondary" full onPress={onFollowLight} style={styles.followBtn} />
       ) : null}
 
       {current ? (

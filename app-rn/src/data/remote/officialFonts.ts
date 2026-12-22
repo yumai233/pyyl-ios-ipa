@@ -36,7 +36,7 @@ export type OfficialFontsResult =
   | {ok: false; code: string; message: string; needLogin: boolean};
 
 export async function listOfficialFonts(
-  params: {kind?: string; role?: string; screen?: number; limit?: number; q?: string; view?: 'unique' | 'face'; offset?: number; ids?: string[]; thumb?: boolean} = {},
+  params: {kind?: string; role?: string; screen?: number; limit?: number; q?: string; view?: 'unique' | 'face'; offset?: number; ids?: string[]; thumb?: boolean; seed?: string} = {},
 ): Promise<OfficialFontsResult> {
   /* FX-2209：React Native 的 URLSearchParams 没实现 set()，一调就报
      「URLSearchParams.set is not implemented」⇒ 官方字库整页打不开。这里手拼查询串。 */
@@ -52,6 +52,8 @@ export async function listOfficialFonts(
     params.thumb ? 'thumb=64' : '',
     params.q ? `q=${encodeURIComponent(params.q)}` : '',
     params.ids?.length ? `ids=${encodeURIComponent(params.ids.slice(0, 200).join(','))}` : '',
+    /* FX-2714：每次打开字库弹窗带新 seed，服务端对整份目录重新洗牌（推荐区仍保留）。 */
+    params.seed ? `seed=${encodeURIComponent(params.seed)}` : '',
   ]
     .filter(Boolean)
     .join('&');

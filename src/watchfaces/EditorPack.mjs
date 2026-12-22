@@ -187,6 +187,9 @@ export function buildEditorModel(entries, readEntry) {
     for (const fileName of ["config.txt", "AODconfig.txt"]) {
       const raw = readEntry(`${dir}/${fileName}`);
       if (!raw) { configs[fileName] = null; continue; }
+      /* FX-2722（R-05）：对齐官方 C-LINK template.ts:216 —— config 条目存在但内容为空即不可读拒绝，
+         不再以产品旧版宽容继续打开。 */
+      if (Buffer.from(raw).length === 0) throw new Error(`The template config at ${dir}/${fileName} is unreadable.`);
       const { text: rawText, codec } = decodeConfigText(raw);
       /* FX-324（逐字移植 CorosLink 0.1.51 watchfaceDeviceLayout.ts）：
          我们自己的导出会把 12 帧月份标签的编辑盒压成「点」并把原盒子记在注释行里

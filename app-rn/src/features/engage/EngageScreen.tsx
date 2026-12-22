@@ -39,6 +39,8 @@ type Wish = {
   body: string;
   votes: number;
   createdAt: string;
+  reviewStatus?: string;
+  status?: string;
   statusLabel?: string;
   plan?: boolean;
 };
@@ -49,9 +51,19 @@ type Entry = {
   body: string;
   votes: number;
   createdAt: string;
+  status?: string;
   statusLabel?: string;
   plan?: boolean;
 };
+
+/* 2026-12-23：前端兜底同一把公开尺子 —— 后台接口万一漏出一条未审/未公开的，也不上屏。
+   心愿只认 reviewStatus=approved；Bug 按现有公示口径（通过 + 已回应驳回）；建议只认 approved。 */
+function isPublicCommunityItem(tab: Tab, it: any): boolean {
+  const status = String(it?.status ?? '');
+  if (tab === 'wishes') return String(it?.reviewStatus ?? '') === 'approved';
+  if (tab === 'bugs') return status === 'approved' || status === 'rejected';
+  return status === 'approved';
+}
 
 async function getJson(path: string): Promise<{status: number; body: any}> {
   const controller = new AbortController();
@@ -77,6 +89,7 @@ function toEntry(it: any, i: number): Entry {
     body: body && body !== title ? body : '',
     votes: Number(it?.votes ?? it?.up ?? 0) || 0,
     createdAt: String(it?.createdAt ?? ''),
+    status: it?.status ? String(it.status) : '',
     statusLabel: it?.statusLabel ? String(it.statusLabel) : it?.plan ? '投票候选' : '',
     plan: it?.plan === true,
   };
@@ -156,7 +169,8 @@ export function EngageScreen() {
         rejected.push(String(body?.message || `服务端返回 ${status}`));
         return;
       }
-      setList(Array.isArray(body?.items) ? body.items : []);
+      /* 只把已公开的条目放进列表（与网页端同一个公开口径）。 */
+      setList((Array.isArray(body?.items) ? body.items : []).filter((it: any) => isPublicCommunityItem(tab, it)));
     };
     apply(results[0], 'wishes', list => setWishes(list.map(toEntry)));
     apply(results[1], 'bugs', list => setBugs(list.map(toEntry)));
@@ -473,12 +487,16 @@ export function EngageScreen() {
                     <Text variant="secondary" weight="600" style={styles.entryTitle}>
                       {e.title}
                     </Text>
-                    <VoteButton
-                      label="顶"
-                      votes={e.votes}
-                      active={myVotes[e.id] === 'up'}
-                      onPress={() => void vote('bug', e.id, 'up')}
-                    />
+                    {/* 网页端「建议」本就没有顶踩；建议 id 也不是 Bug id，别再把它当 Bug 调 encounter
+                        （服务端会回「这条 Bug 还没有公开」，看着像把未公开条目放出来了）。 */}
+                    {tab === 'bugs' ? (
+                      <VoteButton
+                        label="顶"
+                        votes={e.votes}
+                        active={myVotes[e.id] === 'up'}
+                        onPress={() => void vote('bug', e.id, 'up')}
+                      />
+                    ) : null}
                   </View>
                   {e.body ? (
                     <Text variant="caption" color="muted" style={styles.entryBody}>

@@ -44,8 +44,10 @@ export function ModelStep({
 }) {
   const {width} = useWindowDimensions();
   const gap = 8;
-  const columns = Math.max(2, Math.floor((width - 24 + gap) / (132 + gap)));
-  const chipWidth = (width - 24 - gap * (columns - 1)) / columns;
+  /* 2026-12-23（站长）：一行固定两个机型。旧公式按屏幕宽度算出 180.5px 这类半像素宽度，
+     Android Yoga 向上取整后两个 chip + gap 比容器多 1px，整列被迫折成一列。这里固定 2 列并向下取整。 */
+  const columns = 2;
+  const chipWidth = Math.floor((width - 24 - gap) / columns);
   const [models, setModels] = useState<ModelRow[]>(modelCache);
 
   useEffect(() => {
@@ -393,6 +395,8 @@ export function ElementsStep({
   onDelete,
   onPatch,
   onConvertDate,
+  onRestoreLegacyDate,
+  onFollowLight,
 }: {
   design: EditorDesign;
   selectedId?: string | null;
@@ -404,6 +408,10 @@ export function ElementsStep({
   onPatch?: (id: string, patch: Partial<Layer>) => void;
   /** FX-2713：旧稿「12月18日 周二」一键改成「12/22 周二」（移除锁定「日」层，月改数字）。 */
   onConvertDate?: () => void;
+  /** FX-2721：用迁移前保留的原稿备份恢复旧日期写法。 */
+  onRestoreLegacyDate?: () => void;
+  /** FX-2714：第 6 步一键把亮屏元素迁移/铺到息屏。 */
+  onFollowLight?: () => void;
 }) {
   /* 与网页 `.fw-chips` 同一套：小方块、图标 + 单行标题 + 单行提示，
      最小 132pt 自动分列（手机上两列），不再是整行长条。 */
@@ -452,12 +460,22 @@ export function ElementsStep({
   };
 
   const tap = (kind: LayerKind) => {
-    const existing = design.layers.find(l => l.kind === kind);
+    /* FX-2714：同 kind 可能同时有隐藏源覆盖层 / 数据层 / 图标层（控件槽尤其常见）。
+       以前直接 find 取第一块，可能选中 visible:false 的隐藏层，导致「点了没反应、删不掉」。
+       这里优先取可见的那块；拆分指标再优先数据层，图标层由下方部件行单独点选。 */
+    const findSelectable = (predicate: (l: Layer) => boolean) =>
+      design.layers.find(l => predicate(l) && l.visible !== false)
+      || design.layers.find(predicate);
+    const slotLayer = findSelectable(l => l.kind === 'slot' && l.iconOnly !== true)
+      || findSelectable(l => l.kind === 'slot');
+    const existing = kind === 'slot'
+      ? slotLayer
+      : findSelectable(l => l.kind === kind);
     /* 时间在 App 里永远是拆分图层：hours / minutes / seconds / 冒号。
        已经放过任意一块，就视为「时间已添加」——点它直接选中，不再打开格式窗口。 */
-    const timeLayer = design.layers.find(l => l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'time');
+    const timeLayer = findSelectable(l => l.kind === 'hours' || l.kind === 'minutes' || l.kind === 'time');
     /* FX-2672：日期默认拆成月/斜杠/日/星期独立图层；只要有一块就算已添加。 */
-    const dateLayer = design.layers.find(l => l.kind === 'date' || l.kind === 'weekday');
+    const dateLayer = findSelectable(l => l.kind === 'date' || l.kind === 'weekday');
     const once = kind === 'time' || kind === 'date' || kind === 'steps' || kind === 'calories' || kind === 'heart' || kind === 'battery' || kind === 'slot' || kind === 'progress';
     if (kind === 'time' && timeLayer) {
       onSelect(timeLayer.id);
@@ -564,6 +582,15 @@ export function ElementsStep({
 
   return (
     <View style={styles.step}>
+      {onFollowLight ? (
+        <Button
+          label="将亮屏元素迁移至息屏"
+          variant="secondary"
+          full
+          onPress={onFollowLight}
+          style={styles.imageBtn}
+        />
+      ) : null}
       {!design.layers.length ? (
         <Text variant="caption" color="muted2" style={styles.note}>
           还没有元素，点下面的卡片加一个。
@@ -580,6 +607,15 @@ export function ElementsStep({
         <Button
           label="把日期改成 12/22 周二"
           onPress={onConvertDate}
+          full
+          style={styles.imageBtn}
+        />
+      ) : null}
+      {design.legacyDateBackup && onRestoreLegacyDate ? (
+        <Button
+          label="恢复旧日期写法"
+          variant="secondary"
+          onPress={onRestoreLegacyDate}
           full
           style={styles.imageBtn}
         />
@@ -619,6 +655,33 @@ export function ElementsStep({
           );
         })}
       </View>
+
+      {/* FX-2714：控件槽拆成「数据层 + 独立图标层」，画布上隐藏的图标层/同 kind 多层时
+          也要能明确点选（选中后第 7 步样式和删除按钮才会跟着走）。 */}
+      {design.layers.some(l => l.kind === 'slot') ? (
+        <View style={styles.slotParts}>
+          <Text variant="label" color="muted2">控件槽部件（点选要改/要删的那一块）</Text>
+          <View style={styles.chips}>
+            {design.layers.filter(l => l.kind === 'slot').map(layer => {
+              const on = selectedId === layer.id;
+              const hidden = layer.visible === false;
+              return (
+                <Pressable
+                  key={`slot-part-${layer.id}`}
+                  onPress={() => onSelect(layer.id)}
+                  accessibilityRole="button"
+                  accessibilityLabel={layer.iconOnly ? '选中控件槽图标' : '选中控件槽'}
+                  accessibilityState={{selected: on}}
+                  style={[styles.chip, on && styles.chipOn]}>
+                  <Text variant="caption" weight="700" color={on ? 'accent' : 'text'}>
+                    {layer.iconOnly ? '控件槽图标' : '控件槽'}{hidden ? '（隐藏）' : ''}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
 
       {current && (current.kind === 'image' || current.kind === 'bgImage') ? (
         <Button
@@ -756,6 +819,8 @@ const styles = StyleSheet.create({
   photoLabel: {width: 36},
   photoSlider: {flex: 1, marginHorizontal: space.s},
   photoValue: {width: 40, textAlign: 'right'},
+  slotParts: {marginTop: 10, marginBottom: 4, gap: 6},
+  chips: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
   chipGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},
   chip: {
     paddingHorizontal: 12,

@@ -21,7 +21,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import {colors, radius, space} from '../design/tokens';
-import {dur} from '../design/motion';
+import {dur, easing} from '../design/motion';
 import {Text} from '../ui/Text';
 import {Button} from '../ui/Button';
 import {HeaderPill} from '../ui/HeaderPill';
@@ -275,11 +275,16 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
     finishConnect(info, Boolean(focus));
   };
 
-  /* FX-2712：附近列表只展示本轮扫描实时发现、名字像 COROS 的设备；不混系统 paired/历史 known。 */
+  /* 2026-12-23（对齐 C-LINK）：附近列表 = 系统已连接的 COROS 手表（不广播也能直接连）
+     + 本轮广播里名字包含 COROS 的设备；系统已连接的排最前，其余按 RSSI 排。 */
   const listed = conn.devices
-    .filter(d => d.coros && !d.bonded && /^coros/i.test(String(d.name || '').trim()))
+    .filter(d => d.coros && /coros/i.test(String(d.name || '').trim()))
     .slice()
-    .sort((a, b) => (a.rssi ?? -999) < (b.rssi ?? -999) ? 1 : (a.rssi ?? -999) > (b.rssi ?? -999) ? -1 : 0);
+    .sort((a, b) => {
+      const connected = Number(Boolean(b.connected)) - Number(Boolean(a.connected));
+      if (connected !== 0) return connected;
+      return (b.rssi ?? -999) - (a.rssi ?? -999);
+    });
   const mismatch = conn.identityMismatch;
   const focusIdentity = focus ? splitDeviceDisplayName({id: focus.id, name: focus.name, modelNumber: focus.modelNumber, serialNumber: focus.serialNumber}) : null;
   /* FX-2692：连接时手表单独弹到全屏舞台上；FX-2712 舞台背景改实底、整组上移到可用高度约 39%。 */
@@ -359,10 +364,9 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
           ) : (
             <>
               <View style={styles.radar}>
-                <ScanPulse delay={0} />
-                <ScanPulse delay={700} />
+                <ScanPulse />
                 <View style={styles.radarCore}>
-                  <Icon name="bluetooth" size={30} color="accent" />
+                  <Icon name="bluetooth" size={28} color="accent" />
                 </View>
               </View>
               <Text variant="caption" color="muted" align="center" style={styles.hint}>
@@ -433,7 +437,7 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                         {scannedLabelOf(d.id, d.name)}
                       </Text>
                       <Text variant="label" color="muted2" numberOfLines={1}>
-                        {d.rssi !== null ? `${d.rssi} dBm` : ''}
+                        {d.connected ? '系统已连接 · 可直接连接' : d.rssi !== null ? `${d.rssi} dBm` : ''}
                       </Text>
                     </View>
                     <Button
@@ -446,11 +450,6 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
                   </Pressable>
                 );
               })}
-              {!listed.length ? (
-                <Text variant="caption" color="muted2" align="center" style={styles.hint}>
-                  {conn.scanning ? '正在扫描…' : conn.scanElapsed ? '没有找到手表' : ''}
-                </Text>
-              ) : null}
               {!conn.scanning ? (
                 <Button
                   label="重新扫描"
@@ -470,18 +469,18 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
   );
 }
 
-function ScanPulse({delay}: {delay: number}) {
+function ScanPulse() {
   const p = useSharedValue(0);
   const style = useAnimatedStyle(() => ({
-    opacity: 0.45 * (1 - p.value),
-    transform: [{scale: 0.5 + p.value * 0.9}],
+    opacity: 0.28 * (1 - p.value),
+    transform: [{scale: 0.84 + p.value * 0.36}],
   }));
   useEffect(() => {
-    p.value = withDelay(delay, withRepeat(withTiming(1, {duration: dur.scanPulse}), -1, false));
+    p.value = withRepeat(withTiming(1, {duration: dur.scanPulse, easing: easing.decel}), -1, false);
     return () => {
       cancelAnimation(p);
     };
-  }, [delay, p]);
+  }, [p]);
   return <Animated.View pointerEvents="none" style={[styles.pulse, style]} />;
 }
 
@@ -490,22 +489,24 @@ const styles = StyleSheet.create({
   top: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
   scroll: {flexShrink: 1},
   body: {paddingBottom: space.s},
-  radar: {alignSelf: 'center', width: 132, height: 132, alignItems: 'center', justifyContent: 'center', marginTop: space.s},
+  radar: {alignSelf: 'center', width: 124, height: 124, alignItems: 'center', justifyContent: 'center', marginTop: space.s},
   pulse: {
     position: 'absolute',
-    width: 132,
-    height: 132,
-    borderRadius: 66,
-    borderWidth: 1,
+    width: 116,
+    height: 116,
+    borderRadius: 58,
+    borderWidth: 1.5,
     borderColor: colors.accent,
   },
   radarCore: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
+    width: 68,
+    height: 68,
+    borderRadius: 34,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.accentSoft,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.accent,
   },
   hint: {paddingVertical: space.s},
   connectedPill: {

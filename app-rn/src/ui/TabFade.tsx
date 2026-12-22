@@ -12,6 +12,13 @@ import {distance, dur, easing, motionEnabled, motionMs} from '../design/motion';
  * 就是那一闪；spring 过冲又显得顶。
  * 现在只做很轻的横向滑入：10px → 0，180ms 原生减速曲线，只走 transform（原生驱动），
  * 整屏 opacity 永远 1 —— 不再闪；减弱动效时即时切换。
+ *
+ * 2026-12-23（站长：从作者页 / 致谢页等二级页返回主界面，画面会快速向左弹一下再回正）：
+ * 原因 —— `useIsFocused()` 在父级 Stack 压入二级页时变成 false、pop 回来又变成 true，
+ * 旧逻辑把这当成「切 tab」又播了一次横移。尤其之前切到过 Profile（order=4）时，
+ * 返回 Home（order=0）算出 dir=-1，整屏就从 -10px 滑回 0，看起来就是向左弹一下。
+ * 修法 —— tab 切换必然伴随选中 tab 改变（order !== lastTabOrder）；同一个 tab 失焦后
+ * 重新聚焦（二级页返回）时 order 没变，只把位移复位到 0，绝不播放切 tab 动画。
  */
 const TAB_ORDER: Record<string, number> = {Home: 0, Engage: 1, Create: 2, Device: 3, Profile: 4};
 let lastTabOrder = 0;
@@ -29,6 +36,14 @@ export function TabFade({children}: {children: React.ReactNode}) {
     if (firstRef.current) {
       firstRef.current = false;
       lastTabOrder = order;
+      x.stopAnimation();
+      x.setValue(0);
+      return;
+    }
+    /* 2026-12-23：从二级页 pop 回来只是父级 Stack 重新聚焦，选中 tab 没变 —— 只复位，不播横移。 */
+    if (order === lastTabOrder) {
+      x.stopAnimation();
+      x.setValue(0);
       return;
     }
     x.stopAnimation();

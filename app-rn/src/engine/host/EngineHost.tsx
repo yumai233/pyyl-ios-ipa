@@ -10,14 +10,30 @@ import {subscribeEngineHost} from './mount';
  *
  * 2026-12-14：以前常驻在 App 根部，首页也要付一个远程 WebView 的启动开销；
  * 现在只有 callEngine 第一次被调用时才挂（编辑器预览 / 编译 / 登录）。
- * 页面仍由 https 公开地址加载（crypto.subtle 需要安全上下文）。
+ * FX-2720：不再联网拉远端 engine 页面 —— 直接加载包内
+ * engine-inline.generated.ts 的 ENGINE_HTML（与 App assets / src/web/engine 同源构建），
+ * 用 HTTPS baseUrl 让 WebView 走 loadDataWithBaseURL / loadHTMLString:baseURL:，
+ * 保证 window.isSecureContext === true 且 crypto.subtle 可用（离线也能登录恢复/签名）。
  */
+const ENGINE_BASE_URL = 'https://pyyl.club/';
+
 export function EngineHost() {
   const ref = useRef<WebView | null>(null);
   const [on, setOn] = useState(false);
   /* 2026-12-19：Android WebView 渲染进程崩溃/被系统回收后（大素材编译/预览时可能发生），
      旧实例已经死掉；必须换 key 重新挂载，否则后续编译/安装一直等不到 ready。 */
   const [epoch, setEpoch] = useState(0);
+  /* 延迟到第一次真正挂载时才 require 1.7MB 的本地引擎 HTML，首页冷启动不解析它。
+     缓存同一份 source 对象，避免普通重渲染触发 WebView 重新加载。 */
+  const localSource = useRef<{html: string; baseUrl: string} | null>(null);
+  const getLocalEngineSource = useCallback(() => {
+    if (!localSource.current) {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const {ENGINE_HTML} = require('./engine-inline.generated') as typeof import('./engine-inline.generated');
+      localSource.current = {html: ENGINE_HTML, baseUrl: ENGINE_BASE_URL};
+    }
+    return localSource.current;
+  }, []);
 
   useEffect(() => subscribeEngineHost(() => setOn(true)), []);
 
@@ -28,17 +44,13 @@ export function EngineHost() {
   /* 2026-12-14（真机闪退）：和 DownloadProgressBar 同因 —— 它也是 SafeAreaProvider 的直接子视图。
      引擎未启动时也必须保留外层容器（1×1、不可见），只切换里面的 WebView，
      避免在一次绘制中增删原生子视图触发 `contains null child`。 */
-  /* 2026-12-15：带版本查询串 —— 云端 engine.html 更新后 WebView 立刻拿新引擎，
-     不会因旧的 max-age=60 缓存继续跑旧编译链（旧引擎不认 fontPlan ⇒ 表上全是像素字体）。 */
-  const source = {uri: 'https://pyyl.club/download/engine.html?rev=20261216-fx2326'};
-
   return (
     <View style={styles.host} pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
       {on ? (
         <WebView
           key={`engine-host-${epoch}`}
           ref={ref}
-          source={source}
+          source={getLocalEngineSource()}
           /* FX-2236：隐藏引擎舱不参与滚动/回弹，走硬件层，少一层合成开销。 */
           scrollEnabled={false}
           overScrollMode="never"

@@ -7,7 +7,7 @@
  * 数据：`/api/editor/font-library`（manifest 给分类计数，列表支持 q/category/coverage/offset/limit）。
  * 收藏 / 最近使用只存本机（kv），不占服务器。
  */
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActivityIndicator, ScrollView, StyleSheet, TextInput, View} from 'react-native';
 import {Sheet} from '../../../ui/Sheet';
 import {Text} from '../../../ui/Text';
@@ -25,6 +25,7 @@ import {
   openFontRecommendReason,
   type FontRecommendContext,
 } from '../../editor/wizard/fontRecommend';
+import {newFontShuffleSeed} from '../../../../../src/watchfaces/editor/FontOrderShuffle.mjs';
 
 const PAGE = 24;
 const FAV_KEY = 'open-fonts:fav';
@@ -70,9 +71,12 @@ export function OpenFontPicker({
   const [previewId, setPreviewId] = useState('');
   const [previewFont, setPreviewFont] = useState<FontEntry | null>(null);
   const [recoPool, setRecoPool] = useState<FontEntry[]>([]);
+  /* FX-2714：每次打开弹窗生成一个新 seed；同一次打开里翻页顺序稳定。 */
+  const shuffleSeedRef = useRef('');
 
   useEffect(() => {
     if (!visible || locked) return;
+    shuffleSeedRef.current = newFontShuffleSeed();
     void kv.get<string[]>(FAV_KEY).then(value => setFavs(Array.isArray(value) ? value.map(String) : []));
     void kv.get<string[]>(RECENT_KEY).then(value => setRecent(Array.isArray(value) ? value.map(String) : []));
     void fetchFontManifest().then(setManifest).catch(() => {});
@@ -116,7 +120,7 @@ export function OpenFontPicker({
           setHasMore(false);
           return;
         }
-        const page = await listFontPage({q: query.trim(), category, coverage, offset: nextOffset, limit: PAGE});
+        const page = await listFontPage({q: query.trim(), category, coverage, offset: nextOffset, limit: PAGE, seed: shuffleSeedRef.current});
         if (
           nextOffset === 0
           && !mode.fav

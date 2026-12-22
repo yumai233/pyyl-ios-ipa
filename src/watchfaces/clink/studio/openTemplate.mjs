@@ -51,7 +51,14 @@ export function openTemplateFromEntries({ entries } = {}) {
   const layouts = [];
   for (const name of names) {
     const m = name.match(/^(watchface_(\d{3,4})x\2)\/config\.txt$/);
-    if (m) layouts.push({ dir: m[1], screen: Number(m[2]), config: parseConfig(textOf(entries, name)) });
+    if (m) {
+      const raw = textOf(entries, name);
+      const rawAod = textOf(entries, `${m[1]}/AODconfig.txt`);
+      /* FX-2722（R-05）：对齐官方 template.ts:216 —— 空 config / AODconfig 条目不可读，拒绝打开。 */
+      if (raw != null && raw.length === 0) throw new Error(`The template config at ${name} is unreadable.`);
+      if (rawAod != null && rawAod.length === 0) throw new Error(`The template config at ${m[1]}/AODconfig.txt is unreadable.`);
+      layouts.push({ dir: m[1], screen: Number(m[2]), config: parseConfig(raw) });
+    }
   }
   if (!layouts.length) throw new Error("openTemplate: starter 里没有 watchface_*x*/config.txt");
 

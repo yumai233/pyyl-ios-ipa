@@ -308,6 +308,8 @@ export type EditorDesign = {
   };
   /** 来源市场作品（用这个做底稿时记录）。 */
   sourceDesignId?: string;
+  /** FX-2721：旧日期/旧字模层迁移前的原稿日期部分备份（可回退；不存无关层）。 */
+  legacyDateBackup?: Record<string, unknown>;
 };
 
 export type Draft = {

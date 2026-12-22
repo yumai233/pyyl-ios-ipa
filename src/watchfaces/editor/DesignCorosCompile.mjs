@@ -4051,8 +4051,8 @@ function compileDesignPackageToCorosBody(input = {}) {
   const layout = bin.layout;
   const firmwareType = String(target.firmwareType || "");
   const modelCode = watchfaceTargetHardware(target);
-  /* FX-2638：源模板本身就是空 config（如官方裁剪模板）时，审计不再把它判成产物错误；C-LINK 编译链接受这种包。 */
-  const sourceConfigEmpty = (() => { try { const raw = readBaseConfigText(input.baseZipBytes, layout); return Boolean(input.baseZipBytes) && raw.trim().length === 0 && Boolean(readZipEntries(Buffer.from(input.baseZipBytes)).find((e) => String(e.name) === `${layout}/config.txt`)); } catch { return false; } })();
+  /* FX-2722（R-05）：官方 Studio / C-LINK 拒绝空 config（syn-empty-config REF-IMPORT-REJECT）。
+     产品旧版 FX-2638 对源包空 config 的宽容是自创差异，已按官方口径移除。 */
 
   /* FX-1228：混排/烘焙背景由浏览器合成，服务端只校验尺寸后落盘。
      FX-2007：落盘前**再裁一次圆** —— 旧客户端/任何未来新增的烘焙类型都逃不过这一道，
@@ -4136,7 +4136,7 @@ function compileDesignPackageToCorosBody(input = {}) {
     let metadata;
     try { metadata = extractMetadata(bytes); }
     catch (e) { return fail("SELF_CHECK_FAILED", `产物没有通过发布元数据校验：${e?.message || e}`); }
-    const audit = auditDeviceArchive(bytes, firmwareType, { allowEmptyConfig: sourceConfigEmpty });
+    const audit = auditDeviceArchive(bytes, firmwareType);
     if (!audit.ok) {
       return fail("SELF_CHECK_FAILED", `产物没有通过安装性审计：${(audit.problems || []).join("；")}`, { audit });
     }
@@ -4245,7 +4245,7 @@ function compileDesignPackageToCorosBody(input = {}) {
       let metadata;
       try { metadata = extractMetadata(bytes); }
       catch (e) { return fail("SELF_CHECK_FAILED", `产物没有通过发布元数据校验：${e?.message || e}`); }
-      const audit = auditDeviceArchive(bytes, firmwareType, { allowEmptyConfig: sourceConfigEmpty });
+      const audit = auditDeviceArchive(bytes, firmwareType);
       if (!audit.ok) {
         return fail("SELF_CHECK_FAILED", `产物没有通过安装性审计：${(audit.problems || []).join("；")}`, { audit });
       }
@@ -4352,7 +4352,7 @@ function compileDesignPackageToCorosBody(input = {}) {
       let metadata;
       try { metadata = extractMetadata(bytes); }
       catch (e) { return fail("SELF_CHECK_FAILED", `产物没有通过发布元数据校验：${e?.message || e}`); }
-      const audit = auditDeviceArchive(bytes, firmwareType, { allowEmptyConfig: sourceConfigEmpty });
+      const audit = auditDeviceArchive(bytes, firmwareType);
       if (!audit.ok) {
         return fail("SELF_CHECK_FAILED", `产物没有通过安装性审计：${(audit.problems || []).join("；")}`, { audit });
       }
@@ -5305,7 +5305,7 @@ function compileDesignPackageToCorosBody(input = {}) {
   let metadata;
   try { metadata = extractMetadata(bytes); }
   catch (e) { return fail("SELF_CHECK_FAILED", `产物没有通过发布元数据校验：${e?.message || e}`); }
-  const audit = auditDeviceArchive(bytes, firmwareType, { allowEmptyConfig: sourceConfigEmpty });
+  const audit = auditDeviceArchive(bytes, firmwareType);
   if (!audit.ok) {
     return fail("SELF_CHECK_FAILED", `产物没有通过安装性审计：${(audit.problems || []).join("；")}`, { audit });
   }
