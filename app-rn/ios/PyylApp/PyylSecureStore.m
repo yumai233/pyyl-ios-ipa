@@ -64,20 +64,29 @@ RCT_EXPORT_MODULE(PyylAppIntegrity);
 
 + (BOOL)requiresMainQueueSetup { return NO; }
 
+static NSString *PyylTeamIdFromEmbeddedProfile(void)
+{
+  NSString *path = [[NSBundle mainBundle] pathForResource:@"embedded" ofType:@"mobileprovision"];
+  if (!path) return @"";
+  NSData *data = [NSData dataWithContentsOfFile:path];
+  if (!data) return @"";
+  NSString *raw = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+  if (!raw) return @"";
+  NSRange key = [raw rangeOfString:@"<key>TeamIdentifier</key>"];
+  if (key.location == NSNotFound) return @"";
+  NSRange tail = NSMakeRange(key.location + key.length, raw.length - (key.location + key.length));
+  NSRange start = [raw rangeOfString:@"<string>" options:0 range:tail];
+  if (start.location == NSNotFound) return @"";
+  NSRange rest = NSMakeRange(start.location + start.length, raw.length - (start.location + start.length));
+  NSRange end = [raw rangeOfString:@"</string>" options:0 range:rest];
+  if (end.location == NSNotFound) return @"";
+  return [raw substringWithRange:NSMakeRange(start.location + start.length, end.location - start.location - start.length)];
+}
+
 RCT_EXPORT_METHOD(getAppInfo:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 {
   NSBundle *bundle = [NSBundle mainBundle];
-  NSString *teamId = @"";
-  SecCodeRef code = NULL;
-  if (SecCodeCopySelf(kSecCSDefaultFlags, &code) == errSecSuccess && code != NULL) {
-    CFDictionaryRef info = NULL;
-    if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info) == errSecSuccess && info != NULL) {
-      NSDictionary *dict = (__bridge_transfer NSDictionary *)info;
-      id t = dict[(__bridge NSString *)kSecCodeInfoTeamIdentifier];
-      if ([t isKindOfClass:[NSString class]]) teamId = t;
-    }
-    CFRelease(code);
-  }
+  NSString *teamId = PyylTeamIdFromEmbeddedProfile();
 #if DEBUG
   BOOL isDebug = YES;
 #else

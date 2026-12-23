@@ -212,7 +212,7 @@ RCT_EXPORT_METHOD(zlibDeflateBase64:(NSString *)base64
                   rejecter:(RCTPromiseRejectBlock)reject)
 {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    NSData *input = [[NSData alloc] initWithBase64Encoded:base64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    NSData *input = [[NSData alloc] initWithBase64EncodedString:base64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
     if (!input) { reject(@"ZLIB_INPUT_INVALID", @"压缩输入不是有效 base64", nil); return; }
     int lv = MAX(1, MIN(9, (int)level));
     NSError *error = nil;
@@ -228,7 +228,7 @@ RCT_EXPORT_METHOD(zlibInflateBase64:(NSString *)base64
                   rejecter:(RCTPromiseRejectBlock)reject)
 {
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    NSData *input = [[NSData alloc] initWithBase64Encoded:base64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    NSData *input = [[NSData alloc] initWithBase64EncodedString:base64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
     if (!input) { reject(@"ZLIB_INPUT_INVALID", @"解压输入不是有效 base64", nil); return; }
     NSError *error = nil;
     NSData *out = PyylZlibInflate(input, maxOutput > 0 ? (NSUInteger)maxOutput : 0, &error);
@@ -241,7 +241,7 @@ static NSData *PyylReadImageInput(NSString *input) {
   if ([input hasPrefix:@"data:"]) {
     NSRange comma = [input rangeOfString:@","];
     if (comma.location == NSNotFound) return nil;
-    return [[NSData alloc] initWithBase64Encoded:[input substringFromIndex:comma.location + 1] options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    return [[NSData alloc] initWithBase64EncodedString:[input substringFromIndex:comma.location + 1] options:NSDataBase64DecodingIgnoreUnknownCharacters];
   }
   NSString *path = [input hasPrefix:@"file://"] ? [NSURL URLWithString:input].path : input;
   return [NSData dataWithContentsOfFile:path];
