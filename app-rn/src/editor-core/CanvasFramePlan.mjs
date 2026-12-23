@@ -236,11 +236,19 @@ export function wizardScopeKeyOf({designId, mode, size, page, resourceDigest, co
   return ['wiz-scope', designId || '', mode || 'bright', size ?? '', page || ''].join('|');
 }
 
-/** FX-2712：样式/字体改动先出的 1× 快速帧尺寸（与当前画布同尺寸）。 */
-export function previewFastSizeOf(canvasSize) {
+/**
+ * FX-2752：编辑器统一高清渲染分辨率（同一编辑会话内稳定）。
+ * 静止完整帧、拖动底图、活动切片、上层遮挡图全部使用同一个输出像素尺寸；
+ * 不再出现 1× 快速帧覆盖高清画面或 1.5×/2× 两套尺寸切换。
+ * 默认 2×（与旧 dragScreen 的 Math.max(480, round(canvasSize * 2)) 完全一致），
+ * 高 DPR 设备封顶 2.5× 防止内存膨胀，总像素上限 1440。
+ */
+export function editorRenderScreenOf(canvasSize, pixelRatio = 2) {
   const n = Number(canvasSize);
-  if (!Number.isFinite(n) || n <= 0) return 240;
-  return Math.max(1, Math.round(n));
+  const base = Number.isFinite(n) && n > 0 ? n : 240;
+  const rawDpr = Number(pixelRatio);
+  const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(2.5, Math.max(2, rawDpr)) : 2;
+  return Math.min(1440, Math.max(480, Math.round(base * dpr)));
 }
 
 /** FX-2712：只有「没有可显示帧」时才允许盖 previewWaiting 灰罩；有旧帧/新帧时绝不盖。 */
@@ -248,10 +256,8 @@ export function shouldShowPreviewWaiting(uri, waiting) {
   return !uri && Boolean(waiting);
 }
 
-/** FX-2712：样式/字体改动合并窗口（毫秒，60–120ms 区间）。 */
+/** FX-2712：样式/字体改动合并窗口（毫秒，60–120ms 区间）；只做请求合并，不再切低清/high。 */
 export const PREVIEW_STYLE_DEBOUNCE_MS = 80;
-/** FX-2712：1× 快速帧出完后等待空闲、再补 2× 最终帧的时间（毫秒）。 */
-export const PREVIEW_FINAL_SETTLE_MS = 120;
 
 /** FX-2691：这一次图层 patch 是否只是纯位移（x/y 变了，其它尺寸/缩放/旋转/字号都没变）。
  *  纯位移不影响「挖掉选中层」的底图，也不改变透明切片的像素；可以沿用上一份底图+切片，

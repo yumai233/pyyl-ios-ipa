@@ -91,15 +91,16 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/PyylApp.app build/Payload/
           cd build
           zip -qry PyylApp-unsigned.ipa Payload
-          cp PyylApp-unsigned.ipa "引力表盘-26.12.24-unsigned.ipa"
-          sha256sum PyylApp-unsigned.ipa "引力表盘-26.12.24-unsigned.ipa"
+          VERSION="$(node -p "require('../package.json').version")"
+          cp PyylApp-unsigned.ipa "引力表盘-${VERSION}-unsigned.ipa"
+          sha256sum PyylApp-unsigned.ipa "引力表盘-${VERSION}-unsigned.ipa"
 
       - uses: actions/upload-artifact@v4
         with:
           name: PyylApp-unsigned-ipa
           path: |
             app-rn/ios/build/PyylApp-unsigned.ipa
-            app-rn/ios/build/引力表盘-26.12.24-unsigned.ipa
+            app-rn/ios/build/引力表盘-*-unsigned.ipa
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4

@@ -605,19 +605,29 @@ export async function renderDesignPreview(payload: RenderDesignPayload): Promise
   warnings: string[];
   paintRects: Array<{componentId?: string; z?: number; paint?: {x: number; y: number; w: number; h: number} | null; skipped?: string | null}>;
   stats: {painted?: number; requested?: number; skipped?: number; hidden?: number} | null;
+  master: {width: number; height: number} | null;
   alphaPixels: number;
+  alphaBounds: {x: number; y: number; w: number; h: number} | null;
 }> {
   const readyPayload = await normalizePreviewOfficialFonts(payload);
   const res = await callEngine('renderDesign', readyPayload, 45000);
   if (res.ok === false) throw new Error(String(res.message || '画布渲染失败'));
   const dataUrl = String(res.dataUrl || '');
   if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('画布没有生成 PNG');
+  const rawMaster = res.master as Record<string, unknown> | null | undefined;
+  const rawAlphaBounds = res.alphaBounds as Record<string, unknown> | null | undefined;
   return {
     dataUrl,
     warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : [],
     paintRects: Array.isArray(res.paintRects) ? res.paintRects : [],
     stats: res.stats && typeof res.stats === 'object' ? res.stats : null,
+    master: (rawMaster && typeof rawMaster.width === 'number' && typeof rawMaster.height === 'number')
+      ? {width: rawMaster.width, height: rawMaster.height}
+      : null,
     alphaPixels: Number(res.alphaPixels) || 0,
+    alphaBounds: (rawAlphaBounds && [rawAlphaBounds.x, rawAlphaBounds.y, rawAlphaBounds.w, rawAlphaBounds.h].every((v: unknown) => Number.isFinite(Number(v))))
+      ? {x: Number(rawAlphaBounds.x), y: Number(rawAlphaBounds.y), w: Number(rawAlphaBounds.w), h: Number(rawAlphaBounds.h)}
+      : null,
   };
 }
 

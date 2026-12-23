@@ -4,10 +4,11 @@ import {DecodedImage} from './StableImage';
 import Animated, {
   runOnJS,
   useAnimatedStyle,
+  useDerivedValue,
   useSharedValue,
 } from 'react-native-reanimated';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
-import {colors, radius} from '../../../design/tokens';
+import {colors} from '../../../design/tokens';
 import type {EditorDesign, Layer} from '../../../domain/types';
 import {
   boxSizeOfLayer,
@@ -24,8 +25,11 @@ import {
   shouldCommitMove,
   transformPatchFromValues,
 } from '../../../editor-core/SimpleHit.mjs';
+import {SELECTION_PADDING_DP} from '../../../editor-core/CanvasGeometry.mjs';
 
 type Patch = Partial<Pick<Layer, 'x' | 'y' | 'scale' | 'rotation' | 'w' | 'h' | 'fontSize'>>;
+type Bounds = {x: number; y: number; w: number; h: number};
+type PaintBounds = {x: number; y: number; w: number; h: number};
 
 type Props = {
   design: EditorDesign;
@@ -45,7 +49,8 @@ type Props = {
   contentProvider?: string;
   /** 选中层的真实引擎切片（透明底整图）；静止时也传入用于隐藏预解码。 */
   dragSpriteUri?: string | null;
-  /** FX-2751：切片生成时冻结的几何元数据（渲染时快照，不是当前 layer 属性）。 */
+  /** FX-2751：切片生成时冻结的几何元数据（渲染时快照，不是当前 layer 属性）。
+   *  FX-2752：新增 paintBounds（归一化真实可见像素边界）。 */
   dragSpriteMeta?: {
     uri: string;
     layerId: string;
@@ -57,10 +62,15 @@ type Props = {
     rotation: number;
     fontSize: number;
     screen?: number;
+    paintBounds?: Bounds | null;
   } | null;
+  /** FX-2752：当前完整高清帧里选中层的真实可见绘制边界（归一化 0~1）。 */
+  paintBounds?: PaintBounds | null;
+  /** FX-2752：当前完整高清帧里全部图层的可见边界（吸附目标与选框同口径）。 */
+  layerBounds?: Record<string, Bounds> | null;
   /** true = 底图和切片都已解码，允许把切片显示出来（之前保持隐藏，绝不露半张图）。 */
   dragSpriteActive?: boolean;
-  /** FX-2751：拖动手势是否允许开始移动画面（false 时框与内容一起冻结，禁止只有复选框跑）。 */
+  /** true = 当前 bundle 已就绪且允许手势移动（未就绪时框与内容一起冻结）。 */
   dragContentReady?: boolean;
   /** FX-2751：选中层上方透明层（保持原遮挡层级），放在选框/把手之下。 */
   dragOverUri?: string | null;
@@ -68,7 +78,7 @@ type Props = {
   onDragOverDecoded?: (uri: string | null) => void;
   /** 切片 onLoad 后回报当前已解码 URI（父层用来决定底图+切片何时同帧切换）。 */
   onSpriteDecoded?: (uri: string | null) => void;
-  /** 松手/改尺寸后新整帧还没上屏：保持当前缩放冻结，等新整帧显示再撤。 */
+  /** 松手/改尺寸后新高清整帧还没上屏：保持当前缩放冻结，等新整帧显示再撤。 */
   settleActive?: boolean;
   /** FX-2658：对齐吸附（边缘/中心 + 同尺寸）；网格本身在画布外叠加层画。 */
   snap?: boolean;
@@ -77,12 +87,22 @@ type Props = {
   onDragCancel?: () => void;
 };
 
+function finiteClamp(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function validBounds(b: any): b is Bounds {
+  return Boolean(b) && [b.x, b.y, b.w, b.h].every((v: unknown) => Number.isFinite(Number(v))) && Number(b.w) > 0 && Number(b.h) > 0;
+}
+
 /**
  * 编辑器叠加层（selection-only）。
  *
- * 表盘内容（图形 / 文字 / 图标 / 控件几何 / 字体）一律由统一引擎帧提供，
- * 这里只保留：点选热区、选框、四角把手、缩放 / 旋转 / 位置变换。
- * 拖动/改尺寸期选中层的像素来自引擎真实切片贴图（`dragSpriteUri`），不再自绘。
+ * 表盘内容（时间/文字/图标/数字/控件/字体）全部由统一引擎帧提供；
+ * 这里只保留：触摸热区、与真实可见像素一致的选框、四角把手、缩放/旋转/位置变换。
+ * 静止状态 = 完整引擎帧 + 独立交互覆盖层；选中/取消选中绝不切换内容来源。
  */
 export function EditorCanvas({
   design,
@@ -97,6 +117,8 @@ export function EditorCanvas({
   contentProvider = 'selection-only',
   dragSpriteUri = null,
   dragSpriteMeta = null,
+  paintBounds = null,
+  layerBounds = null,
   dragSpriteActive = false,
   dragContentReady = false,
   dragOverUri = null,
@@ -119,8 +141,7 @@ export function EditorCanvas({
   const stableCancel = useCallback(() => cb.current.onDragCancel?.(), []);
   const stableSpriteDecoded = useCallback((uri: string | null) => cb.current.onSpriteDecoded?.(uri), []);
   const layers = scope === 'aod' ? design.aod.layers : design.layers;
-  /* FX-2664：触摸层级 —— 小面积元素在前（zIndex 高），大面积底/时间长盒在后；
-     点哪儿就先由落在手指下的最小元素接住，同面积再按图层层次。 */
+  /* FX-2664：触摸层级 —— 小面积元素在前（zIndex 高），大面积底/时间长盒在后。 */
   const layerZ = useMemo<Record<string, number>>(
     () => hitZIndexOf(layers, (layer: Layer) => (
       layer.imageLayer === 'background' || layer.kind === 'bgImage' ? 0
@@ -128,29 +149,37 @@ export function EditorCanvas({
     )) as Record<string, number>,
     [layers],
   );
-  /* FX-2658：把可见图层换算成画布 px 盒子，供拖动/改尺寸吸附（边缘/中心 + 同尺寸）。
-     不按 selectedId 过滤（选择变化不能让 gestures 重建中断正在拖的手势）；在 worklet 里按当前层 id 排除自己。 */
+  /* FX-2752：吸附目标/参考线用完整高清帧里的真实可见边界（layerBounds），
+     不按 selectedId 过滤（选择变化不能让手势重建中断正在拖的手势）。 */
   const snapInfo = useMemo(() => {
     const boxes: Array<{id: string; cx: number; cy: number; w: number; h: number}> = [];
     for (const item of layers) {
       if (!item || item.visible === false) continue;
-      /* 第一轮重构：吸附目标用引擎真实设计盒（不是触摸热区估算），与选框/提交同口径。 */
-      const box = boxSizeOfLayer(item);
-      const w = Math.max(1, box.w * size);
-      const h = Math.max(1, box.h * size);
-      const rawX = Number(item.x);
-      const rawY = Number(item.y);
-      boxes.push({
-        id: String(item.id || ''),
-        cx: (Number.isFinite(rawX) ? Math.min(1, Math.max(0, rawX)) : 0.5) * size,
-        cy: (Number.isFinite(rawY) ? Math.min(1, Math.max(0, rawY)) : 0.5) * size,
-        w,
-        h,
-      });
+      const id = String(item.id || '');
+      const b = layerBounds && validBounds(layerBounds[id]) ? layerBounds[id] : null;
+      if (b) {
+        boxes.push({
+          id,
+          cx: (b.x + b.w / 2) * size,
+          cy: (b.y + b.h / 2) * size,
+          w: Math.max(1, b.w * size),
+          h: Math.max(1, b.h * size),
+        });
+      } else {
+        const box = boxSizeOfLayer(item);
+        const rawX = Number(item.x);
+        const rawY = Number(item.y);
+        boxes.push({
+          id,
+          cx: (Number.isFinite(rawX) ? Math.min(1, Math.max(0, rawX)) : 0.5) * size,
+          cy: (Number.isFinite(rawY) ? Math.min(1, Math.max(0, rawY)) : 0.5) * size,
+          w: Math.max(1, box.w * size),
+          h: Math.max(1, box.h * size),
+        });
+      }
     }
     return {size, boxes};
-  }, [layers, size]);
-  /* 稳定的 shared 引用：编辑某层时不换 snapInfo 对象身份，避免全部图层的手势/组件每帧重建。 */
+  }, [layers, size, layerBounds]);
   const snapInfoShared = useSharedValue(snapInfo);
   snapInfoShared.value = snapInfo;
 
@@ -174,8 +203,6 @@ export function EditorCanvas({
         .slice()
         .filter(layer => !onlyLayerId || layer.id === onlyLayerId)
         .map((layer, index) => ({layer, index, z: layerZ[String(layer.id || '')] ?? 20}))
-        /* FX-2664：大面积透明热区先挂（在下）、小元素热区后挂（在上），手指点小图标/小数字时
-           不会再被大透明框接走；zIndex 同时给选框/把手让到最上层。 */
         .sort((a, b) => (a.z !== b.z ? a.z - b.z : a.index - b.index))
         .map(({layer, z}) => (
           <MemoLayer
@@ -188,6 +215,7 @@ export function EditorCanvas({
             contentProvider={contentProvider}
             dragSpriteUri={selectedId === layer.id ? dragSpriteUri : null}
             dragSpriteMeta={selectedId === layer.id ? dragSpriteMeta : null}
+            paintBounds={selectedId === layer.id ? paintBounds : null}
             dragSpriteActive={selectedId === layer.id ? dragSpriteActive : false}
             dragContentReady={selectedId === layer.id ? dragContentReady : false}
             settleActive={selectedId === layer.id ? settleActive : false}
@@ -201,7 +229,7 @@ export function EditorCanvas({
             onDragCancel={stableCancel}
           />
         ))}
-      {/* FX-2751：上层透明图位于活动切片之上、选框/把手之下（99999 < frame 的 100000）。 */}
+      {/* FX-2751：上层透明图位于活动切片之上、选框/把手之下。 */}
       <DecodedImage
         uri={dragOverUri}
         active={dragOverActive && Boolean(dragOverUri)}
@@ -214,57 +242,42 @@ export function EditorCanvas({
   );
 }
 
-type ResizeFreeze = {
-  boxW: number;
-  boxH: number;
-  kx: number;
-  ky: number;
-  nx: number;
-  ny: number;
-};
-
 type SnapInfo = {size: number; boxes: Array<{id: string; cx: number; cy: number; w: number; h: number}>};
+type FrameMetrics = {cx: number; cy: number; w: number; h: number; deg: number};
 
-/** 手势 worklet 的 catch 统一回到 JS 线程记录，不静默吞异常（FX-2680 崩溃防线 + 第一轮收口）。 */
+/** 手势 worklet 的 catch 统一回到 JS 线程记录，不静默吞异常。 */
 function reportGestureError(message: string) {
   if (typeof console !== 'undefined' && typeof console.warn === 'function') {
     console.warn('[EditorCanvas] gesture callback failed:', message);
   }
 }
 
-/**
- * FX-2691：选框四角把手跟着选框的 transform 缩放时，抵消父层 scale，保持 12px 圆形不忽大忽小。
- * 只做 transform，不读写 layout（width/height/left/top），避免每帧触发原生 layout。
- */
-function ResizeHandle({
+/** 四角把手：独立 44×44 触摸区 + 12px 圆点，位置来自与内容同一份 frameMetrics，不随缩放变大变粗。 */
+function CornerHandle({
   gesture,
-  positionStyle,
-  boxLayer,
-  liveW,
-  liveH,
-  liveFont,
-  scale,
+  metrics,
+  sx,
+  sy,
 }: {
   gesture: any;
-  positionStyle: any;
-  boxLayer: boolean;
-  liveW: {value: number};
-  liveH: {value: number};
-  liveFont: {value: number};
-  scale: {value: number};
+  metrics: {value: FrameMetrics};
+  sx: 1 | -1;
+  sy: 1 | -1;
 }) {
-  const counterScale = useAnimatedStyle(() => {
-    const kx = boxLayer ? liveW.value : liveFont.value;
-    const ky = boxLayer ? liveH.value : liveFont.value;
-    const sx = Math.max(0.05, Math.abs(kx * scale.value));
-    const sy = Math.max(0.05, Math.abs(ky * scale.value));
-    return {transform: [{scaleX: 1 / sx}, {scaleY: 1 / sy}]};
+  const style = useAnimatedStyle(() => {
+    const f = metrics.value;
+    const lx = sx * f.w / 2;
+    const ly = sy * f.h / 2;
+    const rad = f.deg * Math.PI / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const cx = f.cx + lx * cos - ly * sin;
+    const cy = f.cy + lx * sin + ly * cos;
+    return {transform: [{translateX: cx - 22}, {translateY: cy - 22}]};
   });
-  /* FX-2706：视觉小圆点仍是 12px，但外层触摸区扩大到 44×44（以角点为中心），
-     并保留反向缩放，手指更容易点中四角把手。 */
   return (
     <GestureDetector gesture={gesture}>
-      <Animated.View style={[styles.handleTouch, positionStyle, counterScale]}>
+      <Animated.View style={[styles.handleTouch, style]}>
         <View style={styles.handle} />
       </Animated.View>
     </GestureDetector>
@@ -279,6 +292,7 @@ function DraggableLayer({
   contentProvider = 'selection-only',
   dragSpriteUri = null,
   dragSpriteMeta = null,
+  paintBounds = null,
   dragSpriteActive = false,
   dragContentReady = false,
   settleActive = false,
@@ -300,6 +314,7 @@ function DraggableLayer({
   contentProvider?: string;
   dragSpriteUri?: string | null;
   dragSpriteMeta?: Props['dragSpriteMeta'];
+  paintBounds?: PaintBounds | null;
   dragSpriteActive?: boolean;
   dragContentReady?: boolean;
   settleActive?: boolean;
@@ -312,8 +327,8 @@ function DraggableLayer({
   onDragEnd: (dx: number, dy: number) => void;
   onDragCancel: () => void;
 }) {
-  const initialX = (Number.isFinite(Number(layer.x)) ? Math.min(1, Math.max(0, Number(layer.x))) : 0.5) * size;
-  const initialY = (Number.isFinite(Number(layer.y)) ? Math.min(1, Math.max(0, Number(layer.y))) : 0.5) * size;
+  const initialX = finiteClamp(layer.x, 0, 1, 0.5) * size;
+  const initialY = finiteClamp(layer.y, 0, 1, 0.5) * size;
   const x = useSharedValue(initialX);
   const y = useSharedValue(initialY);
   const scale = useSharedValue(Number.isFinite(Number(layer.scale)) ? Number(layer.scale) : 1);
@@ -323,17 +338,25 @@ function DraggableLayer({
   const startY = useSharedValue(initialY);
   const startScale = useSharedValue(1);
   const startRotation = useSharedValue(0);
-  /* 第一轮重构（2026-12-23）：选框/拖动/缩放/吸附/提交共用引擎真实设计盒；
-     估算命中尺寸只用于扩大触摸热区（hitSlop）与点选层级排序。 */
+
   const box = boxSizeOfLayer(layer);
   const normW = box.w;
   const normH = box.h;
+  const boxW = normW * size;
+  const boxH = normH * size;
   const touchBox = hitSizeOfLayer(layer);
   const hitSlopX = Math.max(0, (touchBox.w - normW) * size / 2);
   const hitSlopY = Math.max(0, (touchBox.h - normH) * size / 2);
-  const boxLayer = layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape' || layer.iconOnly === true;
-  const boxW = normW * size;
-  const boxH = normH * size;
+  /* FX-2752 三类几何：
+     - fixedBoxLayer（图片/形状/前景背景图）：保留设计编辑盒与锚点，允许按轴缩放；
+     - uniformResizeLayer（文字/数字/日期/时间/独立图标）：真实可见边界 + 等比例缩放；
+     - boxLayer（fixedBox || iconOnly）只决定提交时写 w/h 还是 x/y/fontSize。 */
+  const fixedBoxLayer = layer.kind === 'image' || layer.kind === 'bgImage' || layer.kind === 'shape';
+  const iconOnlyLayer = layer.iconOnly === true;
+  const boxLayer = fixedBoxLayer || iconOnlyLayer;
+  const uniformResize = !fixedBoxLayer;
+  const selectionPad = fixedBoxLayer ? 0 : SELECTION_PADDING_DP;
+
   const startW = useSharedValue(normW);
   const startH = useSharedValue(normH);
   const startFont = useSharedValue(layer.fontSize);
@@ -341,33 +364,36 @@ function DraggableLayer({
   const startBoxH = useSharedValue(boxH);
   const liveW = useSharedValue(1);
   const liveH = useSharedValue(1);
+  /* 等比图层（文字/数字/图标）的统一缩放因子；固定盒图层只写 liveW/H。 */
   const liveFont = useSharedValue(1);
-  /* FX-2657：四角把手改尺寸时选框绕中心缩放会歪；按「拖哪个角就钉住对角」记中心偏移，
-     拖完后选框和元素本体落在同一处（不再出现放手后框和数字对不上）。 */
   const liveShiftX = useSharedValue(0);
   const liveShiftY = useSharedValue(0);
-  /* FX-2657：底图+真实切片没解码完之前，选框先别跑出去（否则只剩框在动、数字还在原位闪一下）。 */
   const sliceReady = useSharedValue(dragContentReady ? 1 : 0);
   const dragRawX = useSharedValue(0);
   const dragRawY = useSharedValue(0);
   const dragOriginTx = useSharedValue(0);
   const dragOriginTy = useSharedValue(0);
-  const resizeRawX = useSharedValue(0);
-  const resizeRawY = useSharedValue(0);
+  const resizeLastX = useSharedValue(0);
+  const resizeLastY = useSharedValue(0);
+  const resizeOriginX = useSharedValue(0);
+  const resizeOriginY = useSharedValue(0);
   const resizeSx = useSharedValue(1);
   const resizeSy = useSharedValue(1);
-  /* 0 = idle；1 = 拖动；2 = 改尺寸；3 = 双指缩放；4 = 旋转（切片晚到兜底按当前手势补）。 */
+  const resizeVisW = useSharedValue(Math.max(1, boxW));
+  const resizeVisH = useSharedValue(Math.max(1, boxH));
+  const resizeAnchorRelX = useSharedValue(-boxW / 2);
+  const resizeAnchorRelY = useSharedValue(-boxH / 2);
+  const pinchRawScale = useSharedValue(1);
+  const pinchBaseRaw = useSharedValue(1);
+  const rotateRawDeg = useSharedValue(0);
+  const rotateBaseDeg = useSharedValue(0);
+  /* 0 = idle；1 = 拖动；2 = 改尺寸；3 = 双指缩放；4 = 旋转。 */
   const gestureMode = useSharedValue(0);
-  /* 互斥所有权：同一时刻只让一个手势驱动会话（单指拖/双指缩放/旋转/四角把手互不打架）。 */
   const gestureOwner = useSharedValue(0);
-  /* 显式生命周期状态：IDLE / PRESSED / SELECTED / DRAGGING / RESIZING / TRANSFORMING / SETTLING / CANCELLED。 */
   const phase = useSharedValue<number>(INTERACTION_PHASE.IDLE);
-  /* 双指缩放/旋转可能同时进行：谁先松手先别结束拖动会话，等另一个也松手再一次性提交。 */
   const pinchActive = useSharedValue(0);
   const rotateActive = useSharedValue(0);
-  /* FX-2706：手势已经开始更新 x/y 或 liveW/H（不再等切片就绪才动框）。 */
   const gestureLive = useSharedValue(0);
-  /* FX-2658：位置吸附参考线（画布 px；-1 = 不显示）+ 每轴目标锁定（滞回）。 */
   const guideV = useSharedValue(-1);
   const guideH = useSharedValue(-1);
   const snapLockVLine = useSharedValue(-1);
@@ -375,67 +401,24 @@ function DraggableLayer({
   const snapLockHLine = useSharedValue(-1);
   const snapLockHEdge = useSharedValue(-1);
 
-  /* 撤销/重做、外部布局修正、切步骤后 layer props 会变；只在没有活动手势时同步回 shared value，
-     防止 React props 更新在手势进行中覆盖当前坐标/缩放/角度。 */
-  useEffect(() => {
-    if (gestureOwner.value !== 0 || dragging.value) return;
-    const nx = Number(layer.x);
-    const ny = Number(layer.y);
-    x.value = (Number.isFinite(nx) ? Math.min(1, Math.max(0, nx)) : 0.5) * size;
-    y.value = (Number.isFinite(ny) ? Math.min(1, Math.max(0, ny)) : 0.5) * size;
-    const ns = Number(layer.scale);
-    const nr = Number(layer.rotation);
-    scale.value = Number.isFinite(ns) ? ns : 1;
-    rotation.value = Number.isFinite(nr) ? nr : 0;
-  }, [layer.x, layer.y, layer.scale, layer.rotation, size, x, y, scale, rotation, gestureOwner, dragging]);
+  /* 选框/内容共用的冻结几何快照（画布 dp；不是当前 layer 的实时反推）：
+     geomO=设计盒中心/宽高；geomV=真实可见边界（固定盒=设计盒）。 */
+  const geomOX = useSharedValue(initialX);
+  const geomOY = useSharedValue(initialY);
+  const geomOW = useSharedValue(boxW);
+  const geomOH = useSharedValue(boxH);
+  const geomVX = useSharedValue(initialX - boxW / 2);
+  const geomVY = useSharedValue(initialY - boxH / 2);
+  const geomVW = useSharedValue(boxW);
+  const geomVH = useSharedValue(boxH);
 
-  /* 切后台/锁屏：若系统未及时回调 onFinalize，也立即清除参考线/锁定并恢复手势起点，
-     同时通知父层退出拖动会话；不写设计稿、不产生历史。 */
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', state => {
-      if (state !== 'background' && state !== 'inactive') return;
-      if (gestureOwner.value === 0 && !dragging.value) return;
-      gestureOwner.value = 0;
-      dragging.value = false;
-      gestureMode.value = 0;
-      phase.value = INTERACTION_PHASE.CANCELLED;
-      guideV.value = -1;
-      guideH.value = -1;
-      snapLockVLine.value = -1;
-      snapLockVEdge.value = -1;
-      snapLockHLine.value = -1;
-      snapLockHEdge.value = -1;
-      x.value = startX.value;
-      y.value = startY.value;
-      scale.value = startScale.value;
-      rotation.value = startRotation.value;
-      liveW.value = 1;
-      liveH.value = 1;
-      liveFont.value = 1;
-      liveShiftX.value = 0;
-      liveShiftY.value = 0;
-      dragRawX.value = 0;
-      dragRawY.value = 0;
-      onDragCancel();
-    });
-    return () => sub.remove();
-  }, [
-    gestureOwner, dragging, gestureMode, phase, guideV, guideH,
-    snapLockVLine, snapLockVEdge, snapLockHLine, snapLockHEdge,
-    x, y, startX, startY, scale, startScale, rotation, startRotation,
-    liveW, liveH, liveFont, liveShiftX, liveShiftY, dragRawX, dragRawY, onDragCancel,
-  ]);
   const [decodedSpriteUri, setDecodedSpriteUri] = useState<string | null>(null);
-  /* 切片是哪一份几何渲染出来的：拖完 commit 后 layer.x/w 会变，但旧切片还是按旧几何画，
-     必须继续用切片自己的原点定位，否则松手到新整帧回来之间内容会错位/消失。 */
   const validatedSpriteMeta = dragSpriteMeta
     && dragSpriteUri
     && dragSpriteMeta.uri === dragSpriteUri
     && dragSpriteMeta.layerId === layer.id
     ? dragSpriteMeta
     : null;
-  /* FX-2751：切片几何只认生成时冻结的元数据，绝不用「图片晚到时的当前 layer 属性」补造旧切片位置；
-     没有合法元数据就完全不显示切片，保持完整引擎帧，避免文字跑位/切片错位。 */
   const origin = validatedSpriteMeta ?? {
     uri: dragSpriteUri || '',
     layerId: layer.id,
@@ -447,117 +430,215 @@ function DraggableLayer({
     rotation: layer.rotation,
     fontSize: layer.fontSize,
     screen: size,
+    paintBounds: null as Bounds | null,
   };
-  /* 改尺寸松手后的「冻结」：新整帧上屏前，继续用旧盒子×最终缩放绘制（=新尺寸），
-     避免松手瞬间先缩回旧尺寸再跳到新尺寸。 */
-  const [resizeFreeze, setResizeFreeze] = useState<ResizeFreeze | null>(null);
-  const sawSettleRef = useRef(false);
-  const renderBoxW = resizeFreeze ? resizeFreeze.boxW : boxW;
-  const renderBoxH = resizeFreeze ? resizeFreeze.boxH : boxH;
+  /* 切片只按自己的渲染快照尺寸定位，commit 后 layer 新尺寸不会把旧切片 double-scale。 */
+  const renderBoxW = validatedSpriteMeta ? Math.max(1, Number(origin.w) * size) : boxW;
+  const renderBoxH = validatedSpriteMeta ? Math.max(1, Number(origin.h) * size) : boxH;
 
-  const resetLiveResize = useCallback(() => {
+  /* 静止几何：永远来自当前真正上屏的完整高清帧（layer 属性 + paintBounds）；
+     不因选中/属性面板/切片预热而改变内容来源或布局。 */
+  const restOriginX = finiteClamp(layer.x, 0, 1, 0.5) * size;
+  const restOriginY = finiteClamp(layer.y, 0, 1, 0.5) * size;
+  const restVis = !fixedBoxLayer && validBounds(paintBounds)
+    ? {x: Number(paintBounds.x) * size, y: Number(paintBounds.y) * size, w: Number(paintBounds.w) * size, h: Number(paintBounds.h) * size}
+    : {x: restOriginX - boxW / 2, y: restOriginY - boxH / 2, w: boxW, h: boxH};
+
+  /* 手势/冻结期快照几何：来自切片生成时冻结的元数据（真实 alpha 边界 / 设计盒）。 */
+  const sliceGeom = validatedSpriteMeta ? (() => {
+    const ox = Number(origin.x) * size;
+    const oy = Number(origin.y) * size;
+    const ow = Math.max(1, Number(origin.w) * size);
+    const oh = Math.max(1, Number(origin.h) * size);
+    const pb = validatedSpriteMeta.paintBounds;
+    if (!fixedBoxLayer && validBounds(pb)) {
+      return {
+        ox, oy, ow, oh,
+        vx: Number(pb.x) * size,
+        vy: Number(pb.y) * size,
+        vw: Number(pb.w) * size,
+        vh: Number(pb.h) * size,
+      };
+    }
+    return {ox, oy, ow, oh, vx: ox - ow / 2, vy: oy - oh / 2, vw: ow, vh: oh};
+  })() : null;
+  const sg = sliceGeom;
+  const sgReady = Boolean(sliceGeom);
+  const sgOX = sliceGeom ? sliceGeom.ox : 0;
+  const sgOY = sliceGeom ? sliceGeom.oy : 0;
+  const sgOW = sliceGeom ? sliceGeom.ow : 0;
+  const sgOH = sliceGeom ? sliceGeom.oh : 0;
+  const sgVX = sliceGeom ? sliceGeom.vx : 0;
+  const sgVY = sliceGeom ? sliceGeom.vy : 0;
+  const sgVW = sliceGeom ? sliceGeom.vw : 0;
+  const sgVH = sliceGeom ? sliceGeom.vh : 0;
+  const restGeom = {
+    ox: restOriginX, oy: restOriginY, ow: boxW, oh: boxH,
+    vx: restVis.x, vy: restVis.y, vw: restVis.w, vh: restVis.h,
+  };
+
+  /* worklet 只捕获标量/共享值，不捕获每次渲染新建的对象 ⇒ 手势 useMemo 身份保持稳定。 */
+  const resetGestureVisuals = useCallback(() => {
+    'worklet';
+    gestureOwner.value = 0;
+    dragging.value = false;
+    gestureMode.value = 0;
+    phase.value = INTERACTION_PHASE.CANCELLED;
+    guideV.value = -1;
+    guideH.value = -1;
+    snapLockVLine.value = -1;
+    snapLockVEdge.value = -1;
+    snapLockHLine.value = -1;
+    snapLockHEdge.value = -1;
+    x.value = startX.value;
+    y.value = startY.value;
+    scale.value = startScale.value;
+    rotation.value = startRotation.value;
     liveW.value = 1;
     liveH.value = 1;
     liveFont.value = 1;
     liveShiftX.value = 0;
     liveShiftY.value = 0;
-  }, [liveW, liveH, liveFont, liveShiftX, liveShiftY]);
+    dragRawX.value = 0;
+    dragRawY.value = 0;
+    resizeLastX.value = 0;
+    resizeLastY.value = 0;
+    resizeOriginX.value = 0;
+    resizeOriginY.value = 0;
+    pinchRawScale.value = 1;
+    pinchBaseRaw.value = 1;
+    rotateRawDeg.value = 0;
+    rotateBaseDeg.value = 0;
+    /* 取消手势回到当前完整帧的静止几何；不残留切片快照的旧坐标。 */
+    geomOX.value = restOriginX;
+    geomOY.value = restOriginY;
+    geomOW.value = boxW;
+    geomOH.value = boxH;
+    geomVX.value = restVis.x;
+    geomVY.value = restVis.y;
+    geomVW.value = restVis.w;
+    geomVH.value = restVis.h;
+  }, [
+    gestureOwner, dragging, gestureMode, phase, guideV, guideH,
+    snapLockVLine, snapLockVEdge, snapLockHLine, snapLockHEdge,
+    x, y, startX, startY, scale, startScale, rotation, startRotation,
+    liveW, liveH, liveFont, liveShiftX, liveShiftY, dragRawX, dragRawY,
+    resizeLastX, resizeLastY, resizeOriginX, resizeOriginY,
+    pinchRawScale, pinchBaseRaw, rotateRawDeg, rotateBaseDeg,
+    geomOX, geomOY, geomOW, geomOH, geomVX, geomVY, geomVW, geomVH,
+    restOriginX, restOriginY, boxW, boxH, restVis.x, restVis.y, restVis.w, restVis.h,
+  ]);
 
+  const enterSliceGeometry = useCallback(() => {
+    'worklet';
+    if (!sgReady) return;
+    geomOX.value = sgOX;
+    geomOY.value = sgOY;
+    geomOW.value = sgOW;
+    geomOH.value = sgOH;
+    geomVX.value = sgVX;
+    geomVY.value = sgVY;
+    geomVW.value = sgVW;
+    geomVH.value = sgVH;
+  }, [
+    sgReady, sgOX, sgOY, sgOW, sgOH, sgVX, sgVY, sgVW, sgVH,
+    geomOX, geomOY, geomOW, geomOH, geomVX, geomVY, geomVW, geomVH,
+  ]);
+
+  /* 空闲时同步当前完整帧几何/属性；手势中与 settle 冻结期一律不被 props 覆盖。 */
+  useEffect(() => {
+    if (gestureOwner.value !== 0 || dragging.value || settleActive) return;
+    x.value = restOriginX;
+    y.value = restOriginY;
+    scale.value = Number.isFinite(Number(layer.scale)) ? Number(layer.scale) : 1;
+    rotation.value = Number.isFinite(Number(layer.rotation)) ? Number(layer.rotation) : 0;
+    liveW.value = 1;
+    liveH.value = 1;
+    liveFont.value = 1;
+    liveShiftX.value = 0;
+    liveShiftY.value = 0;
+    dragRawX.value = 0;
+    dragRawY.value = 0;
+    resizeLastX.value = 0;
+    resizeLastY.value = 0;
+    resizeOriginX.value = 0;
+    resizeOriginY.value = 0;
+    geomOX.value = restGeom.ox;
+    geomOY.value = restGeom.oy;
+    geomOW.value = restGeom.ow;
+    geomOH.value = restGeom.oh;
+    geomVX.value = restGeom.vx;
+    geomVY.value = restGeom.vy;
+    geomVW.value = restGeom.vw;
+    geomVH.value = restGeom.vh;
+  }, [
+    layer.x, layer.y, layer.scale, layer.rotation, size,
+    restOriginX, restOriginY, restVis.x, restVis.y, restVis.w, restVis.h,
+    boxW, boxH, settleActive,
+    gestureOwner, dragging, x, y, scale, rotation, liveW, liveH, liveFont,
+    liveShiftX, liveShiftY, dragRawX, dragRawY, resizeLastX, resizeLastY,
+    resizeOriginX, resizeOriginY, geomOX, geomOY, geomOW, geomOH, geomVX, geomVY, geomVW, geomVH,
+  ]);
+
+  /* FX-2752：切片就绪前冻结手势画面（禁止只有框动）；就绪瞬间只重定基准，
+     绝不把未就绪期间累计的一大段位移一次性套上去造成瞬移。 */
   useEffect(() => {
     const wasReady = sliceReady.value > 0;
     sliceReady.value = dragContentReady ? 1 : 0;
-    if (!dragContentReady && !wasReady) return;
-    if (dragContentReady && !wasReady) {
-      /* FX-2751：切片就绪前手势画面保持冻结（禁止仅选框移动）；就绪后一次性追上已累计位移。 */
-      if (gestureLive.value === 0) {
-        if (gestureMode.value === 1) {
-          x.value = Math.min(size, Math.max(0, startX.value + dragRawX.value));
-          y.value = Math.min(size, Math.max(0, startY.value + dragRawY.value));
-          gestureLive.value = 1;
-        } else if (gestureMode.value === 2) {
-        const tx = resizeRawX.value * resizeSx.value;
-        const ty = resizeRawY.value * resizeSy.value;
-        if (boxLayer) {
-          liveW.value = Math.max(0.15, 1 + tx / size / Math.max(0.05, startW.value));
-          liveH.value = Math.max(0.15, 1 + ty / size / Math.max(0.05, startH.value));
-          liveShiftX.value = resizeSx.value * (startBoxW.value / 2) * (liveW.value - 1);
-          liveShiftY.value = resizeSy.value * (startBoxH.value / 2) * (liveH.value - 1);
-        } else {
-          const hx = 1 + tx / 2 / Math.max(8, startFont.value);
-          const hy = 1 + ty / 2 / Math.max(8, startFont.value);
-          const k = Math.max(0.4, Math.abs(ty) > Math.abs(tx) ? hy : hx);
-          liveFont.value = k;
-          liveShiftX.value = resizeSx.value * (startBoxW.value / 2) * (k - 1);
-          liveShiftY.value = resizeSy.value * (startBoxH.value / 2) * (k - 1);
-        }
-          gestureLive.value = 1;
-      }
-      }
+    if (!dragContentReady || wasReady) return;
+    if (gestureOwner.value === 0 || gestureLive.value !== 0) return;
+    if (sgReady) {
+      geomOX.value = sgOX;
+      geomOY.value = sgOY;
+      geomOW.value = sgOW;
+      geomOH.value = sgOH;
+      geomVX.value = sgVX;
+      geomVY.value = sgVY;
+      geomVW.value = sgVW;
+      geomVH.value = sgVH;
     }
-  }, [dragContentReady, sliceReady, gestureMode, x, y, startX, startY, dragRawX, dragRawY,
-    resizeRawX, resizeRawY, resizeSx, resizeSy, liveW, liveH, liveFont, liveShiftX, liveShiftY,
-    startBoxW, startBoxH, startW, startH, startFont, size, boxLayer, gestureLive]);
+    const mode = gestureMode.value;
+    if (mode === 1) {
+      dragOriginTx.value = dragOriginTx.value + dragRawX.value;
+      dragOriginTy.value = dragOriginTy.value + dragRawY.value;
+      dragRawX.value = 0;
+      dragRawY.value = 0;
+    } else if (mode === 2) {
+      resizeOriginX.value = resizeLastX.value;
+      resizeOriginY.value = resizeLastY.value;
+      resizeLastX.value = 0;
+      resizeLastY.value = 0;
+      resizeSx.value = resizeSx.value;
+    } else if (mode === 3 || mode === 4) {
+      pinchBaseRaw.value = pinchRawScale.value || 1;
+      rotateBaseDeg.value = rotateRawDeg.value;
+    }
+    gestureLive.value = mode === 0 ? 0 : 1;
+  }, [
+    dragContentReady, sliceReady, sgReady, sgOX, sgOY, sgOW, sgOH, sgVX, sgVY, sgVW, sgVH,
+    gestureOwner, gestureLive, gestureMode, dragOriginTx, dragOriginTy, dragRawX, dragRawY,
+    resizeOriginX, resizeOriginY, resizeLastX, resizeLastY, resizeSx,
+    pinchBaseRaw, pinchRawScale, rotateBaseDeg, rotateRawDeg,
+    geomOX, geomOY, geomOW, geomOH, geomVX, geomVY, geomVW, geomVH,
+  ]);
 
-  /* 冻结期间：等 layer 新坐标同步回来，把中心偏移归零（此时 layer.x/y 已经是新中心）。 */
+  /* 切后台/锁屏：若系统未及时回调 onFinalize，也立即清除参考线/锁定并恢复手势起点。 */
   useEffect(() => {
-    if (!resizeFreeze) return;
-    if (Math.abs(layer.x - resizeFreeze.nx) < 1e-4 && Math.abs(layer.y - resizeFreeze.ny) < 1e-4) {
-      liveShiftX.value = 0;
-      liveShiftY.value = 0;
-    }
-  }, [resizeFreeze, layer.x, layer.y, liveShiftX, liveShiftY]);
-
-  /* 归一化后的冻结盒已与目标尺寸等大、live 也都是 1：留在原位保持画面稳定；
-     只有外部又改了尺寸（滑杆等）时才撤掉，让新尺寸立即生效。 */
-  useEffect(() => {
-    if (!resizeFreeze) return;
-    if (Math.abs(resizeFreeze.kx - 1) > 1e-4 || Math.abs(resizeFreeze.ky - 1) > 1e-4) return;
-    if (Math.abs(boxW - resizeFreeze.boxW) >= 0.75 || Math.abs(boxH - resizeFreeze.boxH) >= 0.75) {
-      setResizeFreeze(null);
-    }
-  }, [resizeFreeze, boxW, boxH]);
-
-  /* 冻结结束：父层新整帧真正上屏（settleActive true→false）才撤；没有父层 settle 的场景兜底超时。 */
-  useEffect(() => {
-    if (!resizeFreeze) return;
-    const settleFreeze = () => {
-      const f = resizeFreeze;
-      if (Math.abs(f.kx - 1) > 1e-4 || Math.abs(f.ky - 1) > 1e-4) {
-        setResizeFreeze({...f, boxW: f.boxW * f.kx, boxH: f.boxH * f.ky, kx: 1, ky: 1});
-      }
-      /* 与上面 state 更新同一时刻归 1：此刻冻结盒已是目标尺寸，不再叠一次 live 缩放。 */
-      liveW.value = 1;
-      liveH.value = 1;
-      liveFont.value = 1;
-      if (Math.abs(layer.x - f.nx) < 1e-4 && Math.abs(layer.y - f.ny) < 1e-4) {
-        liveShiftX.value = 0;
-        liveShiftY.value = 0;
-      }
-    };
-    if (settleActive) {
-      sawSettleRef.current = true;
-      return;
-    }
-    if (sawSettleRef.current) {
-      sawSettleRef.current = false;
-      settleFreeze();
-      return;
-    }
-    const timer = setTimeout(() => {
-      if (sawSettleRef.current) return;
-      settleFreeze();
-    }, 600);
-    return () => clearTimeout(timer);
-  }, [settleActive, resizeFreeze, boxW, boxH, layer.x, layer.y, liveW, liveH, liveFont, liveShiftX, liveShiftY]);
+    const sub = AppState.addEventListener('change', state => {
+      if (state !== 'background' && state !== 'inactive') return;
+      if (gestureOwner.value === 0 && !dragging.value) return;
+      resetGestureVisuals();
+      onDragCancel();
+    });
+    return () => sub.remove();
+  }, [gestureOwner, dragging, resetGestureVisuals, onDragCancel]);
 
   const layerId = layer.id;
   const layerLocked = Boolean(layer.locked);
-  /* 普通平移提交：只写 x/y，绝不携带 scale/rotation/w/h/fontSize，也不做强制居中。 */
   const commitPosition = useCallback(() => {
     onChange(layerId, movePatchFromCanvas(x.value, y.value, size) as Patch);
   }, [layerId, size, x, y, onChange]);
 
-  /* 主动缩放/旋转提交：只写 scale/rotation（若双指接管前单指已移动，则连同当前位置一次提交）。 */
   const commitTransform = useCallback(() => {
     const patch = transformPatchFromValues(scale.value, rotation.value) as Patch;
     const movedPx = Math.max(Math.abs(x.value - startX.value), Math.abs(y.value - startY.value));
@@ -567,34 +648,308 @@ function DraggableLayer({
     onChange(layerId, patch);
   }, [layerId, size, x, y, scale, rotation, startX, startY, onChange]);
 
-  const finishResize = useCallback((patch: Patch, info: ResizeFreeze) => {
-    sawSettleRef.current = false;
-    setResizeFreeze(info);
+  /* FX-2752：缩放结束时共享值已经带上最终字号/边界/取整/吸附结果；这里只提交同一组数值，不再二次修正。 */
+  const finishResize = useCallback((patch: Patch) => {
     onDragEnd(0, 0);
     onChange(layerId, patch);
   }, [layerId, onChange, onDragEnd]);
 
   const beginTransform = useCallback(() => {
-    sawSettleRef.current = false;
-    setResizeFreeze(null);
-    resetLiveResize();
-  }, [resetLiveResize]);
+    liveW.value = 1;
+    liveH.value = 1;
+    liveFont.value = 1;
+    liveShiftX.value = 0;
+    liveShiftY.value = 0;
+  }, [liveW, liveH, liveFont, liveShiftX, liveShiftY]);
 
-const gestures = useMemo(() => {
+  const gestures = useMemo(() => {
     const withSlop = (g: any) => (hitSlopX > 0 || hitSlopY > 0
       ? g.hitSlop({left: hitSlopX, right: hitSlopX, top: hitSlopY, bottom: hitSlopY})
       : g);
     const resize = (sx: 1 | -1, sy: 1 | -1) =>
       withSlop(Gesture.Pan()
-        /* 用户明确拖四角把手：按住即动，不等系统 touchSlop。 */
         .minDistance(1)
         .onStart(() => {
           try {
+            if (layerLocked || gestureOwner.value !== 0) return;
+            dragging.value = true;
+            gestureMode.value = 2;
+            gestureOwner.value = 2;
+            phase.value = INTERACTION_PHASE.RESIZING;
+            gestureLive.value = 0;
+            guideV.value = -1;
+            guideH.value = -1;
+            snapLockVLine.value = -1;
+            snapLockVEdge.value = -1;
+            snapLockHLine.value = -1;
+            snapLockHEdge.value = -1;
+            resizeSx.value = sx;
+            resizeSy.value = sy;
+            if (sliceReady.value === 1) enterSliceGeometry();
+            const gvx = geomVX.value;
+            const gvy = geomVY.value;
+            const gvw = Math.max(1, geomVW.value);
+            const gvh = Math.max(1, geomVH.value);
+            resizeVisW.value = gvw;
+            resizeVisH.value = gvh;
+            resizeAnchorRelX.value = (sx > 0 ? gvx : gvx + gvw) - geomOX.value;
+            resizeAnchorRelY.value = (sy > 0 ? gvy : gvy + gvh) - geomOY.value;
+            startX.value = x.value;
+            startY.value = y.value;
+            startScale.value = scale.value;
+            startRotation.value = rotation.value;
+            startW.value = normW;
+            startH.value = normH;
+            startFont.value = layer.fontSize;
+            startBoxW.value = boxW;
+            startBoxH.value = boxH;
+            liveW.value = 1;
+            liveH.value = 1;
+            liveFont.value = 1;
+            liveShiftX.value = 0;
+            liveShiftY.value = 0;
+            resizeLastX.value = 0;
+            resizeLastY.value = 0;
+            resizeOriginX.value = 0;
+            resizeOriginY.value = 0;
+            runOnJS(beginTransform)();
+            runOnJS(onDragStart)(layerId);
+          } catch (err) {
+            runOnJS(reportGestureError)(String(err));
+          }
+        })
+        .onUpdate(e => {
+          try {
+            if (gestureOwner.value !== 2) return;
+            resizeLastX.value = e.translationX;
+            resizeLastY.value = e.translationY;
+            if (sliceReady.value === 0) return;
+            gestureLive.value = 1;
+            const tx = e.translationX - resizeOriginX.value;
+            const ty = e.translationY - resizeOriginY.value;
+            const visW = Math.max(1, resizeVisW.value);
+            const visH = Math.max(1, resizeVisH.value);
+            const anchorRelX = resizeAnchorRelX.value;
+            const anchorRelY = resizeAnchorRelY.value;
+            let vLine = -1;
+            let hLine = -1;
+            let kx = 1;
+            let ky = 1;
+            if (fixedBoxLayer) {
+              kx = Math.min(1 / Math.max(0.0001, startW.value), Math.max(0.05 / Math.max(0.0001, startW.value), (startBoxW.value + tx * sx) / Math.max(1, startBoxW.value)));
+              ky = Math.min(1 / Math.max(0.0001, startH.value), Math.max(0.05 / Math.max(0.0001, startH.value), (startBoxH.value + ty * sy) / Math.max(1, startBoxH.value)));
+              if (snap) {
+                const sizeTh = Math.max(SNAP_ENTER_DP, 6);
+                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
+                const sameW = nearestSameSize(visW * kx, targets.widths, sizeTh);
+                const sameH = nearestSameSize(visH * ky, targets.heights, sizeTh);
+                if (sameW > 0) {
+                  kx = Math.min(1 / Math.max(0.0001, startW.value), Math.max(1e-4, sameW / Math.max(1, visW)));
+                  vLine = anchorRelX + sx * visW * kx + startX.value;
+                  snapLockVLine.value = -1;
+                  snapLockVEdge.value = -1;
+                } else {
+                  const edgeX = startX.value + anchorRelX + sx * visW * kx;
+                  const hitX = nearestSnapWithHysteresis(edgeX, 0, targets.vLines, snapLockVLine.value, snapLockVEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
+                  if (hitX.line >= 0) {
+                    kx = ((edgeX + hitX.delta - startX.value - anchorRelX) * sx) / Math.max(1, visW);
+                    kx = Math.min(1 / Math.max(0.0001, startW.value), Math.max(0.05 / Math.max(0.0001, startW.value), kx));
+                    vLine = hitX.line;
+                    snapLockVLine.value = hitX.line;
+                    snapLockVEdge.value = hitX.edge;
+                  } else {
+                    snapLockVLine.value = -1;
+                    snapLockVEdge.value = -1;
+                  }
+                }
+                if (sameH > 0) {
+                  ky = Math.min(1 / Math.max(0.0001, startH.value), Math.max(1e-4, sameH / Math.max(1, visH)));
+                  hLine = anchorRelY + sy * visH * ky + startY.value;
+                  snapLockHLine.value = -1;
+                  snapLockHEdge.value = -1;
+                } else {
+                  const edgeY = startY.value + anchorRelY + sy * visH * ky;
+                  const hitY = nearestSnapWithHysteresis(edgeY, 0, targets.hLines, snapLockHLine.value, snapLockHEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
+                  if (hitY.line >= 0) {
+                    ky = ((edgeY + hitY.delta - startY.value - anchorRelY) * sy) / Math.max(1, visH);
+                    ky = Math.min(1 / Math.max(0.0001, startH.value), Math.max(0.05 / Math.max(0.0001, startH.value), ky));
+                    hLine = hitY.line;
+                    snapLockHLine.value = hitY.line;
+                    snapLockHEdge.value = hitY.edge;
+                  } else {
+                    snapLockHLine.value = -1;
+                    snapLockHEdge.value = -1;
+                  }
+                }
+              }
+              let shx = (1 - kx) * anchorRelX;
+              let shy = (1 - ky) * anchorRelY;
+              let cxNorm = Math.min(1, Math.max(0, (startX.value + shx) / size));
+              let cyNorm = Math.min(1, Math.max(0, (startY.value + shy) / size));
+              liveW.value = kx;
+              liveH.value = ky;
+              liveShiftX.value = cxNorm * size - startX.value;
+              liveShiftY.value = cyNorm * size - startY.value;
+            } else {
+              /* 文字/数字/独立图标：对角向量投影，等比例连续缩放；横纵主方向不再突变。 */
+              const vx = sx * visW;
+              const vy = sy * visH;
+              const denom = Math.max(1e-6, vx * vx + vy * vy);
+              const rawK = 1 + (tx * vx + ty * vy) / denom;
+              const minK = Math.max(
+                0.05 / Math.max(0.0001, startW.value),
+                0.05 / Math.max(0.0001, startH.value),
+                boxLayer ? 0.0001 : 8 / Math.max(1, startFont.value),
+              );
+              const maxK = Math.min(
+                1 / Math.max(0.0001, startW.value),
+                1 / Math.max(0.0001, startH.value),
+                boxLayer ? 100 : 200 / Math.max(1, startFont.value),
+              );
+              let k = Math.min(maxK, Math.max(minK, rawK));
+              if (snap) {
+                const sizeTh = Math.max(SNAP_ENTER_DP, 6);
+                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
+                const rawW = visW * k;
+                const rawH = visH * k;
+                const sameW = nearestSameSize(rawW, targets.widths, sizeTh);
+                const sameH = nearestSameSize(rawH, targets.heights, sizeTh);
+                const dW = sameW > 0 ? Math.abs(sameW - rawW) : sizeTh + 1;
+                const dH = sameH > 0 ? Math.abs(sameH - rawH) : sizeTh + 1;
+                if (sameW > 0 && dW <= dH) {
+                  k = Math.min(maxK, Math.max(minK, sameW / Math.max(1, visW)));
+                  vLine = startX.value + anchorRelX + sx * visW * k;
+                  snapLockVLine.value = -1;
+                  snapLockVEdge.value = -1;
+                } else if (sameH > 0) {
+                  k = Math.min(maxK, Math.max(minK, sameH / Math.max(1, visH)));
+                  hLine = startY.value + anchorRelY + sy * visH * k;
+                  snapLockHLine.value = -1;
+                  snapLockHEdge.value = -1;
+                } else if (Math.abs(tx) * 2 >= Math.abs(ty)) {
+                  const edgeX = startX.value + anchorRelX + sx * visW * k;
+                  const hitX = nearestSnapWithHysteresis(edgeX, 0, targets.vLines, snapLockVLine.value, snapLockVEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
+                  if (hitX.line >= 0) {
+                    k = ((edgeX + hitX.delta - startX.value - anchorRelX) * sx) / Math.max(1, visW);
+                    k = Math.min(maxK, Math.max(minK, k));
+                    vLine = hitX.line;
+                    snapLockVLine.value = hitX.line;
+                    snapLockVEdge.value = hitX.edge;
+                  } else {
+                    snapLockVLine.value = -1;
+                    snapLockVEdge.value = -1;
+                  }
+                } else {
+                  const edgeY = startY.value + anchorRelY + sy * visH * k;
+                  const hitY = nearestSnapWithHysteresis(edgeY, 0, targets.hLines, snapLockHLine.value, snapLockHEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
+                  if (hitY.line >= 0) {
+                    k = ((edgeY + hitY.delta - startY.value - anchorRelY) * sy) / Math.max(1, visH);
+                    k = Math.min(maxK, Math.max(minK, k));
+                    hLine = hitY.line;
+                    snapLockHLine.value = hitY.line;
+                    snapLockHEdge.value = hitY.edge;
+                  } else {
+                    snapLockHLine.value = -1;
+                    snapLockHEdge.value = -1;
+                  }
+                }
+              }
+              const shx = (1 - k) * anchorRelX;
+              const shy = (1 - k) * anchorRelY;
+              const cxNorm = Math.min(1, Math.max(0, (startX.value + shx) / size));
+              const cyNorm = Math.min(1, Math.max(0, (startY.value + shy) / size));
+              liveFont.value = k;
+              liveShiftX.value = cxNorm * size - startX.value;
+              liveShiftY.value = cyNorm * size - startY.value;
+            }
+            guideV.value = vLine;
+            guideH.value = hLine;
+          } catch (err) {
+            runOnJS(reportGestureError)(String(err));
+          }
+        })
+        .onEnd((_e, success) => {
+          try {
+            if (!success || gestureOwner.value !== 2) return;
+            if (sliceReady.value === 0) {
+              resetGestureVisuals();
+              runOnJS(onDragCancel)();
+              return;
+            }
+            const moved = Math.max(Math.abs(resizeLastX.value - resizeOriginX.value), Math.abs(resizeLastY.value - resizeOriginY.value));
+            if (moved < 0.5) {
+              resetGestureVisuals();
+              runOnJS(onDragCancel)();
+              return;
+            }
+            gestureOwner.value = 0;
+            dragging.value = false;
+            gestureMode.value = 0;
+            phase.value = INTERACTION_PHASE.SETTLING;
+            guideV.value = -1;
+            guideH.value = -1;
+            snapLockVLine.value = -1;
+            snapLockVEdge.value = -1;
+            snapLockHLine.value = -1;
+            snapLockHEdge.value = -1;
+            if (fixedBoxLayer) {
+              const kx = liveW.value;
+              const ky = liveH.value;
+              const nw = Math.min(1, Math.max(0.05, startW.value * kx));
+              const nh = Math.min(1, Math.max(0.05, startH.value * ky));
+              const ncx = Math.min(1, Math.max(0, (startX.value + liveShiftX.value) / size));
+              const ncy = Math.min(1, Math.max(0, (startY.value + liveShiftY.value) / size));
+              runOnJS(finishResize)({x: ncx, y: ncy, w: nw, h: nh});
+            } else {
+              const k = liveFont.value;
+              const fs = boxLayer
+                ? Math.max(1, startFont.value)
+                : Math.min(200, Math.max(8, startFont.value * k));
+              const kApplied = boxLayer ? k : fs / Math.max(1, startFont.value);
+              const nw = Math.min(1, Math.max(0.05, startW.value * kApplied));
+              const nh = Math.min(1, Math.max(0.05, startH.value * kApplied));
+              const ncx = Math.min(1, Math.max(0, (startX.value + liveShiftX.value) / size));
+              const ncy = Math.min(1, Math.max(0, (startY.value + liveShiftY.value) / size));
+              liveFont.value = kApplied;
+              const patch: Patch = boxLayer
+                ? {x: ncx, y: ncy, w: nw, h: nh}
+                : {x: ncx, y: ncy, w: nw, h: nh, fontSize: fs};
+              runOnJS(finishResize)(patch);
+            }
+          } catch (err) {
+            runOnJS(reportGestureError)(String(err));
+          }
+        })
+        .onFinalize((_e, success) => {
+          try {
+            if (!success && gestureOwner.value === 2) {
+              resetGestureVisuals();
+              runOnJS(onDragCancel)();
+            }
+          } catch (err) {
+            runOnJS(reportGestureError)(String(err));
+          }
+        }));
+
+    const pan = withSlop(Gesture.Pan()
+      .minDistance(DRAG_ACTIVATE_DP)
+      .maxPointers(1)
+      .onBegin(() => {
+        try {
+          if (gestureOwner.value === 0 && phase.value === INTERACTION_PHASE.IDLE) {
+            phase.value = INTERACTION_PHASE.PRESSED;
+          }
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
+        }
+      })
+      .onStart(e => {
+        try {
           if (layerLocked || gestureOwner.value !== 0) return;
           dragging.value = true;
-          gestureMode.value = 2;
-          gestureOwner.value = 2;
-          phase.value = INTERACTION_PHASE.RESIZING;
+          gestureMode.value = 1;
+          gestureOwner.value = 1;
+          phase.value = INTERACTION_PHASE.DRAGGING;
           gestureLive.value = 0;
           guideV.value = -1;
           guideH.value = -1;
@@ -602,8 +957,7 @@ const gestures = useMemo(() => {
           snapLockVEdge.value = -1;
           snapLockHLine.value = -1;
           snapLockHEdge.value = -1;
-          resizeSx.value = sx;
-          resizeSy.value = sy;
+          if (sliceReady.value === 1) enterSliceGeometry();
           startX.value = x.value;
           startY.value = y.value;
           startScale.value = scale.value;
@@ -613,169 +967,93 @@ const gestures = useMemo(() => {
           startFont.value = layer.fontSize;
           startBoxW.value = boxW;
           startBoxH.value = boxH;
+          dragOriginTx.value = e.translationX;
+          dragOriginTy.value = e.translationY;
+          dragRawX.value = 0;
+          dragRawY.value = 0;
+          resizeLastX.value = 0;
+          resizeLastY.value = 0;
           liveW.value = 1;
           liveH.value = 1;
           liveFont.value = 1;
           liveShiftX.value = 0;
           liveShiftY.value = 0;
-          resizeRawX.value = 0;
-          resizeRawY.value = 0;
+          runOnJS(onSelect)(layerId);
           runOnJS(beginTransform)();
           runOnJS(onDragStart)(layerId);
         } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
-        .onUpdate(e => {
-          try {
-          if (gestureOwner.value !== 2) return;
-          resizeRawX.value = e.translationX;
-          resizeRawY.value = e.translationY;
-          /* FX-2751：切片未就绪时不缩放选框；就绪后从手势起点一次性补上。 */
+          runOnJS(reportGestureError)(String(err));
+        }
+      })
+      .onUpdate(e => {
+        try {
+          if (gestureOwner.value !== 1) return;
+          const tx = e.translationX - dragOriginTx.value;
+          const ty = e.translationY - dragOriginTy.value;
+          dragRawX.value = tx;
+          dragRawY.value = ty;
           if (sliceReady.value === 0) return;
           gestureLive.value = 1;
+          const rawX = Math.min(size, Math.max(0, startX.value + tx));
+          const rawY = Math.min(size, Math.max(0, startY.value + ty));
+          let nx = rawX;
+          let ny = rawY;
           let vLine = -1;
           let hLine = -1;
-          if (boxLayer) {
-            liveW.value = Math.max(0.15, 1 + (e.translationX * sx) / size / Math.max(0.05, startW.value));
-            liveH.value = Math.max(0.15, 1 + (e.translationY * sy) / size / Math.max(0.05, startH.value));
-            if (snap) {
-              /* 只有用户主动拖四角缩放才做同尺寸/边缘辅助；普通平移完全不调用这里。 */
-              const sizeTh = Math.max(SNAP_ENTER_DP, 6);
-              const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
-              const rawW = startBoxW.value * liveW.value;
-              const rawH = startBoxH.value * liveH.value;
-              const sameW = nearestSameSize(rawW, targets.widths, sizeTh);
-              const sameH = nearestSameSize(rawH, targets.heights, sizeTh);
-              if (sameW > 0) {
-                liveW.value = Math.max(0.15, sameW / Math.max(1, startBoxW.value));
-                vLine = sx > 0 ? x.value - startBoxW.value / 2 + sameW : x.value + startBoxW.value / 2 - sameW;
-                snapLockVLine.value = -1;
-                snapLockVEdge.value = -1;
-              } else {
-                const edgeX = x.value + sx * startBoxW.value * (liveW.value - 0.5);
-                const hitX = nearestSnapWithHysteresis(
-                  edgeX, 0, targets.vLines, snapLockVLine.value, snapLockVEdge.value,
-                  SNAP_ENTER_DP, SNAP_RELEASE_DP,
-                );
-                if (hitX.line >= 0) {
-                  liveW.value = Math.max(0.15, ((edgeX + hitX.delta - x.value) * sx) / Math.max(1, startBoxW.value) + 0.5);
-                  vLine = hitX.line;
-                  snapLockVLine.value = hitX.line;
-                  snapLockVEdge.value = hitX.edge;
-                } else {
-                  snapLockVLine.value = -1;
-                  snapLockVEdge.value = -1;
-                }
-              }
-              if (sameH > 0) {
-                liveH.value = Math.max(0.15, sameH / Math.max(1, startBoxH.value));
-                hLine = sy > 0 ? y.value - startBoxH.value / 2 + sameH : y.value + startBoxH.value / 2 - sameH;
-                snapLockHLine.value = -1;
-                snapLockHEdge.value = -1;
-              } else {
-                const edgeY = y.value + sy * startBoxH.value * (liveH.value - 0.5);
-                const hitY = nearestSnapWithHysteresis(
-                  edgeY, 0, targets.hLines, snapLockHLine.value, snapLockHEdge.value,
-                  SNAP_ENTER_DP, SNAP_RELEASE_DP,
-                );
-                if (hitY.line >= 0) {
-                  liveH.value = Math.max(0.15, ((edgeY + hitY.delta - y.value) * sy) / Math.max(1, startBoxH.value) + 0.5);
-                  hLine = hitY.line;
-                  snapLockHLine.value = hitY.line;
-                  snapLockHEdge.value = hitY.edge;
-                } else {
-                  snapLockHLine.value = -1;
-                  snapLockHEdge.value = -1;
-                }
-              }
+          if (snap) {
+            const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
+            /* 吸附用同一份可见几何：选框中心/边缘 = 设计中心 + 可见边界相对设计中心的偏移。 */
+            const visCenterOffX = geomVX.value + geomVW.value / 2 - geomOX.value;
+            const visCenterOffY = geomVY.value + geomVH.value / 2 - geomOY.value;
+            const halfW = Math.max(0.5, geomVW.value / 2);
+            const halfH = Math.max(0.5, geomVH.value / 2);
+            const hitX = nearestSnapWithHysteresis(
+              rawX + visCenterOffX, halfW, targets.vLines,
+              snapLockVLine.value, snapLockVEdge.value,
+              SNAP_ENTER_DP, SNAP_RELEASE_DP,
+            );
+            if (hitX.locked) {
+              nx = rawX + hitX.delta;
+              vLine = hitX.line;
+              snapLockVLine.value = hitX.line;
+              snapLockVEdge.value = hitX.edge;
+            } else {
+              snapLockVLine.value = -1;
+              snapLockVEdge.value = -1;
             }
-            liveShiftX.value = sx * (startBoxW.value / 2) * (liveW.value - 1);
-            liveShiftY.value = sy * (startBoxH.value / 2) * (liveH.value - 1);
+            const hitY = nearestSnapWithHysteresis(
+              rawY + visCenterOffY, halfH, targets.hLines,
+              snapLockHLine.value, snapLockHEdge.value,
+              SNAP_ENTER_DP, SNAP_RELEASE_DP,
+            );
+            if (hitY.locked) {
+              ny = rawY + hitY.delta;
+              hLine = hitY.line;
+              snapLockHLine.value = hitY.line;
+              snapLockHEdge.value = hitY.edge;
+            } else {
+              snapLockHLine.value = -1;
+              snapLockHEdge.value = -1;
+            }
           } else {
-            liveFont.value = Math.max(0.4, 1 + (e.translationX * sx) / 2 / Math.max(8, startFont.value));
-            if (Math.abs(e.translationY * sy) > Math.abs(e.translationX * sx)) {
-              liveFont.value = Math.max(0.4, 1 + (e.translationY * sy) / 2 / Math.max(8, startFont.value));
-            }
-            if (snap) {
-              const sizeTh = Math.max(SNAP_ENTER_DP, 6);
-              const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
-              const rawW = startBoxW.value * liveFont.value;
-              const rawH = startBoxH.value * liveFont.value;
-              const sameW = nearestSameSize(rawW, targets.widths, sizeTh);
-              const sameH = nearestSameSize(rawH, targets.heights, sizeTh);
-              const dW = sameW > 0 ? Math.abs(sameW - rawW) : sizeTh + 1;
-              const dH = sameH > 0 ? Math.abs(sameH - rawH) : sizeTh + 1;
-              if (sameW > 0 && dW <= dH) {
-                liveFont.value = Math.max(0.4, sameW / Math.max(1, startBoxW.value));
-                vLine = sx > 0 ? x.value - startBoxW.value / 2 + sameW : x.value + startBoxW.value / 2 - sameW;
-                snapLockVLine.value = -1;
-                snapLockVEdge.value = -1;
-              } else if (sameH > 0) {
-                liveFont.value = Math.max(0.4, sameH / Math.max(1, startBoxH.value));
-                hLine = sy > 0 ? y.value - startBoxH.value / 2 + sameH : y.value + startBoxH.value / 2 - sameH;
-                snapLockHLine.value = -1;
-                snapLockHEdge.value = -1;
-              } else if (Math.abs(e.translationX) * 2 >= Math.abs(e.translationY)) {
-                const edgeX = x.value + sx * startBoxW.value * (liveFont.value - 0.5);
-                const hitX = nearestSnapWithHysteresis(
-                  edgeX, 0, targets.vLines, snapLockVLine.value, snapLockVEdge.value,
-                  SNAP_ENTER_DP, SNAP_RELEASE_DP,
-                );
-                if (hitX.line >= 0) {
-                  liveFont.value = Math.max(0.4, ((edgeX + hitX.delta - x.value) * sx) / Math.max(1, startBoxW.value) + 0.5);
-                  vLine = hitX.line;
-                  snapLockVLine.value = hitX.line;
-                  snapLockVEdge.value = hitX.edge;
-                } else {
-                  snapLockVLine.value = -1;
-                  snapLockVEdge.value = -1;
-                }
-              } else {
-                const edgeY = y.value + sy * startBoxH.value * (liveFont.value - 0.5);
-                const hitY = nearestSnapWithHysteresis(
-                  edgeY, 0, targets.hLines, snapLockHLine.value, snapLockHEdge.value,
-                  SNAP_ENTER_DP, SNAP_RELEASE_DP,
-                );
-                if (hitY.line >= 0) {
-                  liveFont.value = Math.max(0.4, ((edgeY + hitY.delta - y.value) * sy) / Math.max(1, startBoxH.value) + 0.5);
-                  hLine = hitY.line;
-                  snapLockHLine.value = hitY.line;
-                  snapLockHEdge.value = hitY.edge;
-                } else {
-                  snapLockHLine.value = -1;
-                  snapLockHEdge.value = -1;
-                }
-              }
-            }
-            liveShiftX.value = sx * (startBoxW.value / 2) * (liveFont.value - 1);
-            liveShiftY.value = sy * (startBoxH.value / 2) * (liveFont.value - 1);
-          }
-          guideV.value = vLine;
-          guideH.value = hLine;
-        } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
-        .onEnd((e, success) => {
-          try {
-          if (!success || gestureOwner.value !== 2) return;
-          if (sliceReady.value === 0) {
-            gestureOwner.value = 0;
-            dragging.value = false;
-            gestureMode.value = 0;
-            phase.value = INTERACTION_PHASE.CANCELLED;
-            guideV.value = -1;
-            guideH.value = -1;
             snapLockVLine.value = -1;
             snapLockVEdge.value = -1;
             snapLockHLine.value = -1;
             snapLockHEdge.value = -1;
-            x.value = startX.value;
-            y.value = startY.value;
-            liveW.value = 1;
-            liveH.value = 1;
-            liveFont.value = 1;
-            liveShiftX.value = 0;
-            liveShiftY.value = 0;
+          }
+          x.value = Math.min(size, Math.max(0, nx));
+          y.value = Math.min(size, Math.max(0, ny));
+          guideV.value = vLine;
+          guideH.value = hLine;
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
+        }
+      })
+      .onEnd((_e, success) => {
+        try {
+          if (!success || gestureOwner.value !== 1) return;
+          if (sliceReady.value === 0) {
+            resetGestureVisuals();
             runOnJS(onDragCancel)();
             return;
           }
@@ -789,303 +1067,72 @@ const gestures = useMemo(() => {
           snapLockVEdge.value = -1;
           snapLockHLine.value = -1;
           snapLockHEdge.value = -1;
-          const tx = e.translationX * sx;
-          const ty = e.translationY * sy;
-          if (Math.abs(tx) < 0.5 && Math.abs(ty) < 0.5) {
-            liveW.value = 1;
-            liveH.value = 1;
-            liveFont.value = 1;
-            liveShiftX.value = 0;
-            liveShiftY.value = 0;
-            phase.value = INTERACTION_PHASE.CANCELLED;
-            runOnJS(onDragCancel)();
-            return;
-          }
-          /* 始终使用逐帧更新的 live 值（含吸附结果）。 */
-          if (boxLayer) {
-            const kxLive = liveW.value;
-            const kyLive = liveH.value;
-            const nw = Math.min(1, Math.max(0.05, startW.value * kxLive));
-            const nh = Math.min(1, Math.max(0.05, startH.value * kyLive));
-            const kx = nw / Math.max(0.0001, startW.value);
-            const ky = nh / Math.max(0.0001, startH.value);
-            const ncx = Math.min(1, Math.max(0, (startX.value + sx * (startBoxW.value / 2) * (kx - 1)) / size));
-            const ncy = Math.min(1, Math.max(0, (startY.value + sy * (startBoxH.value / 2) * (ky - 1)) / size));
-            liveW.value = kx;
-            liveH.value = ky;
-            liveShiftX.value = sx * (startBoxW.value / 2) * (kx - 1);
-            liveShiftY.value = sy * (startBoxH.value / 2) * (ky - 1);
-            const patch = {x: ncx, y: ncy, w: nw, h: nh};
-            runOnJS(finishResize)(patch, {boxW: startBoxW.value, boxH: startBoxH.value, kx, ky, nx: ncx, ny: ncy});
+          const dx = (x.value - startX.value) / size;
+          const dy = (y.value - startY.value) / size;
+          if (shouldCommitMove(startX.value, startY.value, x.value, y.value)) {
+            runOnJS(onDragEnd)(dx, dy);
+            runOnJS(commitPosition)();
           } else {
-            const kRaw = liveFont.value;
-            const fs = Math.min(200, Math.max(8, startFont.value * kRaw));
-            const k = fs / Math.max(1, startFont.value);
-            const nw = Math.min(1, Math.max(0.05, startW.value * k));
-            const nh = Math.min(1, Math.max(0.05, startH.value * k));
-            const ncx = Math.min(1, Math.max(0, (startX.value + sx * (startBoxW.value / 2) * (k - 1)) / size));
-            const ncy = Math.min(1, Math.max(0, (startY.value + sy * (startBoxH.value / 2) * (k - 1)) / size));
-            liveFont.value = k;
-            liveShiftX.value = sx * (startBoxW.value / 2) * (k - 1);
-            liveShiftY.value = sy * (startBoxH.value / 2) * (k - 1);
-            const patch = {x: ncx, y: ncy, w: nw, h: nh, fontSize: fs};
-            runOnJS(finishResize)(patch, {boxW: startBoxW.value, boxH: startBoxH.value, kx: k, ky: k, nx: ncx, ny: ncy});
-          }
-        } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
-        .onFinalize((_e, success) => {
-          try {
-          if (!success && gestureOwner.value === 2) {
-            gestureOwner.value = 0;
-            dragging.value = false;
-            gestureMode.value = 0;
             phase.value = INTERACTION_PHASE.CANCELLED;
-            guideV.value = -1;
-            guideH.value = -1;
-            snapLockVLine.value = -1;
-            snapLockVEdge.value = -1;
-            snapLockHLine.value = -1;
-            snapLockHEdge.value = -1;
             x.value = startX.value;
             y.value = startY.value;
-            scale.value = startScale.value;
-            rotation.value = startRotation.value;
-            liveW.value = 1;
-            liveH.value = 1;
-            liveFont.value = 1;
-            liveShiftX.value = 0;
-            liveShiftY.value = 0;
             runOnJS(onDragCancel)();
           }
         } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }}));
-
-    const pan = withSlop(Gesture.Pan()
-      /* 单指拖动：3~5dp 启动；轻触留给 Tap，不触发拖动提交。 */
-      .minDistance(DRAG_ACTIVATE_DP)
-      .maxPointers(1)
-      .onBegin(() => {
-          try {
-        if (gestureOwner.value === 0 && phase.value === INTERACTION_PHASE.IDLE) {
-          phase.value = INTERACTION_PHASE.PRESSED;
+          runOnJS(reportGestureError)(String(err));
         }
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
-      .onStart(e => {
-          try {
-        if (layerLocked || gestureOwner.value !== 0) return;
-        dragging.value = true;
-        gestureMode.value = 1;
-        gestureOwner.value = 1;
-        phase.value = INTERACTION_PHASE.DRAGGING;
-        gestureLive.value = 0;
-        guideV.value = -1;
-        guideH.value = -1;
-        snapLockVLine.value = -1;
-        snapLockVEdge.value = -1;
-        snapLockHLine.value = -1;
-        snapLockHEdge.value = -1;
-        startX.value = x.value;
-        startY.value = y.value;
-        startScale.value = scale.value;
-        startRotation.value = rotation.value;
-        startW.value = normW;
-        startH.value = normH;
-        startFont.value = layer.fontSize;
-        startBoxW.value = boxW;
-        startBoxH.value = boxH;
-        dragOriginTx.value = e.translationX;
-        dragOriginTy.value = e.translationY;
-        dragRawX.value = 0;
-        dragRawY.value = 0;
-        resizeRawX.value = 0;
-        resizeRawY.value = 0;
-        liveW.value = 1;
-        liveH.value = 1;
-        liveFont.value = 1;
-        liveShiftX.value = 0;
-        liveShiftY.value = 0;
-        /* 只有真正进入拖动才选中/建立拖动会话；轻触由 Tap 单独负责。 */
-        runOnJS(onSelect)(layerId);
-        runOnJS(beginTransform)();
-        runOnJS(onDragStart)(layerId);
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
-      .onUpdate(e => {
-          try {
-        if (gestureOwner.value !== 1) return;
-        /* 以激活瞬间为起点：激活前 4dp 的 touchSlop 不一次性补进来，起步不跳。 */
-        const tx = e.translationX - dragOriginTx.value;
-        const ty = e.translationY - dragOriginTy.value;
-        dragRawX.value = tx;
-        dragRawY.value = ty;
-        /* FX-2751：底图+切片+上层未解码完成前，选框与内容一起冻结，绝不出现「只剩框在走」。 */
-        if (sliceReady.value === 0) return;
-        gestureLive.value = 1;
-        const rawX = Math.min(size, Math.max(0, startX.value + tx));
-        const rawY = Math.min(size, Math.max(0, startY.value + ty));
-        let nx = rawX;
-        let ny = rawY;
-        let vLine = -1;
-        let hLine = -1;
-        if (snap) {
-          const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
-          const hitX = nearestSnapWithHysteresis(
-            rawX, renderBoxW / 2, targets.vLines,
-            snapLockVLine.value, snapLockVEdge.value,
-            SNAP_ENTER_DP, SNAP_RELEASE_DP,
-          );
-          if (hitX.locked) {
-            nx = rawX + hitX.delta;
-            vLine = hitX.line;
-            snapLockVLine.value = hitX.line;
-            snapLockVEdge.value = hitX.edge;
-          } else {
-            snapLockVLine.value = -1;
-            snapLockVEdge.value = -1;
-          }
-          const hitY = nearestSnapWithHysteresis(
-            rawY, renderBoxH / 2, targets.hLines,
-            snapLockHLine.value, snapLockHEdge.value,
-            SNAP_ENTER_DP, SNAP_RELEASE_DP,
-          );
-          if (hitY.locked) {
-            ny = rawY + hitY.delta;
-            hLine = hitY.line;
-            snapLockHLine.value = hitY.line;
-            snapLockHEdge.value = hitY.edge;
-          } else {
-            snapLockHLine.value = -1;
-            snapLockHEdge.value = -1;
-          }
-        } else {
-          snapLockVLine.value = -1;
-          snapLockVEdge.value = -1;
-          snapLockHLine.value = -1;
-          snapLockHEdge.value = -1;
-        }
-        /* 普通移动只改 x/y；w/h/fontSize/scale/rotation 一个字节都不碰。 */
-        x.value = Math.min(size, Math.max(0, nx));
-        y.value = Math.min(size, Math.max(0, ny));
-        guideV.value = vLine;
-        guideH.value = hLine;
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
-      .onEnd((_e, success) => {
-          try {
-        if (!success || gestureOwner.value !== 1) return;
-        if (sliceReady.value === 0) {
-          gestureOwner.value = 0;
-          dragging.value = false;
-          gestureMode.value = 0;
-          phase.value = INTERACTION_PHASE.CANCELLED;
-          guideV.value = -1;
-          guideH.value = -1;
-          snapLockVLine.value = -1;
-          snapLockVEdge.value = -1;
-          snapLockHLine.value = -1;
-          snapLockHEdge.value = -1;
-          x.value = startX.value;
-          y.value = startY.value;
-          dragRawX.value = 0;
-          dragRawY.value = 0;
-          runOnJS(onDragCancel)();
-          return;
-        }
-        gestureOwner.value = 0;
-        dragging.value = false;
-        gestureMode.value = 0;
-        phase.value = INTERACTION_PHASE.SETTLING;
-        guideV.value = -1;
-        guideH.value = -1;
-        snapLockVLine.value = -1;
-        snapLockVEdge.value = -1;
-        snapLockHLine.value = -1;
-        snapLockHEdge.value = -1;
-        const dx = (x.value - startX.value) / size;
-        const dy = (y.value - startY.value) / size;
-        if (shouldCommitMove(startX.value, startY.value, x.value, y.value)) {
-          /* 直接提交最后一帧可见坐标；不重新吸附、不强制居中、不写其它属性。 */
-          runOnJS(onDragEnd)(dx, dy);
-          runOnJS(commitPosition)();
-        } else {
-          phase.value = INTERACTION_PHASE.CANCELLED;
-          x.value = startX.value;
-          y.value = startY.value;
-          runOnJS(onDragCancel)();
-        }
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
+      })
       .onFinalize((_e, success) => {
-          try {
-        if (!success && gestureOwner.value === 1) {
-          gestureOwner.value = 0;
-          dragging.value = false;
-          gestureMode.value = 0;
-          phase.value = INTERACTION_PHASE.CANCELLED;
-          guideV.value = -1;
-          guideH.value = -1;
-          snapLockVLine.value = -1;
-          snapLockVEdge.value = -1;
-          snapLockHLine.value = -1;
-          snapLockHEdge.value = -1;
-          x.value = startX.value;
-          y.value = startY.value;
-          scale.value = startScale.value;
-          rotation.value = startRotation.value;
-          liveW.value = 1;
-          liveH.value = 1;
-          liveFont.value = 1;
-          liveShiftX.value = 0;
-          liveShiftY.value = 0;
-          dragRawX.value = 0;
-          dragRawY.value = 0;
-          runOnJS(onDragCancel)();
-        } else if (gestureOwner.value === 0 && phase.value === INTERACTION_PHASE.PRESSED) {
-          phase.value = INTERACTION_PHASE.IDLE;
+        try {
+          if (!success && gestureOwner.value === 1) {
+            resetGestureVisuals();
+            runOnJS(onDragCancel)();
+          } else if (gestureOwner.value === 0 && phase.value === INTERACTION_PHASE.PRESSED) {
+            phase.value = INTERACTION_PHASE.IDLE;
+          }
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
         }
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }}));
+      }));
 
     const pinch = Gesture.Pinch()
       .onStart(() => {
-          try {
-        if (layerLocked || gestureOwner.value === 2) return;
-        const owner = gestureOwner.value;
-        if (owner === 0 || owner === 1) {
-          if (owner === 0) {
-            startX.value = x.value;
-            startY.value = y.value;
-            startScale.value = scale.value;
-            startRotation.value = rotation.value;
-            startW.value = normW;
-            startH.value = normH;
-            startFont.value = layer.fontSize;
-            startBoxW.value = boxW;
-            startBoxH.value = boxH;
-            liveW.value = 1;
-            liveH.value = 1;
-            liveFont.value = 1;
-            liveShiftX.value = 0;
-            liveShiftY.value = 0;
-            runOnJS(beginTransform)();
-            runOnJS(onSelect)(layerId);
-            runOnJS(onDragStart)(layerId);
-          } else {
-            startScale.value = scale.value;
-            startRotation.value = rotation.value;
+        try {
+          if (layerLocked || gestureOwner.value === 2) return;
+          const owner = gestureOwner.value;
+          if (owner === 0 || owner === 1) {
+            if (owner === 0) {
+              startX.value = x.value;
+              startY.value = y.value;
+              startScale.value = scale.value;
+              startRotation.value = rotation.value;
+              startW.value = normW;
+              startH.value = normH;
+              startFont.value = layer.fontSize;
+              startBoxW.value = boxW;
+              startBoxH.value = boxH;
+              liveW.value = 1;
+              liveH.value = 1;
+              liveFont.value = 1;
+              liveShiftX.value = 0;
+              liveShiftY.value = 0;
+              if (sliceReady.value === 1) enterSliceGeometry();
+              runOnJS(beginTransform)();
+              runOnJS(onSelect)(layerId);
+              runOnJS(onDragStart)(layerId);
+            } else {
+              startScale.value = scale.value;
+              startRotation.value = rotation.value;
+            }
           }
+          pinchRawScale.value = 1;
+          pinchBaseRaw.value = 1;
+          rotateRawDeg.value = 0;
+          rotateBaseDeg.value = 0;
           pinchActive.value = 1;
           gestureOwner.value = 3;
           gestureMode.value = 3;
-          gestureLive.value = 1;
+          gestureLive.value = 0;
           dragging.value = true;
           phase.value = INTERACTION_PHASE.TRANSFORMING;
           guideV.value = -1;
@@ -1094,139 +1141,120 @@ const gestures = useMemo(() => {
           snapLockVEdge.value = -1;
           snapLockHLine.value = -1;
           snapLockHEdge.value = -1;
-        } else if (owner === 4) {
-          /* 旋转先开始，缩放后加入：不重置旋转起点，只记录缩放起点。 */
-          pinchActive.value = 1;
-          startScale.value = scale.value;
-          phase.value = INTERACTION_PHASE.TRANSFORMING;
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
         }
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
+      })
       .onUpdate(e => {
-          try {
-        if (gestureOwner.value !== 3 && gestureOwner.value !== 4) return;
-        if (pinchActive.value !== 1) return;
-        if (sliceReady.value === 0) return;
-        scale.value = Math.min(3, Math.max(0.5, startScale.value * e.scale));
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
+        try {
+          if (gestureOwner.value !== 3 && gestureOwner.value !== 4) return;
+          if (pinchActive.value !== 1) return;
+          pinchRawScale.value = e.scale;
+          if (sliceReady.value === 0) return;
+          gestureLive.value = 1;
+          const factor = e.scale / Math.max(0.01, pinchBaseRaw.value);
+          scale.value = Math.min(3, Math.max(0.5, startScale.value * factor));
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
+        }
+      })
       .onEnd((_e, success) => {
-          try {
-        if (!success || pinchActive.value !== 1) return;
-        if (sliceReady.value === 0) {
-          pinchActive.value = 0;
-          if (gestureOwner.value === 3) {
-            rotateActive.value = 0;
-            gestureOwner.value = 0;
-            gestureMode.value = 0;
-            dragging.value = false;
-            phase.value = INTERACTION_PHASE.CANCELLED;
-            guideV.value = -1;
-            guideH.value = -1;
-            x.value = startX.value;
-            y.value = startY.value;
-            scale.value = startScale.value;
-            rotation.value = startRotation.value;
-            liveW.value = 1;
-            liveH.value = 1;
-            liveFont.value = 1;
-            liveShiftX.value = 0;
-            liveShiftY.value = 0;
-            runOnJS(onDragCancel)();
+        try {
+          if (!success || pinchActive.value !== 1) return;
+          if (sliceReady.value === 0) {
+            pinchActive.value = 0;
+            if (gestureOwner.value === 3) {
+              rotateActive.value = 0;
+              resetGestureVisuals();
+              runOnJS(onDragCancel)();
+            }
+            return;
           }
-          return;
-        }
-        if (gestureOwner.value === 4) {
-          pinchActive.value = 0; // 旋转仍在进行，由旋转结束时统一提交
-          return;
-        }
-        if (gestureOwner.value !== 3) return;
-        if (rotateActive.value === 1) {
-          gestureOwner.value = 4;
+          if (gestureOwner.value === 4) {
+            pinchActive.value = 0;
+            return;
+          }
+          if (gestureOwner.value !== 3) return;
+          if (rotateActive.value === 1) {
+            gestureOwner.value = 4;
+            pinchActive.value = 0;
+            return;
+          }
           pinchActive.value = 0;
-          return;
+          gestureOwner.value = 0;
+          gestureMode.value = 0;
+          dragging.value = false;
+          phase.value = INTERACTION_PHASE.SETTLING;
+          guideV.value = -1;
+          guideH.value = -1;
+          runOnJS(onDragEnd)(0, 0);
+          runOnJS(commitTransform)();
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
         }
-        pinchActive.value = 0;
-        gestureOwner.value = 0;
-        gestureMode.value = 0;
-        dragging.value = false;
-        phase.value = INTERACTION_PHASE.SETTLING;
-        guideV.value = -1;
-        guideH.value = -1;
-        runOnJS(onDragEnd)(0, 0);
-        runOnJS(commitTransform)();
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
+      })
       .onFinalize((_e, success) => {
-          try {
-        const wasPinch = pinchActive.value === 1;
-        pinchActive.value = 0;
-        if (!success && wasPinch) {
-          if (gestureOwner.value === 3) {
-            if (rotateActive.value === 1) {
-              gestureOwner.value = 4;
+        try {
+          const wasPinch = pinchActive.value === 1;
+          pinchActive.value = 0;
+          if (!success && wasPinch) {
+            if (gestureOwner.value === 3) {
+              if (rotateActive.value === 1) {
+                gestureOwner.value = 4;
+                scale.value = startScale.value;
+              } else {
+                resetGestureVisuals();
+                runOnJS(onDragCancel)();
+              }
+            } else if (gestureOwner.value === 4) {
               scale.value = startScale.value;
-            } else {
-              gestureOwner.value = 0;
-              gestureMode.value = 0;
-              dragging.value = false;
-              phase.value = INTERACTION_PHASE.CANCELLED;
-              guideV.value = -1;
-              guideH.value = -1;
-              x.value = startX.value;
-              y.value = startY.value;
-              scale.value = startScale.value;
-              rotation.value = startRotation.value;
+            }
+          }
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
+        }
+      });
+
+    const rotate = Gesture.Rotation()
+      .onStart(() => {
+        try {
+          if (layerLocked || gestureOwner.value === 2) return;
+          const owner = gestureOwner.value;
+          if (owner === 0 || owner === 1) {
+            if (owner === 0) {
+              startX.value = x.value;
+              startY.value = y.value;
+              startScale.value = scale.value;
+              startRotation.value = rotation.value;
+              startW.value = normW;
+              startH.value = normH;
+              startFont.value = layer.fontSize;
+              startBoxW.value = boxW;
+              startBoxH.value = boxH;
               liveW.value = 1;
               liveH.value = 1;
               liveFont.value = 1;
               liveShiftX.value = 0;
               liveShiftY.value = 0;
-              runOnJS(onDragCancel)();
+              if (sliceReady.value === 1) enterSliceGeometry();
+              runOnJS(beginTransform)();
+              runOnJS(onSelect)(layerId);
+              runOnJS(onDragStart)(layerId);
+            } else {
+              startRotation.value = rotation.value;
+              startScale.value = scale.value;
             }
-          } else if (gestureOwner.value === 4) {
-            scale.value = startScale.value;
-          }
-        }
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }});
-
-    const rotate = Gesture.Rotation()
-      .onStart(() => {
-          try {
-        if (layerLocked || gestureOwner.value === 2) return;
-        const owner = gestureOwner.value;
-        if (owner === 0 || owner === 1) {
-          if (owner === 0) {
-            startX.value = x.value;
-            startY.value = y.value;
-            startScale.value = scale.value;
+            rotateRawDeg.value = 0;
+            rotateBaseDeg.value = 0;
+          } else if (owner === 3) {
             startRotation.value = rotation.value;
-            startW.value = normW;
-            startH.value = normH;
-            startFont.value = layer.fontSize;
-            startBoxW.value = boxW;
-            startBoxH.value = boxH;
-            liveW.value = 1;
-            liveH.value = 1;
-            liveFont.value = 1;
-            liveShiftX.value = 0;
-            liveShiftY.value = 0;
-            runOnJS(beginTransform)();
-            runOnJS(onSelect)(layerId);
-            runOnJS(onDragStart)(layerId);
-          } else {
-            startRotation.value = rotation.value;
-            startScale.value = scale.value;
+            rotateRawDeg.value = 0;
+            rotateBaseDeg.value = 0;
           }
           rotateActive.value = 1;
           gestureOwner.value = 4;
           gestureMode.value = 4;
-          gestureLive.value = 1;
+          gestureLive.value = 0;
           dragging.value = true;
           phase.value = INTERACTION_PHASE.TRANSFORMING;
           guideV.value = -1;
@@ -1235,132 +1263,107 @@ const gestures = useMemo(() => {
           snapLockVEdge.value = -1;
           snapLockHLine.value = -1;
           snapLockHEdge.value = -1;
-        } else if (owner === 3) {
-          /* 缩放先开始，旋转后加入：保留缩放起点，只记录旋转起点。 */
-          rotateActive.value = 1;
-          startRotation.value = rotation.value;
-          phase.value = INTERACTION_PHASE.TRANSFORMING;
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
         }
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
+      })
       .onUpdate(e => {
-          try {
-        if (gestureOwner.value !== 3 && gestureOwner.value !== 4) return;
-        if (rotateActive.value !== 1) return;
-        if (sliceReady.value === 0) return;
-        const raw = startRotation.value + (e.rotation * 180) / Math.PI;
-        const snapped = Math.round(raw / 15) * 15;
-        rotation.value = Math.abs(raw - snapped) < 6 ? snapped : raw;
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
+        try {
+          if (gestureOwner.value !== 3 && gestureOwner.value !== 4) return;
+          if (rotateActive.value !== 1) return;
+          const rawDeg = (e.rotation * 180) / Math.PI;
+          rotateRawDeg.value = rawDeg;
+          if (sliceReady.value === 0) return;
+          gestureLive.value = 1;
+          const raw = startRotation.value + (rawDeg - rotateBaseDeg.value);
+          const snapped = Math.round(raw / 15) * 15;
+          rotation.value = Math.abs(raw - snapped) < 6 ? snapped : raw;
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
+        }
+      })
       .onEnd((_e, success) => {
-          try {
-        if (!success || rotateActive.value !== 1) return;
-        if (sliceReady.value === 0) {
-          rotateActive.value = 0;
-          if (gestureOwner.value === 4) {
-            pinchActive.value = 0;
-            gestureOwner.value = 0;
-            gestureMode.value = 0;
-            dragging.value = false;
-            phase.value = INTERACTION_PHASE.CANCELLED;
-            guideV.value = -1;
-            guideH.value = -1;
-            x.value = startX.value;
-            y.value = startY.value;
-            scale.value = startScale.value;
-            rotation.value = startRotation.value;
-            liveW.value = 1;
-            liveH.value = 1;
-            liveFont.value = 1;
-            liveShiftX.value = 0;
-            liveShiftY.value = 0;
-            runOnJS(onDragCancel)();
-          }
-          return;
-        }
-        if (gestureOwner.value === 3) {
-          rotateActive.value = 0; // 缩放仍在进行，由缩放结束时统一提交
-          return;
-        }
-        if (gestureOwner.value !== 4) return;
-        if (pinchActive.value === 1) {
-          gestureOwner.value = 3;
-          rotateActive.value = 0;
-          return;
-        }
-        rotateActive.value = 0;
-        gestureOwner.value = 0;
-        gestureMode.value = 0;
-        dragging.value = false;
-        phase.value = INTERACTION_PHASE.SETTLING;
-        guideV.value = -1;
-        guideH.value = -1;
-        runOnJS(onDragEnd)(0, 0);
-        runOnJS(commitTransform)();
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }})
-      .onFinalize((_e, success) => {
-          try {
-        const wasRotate = rotateActive.value === 1;
-        rotateActive.value = 0;
-        if (!success && wasRotate) {
-          if (gestureOwner.value === 4) {
-            if (pinchActive.value === 1) {
-              gestureOwner.value = 3;
-              rotation.value = startRotation.value;
-            } else {
-              gestureOwner.value = 0;
-              gestureMode.value = 0;
-              dragging.value = false;
-              phase.value = INTERACTION_PHASE.CANCELLED;
-              guideV.value = -1;
-              guideH.value = -1;
-              x.value = startX.value;
-              y.value = startY.value;
-              scale.value = startScale.value;
-              rotation.value = startRotation.value;
-              liveW.value = 1;
-              liveH.value = 1;
-              liveFont.value = 1;
-              liveShiftX.value = 0;
-              liveShiftY.value = 0;
+        try {
+          if (!success || rotateActive.value !== 1) return;
+          if (sliceReady.value === 0) {
+            rotateActive.value = 0;
+            if (gestureOwner.value === 4) {
+              pinchActive.value = 0;
+              resetGestureVisuals();
               runOnJS(onDragCancel)();
             }
-          } else if (gestureOwner.value === 3) {
-            rotation.value = startRotation.value;
+            return;
           }
+          if (gestureOwner.value === 3) {
+            rotateActive.value = 0;
+            return;
+          }
+          if (gestureOwner.value !== 4) return;
+          if (pinchActive.value === 1) {
+            gestureOwner.value = 3;
+            rotateActive.value = 0;
+            return;
+          }
+          rotateActive.value = 0;
+          gestureOwner.value = 0;
+          gestureMode.value = 0;
+          dragging.value = false;
+          phase.value = INTERACTION_PHASE.SETTLING;
+          guideV.value = -1;
+          guideH.value = -1;
+          runOnJS(onDragEnd)(0, 0);
+          runOnJS(commitTransform)();
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
         }
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }});
+      })
+      .onFinalize((_e, success) => {
+        try {
+          const wasRotate = rotateActive.value === 1;
+          rotateActive.value = 0;
+          if (!success && wasRotate) {
+            if (gestureOwner.value === 4) {
+              if (pinchActive.value === 1) {
+                gestureOwner.value = 3;
+                rotation.value = startRotation.value;
+              } else {
+                resetGestureVisuals();
+                runOnJS(onDragCancel)();
+              }
+            } else if (gestureOwner.value === 3) {
+              rotation.value = startRotation.value;
+            }
+          }
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
+        }
+      });
 
     const tap = withSlop(Gesture.Tap()
       .maxDuration(600)
       .maxDistance(8)
       .onEnd((_e, success) => {
-          try {
-        if (!success || gestureOwner.value !== 0) return;
-        phase.value = INTERACTION_PHASE.SELECTED;
-        runOnJS(onSelect)(layerId);
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }}));
+        try {
+          if (!success || gestureOwner.value !== 0) return;
+          phase.value = INTERACTION_PHASE.SELECTED;
+          runOnJS(onSelect)(layerId);
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
+        }
+      }));
 
     const lockedTap = withSlop(Gesture.Tap()
       .maxDuration(600)
       .maxDistance(8)
       .onEnd((_e, success) => {
-          try {
-        if (!success) return;
-        phase.value = INTERACTION_PHASE.SELECTED;
-        runOnJS(onSelect)(layerId);
-      } catch (err) {
-            runOnJS(reportGestureError)(String(err));
-          }}));
+        try {
+          if (!success) return;
+          phase.value = INTERACTION_PHASE.SELECTED;
+          runOnJS(onSelect)(layerId);
+        } catch (err) {
+          runOnJS(reportGestureError)(String(err));
+        }
+      }));
 
     return {
       gesture: layer.locked ? lockedTap : Gesture.Simultaneous(Gesture.Race(pan, tap), pinch, rotate),
@@ -1370,45 +1373,30 @@ const gestures = useMemo(() => {
       gBR: layer.locked ? null : resize(1, 1),
     };
   }, [
-    layerId, layerLocked, layer.w, layer.h, layer.fontSize, size, boxLayer, boxW, boxH,
-    normW, normH, renderBoxW, renderBoxH, hitSlopX, hitSlopY, snap, snapInfo,
+    layerId, layerLocked, layer.fontSize, size, fixedBoxLayer, boxLayer, uniformResize,
+    boxW, boxH, normW, normH, hitSlopX, hitSlopY, snap, snapInfo,
     guideV, guideH, snapLockVLine, snapLockVEdge, snapLockHLine, snapLockHEdge,
     dragging, startW, startH, startFont, startBoxW, startBoxH, liveW, liveH, liveFont,
     liveShiftX, liveShiftY, sliceReady, dragRawX, dragRawY, dragOriginTx, dragOriginTy,
-    resizeRawX, resizeRawY, resizeSx, resizeSy, gestureMode, gestureOwner, phase,
+    resizeLastX, resizeLastY, resizeOriginX, resizeOriginY, resizeSx, resizeSy,
+    resizeVisW, resizeVisH, resizeAnchorRelX, resizeAnchorRelY,
+    pinchRawScale, pinchBaseRaw, rotateRawDeg, rotateBaseDeg, gestureMode, gestureOwner, phase,
     pinchActive, rotateActive, gestureLive,
+    geomOX, geomOY, geomOW, geomOH, geomVX, geomVY, geomVW, geomVH,
     startX, startY, x, y, startScale, scale, startRotation, rotation,
     onSelect, onDragStart, onDragEnd, onDragCancel, commitPosition, commitTransform,
-    beginTransform, finishResize,
+    beginTransform, finishResize, resetGestureVisuals, enterSliceGeometry,
   ]);
   const {gesture, gTL, gTR, gBL, gBR} = gestures;
 
-  /* FX-2691：只动 transform（GPU/UI 线程合成），不再每帧改 left/top/width/height 布局属性。
-     以前 left/top 落在 layout 阶段，选框（轻）先刷新、装着整张切片的元素（重）后刷新，
-     真机上就表现为「框先过去了，元素过一会才到」；改尺寸时选框 width/height 每帧 layout 也卡。
-     translate 放最外层（父坐标像素），后面的 scale/rotate/scaleX/scaleY 都绕自身中心，
-     与旧 left/top + transform 的几何完全等价。 */
+  /* 内容切片变换：与选框共用 x/y/liveShift/liveK/scale/rotation；不再有 externalGeom/resizeFreeze
+     两套额外几何叠加（避免双倍缩放、松手回弹和新旧 props 交错）。 */
   const anim = useAnimatedStyle(() => {
-    /* 切片已经把烘焙时的 scale/rotation 画进像素里了：外层只叠加「相对烘焙值的变化量」，
-       否则选中时元素会被再放大/旋转一次，取消选择或松手又缩回去。 */
     const bakedScale = origin.scale || 1;
     const relScale = scale.value / bakedScale;
     const relRotation = rotation.value - (origin.rotation || 0);
-    /* 外部滑杆正在实时改 w/h/字号、引擎新帧还没回来时：旧切片继续显示，
-       按「新几何 / 烘焙几何」即时缩放，做到拖动条跟手预览；手势/冻结期间仍走 liveW/H。 */
-    const externalGeom = !dragging.value && !settleActive;
-    const geomX = externalGeom
-      ? (boxLayer
-          ? normW / Math.max(1e-6, origin.w || normW)
-          : (Number(layer.fontSize) || 1) / Math.max(1, Number(origin.fontSize) || Number(layer.fontSize) || 1))
-      : 1;
-    const geomY = externalGeom
-      ? (boxLayer
-          ? normH / Math.max(1e-6, origin.h || normH)
-          : (Number(layer.fontSize) || 1) / Math.max(1, Number(origin.fontSize) || Number(layer.fontSize) || 1))
-      : 1;
-    const liveKx = (boxLayer ? liveW.value : liveFont.value) * geomX;
-    const liveKy = (boxLayer ? liveH.value : liveFont.value) * geomY;
+    const liveKx = fixedBoxLayer ? liveW.value : liveFont.value;
+    const liveKy = fixedBoxLayer ? liveH.value : liveFont.value;
     return {
       transform: [
         {translateX: x.value - renderBoxW / 2 + liveShiftX.value},
@@ -1421,34 +1409,87 @@ const gestures = useMemo(() => {
     };
   });
 
-  /* FX-2657：选框和四角把手单独一层，不跟元素一起被 scaleX/scaleY 拉大拉扁
-     （以前拖把手时把手越拖越大、边框变粗；放手后框又缩回原尺寸和数字对不上）。
-     FX-2691：选框也改纯 transform（translate + rotate + scaleX/scaleY），不再每帧改
-     left/top/width/height —— 与元素层同一组 shared value、同一帧提交，不再脱节。 */
-  const frameAnim = useAnimatedStyle(() => {
-    const kx = boxLayer ? liveW.value : liveFont.value;
-    const ky = boxLayer ? liveH.value : liveFont.value;
-    const gw = renderBoxW * kx * scale.value;
-    const gh = renderBoxH * ky * scale.value;
-    const cx = x.value + liveShiftX.value;
-    const cy = y.value + liveShiftY.value;
+  /* 选框几何：唯一真源 frameMetrics（与内容同一变换矩阵；四边固定 2.5dp 留白，形状/图片 0 留白）。 */
+  const frameMetrics = useDerivedValue<FrameMetrics>(() => {
+    const bakedScale = origin.scale || 1;
+    const relScale = scale.value / bakedScale;
+    const relRot = rotation.value - (origin.rotation || 0);
+    const scaleX = (fixedBoxLayer ? liveW.value : liveFont.value) * relScale;
+    const scaleY = (fixedBoxLayer ? liveH.value : liveFont.value) * relScale;
+    const ox = geomOX.value;
+    const oy = geomOY.value;
+    const vx = geomVX.value;
+    const vy = geomVY.value;
+    const vw = geomVW.value;
+    const vh = geomVH.value;
+    const vcx = vx + vw / 2;
+    const vcy = vy + vh / 2;
+    const dx = (vcx - ox) * scaleX;
+    const dy = (vcy - oy) * scaleY;
+    const rad = relRot * Math.PI / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const cx = x.value + liveShiftX.value + dx * cos - dy * sin;
+    const cy = y.value + liveShiftY.value + dx * sin + dy * cos;
     return {
-      position: 'absolute',
-      left: 0,
-      top: 0,
-      width: renderBoxW,
-      height: renderBoxH,
-      transform: [
-        {translateX: cx - renderBoxW / 2},
-        {translateY: cy - renderBoxH / 2},
-        {rotate: `${rotation.value}deg`},
-        {scaleX: gw / Math.max(0.0001, renderBoxW)},
-        {scaleY: gh / Math.max(0.0001, renderBoxH)},
-      ],
+      cx,
+      cy,
+      w: Math.max(1, Math.abs(vw * scaleX) + selectionPad * 2),
+      h: Math.max(1, Math.abs(vh * scaleY) + selectionPad * 2),
+      deg: relRot,
     };
   });
 
-  /* FX-2658：对齐参考线（画布 px；未命中时 translate 到 -1 且 opacity 0）。 */
+  /* 选框四边：长度随框变，粗细永远 1.5px、不圆角夸张；不用 width/height layout 动画。 */
+  const topEdgeStyle = useAnimatedStyle(() => {
+    const f = frameMetrics.value;
+    const rad = f.deg * Math.PI / 180;
+    const sin = Math.sin(rad);
+    const cos = Math.cos(rad);
+    return {transform: [
+      {translateX: f.cx + (f.h / 2) * sin - 0.5},
+      {translateY: f.cy - (f.h / 2) * cos - 0.75},
+      {rotate: `${f.deg}deg`},
+      {scaleX: Math.max(1, f.w)},
+    ]};
+  });
+  const bottomEdgeStyle = useAnimatedStyle(() => {
+    const f = frameMetrics.value;
+    const rad = f.deg * Math.PI / 180;
+    const sin = Math.sin(rad);
+    const cos = Math.cos(rad);
+    return {transform: [
+      {translateX: f.cx - (f.h / 2) * sin - 0.5},
+      {translateY: f.cy + (f.h / 2) * cos - 0.75},
+      {rotate: `${f.deg}deg`},
+      {scaleX: Math.max(1, f.w)},
+    ]};
+  });
+  const leftEdgeStyle = useAnimatedStyle(() => {
+    const f = frameMetrics.value;
+    const rad = f.deg * Math.PI / 180;
+    const sin = Math.sin(rad);
+    const cos = Math.cos(rad);
+    return {transform: [
+      {translateX: f.cx - (f.w / 2) * cos - 0.75},
+      {translateY: f.cy - (f.w / 2) * sin - 0.5},
+      {rotate: `${f.deg}deg`},
+      {scaleY: Math.max(1, f.h)},
+    ]};
+  });
+  const rightEdgeStyle = useAnimatedStyle(() => {
+    const f = frameMetrics.value;
+    const rad = f.deg * Math.PI / 180;
+    const sin = Math.sin(rad);
+    const cos = Math.cos(rad);
+    return {transform: [
+      {translateX: f.cx + (f.w / 2) * cos - 0.75},
+      {translateY: f.cy + (f.w / 2) * sin - 0.5},
+      {rotate: `${f.deg}deg`},
+      {scaleY: Math.max(1, f.h)},
+    ]};
+  });
+
   const guideVStyle = useAnimatedStyle(() => ({
     opacity: guideV.value >= 0 ? 1 : 0,
     transform: [{translateX: guideV.value}, {translateY: 0}],
@@ -1458,8 +1499,7 @@ const gestures = useMemo(() => {
     transform: [{translateX: 0}, {translateY: guideH.value}],
   }));
 
-  /* 切片预解码：选中后就把切片 Image 常驻挂载（opacity 0），onLoad 才允许显示；
-     避免拖动第一帧才解码导致「半张图 / 空白一帧」。 */
+  /* 切片预解码：选中后就把切片 Image 常驻挂载（opacity 0），onLoad 才允许显示。 */
   useEffect(() => {
     if (!selected) {
       setDecodedSpriteUri(null);
@@ -1473,7 +1513,6 @@ const gestures = useMemo(() => {
     if (decodedSpriteUri === dragSpriteUri) onSpriteDecoded?.(dragSpriteUri);
   }, [selected, dragSpriteUri, decodedSpriteUri, onSpriteDecoded]);
 
-  /* FX-2319：所有 hooks 必须在 `if (!layer.visible) return null` 之前调用。 */
   if (!layer.visible) return null;
 
   const showSprite = Boolean(selected && dragSpriteUri && validatedSpriteMeta);
@@ -1489,11 +1528,6 @@ const gestures = useMemo(() => {
           ]}
           accessibilityLabel={`canvas-layer:${layerId}:${contentProvider}`}>
           {showSprite ? (
-            /* FX-2657：透明切片是整张画布大小（只有当前层有像素），直接整张对齐叠上去、不裁窗：
-               以前裁窗只盖住盒子+8%余量，日期/长文字比默认盒子宽时选中/拖动会被裁掉一截；
-               整张对齐既逐像素不裁切，也能在位移/缩放时和底图始终对得上。 */
-            /* FX-2664：透明整画布切片只负责显示，绝不参与触摸 —— 以前选中一层后它盖满整块画布，
-               手指点哪儿都被这一层接走，必须切页重挂画布才恢复。 */
             <View
               pointerEvents="none"
               style={{
@@ -1522,19 +1556,23 @@ const gestures = useMemo(() => {
         </Animated.View>
       </GestureDetector>
       {selected ? (
-        <Animated.View
-          pointerEvents="box-none"
-          style={[styles.frame, selected && styles.selected, frameAnim]}
+        <View
+          pointerEvents="none"
+          style={[StyleSheet.absoluteFillObject, styles.selectionOverlay]}
           accessibilityLabel={`canvas-selection:${layerId}:selection-only`}>
-          {handles && !layerLocked ? (
-            <>
-              <ResizeHandle gesture={gTL} positionStyle={styles.hTL} boxLayer={boxLayer} liveW={liveW} liveH={liveH} liveFont={liveFont} scale={scale} />
-              <ResizeHandle gesture={gTR} positionStyle={styles.hTR} boxLayer={boxLayer} liveW={liveW} liveH={liveH} liveFont={liveFont} scale={scale} />
-              <ResizeHandle gesture={gBL} positionStyle={styles.hBL} boxLayer={boxLayer} liveW={liveW} liveH={liveH} liveFont={liveFont} scale={scale} />
-              <ResizeHandle gesture={gBR} positionStyle={styles.hBR} boxLayer={boxLayer} liveW={liveW} liveH={liveH} liveFont={liveFont} scale={scale} />
-            </>
-          ) : null}
-        </Animated.View>
+          <Animated.View style={[styles.edgeH, topEdgeStyle]} />
+          <Animated.View style={[styles.edgeH, bottomEdgeStyle]} />
+          <Animated.View style={[styles.edgeV, leftEdgeStyle]} />
+          <Animated.View style={[styles.edgeV, rightEdgeStyle]} />
+        </View>
+      ) : null}
+      {selected && handles && !layerLocked ? (
+        <>
+          <CornerHandle gesture={gTL} metrics={frameMetrics} sx={-1} sy={-1} />
+          <CornerHandle gesture={gTR} metrics={frameMetrics} sx={1} sy={-1} />
+          <CornerHandle gesture={gBL} metrics={frameMetrics} sx={-1} sy={1} />
+          <CornerHandle gesture={gBR} metrics={frameMetrics} sx={1} sy={1} />
+        </>
       ) : null}
       {selected && snap ? (
         <>
@@ -1551,6 +1589,7 @@ const MemoLayer = React.memo(DraggableLayer, (a, b) => (
   && a.zIndex === b.zIndex
   && a.contentProvider === b.contentProvider && a.dragSpriteUri === b.dragSpriteUri
   && a.dragSpriteMeta === b.dragSpriteMeta
+  && a.paintBounds === b.paintBounds
   && a.dragSpriteActive === b.dragSpriteActive && a.dragContentReady === b.dragContentReady
   && a.settleActive === b.settleActive
   && a.snap === b.snap && a.snapInfo === b.snapInfo
@@ -1560,20 +1599,24 @@ const MemoLayer = React.memo(DraggableLayer, (a, b) => (
 const styles = StyleSheet.create({
   base: {backgroundColor: colors.panel2, overflow: 'hidden'},
   baseTransparent: {backgroundColor: 'transparent'},
-  /* FX-2664：取消选择底层永远在元素热区（zIndex >= 20）之下，且外层 RNPressable 真正铺满画布。 */
   deselect: {zIndex: 1},
   dragOver: {zIndex: 99999},
   layer: {position: 'absolute', left: 0, top: 0},
-  /* FX-2664：选框/四角把手永远压在所有透明热区之上，小元素再密也抢不走把手。 */
-  frame: {position: 'absolute', zIndex: 100000},
-  guideV: {position: 'absolute', left: 0, top: 0, width: 2, backgroundColor: colors.accent},
-  guideH: {position: 'absolute', left: 0, top: 0, height: 2, backgroundColor: colors.accent},
-  selected: {
-    borderWidth: 1.5,
-    borderColor: colors.accent,
-    borderRadius: radius.md,
+  selectionOverlay: {zIndex: 100000},
+  edgeH: {position: 'absolute', left: 0, top: 0, width: 1, height: 1.5, backgroundColor: colors.accent},
+  edgeV: {position: 'absolute', left: 0, top: 0, width: 1.5, height: 1, backgroundColor: colors.accent},
+  guideV: {position: 'absolute', left: 0, top: 0, width: 2, backgroundColor: colors.accent, zIndex: 100002},
+  guideH: {position: 'absolute', left: 0, top: 0, height: 2, backgroundColor: colors.accent, zIndex: 100002},
+  handleTouch: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 100001,
   },
-  handleTouch: {position: 'absolute', width: 44, height: 44, alignItems: 'center', justifyContent: 'center'},
   handle: {
     width: 12,
     height: 12,
@@ -1582,8 +1625,4 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: colors.accent,
   },
-  hTL: {left: -22, top: -22},
-  hTR: {right: -22, top: -22},
-  hBL: {left: -22, bottom: -22},
-  hBR: {right: -22, bottom: -22},
 });

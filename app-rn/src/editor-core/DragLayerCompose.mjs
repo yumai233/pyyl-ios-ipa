@@ -272,41 +272,125 @@ export function buildDragSnapshotMeta({
   };
 }
 
-/** 把引擎实际返回的 paintRects/alpha 统计写进冻结元数据。 */
+/** 把引擎实际返回的 paintRects/alpha 统计写进冻结元数据。
+ * FX-2752：优先使用渲染切片像素的真实非透明包围盒（alphaBounds，屏幕 pixels）；
+ * 没有 alphaBounds 时退回 paintRects（母版坐标 / masterWidth）。两者都保留 normalized paintBounds。 */
 export function withDragSliceEvidence(meta, out, screen) {
   const paintRects = Array.isArray(out?.paintRects) ? out.paintRects : [];
   const painted = paintRects.filter((rect) => rect && rect.paint);
-  const master = 800;
-  const ratio = (Number(screen) || 0) / master;
-  const bounds = painted.length
-    ? painted.reduce((acc, rect) => {
-        const p = rect.paint;
-        const x = Number(p.x) * ratio;
-        const y = Number(p.y) * ratio;
-        const w = Number(p.w) * ratio;
-        const h = Number(p.h) * ratio;
-        return {
-          x: Math.min(acc.x, x),
-          y: Math.min(acc.y, y),
-          right: Math.max(acc.right, x + w),
-          bottom: Math.max(acc.bottom, y + h),
-        };
-      }, {x: Infinity, y: Infinity, right: -Infinity, bottom: -Infinity})
-    : null;
-  const paintBounds = bounds
-    ? {
+  const screenPx = Number(screen) || 0;
+  const masterWidth = Number(out?.master?.width) > 0 ? Number(out.master.width) : 800;
+  const ratio = screenPx / masterWidth;
+  let boundsPx = null;
+  const ab = out?.alphaBounds;
+  if (ab && [ab.x, ab.y, ab.w, ab.h].every((v) => Number.isFinite(Number(v))) && Number(ab.w) > 0 && Number(ab.h) > 0) {
+    boundsPx = {
+      x: Number(ab.x),
+      y: Number(ab.y),
+      w: Number(ab.w),
+      h: Number(ab.h),
+    };
+  } else if (painted.length && screenPx > 0) {
+    const bounds = painted.reduce((acc, rect) => {
+      const p = rect.paint;
+      const x = Number(p.x) * ratio;
+      const y = Number(p.y) * ratio;
+      const w = Number(p.w) * ratio;
+      const h = Number(p.h) * ratio;
+      if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return acc;
+      return {
+        x: Math.min(acc.x, x),
+        y: Math.min(acc.y, y),
+        right: Math.max(acc.right, x + w),
+        bottom: Math.max(acc.bottom, y + h),
+      };
+    }, {x: Infinity, y: Infinity, right: -Infinity, bottom: -Infinity});
+    if (Number.isFinite(bounds.x) && bounds.right > bounds.x && bounds.bottom > bounds.y) {
+      boundsPx = {
         x: bounds.x,
         y: bounds.y,
         w: Math.max(0, bounds.right - bounds.x),
         h: Math.max(0, bounds.bottom - bounds.y),
+      };
+    }
+  }
+  const paintBounds = boundsPx && screenPx > 0
+    ? {
+        x: boundsPx.x / screenPx,
+        y: boundsPx.y / screenPx,
+        w: boundsPx.w / screenPx,
+        h: boundsPx.h / screenPx,
       }
     : null;
   return {
     ...meta,
-    bounds: paintBounds,
+    bounds: boundsPx,
+    paintBounds,
     alphaPixels: Number(out?.alphaPixels) || 0,
     paintedComponents: Number(out?.stats?.painted) || painted.length,
   };
+}
+
+/** FX-2752：把引擎完整帧的 paintRects 按简易图层归组，得到每个图层的可见绘制边界（归一化 0~1）。
+ * 父版 800 坐标直接除以 masterWidth（与渲染 screen 无关）；派生日期/数字组件用 componentBelongsToLayer 合并。 */
+export function paintBoundsOfLayerFromRects(paintRects, layerId, masterWidth = 800) {
+  if (!Array.isArray(paintRects) || !layerId) return null;
+  const master = Number(masterWidth) > 0 ? Number(masterWidth) : 800;
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const rect of paintRects) {
+    if (!rect || !rect.paint) continue;
+    if (!componentBelongsToDragLayer({id: rect.componentId, sourceLayerId: rect.sourceLayerId}, layerId)) continue;
+    const p = rect.paint;
+    const x = Number(p.x);
+    const y = Number(p.y);
+    const w = Number(p.w);
+    const h = Number(p.h);
+    if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) continue;
+    x0 = Math.min(x0, x);
+    y0 = Math.min(y0, y);
+    x1 = Math.max(x1, x + w);
+    y1 = Math.max(y1, y + h);
+  }
+  if (!(x1 > x0) || !(y1 > y0)) return null;
+  return {
+    x: x0 / master,
+    y: y0 / master,
+    w: (x1 - x0) / master,
+    h: (y1 - y0) / master,
+  };
+}
+
+/** FX-2752：整张设计稿每个图层在画布上的可见边界（固定布局盒图层保留设计编辑边界）。 */
+export function visibleBoundsMapOfLayers(layers, paintRects, masterWidth = 800) {
+  /** @type {Record<string, {x: number; y: number; w: number; h: number}>} */
+  const out = {};
+  const list = Array.isArray(layers) ? layers : [];
+  for (const layer of list) {
+    if (!layer || !layer.id) continue;
+    const id = String(layer.id);
+    const kind = String(layer.kind || '');
+    const fixedBox = kind === 'image' || kind === 'bgImage' || kind === 'shape';
+    if (fixedBox) {
+      const box = boxSizeOfLayer(layer);
+      const cx = Number.isFinite(Number(layer.x)) ? Math.min(1, Math.max(0, Number(layer.x))) : 0.5;
+      const cy = Number.isFinite(Number(layer.y)) ? Math.min(1, Math.max(0, Number(layer.y))) : 0.5;
+      out[id] = {x: cx - box.w / 2, y: cy - box.h / 2, w: box.w, h: box.h};
+    } else {
+      const paint = paintBoundsOfLayerFromRects(paintRects, id, masterWidth);
+      if (paint) {
+        out[id] = paint;
+      } else {
+        const box = boxSizeOfLayer(layer);
+        const cx = Number.isFinite(Number(layer.x)) ? Math.min(1, Math.max(0, Number(layer.x))) : 0.5;
+        const cy = Number.isFinite(Number(layer.y)) ? Math.min(1, Math.max(0, Number(layer.y))) : 0.5;
+        out[id] = {x: cx - box.w / 2, y: cy - box.h / 2, w: box.w, h: box.h};
+      }
+    }
+  }
+  return out;
 }
 
 /** 校验当前设计是否仍可复用缓存快照（除选中层 x/y 与时间戳外完全等价）。 */
@@ -339,5 +423,10 @@ export function isValidDragSlice(out) {
   const painted = Number(stats?.painted) || 0;
   const alphaPixels = Number(out.alphaPixels) || 0;
   const hasPaintRect = Array.isArray(out.paintRects) && out.paintRects.some((rect) => rect && rect.paint);
-  return painted > 0 && alphaPixels > 0 && hasPaintRect;
+  if (alphaPixels <= 0) return false;
+  if (out.alphaBounds) {
+    const ab = out.alphaBounds;
+    if (![ab.x, ab.y, ab.w, ab.h].every((v) => Number.isFinite(Number(v))) || Number(ab.w) <= 0 || Number(ab.h) <= 0) return false;
+  }
+  return painted > 0 && hasPaintRect;
 }
