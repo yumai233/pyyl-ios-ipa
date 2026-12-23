@@ -1,0 +1,113 @@
+name: ios-build-unsigned-dev-alt
+
+# ============================================================================
+# 仅开发验证：未签名 Release iOS IPA（CODE_SIGNING_ALLOWED=NO）。
+# FX-SECURITY-P0：正式发行必须走 `tools/ios-release.yml`（Apple Distribution 正式签名 +
+# Export 与上架能力）。本工作流不再随 v* tag 自动发版，避免把未签名包当正式包。
+# 生成的未签名 IPA 需用 Sideloadly / AltStore / TrollStore 自签后才能安装。
+# ============================================================================
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install JS dependencies
+        working-directory: app-rn
+        run: npm install --no-audit --no-fund
+
+      - name: CocoaPods
+        working-directory: app-rn/ios
+        env:
+          RCT_NEW_ARCH_ENABLED: "0"
+        run: pod install
+
+      - name: Point Xcode at Node
+        working-directory: app-rn/ios
+        run: echo "export NODE_BINARY=$(which node)" > .xcode.env.local
+
+      - name: Build unsigned Release device app
+        working-directory: app-rn/ios
+        env:
+          NODE_OPTIONS: "--max-old-space-size=4096"
+        run: |
+          set -euo pipefail
+          SWIFT_LIB="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos"
+          echo "SWIFT_LIB=$SWIFT_LIB"
+          xcodebuild \
+            -workspace PyylApp.xcworkspace \
+            -scheme PyylApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            OTHER_LDFLAGS="\$(inherited) -L$SWIFT_LIB" \
+            build
+
+      - name: Verify Release app contains native modules + JS bundle
+        working-directory: app-rn/ios
+        run: |
+          set -euo pipefail
+          APP=build/Build/Products/Release-iphoneos/PyylApp.app
+          test -f "$APP/PyylApp"
+          test -f "$APP/main.jsbundle"
+          strings "$APP/PyylApp" > build/app-strings.txt
+          grep -q "PyylNativeTabBar" build/app-strings.txt
+          grep -q "PyylFontLoader" build/app-strings.txt
+          grep -q "PyylHaptics" build/app-strings.txt
+          ls "$APP" > build/app-files.txt
+          grep -qi "Assets.car" build/app-files.txt
+          echo "native modules, JS bundle and asset catalog verified"
+
+      - name: Archive unsigned Release dSYM (internal)
+        working-directory: app-rn/ios
+        run: |
+          set -euo pipefail
+          mkdir -p build/symbols
+          cp -R build/Build/Products/Release-iphoneos/PyylApp.app.dSYM build/symbols/ 2>/dev/null || true
+          if [ -d build/symbols/PyylApp.app.dSYM ]; then
+            ditto -c -k --keepParent build/symbols/PyylApp.app.dSYM build/symbols/PyylApp-unsigned-dSYM.zip
+          fi
+
+      - name: Package Payload/PyylApp.app as .ipa
+        working-directory: app-rn/ios
+        run: |
+          set -euo pipefail
+          rm -rf build/Payload build/PyylApp-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R build/Build/Products/Release-iphoneos/PyylApp.app build/Payload/
+          cd build
+          zip -qry PyylApp-unsigned.ipa Payload
+          VERSION="$(node -p "require('../../package.json').version")"
+          cp PyylApp-unsigned.ipa "引力表盘-${VERSION}-unsigned.ipa"
+          sha256sum PyylApp-unsigned.ipa "引力表盘-${VERSION}-unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PyylApp-unsigned-ipa
+          path: |
+            app-rn/ios/build/PyylApp-unsigned.ipa
+            app-rn/ios/build/引力表盘-*-unsigned.ipa
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('app-rn/ios/build/symbols/PyylApp-unsigned-dSYM.zip') != '' }}
+        with:
+          name: PyylApp-unsigned-dSYM-internal
+          path: app-rn/ios/build/symbols/PyylApp-unsigned-dSYM.zip
+          if-no-files-found: ignore
+
+
