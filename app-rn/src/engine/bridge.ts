@@ -413,6 +413,8 @@ export type RenderDesignPayload = {
   at?: string;
   /** FX-2322：预览/烘焙一律按圆形 canvas arc 裁切（超出画布的部分裁掉）。 */
   roundMode?: 'arc';
+  /** FX-2751：透明切片渲染后统计实际非透明像素，防止空切片被当成有效贴图显示。 */
+  collectAlpha?: boolean;
   /** 2026-12-15（对账）：发布烘焙模式（与网页 bakeStaticForPublish 同链：追加图标/单位 + 圆形路径裁切）。 */
   bakeMode?: boolean;
   bakeOverlay?: {
@@ -598,13 +600,25 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload): Prom
   return {...payload, officialFonts: result};
 }
 
-export async function renderDesignPreview(payload: RenderDesignPayload): Promise<{dataUrl: string; warnings: string[]}> {
+export async function renderDesignPreview(payload: RenderDesignPayload): Promise<{
+  dataUrl: string;
+  warnings: string[];
+  paintRects: Array<{componentId?: string; z?: number; paint?: {x: number; y: number; w: number; h: number} | null; skipped?: string | null}>;
+  stats: {painted?: number; requested?: number; skipped?: number; hidden?: number} | null;
+  alphaPixels: number;
+}> {
   const readyPayload = await normalizePreviewOfficialFonts(payload);
   const res = await callEngine('renderDesign', readyPayload, 45000);
   if (res.ok === false) throw new Error(String(res.message || '画布渲染失败'));
   const dataUrl = String(res.dataUrl || '');
   if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('画布没有生成 PNG');
-  return {dataUrl, warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : []};
+  return {
+    dataUrl,
+    warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : [],
+    paintRects: Array.isArray(res.paintRects) ? res.paintRects : [],
+    stats: res.stats && typeof res.stats === 'object' ? res.stats : null,
+    alphaPixels: Number(res.alphaPixels) || 0,
+  };
 }
 
 /** FX-2704：把设计稿的全部随包位图字库（官方归一帧 + 开源/上传字体现栅格 + 自定义电量帧）

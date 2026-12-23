@@ -126,6 +126,7 @@ import {
   type WallpaperTone,
 } from './wizard/wallpaperTone';
 import {aodFollowLightLayers, buildHybridDesignFromSource, componentOfLayer, dedupeSingletonLayers, designJsonFromEditor, simpleAodBackgroundOverscan, simpleBackgroundOverscan, sourceDateAddConflict} from '../../editor-core/designFromEditor.mjs';
+import {buildDragSnapshotMeta, canReuseDragSnapshot, dragLayerDesignParts, isValidDragSlice, withDragSliceEvidence} from '../../editor-core/DragLayerCompose.mjs';
 import {outlineAodLayer, outlineAodLayers} from '../../editor-core/aodOutline.mjs';
 import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
@@ -2707,8 +2708,6 @@ export function WizardScreen() {
           dragIdRef.current = '';
           dragUriKeys.current = {base: '', sprite: ''};
           setSettleDrag(null);
-          setDragBaseUri(null);
-          setDragSpriteUri(null);
         }
       }
     };
@@ -2761,26 +2760,47 @@ export function WizardScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [previewKey, previewAttempt]);
 
-  /* ---------------- 拖动管线：真实切片贴图（不矢量重画选中层） ----------------
-     选中后静置先备两张引擎图：①排除选中层的底图；②只有选中层、透明底的贴图。
-     拖起来只移动真实纹理；松手模型改位置，底图/贴图留到新整帧回来再撤。 */
+/* ---------------- 拖动管线（第二轮 FX-2751）：单一快照 + 单一 Bundle + 正确层级合成 ----------------
+     规则：
+       · 静止画面永远只用完整引擎帧；点击选中只加选框，不切换内容来源；
+       · 选中后后台预热一次生成「底图 / 透明切片 / 上层」三件套，同一个不可变设计快照、
+         同一分辨率（canvasSize×2）、同一时间/读数/字体/控制页/亮暗状态；
+       · 每次请求有 generation + revision，旧结果不得覆盖新选择；
+       · 切片空白/无效像素或未解码时绝不显示错误切片，选框也不允许脱离内容单独移动；
+       · 松手只提交一次模型变化，等新完整帧真实解码上屏后原子撤掉临时合成画面。 */
+  type DragBundle = {
+    id: string;
+    scope: 'light' | 'aod';
+    key: string;
+    activeKey: string;
+    generation: number;
+    baseUri: string;
+    sliceUri: string;
+    overUri: string | null;
+    meta: any;
+  };
   const dragGate = useRef(createGenerationGate()).current;
   const settleRef = useRef(false);
   const settleFromKeyRef = useRef('');
   const [dragging, setDragging] = useState(false);
   const [settleDrag, setSettleDrag] = useState<{dx: number; dy: number} | null>(null);
-  const [dragBaseUri, setDragBaseUri] = useState<string | null>(null);
-  const [dragSpriteUri, setDragSpriteUri] = useState<string | null>(null);
+  const [dragBundle, setDragBundle] = useState<DragBundle | null>(null);
+  const dragBundleRef = useRef<DragBundle | null>(null);
+  dragBundleRef.current = dragBundle;
   const dragIdRef = useRef('');
   const dragUriKeys = useRef<{base: string; sprite: string}>({base: '', sprite: ''});
-  const dragCache = useRef<{id: string; key: string; uri: string} | null>(null);
-  const dragLayerCache = useRef<{id: string; key: string; uri: string} | null>(null);
+  /* 保留这两个 ref 名字给外围诊断/缓存复用逻辑；同一 bundle 同时挂两份，避免底图/切片不同代。 */
+  const dragCache = useRef<DragBundle | null>(null);
+  const dragLayerCache = useRef<DragBundle | null>(null);
   const dragPreheatRef = useRef<{id: string; key: string} | null>(null);
-  /* FX-2691：拖动只改了 x/y 时，底图（不含选中层）与透明切片的像素都没有变化；记下这次提交，
-     下一次 render 把缓存键改挂到新 updatedAt 上，而不是逼引擎重新烘两张图。 */
+  const dragInflightRef = useRef<{id: string; key: string; generation: number; promise: Promise<DragBundle | null>} | null>(null);
+  /* FX-2691/FX-2751：纯位移提交时只在「摘要证明除选中层 x/y 外完全等价」后把缓存挂到新键，
+     且保留原切片渲染时的 origin 元数据，绝不拿已经变化的新 layer 属性补造旧切片几何。 */
   const lastMoveCommitRef = useRef<{id: string; scope: 'light' | 'aod'} | null>(null);
   const preheatDesignRevRef = useRef('');
   const dragScope: 'light' | 'aod' = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle' ? 'aod' : 'light';
+  /* 拖动与完整预览统一 2× 分辨率（不再使用 1.5× 预热图，杜绝切换底图/切片时因舍入不同发生跳动）。 */
+  const dragScreen = Math.max(480, Math.round(canvasSize * 2));
   const dragKeyFor = useCallback((id: string) => dragFrameKeyOf({
     updatedAt: design?.updatedAt ?? '',
     stageAod,
@@ -2801,63 +2821,262 @@ export function WizardScreen() {
   const editingLayerRef = useRef<string | null>(editingLayer);
   editingLayerRef.current = editingLayer;
   const [dragBaseDecodedUri, setDragBaseDecodedUri] = useState<string | null>(null);
+  const [dragOverDecodedUri, setDragOverDecodedUri] = useState<string | null>(null);
   const [spriteDecodedUri, setSpriteDecodedUri] = useState<string | null>(null);
+  const dragBaseUri = dragBundle?.baseUri ?? null;
+  const dragSpriteUri = dragBundle?.sliceUri ?? null;
+  const dragOverUri = dragBundle?.overUri ?? null;
 
-  const renderDragBase = useCallback(async (id: string, generation?: number, keyOverride?: string, screenOverride?: number) => {
-    if (!design) return null;
-    const keyAtStart = keyOverride ?? dragKeyFor(id);
-    const gen = generation ?? dragGate.begin(keyAtStart);
-    const result = await buildWizardPayload(design, screenOverride ?? canvasSize * 2, {
-      excludeLayerId: id,
-      backgroundOnly: false,
+  /* 切换 bundle 时清空已解码记录；同 URI 的纯位移复用不清空（图仍由同一 Image 节点持有）。 */
+  useEffect(() => {
+    setDragBaseDecodedUri(null);
+    setDragOverDecodedUri(null);
+    setSpriteDecodedUri(null);
+  }, [dragBundle?.baseUri, dragBundle?.sliceUri, dragBundle?.overUri]);
+
+  const dragSnapshotLayerOf = useCallback((snapshotDesign: EditorDesign, id: string, scope: 'light' | 'aod') => {
+    const scoped = scope === 'aod' ? materializeAodDesign(snapshotDesign) : snapshotDesign;
+    const layers = scope === 'aod' ? (scoped.aod?.layers ?? []) : (scoped.layers ?? []);
+    return (layers as Layer[]).find(item => item && item.id === id) ?? null;
+  }, []);
+
+  const snapshotKeyOf = useCallback((snapshotDesign: EditorDesign, id: string) => dragFrameKeyOf({
+    updatedAt: snapshotDesign?.updatedAt ?? '',
+    stageAod,
+    canvasSize,
+    layerId: id,
+    resourceDigest,
+    controlPage: currentControlPage,
+    previewMinutes,
+    dayOffset: simDayOffset,
+    sceneKey: JSON.stringify(engineValues ?? null),
+  }), [stageAod, canvasSize, resourceDigest, currentControlPage, previewMinutes, simDayOffset, engineValues]);
+
+  const snapshotMetaInputOf = useCallback((snapshotDesign: EditorDesign, id: string) => {
+    const scopedDesign = dragScope === 'aod' ? materializeAodDesign(snapshotDesign) : snapshotDesign;
+    const layer = dragSnapshotLayerOf(snapshotDesign, id, dragScope);
+    return {
+      design: snapshotDesign,
+      layer,
+      layerId: id,
+      scope: dragScope,
+      stageAod,
+      screen: dragScreen,
+      key: snapshotKeyOf(snapshotDesign, id),
+      resourceDigest,
+      controlPage: currentControlPage,
+      at: isoAtLocalMinutes(previewMinutes, simDayOffset),
+      values: engineValues ?? null,
+      _scopedDesign: scopedDesign,
+    };
+  }, [dragScope, dragSnapshotLayerOf, stageAod, dragScreen, snapshotKeyOf, resourceDigest, currentControlPage, previewMinutes, simDayOffset, engineValues]);
+
+  const canUseBundleFor = useCallback((bundle: DragBundle | null, id: string, snapshotDesign: EditorDesign) => {
+    if (!bundle || !id || !snapshotDesign) return false;
+    const layer = dragSnapshotLayerOf(snapshotDesign, id, dragScope);
+    if (!layer) return false;
+    return canReuseDragSnapshot(bundle.meta, {
+      design: snapshotDesign,
+      layerId: id,
+      scope: dragScope,
+      stageAod,
+      screen: dragScreen,
+      resourceDigest,
+      controlPage: currentControlPage,
+      at: isoAtLocalMinutes(previewMinutes, simDayOffset),
+      values: engineValues ?? undefined,
+    });
+  }, [dragScope, dragSnapshotLayerOf, stageAod, dragScreen, resourceDigest, controlPage, previewMinutes, simDayOffset, engineValues]);
+
+  /* 一次渲染请求 -> 一张 Bundle（底图 + 切片 + 上层全部同代同源）。 */
+  const renderDragBundle = useCallback(async (
+    id: string,
+    generation: number,
+    ctx: {
+      design: EditorDesign;
+      layer: Layer | null;
+      key: string;
+      scope: 'light' | 'aod';
+      stageAod: boolean;
+      screen: number;
+      resourceDigest: string;
+      controlPage: string;
+      at: string;
+      values: Record<string, number> | null;
+    },
+  ): Promise<DragBundle | null> => {
+    if (!ctx.design || !ctx.layer) return null;
+    const isStillWanted = () => {
+      if (!dragGate.isCurrent(generation, ctx.key)) return false;
+      const latestDesign = latest.current.design ?? design;
+      if ((latestDesign?.updatedAt ?? '') !== (ctx.design.updatedAt ?? '')) return false;
+      return dragIdRef.current === id || editingLayerRef.current === id;
+    };
+    const metaBase = buildDragSnapshotMeta({
+      design: ctx.design,
+      layer: ctx.layer,
+      layerId: id,
+      scope: ctx.scope,
+      stageAod: ctx.stageAod,
+      screen: ctx.screen,
+      key: ctx.key,
+      generation,
+      resourceDigest: ctx.resourceDigest,
+      controlPage: ctx.controlPage,
+      at: ctx.at,
+      values: ctx.values ?? undefined,
+    });
+    /* 完整快照只构一次：同一份 payload（全部素材/字体/官方字模/控制页/读数）派生三个变体。 */
+    const built = await buildWizardPayload(ctx.design, ctx.screen, {
+      aod: ctx.stageAod,
+      at: ctx.at,
+      values: ctx.values ?? undefined,
+      controlPage: ctx.controlPage,
       dropBackground: false,
-      aod: stageAod,
-      at: isoAtLocalMinutes(previewMinutes, simDayOffset),
-      values: engineValues,
-      controlPage: currentControlPage,
     });
-    if (!result || !dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKeyRef.current) return null;
-    const out = await renderDesignPreview(result.payload);
-    if (!dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKeyRef.current) return null;
-    dragCache.current = {id, key: keyAtStart, uri: out.dataUrl};
-    return out.dataUrl;
-  }, [design, canvasSize, dragGate, stageAod, previewMinutes, simDayOffset, engineValues, dragKeyFor, currentControlPage]);
+    if (!built || !isStillWanted()) return null;
+    const fullDesign = built.payload.design as Record<string, any>;
+    const parts = dragLayerDesignParts(fullDesign, id);
+    if (!parts) return null;
+    const basePayload = {...built.payload, design: parts.under as Record<string, unknown>};
+    const baseOut = await renderDesignPreview(basePayload);
+    if (!isStillWanted()) return null;
+    if (!baseOut.dataUrl) return null;
+    const slicePayload = {
+      ...built.payload,
+      design: parts.slice as Record<string, unknown>,
+      passthrough: undefined,
+      collectAlpha: true,
+    };
+    const sliceOut = await renderDesignPreview(slicePayload);
+    if (!isStillWanted()) return null;
+    /* 不用 Image onLoad 代替内容校验：必须引擎真实报告有 painter 出图 + PNG 存在非透明像素。 */
+    if (!isValidDragSlice(sliceOut)) {
+      mark(`wiz:warn:drag-slice-invalid:${id}`);
+      return null;
+    }
+    let overUri: string | null = null;
+    if (parts.over) {
+      const overPayload = {
+        ...built.payload,
+        design: parts.over as Record<string, unknown>,
+        passthrough: undefined,
+      };
+      const overOut = await renderDesignPreview(overPayload);
+      if (!isStillWanted()) return null;
+      overUri = overOut.dataUrl || null;
+    }
+    const meta = withDragSliceEvidence(metaBase, sliceOut, ctx.screen);
+    return {
+      id,
+      scope: ctx.scope,
+      key: ctx.key,
+      activeKey: ctx.key,
+      generation,
+      baseUri: baseOut.dataUrl,
+      sliceUri: sliceOut.dataUrl,
+      overUri,
+      meta,
+    };
+  }, [dragGate, latest, design, mark]);
 
-  const renderDragLayer = useCallback(async (id: string, generation?: number, keyOverride?: string, screenOverride?: number) => {
-    if (!design) return null;
-    const keyAtStart = keyOverride ?? dragKeyFor(id);
-    const gen = generation ?? dragGate.begin(keyAtStart);
-    /* 2026-12-19：透明切片与整帧同一份设计/时间/读数/分辨率；只保留选中层（AOD 也先投影再筛），
-       不再用 filtered 简化数据重造另一套画面。 */
-    const result = await buildWizardPayload(design, screenOverride ?? canvasSize * 2, {
-      transparentBackground: true,
-      aod: stageAod,
-      onlyLayerId: id,
-      at: isoAtLocalMinutes(previewMinutes, simDayOffset),
-      values: engineValues,
+  const acceptDragBundle = useCallback((id: string, key: string, generation: number, bundle: DragBundle | null) => {
+    if (!bundle) return null;
+    if (!dragGate.isCurrent(generation, key)) return null;
+    const latestDesign = latest.current.design ?? design;
+    if ((latestDesign?.updatedAt ?? '') !== (bundle.meta?.designVersion ?? '')) return null;
+    if (!(dragIdRef.current === id || editingLayerRef.current === id)) return null;
+    dragCache.current = bundle;
+    dragLayerCache.current = bundle;
+    dragUriKeys.current = {base: key, sprite: key};
+    setDragBundle(bundle);
+    return bundle;
+  }, [dragGate, latest, design]);
+
+  /* 同一 id/快照只跑一个请求；新请求 begin(generation) 会立即作废旧结果。 */
+  const startDragRender = useCallback((id: string, snapshotDesignArg?: EditorDesign) => {
+    const snapshotDesign = snapshotDesignArg ?? latest.current.design ?? design;
+    if (!snapshotDesign) return null;
+    const layer = dragSnapshotLayerOf(snapshotDesign, id, dragScope);
+    if (!layer) return null;
+    const key = snapshotKeyOf(snapshotDesign, id);
+    const inflight = dragInflightRef.current;
+    if (inflight && inflight.id === id && inflight.key === key && dragGate.isCurrent(inflight.generation, key)) {
+      return inflight.promise;
+    }
+    const generation = dragGate.begin(key);
+    dragPreheatRef.current = {id, key};
+    const ctx = {
+      design: snapshotDesign,
+      layer,
+      key,
+      scope: dragScope,
+      stageAod,
+      screen: dragScreen,
+      resourceDigest,
       controlPage: currentControlPage,
-    });
-    if (!result || !dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKeyRef.current) return null;
-    const out = await renderDesignPreview(result.payload);
-    if (!dragGate.isCurrent(gen, keyAtStart) || keyAtStart !== dragBaseKeyRef.current) return null;
-    dragLayerCache.current = {id, key: keyAtStart, uri: out.dataUrl};
-    return out.dataUrl;
-  }, [design, canvasSize, dragGate, stageAod, previewMinutes, simDayOffset, engineValues, dragKeyFor, currentControlPage]);
+      at: isoAtLocalMinutes(previewMinutes, simDayOffset),
+      values: engineValues ?? null,
+    };
+    const promise = renderDragBundle(id, generation, ctx)
+      .then(bundle => acceptDragBundle(id, key, generation, bundle))
+      .catch(error => {
+        mark(`wiz:warn:drag-render-fail:${String((error as Error)?.message ?? error).slice(0, 80)}`);
+        return null;
+      })
+      .finally(() => {
+        if (dragInflightRef.current?.key === key && dragInflightRef.current?.id === id) dragInflightRef.current = null;
+        if (dragPreheatRef.current?.id === id && dragPreheatRef.current?.key === key) dragPreheatRef.current = null;
+        /* 渲染失败/切片无效：如果此时正在拖动，手势会因 dragContentReady=false 自动取消，
+           不会让选框单独移动；完整引擎帧继续显示。 */
+      });
+    dragInflightRef.current = {id, key, generation, promise};
+    return promise;
+  }, [latest, design, dragSnapshotLayerOf, snapshotKeyOf, dragGate, dragScope, stageAod, dragScreen, resourceDigest, currentControlPage, previewMinutes, simDayOffset, engineValues, renderDragBundle, acceptDragBundle, mark]);
 
-  /* FX-2691：画布提交（拖动/改尺寸松手）先判断是不是纯位移。
-     是 → 底图与切片继续有效，不重烘（连续拖动立即可再拖）；否 → 让位给新底图/新切片。 */
+  /* 画布提交：先判纯位移；无实际变化时立即退出 settle，避免 settleDrag 卡死。 */
   const handleCanvasChange = useCallback((id: string, patch: Partial<Pick<Layer, 'x' | 'y' | 'scale' | 'rotation' | 'w' | 'h' | 'fontSize'>>) => {
     const cur = latest.current.design ?? design;
     let pureMove = false;
+    let changed = true;
     if (cur && id) {
       const curForScope = dragScope === 'aod' ? materializeAodDesign(cur) : cur;
       const scopeLayers = dragScope === 'aod' ? curForScope.aod.layers : curForScope.layers;
-      const layer = (scopeLayers || []).find(item => item.id === id);
-      pureMove = isPureMovePatch(layer, patch);
+      const layer = (scopeLayers || []).find(item => item && item.id === id);
+      if (layer) {
+        pureMove = isPureMovePatch(layer, patch);
+        const keys = Object.keys(patch) as Array<keyof typeof patch>;
+        changed = keys.some(key => {
+          const next = Number(patch[key]);
+          const prev = Number((layer as any)[key]);
+          if (!Number.isFinite(next)) return false;
+          return !Number.isFinite(prev) || Math.abs(prev - next) > 1e-6;
+        });
+      }
+    }
+    if (!changed) {
+      /* 同坐标/同尺寸提交：不写设计稿、不让 settle 等一张永远不会出现的新整帧。 */
+      lastMoveCommitRef.current = null;
+      settleRef.current = false;
+      settleFromKeyRef.current = '';
+      setSettleDrag(null);
+      setDragging(false);
+      const currentDesign = latest.current.design ?? design;
+      const cached = dragCache.current;
+      if (editingLayer && currentDesign && cached && canUseBundleFor(cached, editingLayer, currentDesign)) {
+        const next = {...cached, key: dragBaseKeyRef.current, activeKey: dragBaseKeyRef.current};
+        dragCache.current = next;
+        dragLayerCache.current = next;
+        dragUriKeys.current = {base: next.key, sprite: next.key};
+        setDragBundle(next);
+      } else if (!dragging) {
+        setDragBundle(null);
+      }
+      return;
     }
     lastMoveCommitRef.current = pureMove ? {id, scope: dragScope} : null;
     patchLayer(id, patch, dragScope, true);
-  }, [design, dragScope, patchLayer]);
+  }, [design, dragScope, patchLayer, editingLayer, canUseBundleFor, dragging]);
 
   /* FX-2716：画布点选回调保持稳定 identity，拖动中切片就绪重渲时不重建手势对象。 */
   const goAodStyleRef = useRef<(id: string) => void>(() => {});
@@ -2872,240 +3091,224 @@ export function WizardScreen() {
     }
   }, [dragScope, step]);
 
-  /* 纯位移提交后：把同一份底图/切片缓存改挂到新键（updatedAt 变了，像素没变）。 */
+  /* 纯位移提交后：只有摘要证明除选中层 x/y 外完全等价，才把同一 bundle 改挂新键；
+     原 origin/几何元数据继续保留为渲染时快照，绝不按当前 layer 反推。 */
   useEffect(() => {
     const move = lastMoveCommitRef.current;
     if (!move) return;
     lastMoveCommitRef.current = null;
     if (!editingLayer || move.id !== editingLayer || move.scope !== dragScope) return;
-    const base = dragCache.current;
-    const sprite = dragLayerCache.current;
-    if (!base || !sprite || base.id !== editingLayer || sprite.id !== editingLayer) return;
-    if (dragBaseUri !== base.uri || dragSpriteUri !== sprite.uri) return;
-    dragCache.current = {...base, key: dragBaseKey};
-    dragLayerCache.current = {...sprite, key: dragBaseKey};
-  }, [dragBaseKey, editingLayer, dragScope, dragBaseUri, dragSpriteUri]);
+    const currentDesign = latest.current.design ?? design;
+    if (!currentDesign) return;
+    const cached = dragCache.current;
+    if (!cached || cached.id !== editingLayer || cached.scope !== dragScope) return;
+    if (!canUseBundleFor(cached, editingLayer, currentDesign)) {
+      dragCache.current = null;
+      dragLayerCache.current = null;
+      setDragBundle(null);
+      return;
+    }
+    const next = {...cached, key: dragBaseKey, activeKey: dragBaseKey};
+    dragCache.current = next;
+    dragLayerCache.current = next;
+    dragUriKeys.current = {base: dragBaseKey, sprite: dragBaseKey};
+    setDragBundle(next);
+  }, [dragBaseKey, editingLayer, dragScope, design, canUseBundleFor]);
 
-  /* FX-2716：空闲预热和临时拖动共用 1.5×（少 ~44% 像素），选中后很快铺好底图+真实切片，起手拖动/缩放不用等引擎。 */
-  const quickScreen = Math.max(canvasSize, Math.round(canvasSize * 1.5));
-
-  const preheatStillWanted = (uri: string | null, id: string, key: string) =>
-    Boolean(uri && !settleRef.current && editingLayerRef.current === id && dragBaseKeyRef.current === key && (dragIdRef.current === '' || dragIdRef.current === id));
-
-  /* 选中后空闲预热底图 + 贴图；同一元素缓存复用，键不匹配后台刷新一版。
-     FX-2691：只是换选中元素（设计稿 updatedAt 没变）时不再等 120ms；改样式后才让位 120ms，
-     避免和主预览抢同一个 WebView。 */
+  /* 选中后后台预热三件套；静止画面始终保留完整引擎整帧，未被选中拖动前绝不切换来源。 */
   useEffect(() => {
     const rev = design?.updatedAt ?? '';
     const designChanged = preheatDesignRevRef.current !== rev;
     preheatDesignRevRef.current = rev;
-    if (!editingLayer || dragging || settleDrag) return;
-    /* FX-2706：滑杆 live 期间不抢占引擎队列；松手提交（live 归零 / 新 design）后再立刻预热。 */
-    if (Date.now() - liveEditingAtRef.current < 450) return;
+    if (!editingLayer || dragging || settleDrag || !design) return;
     const id = editingLayer;
-    const baseReady = dragCache.current?.id === id && dragCache.current.key === dragBaseKey;
-    const layerReady = dragLayerCache.current?.id === id && dragLayerCache.current.key === dragBaseKey;
-    if (baseReady && layerReady) return;
-    /* FX-2657：选中后预热切片并把底图+切片在静止选中时就铺上，起手拖动不再「整帧→底图+切片」。
-       FX-2666：改为空闲再预热 —— 以前每次改样式（updatedAt 变）都在 0ms 同时再烘底图+切片
-       两张引擎图，和主预览抢同一个 WebView，连续点图标的 −/+ 时越点越慢。 */
+    const snapshotDesign = design;
     const timer = setTimeout(() => {
-      const gen = dragGate.begin(dragBaseKey);
-      let pending = (baseReady ? 0 : 1) + (layerReady ? 0 : 1);
-      if (pending > 0) dragPreheatRef.current = {id, key: dragBaseKey};
-      const doneOne = () => {
-        pending -= 1;
-        if (pending <= 0 && dragPreheatRef.current?.id === id && dragPreheatRef.current?.key === dragBaseKey) {
-          dragPreheatRef.current = null;
+      const currentDesign = latest.current.design ?? snapshotDesign;
+      if ((currentDesign?.updatedAt ?? '') !== (snapshotDesign.updatedAt ?? '')) return;
+      const cached = dragCache.current;
+      const key = snapshotKeyOf(snapshotDesign, id);
+      if (cached && cached.id === id && cached.scope === dragScope && canUseBundleFor(cached, id, snapshotDesign)) {
+        const next = {...cached, key, activeKey: key};
+        dragCache.current = next;
+        dragLayerCache.current = next;
+        dragUriKeys.current = {base: key, sprite: key};
+        if (dragBundleRef.current?.baseUri !== next.baseUri || dragBundleRef.current?.sliceUri !== next.sliceUri || dragBundleRef.current?.activeKey !== key || dragBundleRef.current?.id !== id) {
+          setDragBundle(next);
         }
-      };
-      /* 预渲染完成也写进 state：画布上隐藏挂载的 Image 立刻开始解码，
-         真正起手拖动时底图/切片已经解码完成，不会换 URI 才去加载而闪一下。 */
-      if (!baseReady) {
-        void renderDragBase(id, gen, dragBaseKey, quickScreen)
-          .then(uri => {
-            if (preheatStillWanted(uri, id, dragBaseKey)) {
-              /* FX-2716：预热结果晚到（已经起手拖动）时也要把键挂上，否则 resolveDragPlan 永远判 baseKey 不匹配，画面只剩选框在走。 */
-              dragUriKeys.current.base = dragBaseKey;
-              setDragBaseUri(uri);
-            }
-          })
-          .catch(() => {})
-          .finally(doneOne);
+        return;
       }
-      if (!layerReady) {
-        void renderDragLayer(id, gen, dragBaseKey, quickScreen)
-          .then(uri => {
-            if (preheatStillWanted(uri, id, dragBaseKey)) {
-              dragUriKeys.current.sprite = dragBaseKey;
-              setDragSpriteUri(uri);
-            }
-          })
-          .catch(() => {})
-          .finally(doneOne);
-      }
+      if (dragInflightRef.current?.id === id && dragInflightRef.current.key === key) return;
+      void startDragRender(id, snapshotDesign);
     }, designChanged ? 60 : 0);
     return () => clearTimeout(timer);
-  }, [editingLayer, dragging, settleDrag, dragBaseKey, design?.updatedAt, canvasSize, renderDragBase, renderDragLayer, dragGate]);
+  }, [editingLayer, dragging, settleDrag, dragBaseKey, design, dragScope, snapshotKeyOf, canUseBundleFor, startDragRender]);
 
   const startDrag = useCallback((id: string) => {
     setDragging(true);
     settleRef.current = false;
     setSettleDrag(null);
     dragIdRef.current = id;
-    /* 2026-12-19：拖动起点可能是一个刚按下的未选中元素（onSelect 和 onDragStart 同帧），
-       此时编辑层 state / dragBaseKey 还是旧值。键必须按「正在拖的这一层 id」算，
-       否则底图/切片缓存按旧键写入、新一帧按新键读取永远对不上，拖动时只剩选框在走。 */
-    const keyAtStart = dragKeyFor(id);
-    const base = dragCache.current;
-    const sprite = dragLayerCache.current;
-    /* 底图和透明切片必须同属当前设计键；旧帧只能在等待新图时整帧保留，
-       绝不能把旧资源当成当前切片叠到新底图上。 */
-    const baseUsable = Boolean(base && base.id === id && base.key === keyAtStart);
-    const spriteUsable = Boolean(sprite && sprite.id === id && sprite.key === keyAtStart);
-    setDragBaseUri(baseUsable ? (base as {uri: string}).uri : null);
-    setDragSpriteUri(spriteUsable ? (sprite as {uri: string}).uri : null);
-    dragUriKeys.current = {
-      base: baseUsable ? keyAtStart : '',
-      sprite: spriteUsable ? keyAtStart : '',
-    };
-    /* 同一拖动代次共享给底图与切片。分别 begin 会让后一个请求作废前一个。 */
-    const preheating = dragPreheatRef.current?.id === id && dragPreheatRef.current?.key === keyAtStart;
-    const gen = (!preheating && (!baseUsable || !spriteUsable)) ? dragGate.begin(keyAtStart) : null;
-    /* FX-2706：没预热到的临时拖动用 1.5×（少 ~44% 像素）先出底图/切片，起手更快。
-       FX-2716：quickScreen 与空闲预热共用，预热到一半起手时直接复用同一代次，不再重开一版。 */
-    if (!preheating && !baseUsable && gen !== null) {
-      void renderDragBase(id, gen, keyAtStart, quickScreen)
-        .then(uri => {
-          if (uri && dragGate.isCurrent(gen, keyAtStart) && dragIdRef.current === id && dragBaseKeyRef.current === keyAtStart) {
-            dragUriKeys.current.base = keyAtStart;
-            setDragBaseUri(uri);
-          }
-        })
-        .catch(() => {});
+    /* 拖动起点可能刚按下未选中元素（onSelect/onDragStart 同帧）：键必须按正在拖的 id 与当前不可变设计算。 */
+    const snapshotDesign = latest.current.design ?? design;
+    if (!snapshotDesign) return;
+    const keyAtStart = snapshotKeyOf(snapshotDesign, id);
+    const cached = dragCache.current;
+    if (cached && cached.id === id && cached.scope === dragScope && canUseBundleFor(cached, id, snapshotDesign)) {
+      const next = {...cached, key: keyAtStart, activeKey: keyAtStart};
+      dragCache.current = next;
+      dragLayerCache.current = next;
+      dragUriKeys.current = {base: keyAtStart, sprite: keyAtStart};
+      setDragBundle(next);
+      return;
     }
-    if (!preheating && !spriteUsable && gen !== null) {
-      void renderDragLayer(id, gen, keyAtStart, quickScreen)
-        .then(uri => {
-          if (uri && dragGate.isCurrent(gen, keyAtStart) && dragIdRef.current === id && dragBaseKeyRef.current === keyAtStart) {
-            dragUriKeys.current.sprite = keyAtStart;
-            setDragSpriteUri(uri);
-          }
-        })
-        .catch(() => {});
-    }
-  }, [canvasSize, dragKeyFor, dragGate, renderDragBase, renderDragLayer]);
+    /* 缓存不可证明等价：立即撤下旧画面，保持完整整帧，避免错误底图/切片错位；后台重新生成新 bundle。 */
+    setDragBundle(null);
+    dragCache.current = null;
+    dragLayerCache.current = null;
+    dragUriKeys.current = {base: '', sprite: ''};
+    void startDragRender(id, snapshotDesign);
+  }, [design, snapshotKeyOf, dragScope, canUseBundleFor, startDragRender]);
 
   const cancelDrag = useCallback(() => {
     dragGate.invalidate();
+    dragInflightRef.current = null;
     dragPreheatRef.current = null;
     dragIdRef.current = '';
     settleRef.current = false;
-    dragUriKeys.current = {base: '', sprite: ''};
+    settleFromKeyRef.current = '';
     setDragging(false);
     setSettleDrag(null);
-    /* FX-2657：点一下没拖动也会走 cancel（以前会把已预热好的底图/切片清空，
-       下一次拖动又退回「框先跑、元素后到」）；当前层缓存仍匹配就直接恢复。 */
     const id = editingLayerRef.current;
-    const key = id ? dragKeyFor(id) : '';
-    const base = dragCache.current;
-    const sprite = dragLayerCache.current;
-    const baseOk = Boolean(id && key && base && base.id === id && base.key === key);
-    const spriteOk = Boolean(id && key && sprite && sprite.id === id && sprite.key === key);
-    if (baseOk && spriteOk) {
+    const snapshotDesign = latest.current.design ?? design;
+    const key = id && snapshotDesign ? snapshotKeyOf(snapshotDesign, id) : '';
+    const cached = dragCache.current;
+    if (id && snapshotDesign && key && cached && cached.id === id && cached.scope === dragScope && canUseBundleFor(cached, id, snapshotDesign)) {
+      const next = {...cached, key, activeKey: key};
+      dragCache.current = next;
+      dragLayerCache.current = next;
       dragUriKeys.current = {base: key, sprite: key};
-      setDragBaseUri((base as {uri: string}).uri);
-      setDragSpriteUri((sprite as {uri: string}).uri);
+      setDragBundle(next);
     } else {
-      setDragBaseUri(null);
-      setDragSpriteUri(null);
+      dragCache.current = null;
+      dragLayerCache.current = null;
+      dragUriKeys.current = {base: '', sprite: ''};
+      setDragBundle(null);
     }
-  }, [dragGate, dragKeyFor]);
+  }, [dragGate, design, snapshotKeyOf, dragScope, canUseBundleFor]);
 
   const endDrag = useCallback((dx: number, dy: number) => {
     settleFromKeyRef.current = dragBaseKeyRef.current;
     settleRef.current = true;
     setSettleDrag({dx, dy});
     setDragging(false);
-    /* 底图先留着：等整张新图回来再撤，避免松手瞬间跳回旧位置。 */
+    /* 底图/切片先留着：等真实新整帧解码上屏后再原子撤销，松手瞬间不回跳旧位置。 */
   }, []);
 
-  /* 拖动期画面服务 = 底图 + 真实切片；缺切片保留完整上一帧并明确等待，绝不矢量重画。
-     真正切换必须等「底图已解码 + 切片已解码」同时成立：之前整帧继续显示，不换未解码的 URI。 */
+  /* 拖动期唯一可视化来源：Bundle；缺底图/切片/上层解码时 dragVisualReady=false，
+     EditorCanvas 会冻结手势画面（选框也不单独跑），静止仍是完整整帧。 */
   const dragActive = Boolean((dragging || settleDrag) && editingLayer);
-  /* FX-2657：静止选中且底图+切片都已解码时，就直接用「底图(不含选中层) + 选中层真实切片」显示。
-     它与引擎整帧逐像素一致，却让拖动/改尺寸起手时零切换、零闪烁；切片没准备好时仍显示整帧。 */
-  const idleSliceReady = Boolean(
-    !dragActive && editingLayer && !previewOverride &&
-    dragBaseUri && dragSpriteUri &&
-    dragUriKeys.current.base === dragBaseKey &&
-    dragUriKeys.current.sprite === dragBaseKey &&
-    dragBaseDecodedUri === dragBaseUri &&
-    spriteDecodedUri === dragSpriteUri,
-  );
-  /* 滑杆 onLive 实时改尺寸/位置：新引擎帧还没回来时，继续用上一份已解码的「底图 + 切片」，
-     由 EditorCanvas 按新旧几何差即时缩放，做到松手前就看得到大小变化（不再等 80ms+ 的整帧）。 */
-  const liveHoldActive = Boolean(
-    !dragActive && editingLayer && !previewOverride && !previewUri &&
-    Date.now() - liveEditingAtRef.current < 450 &&
-    dragBaseUri && dragSpriteUri &&
-    dragCache.current?.id === editingLayer && dragLayerCache.current?.id === editingLayer &&
-    dragCache.current?.uri === dragBaseUri && dragLayerCache.current?.uri === dragSpriteUri &&
-    dragBaseDecodedUri === dragBaseUri && spriteDecodedUri === dragSpriteUri,
-  );
-  const slicePlanActive = Boolean(editingLayer && (dragging || settleDrag || idleSliceReady || liveHoldActive));
+  const slicePlanActive = Boolean(editingLayer && (dragging || settleDrag));
   const dragPlan = resolveDragPlan({
     active: slicePlanActive,
     currentFrameUri: previewUri ?? fallbackPreviewUri,
-    currentKey: dragging || !settleDrag
-      ? (liveHoldActive ? (dragCache.current?.key || dragBaseKey) : dragBaseKey)
-      : (dragUriKeys.current.base || dragBaseKey),
-    baseKey: dragUriKeys.current.base,
-    baseUri: dragBaseUri,
-    spriteKey: dragUriKeys.current.sprite,
-    spriteUri: dragSpriteUri,
+    currentKey: dragging || !settleDrag ? dragBaseKey : (dragBundle?.key || dragBaseKey),
+    baseKey: dragBundle?.key ?? '',
+    baseUri: dragBundle?.baseUri ?? null,
+    spriteKey: dragBundle?.key ?? '',
+    spriteUri: dragBundle?.sliceUri ?? null,
   });
+  /* 已解码且对应当前设计键的完整 bundle：静止选中时就提前把手势内容锁置 1，
+     起手第一帧不再等 React 回写 dragging 状态，避免开头卡顿/跳跃。 */
+  const dragBundleReady = Boolean(
+    dragBundle &&
+    editingLayer &&
+    dragBundle.id === editingLayer &&
+    dragBundle.key === dragBaseKey &&
+    dragBaseDecodedUri === dragBundle.baseUri &&
+    spriteDecodedUri === dragBundle.sliceUri &&
+    (!dragBundle.overUri || dragOverDecodedUri === dragBundle.overUri) &&
+    Number(dragBundle.meta?.alphaPixels) > 0,
+  );
   const dragVisualReady = Boolean(
     slicePlanActive &&
+    dragBundleReady &&
     dragPlan.surface === 'engine-drag-base' &&
     dragPlan.uri &&
     dragPlan.sprite &&
-    dragBaseDecodedUri === dragPlan.uri &&
-    spriteDecodedUri === dragPlan.sprite,
+    dragPlan.uri === dragBundle?.baseUri &&
+    dragPlan.sprite === dragBundle?.sliceUri,
   );
   const canvasRenderUri = dragActive ? dragPlan.uri : (previewUri ?? fallbackPreviewUri ?? initialCoverUri);
   const canvasFrameWaiting = dragActive ? dragPlan.waiting : previewDrawPlan.waiting;
-  /* 静止时也把预渲染的切片传给 EditorCanvas 隐藏挂载解码；拖动期优先用本帧合法的切片。 */
-  const canvasSpriteUri = dragActive ? (dragPlan.sprite ?? dragSpriteUri) : dragSpriteUri;
+  /* 切片只在拖动/松手 settle 期间作为可见覆盖层；静止时仅隐藏挂载预解码（透明 opacity=0），
+     完整预览像素完全不变。 */
+  const canvasSpriteUri = dragBundle?.sliceUri ?? null;
+  const canvasSpriteMeta = dragBundle ? {
+    uri: dragBundle.sliceUri,
+    layerId: dragBundle.id,
+    x: Number(dragBundle.meta?.origin?.x ?? 0.5),
+    y: Number(dragBundle.meta?.origin?.y ?? 0.5),
+    w: Number(dragBundle.meta?.origin?.w ?? 0.3),
+    h: Number(dragBundle.meta?.origin?.h ?? 0.12),
+    scale: Number(dragBundle.meta?.origin?.scale ?? 1),
+    rotation: Number(dragBundle.meta?.origin?.rotation ?? 0),
+    fontSize: Number(dragBundle.meta?.origin?.fontSize ?? 0),
+    screen: Number(dragBundle.meta?.origin?.screen ?? dragScreen),
+  } : undefined;
 
-  /* 只有「修改后设计键」的真实整帧解码上屏（paintedPreviewUri）之后，才撤掉松手后的底图+切片。
-     只认 JS 收到 dataUrl 的话，安卓 Image 换 URI 时会先空一帧 → 松手闪一下。 */
+  /* 松手后等「修改后设计的真实整帧解码上屏」再撤临时合成；纯位移且快照摘要等价时保留 bundle 供下一次零等待。 */
   useEffect(() => {
-    if (dragging || !settleDrag || !previewUri) return;
-    if (paintedPreviewUri !== previewUri) return;
+    if (dragging || !settleDrag) return;
+    if (!previewUri || paintedPreviewUri !== previewUri) return;
     if (!settleFromKeyRef.current || dragBaseKey === settleFromKeyRef.current) return;
-    /* FX-2691：纯位移提交后缓存已改挂到新键，底图+切片仍然逐像素正确 —— 保留它们直接进入
-       静止态，下一次拖动零等待；改尺寸/改样式/换层仍然撤掉等新切片。 */
-    const base = dragCache.current;
-    const sprite = dragLayerCache.current;
+    const currentDesign = latest.current.design ?? design;
+    const cached = dragCache.current;
     const reusableMove = Boolean(
-      editingLayer && base && sprite
-      && base.id === editingLayer && sprite.id === editingLayer
-      && base.key === dragBaseKey && sprite.key === dragBaseKey
-      && dragBaseUri === base.uri && dragSpriteUri === sprite.uri,
+      editingLayer && currentDesign && cached
+      && cached.id === editingLayer && cached.scope === dragScope
+      && canUseBundleFor(cached, editingLayer, currentDesign),
     );
     settleRef.current = false;
     settleFromKeyRef.current = '';
     dragIdRef.current = '';
     setSettleDrag(null);
-    if (reusableMove) {
+    if (reusableMove && cached) {
+      const next = {...cached, key: dragBaseKey, activeKey: dragBaseKey};
+      dragCache.current = next;
+      dragLayerCache.current = next;
       dragUriKeys.current = {base: dragBaseKey, sprite: dragBaseKey};
+      setDragBundle(next);
     } else {
+      dragCache.current = null;
+      dragLayerCache.current = null;
       dragUriKeys.current = {base: '', sprite: ''};
-      setDragBaseUri(null);
-      setDragSpriteUri(null);
+      setDragBundle(null);
     }
-  }, [dragging, settleDrag, previewUri, previewKey, dragBaseKey, paintedPreviewUri, editingLayer, dragBaseUri, dragSpriteUri]);
+  }, [dragging, settleDrag, previewUri, previewKey, dragBaseKey, paintedPreviewUri, editingLayer, dragScope, design, canUseBundleFor]);
+
+  /* 无实际设计变化导致 dragBaseKey 没变时，下一帧自动退出 settle，防止等待一张永远不来的整帧。 */
+  useEffect(() => {
+    if (!settleDrag || dragging) return;
+    if (dragBaseKey !== settleFromKeyRef.current) return;
+    let raf: number | null = null;
+    const schedule = () => {
+      if (typeof requestAnimationFrame === 'function') {
+        raf = requestAnimationFrame(() => {
+          if (!settleRef.current) return;
+          if (dragBaseKeyRef.current !== settleFromKeyRef.current) return;
+          settleRef.current = false;
+          settleFromKeyRef.current = '';
+          dragIdRef.current = '';
+          setSettleDrag(null);
+        });
+      }
+    };
+    schedule();
+    return () => {
+      if (raf != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf);
+    };
+  }, [settleDrag, dragging, dragBaseKey]);
 
   /* FX-2658：控件槽多页时后台顺序预取其它页整帧（只入缓存，不切当前画面），
      点右下角「下一页」直接命中缓存，不再出现加载转圈。 */
@@ -3188,8 +3391,7 @@ export function WizardScreen() {
     settleRef.current = false;
     setDragging(false);
     setSettleDrag(null);
-    setDragBaseUri(null);
-    setDragSpriteUri(null);
+    setDragBundle(null);
   }, [previewScopeKey, dragGate]);
 
   /* FX-2622：停在第 7 步（息屏样式）时按第 8 步同一份默认时间/场景/画布预渲染；
@@ -3450,7 +3652,12 @@ export function WizardScreen() {
                 handles={handles}
                 contentProvider={previewDrawPlan.contentProvider}
                 dragSpriteUri={canvasSpriteUri}
+                dragSpriteMeta={canvasSpriteMeta}
                 dragSpriteActive={dragVisualReady}
+                dragContentReady={dragBundleReady}
+                dragOverUri={dragOverUri}
+                dragOverActive={dragVisualReady}
+                onDragOverDecoded={setDragOverDecodedUri}
                 settleActive={Boolean(settleDrag)}
                 snap={snapOn}
                 onSpriteDecoded={setSpriteDecodedUri}
@@ -3461,6 +3668,7 @@ export function WizardScreen() {
                 onChange={handleCanvasChange}
               />
             ) : null}
+            {/* FX-2751：上层透明图已收进 EditorCanvas 内部（切片之上、选框/把手之下），不再作为外部兄弟节点盖住把手。 */}
             {photoEnabled && !aodShowElements && activePhotoUri ? (
               <View pointerEvents="none" style={[StyleSheet.absoluteFillObject, {borderRadius: canvasSize / 2, overflow: 'hidden'}]}>
                 {(() => {

@@ -28,6 +28,7 @@ import type {RenderDesignPayload} from '../../../engine/bridge';
 import {materializePaintedGlyphLayers} from './paintedGlyphs';
 import {applyNestedOfficialFontSizesToPreview} from '../../../editor-core/officialFontSizing.mjs';
 import {slotIconKey, mimeOfPath, filePathOfUri, extOfUri} from '../../../../../src/watchfaces/editor/ResourceResolver.mjs';
+import {designWithLayerPart, DRAG_PART} from '../../../editor-core/DragLayerCompose.mjs';
 
 const MIME: Record<string, string> = {
   png: 'image/png',
@@ -231,24 +232,9 @@ type SourceWizardOptions = {
 function isolateDesignLayer(designObj: Record<string, any>, layerId: string): Record<string, any> {
   const id = String(layerId || '').trim();
   if (!id) return designObj;
-  /* 日期图层在 designFromEditor 里会拆成 <id>-month / -day / -weekday / -litN 多个组件，
-     只按精确 id 过滤会让日期图层拖动切片整张空白；这里把同一图层的派生组件一并保留。 */
-  const keep = (item: any) => Boolean(item) && componentBelongsToLayer(item.id, id);
-  const out: Record<string, any> = {
-    ...designObj,
-    components: (Array.isArray(designObj.components) ? designObj.components : []).filter(keep),
-  };
-  if (designObj.modeOverrides && typeof designObj.modeOverrides === 'object') {
-    const mo: Record<string, any> = {...designObj.modeOverrides};
-    if (mo.aod && typeof mo.aod === 'object') {
-      mo.aod = {...mo.aod, components: (Array.isArray(mo.aod.components) ? mo.aod.components : []).filter(keep)};
-    }
-    out.modeOverrides = mo;
-  }
-  for (const key of ['sprites', 'backgroundElements', 'nativeData']) {
-    if (Array.isArray(designObj[key])) out[key] = designObj[key].filter(keep);
-  }
-  return out;
+  /* FX-2751：不 filter 组件/数组 —— 过滤会改变数组索引（componentOfLayer 的 z 与默认 id 都按索引），
+     导致切片里的派生日期/文本重新走第一项布局。统一只切 visible，长度/顺序/z 全部保留。 */
+  return designWithLayerPart(designObj, id, DRAG_PART.ONLY, {transparent: false});
 }
 
 const TRANSPARENT_BG = {color: '#00000000', opacity: 0, imageId: null, gradient: null};
@@ -285,7 +271,6 @@ function sourceBaseKeyOf(screen: number, options: SourceWizardOptions): string {
     options.controlPage || '',
     options.dropBackground ? '1' : '0',
     options.dropAodBackground ? '1' : '0',
-    options.transparentBackground ? '1' : '0',
     options.backgroundOnly ? '1' : '0',
     options.aodWallpaperOnly ? '1' : '0',
   ].join('|');
@@ -471,10 +456,7 @@ async function buildSourceBackedBase(
   if (options.dropBackground) {
     hybrid.background = {...(hybrid.background || {}), color: '#000000', opacity: 1, imageId: null, dataUri: undefined, zoom: 1, offsetX: 0, offsetY: 0};
   }
-  if (options.transparentBackground) {
-    hybrid.background = {color: '#00000000', opacity: 0, imageId: null, gradient: null};
-    hybrid.modeOverrides = undefined;
-  }
+  /* FX-2751：透明底只改最终 view，不改共享的源解析底稿，保证整帧/底图/切片共用同一份快照。 */
   if (options.backgroundOnly) {
     hybrid.components = [];
     if (hybrid.modeOverrides?.aod) hybrid.modeOverrides = {...hybrid.modeOverrides, aod: {...hybrid.modeOverrides.aod, components: []}};
@@ -602,17 +584,8 @@ async function buildSourceBackedWizardPayload(
   let resolvedDesign = base.resolvedDesign;
   const excludeId = options.excludeLayerId ? String(options.excludeLayerId) : '';
   if (excludeId) {
-    /* FX-2691：简易日期在引擎里拆成 <id>-month/-day/-weekday/-litN；只隐藏同名组件会漏掉
-       派生组件，底图仍带着旧位置的日期（拖动时看起来就是「元素没跟过来」）。同一规则收敛到
-       componentBelongsToLayer。 */
-    const hide = (list: any[]) => (Array.isArray(list) ? list.map((c) => componentBelongsToLayer(c?.id, excludeId) ? {...c, visible: false} : c) : list);
-    resolvedDesign = {
-      ...resolvedDesign,
-      components: hide(resolvedDesign.components || []),
-      ...(resolvedDesign.modeOverrides?.aod
-        ? {modeOverrides: {...resolvedDesign.modeOverrides, aod: {...resolvedDesign.modeOverrides.aod, components: hide(resolvedDesign.modeOverrides.aod.components || [])}}}
-        : null),
-    };
+    /* FX-2691/FX-2751：派生组件（日期拆分等）也属于该层；只切 visible 不删数组项，保持索引、z 与布局基准。 */
+    resolvedDesign = designWithLayerPart(resolvedDesign, excludeId, DRAG_PART.EXCLUDE, {transparent: false});
   }
   /* 2026-12-19：AOD 拖动切片也必须走 AOD 视图；transparent 只在 AOD 投影之后再清底/模式覆盖。 */
   let view: Record<string, any> = options.aod ? aodPreviewDesign(resolvedDesign) : resolvedDesign;
@@ -623,9 +596,11 @@ async function buildSourceBackedWizardPayload(
   if (pageInfo.pages.length && Array.isArray(view.components)) {
     view = {...view, components: applyControlSlotPageToComponents(view.components, options.controlPage, controlOptions)};
   }
-  if (options.onlyLayerId) view = isolateDesignLayer(view, String(options.onlyLayerId));
+  if (options.onlyLayerId) view = designWithLayerPart(view, String(options.onlyLayerId), DRAG_PART.ONLY, {transparent: false});
   const onlyId = options.onlyLayerId ? String(options.onlyLayerId) : '';
-  const pickLayer = (layer: any) => !onlyId || String(layer?.id ?? '') === onlyId;
+  /* FX-2751：同一快照的整帧/底图/切片共用全量素材与字体，不再按选中层裁剪 assetLayers/fonts，
+     否则底图和切片可能因缺字体/图标而退化成另一套排版。 */
+  const pickLayer = (_layer: any) => true;
   const designObj = view as Record<string, any>;
   const designText = JSON.stringify(designObj);
   const allAssets: Record<string, string[]> = {};
@@ -799,9 +774,7 @@ export async function buildWizardPayload(
      hiddenBase，follow 分支把 excludeLayerId 放过了，底图里旧元素留在原位。 */
   const layers = backgroundOnly
     ? []
-    : (design.layers ?? []).filter(
-        layer => layer && !componentBelongsToLayer(layer.id, excludedId),
-      );
+    : (design.layers ?? []).filter(layer => layer);
   /**
    * 2026-12-15（站长）：「第 5 步只该显示息屏壁纸；息屏有元素才显示元素。」
    *
@@ -814,13 +787,13 @@ export async function buildWizardPayload(
   const customAod = design.aod?.mode === 'custom';
   const aodPreviewLayers =
     !backgroundOnly && !options.aodWallpaperOnly && customAod ? design.aod?.layers ?? [] : [];
-  const visibleAod = aodPreviewLayers.filter(layer => layer && !componentBelongsToLayer(layer.id, excludedId));
+  const visibleAod = aodPreviewLayers.filter(layer => layer);
   const aodIds = new Set(visibleAod.map(layer => layer.id));
   /* V2-14：只有 mode==='custom' 才是「独立息屏布局」；mode==='follow'（继承亮屏）不能把
      全部亮屏层标成 visible:false 当成自定义稿，否则「继承」预览变成空黑屏，和编译（无覆盖=继承）分叉。 */
   const hiddenBase = options.aod && !backgroundOnly && customAod
     ? (design.layers ?? [])
-        .filter(layer => layer && !componentBelongsToLayer(layer.id, excludedId) && !aodIds.has(layer.id))
+        .filter(layer => layer && !aodIds.has(layer.id))
         .map(layer => ({...layer, visible: false}))
     : [];
   const aodSource = backgroundOnly
@@ -858,15 +831,13 @@ export async function buildWizardPayload(
     : options.aod
       ? [...layers, ...aodLayers]
       : [...layers];
-  /* 拖动切片只带选中图层的图片/图标/字体素材，避免每次选中都把整只表盘的资产塞进 WebView。 */
-  const assetLayers = onlyId
-    ? assetLayersAll.filter(layer => layer && String((layer as {id?: string}).id ?? '') === onlyId)
-    : assetLayersAll;
+  /* FX-2751：底图/切片/整帧共用同一套素材与字模（不因 onlyId 裁掉其它层资源）。 */
+  const assetLayers = assetLayersAll;
   /* FX-2704：预览息屏的官方字模/字体样式取「息屏自己的层」。
      以前 custom AOD 把亮屏层也一起送进 layerOfficialFontEntries，同 id 时亮屏的官方字模
      会留在表里 → 息屏换字模/换字体预览不生效；这里按当前模式只取真正参与绘制的层。 */
   const fontSourceLayers = options.aod && customAod
-    ? aodLayers.filter(layer => layer && (!onlyId || String((layer as {id?: string}).id ?? '') === onlyId))
+    ? aodLayers.filter(layer => layer)
     : assetLayers;
 
   const assets: Record<string, string[]> = {};
@@ -993,7 +964,8 @@ export async function buildWizardPayload(
       components: applyControlSlotPageToComponents(renderDesign.components, options.controlPage, {masterWidth: 800, sourceScreen: 466}),
     };
   }
-  if (options.onlyLayerId) renderDesign = isolateDesignLayer(renderDesign, String(options.onlyLayerId));
+  if (excludedId) renderDesign = designWithLayerPart(renderDesign, excludedId, DRAG_PART.EXCLUDE, {transparent: false});
+  if (options.onlyLayerId) renderDesign = designWithLayerPart(renderDesign, String(options.onlyLayerId), DRAG_PART.ONLY, {transparent: false});
   /* 2026-12-15（站长：导入 SLENDER 进简易编辑器时间/日期完全错位铺开）：
      officialFonts 的帧尺寸是按源稿母版（importMeta.sourceConfig.screen，官方模板通常是 800）
      来的；以前这里写死 466，引擎把每帧又乘 800/466≈1.716 倍，字模大一圈互相压住。
