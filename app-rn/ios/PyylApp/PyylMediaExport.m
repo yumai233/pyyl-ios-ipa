@@ -133,6 +133,35 @@ RCT_EXPORT_METHOD(saveFile:(NSString *)sourcePath
   });
 }
 
+#pragma mark - 开发者模式「记录模式」：分享录屏日志文件
+
+RCT_EXPORT_METHOD(shareFile:(NSString *)sourcePath
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSString *path = [sourcePath stringByReplacingOccurrencesOfString:@"file://" withString:@""];
+    if (!path.length || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+      reject(@"MEDIA_SHARE_MISSING", @"日志文件不存在", nil);
+      return;
+    }
+    NSURL *url = [NSURL fileURLWithPath:path];
+    UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+    UIViewController *top = UIApplication.sharedApplication.keyWindow.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    if (!top) {
+      reject(@"MEDIA_SHARE_NO_UI", @"找不到当前页面", nil);
+      return;
+    }
+    if (vc.popoverPresentationController) {
+      vc.popoverPresentationController.sourceView = top.view;
+      vc.popoverPresentationController.sourceRect = CGRectMake(top.view.bounds.size.width / 2.0, top.view.bounds.size.height / 2.0, 1, 1);
+    }
+    [top presentViewController:vc animated:YES completion:nil];
+    resolve(@{@"shared": @YES});
+  });
+}
+
 #pragma mark - P0 FX-2727 平台压缩能力（后台 zlib + 相册照片优化副本）
 
 static NSString *PyylSha256Hex(NSData *data) {

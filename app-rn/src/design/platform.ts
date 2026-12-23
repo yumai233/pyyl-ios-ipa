@@ -17,6 +17,7 @@ import {radius} from './tokens';
  */
 export const isAndroid = Platform.OS === 'android';
 export const isIOS = !isAndroid;
+export const osVersion = String(Platform.Version ?? '');
 /** Android 11 及以下：系统定位关着时 BLE 扫描不返回任何设备（业务差异，不是视觉）。 */
 export const isOldAndroid = isAndroid && Number(Platform.Version) < 31;
 

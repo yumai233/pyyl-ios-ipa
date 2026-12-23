@@ -42,6 +42,7 @@ import {useAccount} from '../../app/providers/AccountProvider';
 import {openLoginPrompt} from '../../app/loginPrompt';
 import {mark} from '../../app/breadcrumb';
 import {trackInstallStep} from '../../app/appStats';
+import {traceFunction} from '../../app/recorder/recorder';
 import {getDraft, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
 import {linkPublishedDraft} from '../../data/local/publishedLinks';
 import {takePendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
@@ -1248,6 +1249,7 @@ export function WizardScreen() {
 
   const patchLayer = useCallback(
     (id: string, patch: Partial<Layer>, scope: 'light' | 'aod', record: boolean) => {
+      traceFunction('WizardScreen.patchLayer', {id, scope, record, keys: Object.keys(patch || {})});
       /* FX-2706：live 拖动与提交分开记账 —— 只有松手/点按提交才恢复「2 次立刻存」。 */
       liveEditingAtRef.current = record ? 0 : Date.now();
       /* 2026-12-15（站长：加前景图/后景图后显示空白/回退）：相册选图是异步回调，
@@ -1363,6 +1365,7 @@ export function WizardScreen() {
   }, [controlPagesInfo, currentControlPage]);
 
   const undo = () => {
+    traceFunction('WizardScreen.undo');
     const prev = history[history.length - 1];
     if (!prev || !design) return;
     setHistory(h => h.slice(0, -1));
@@ -1371,6 +1374,7 @@ export function WizardScreen() {
   };
 
   const redo = () => {
+    traceFunction('WizardScreen.redo');
     const nextDesign = future[0];
     if (!nextDesign || !design) return;
     setFuture(f => f.slice(1));
@@ -3072,6 +3076,7 @@ export function WizardScreen() {
 
   /* 画布提交：先判纯位移；无实际变化时立即退出 settle，避免 settleDrag 卡死。 */
   const handleCanvasChange = useCallback((id: string, patch: Partial<Pick<Layer, 'x' | 'y' | 'scale' | 'rotation' | 'w' | 'h' | 'fontSize'>>) => {
+    traceFunction('WizardScreen.handleCanvasChange', {id, ...patch});
     const cur = latest.current.design ?? design;
     let pureMove = false;
     let changed = true;
@@ -3122,6 +3127,7 @@ export function WizardScreen() {
   const startDragRenderRef = useRef(startDragRender);
   startDragRenderRef.current = startDragRender;
   const handleCanvasSelect = useCallback((id: string | null) => {
+    traceFunction('WizardScreen.handleCanvasSelect', {id});
     editingLayerRef.current = id;
     if (id) {
       const snapshotDesign = latest.current.design;
@@ -3190,6 +3196,7 @@ export function WizardScreen() {
   }, [editingLayer, dragging, settleDrag, dragBaseKey, design, dragScope, snapshotKeyOf, canUseBundleFor, startDragRender]);
 
   const startDrag = useCallback((id: string) => {
+    traceFunction('WizardScreen.startDrag', {id});
     setDragging(true);
     settleRef.current = false;
     settleSessionKeyRef.current = '';
@@ -3217,6 +3224,7 @@ export function WizardScreen() {
   }, [design, snapshotKeyOf, dragScope, canUseBundleFor, startDragRender]);
 
   const cancelDrag = useCallback(() => {
+    traceFunction('WizardScreen.cancelDrag');
     dragGate.invalidate();
     dragInflightRef.current = null;
     dragPreheatRef.current = null;
@@ -3245,6 +3253,7 @@ export function WizardScreen() {
   }, [dragGate, design, snapshotKeyOf, dragScope, canUseBundleFor]);
 
   const endDrag = useCallback((dx: number, dy: number) => {
+    traceFunction('WizardScreen.endDrag', {dx, dy});
     settleFromKeyRef.current = dragBaseKeyRef.current;
     settleSessionKeyRef.current = dragBundleRef.current?.key || dragBaseKeyRef.current;
     settleRef.current = true;

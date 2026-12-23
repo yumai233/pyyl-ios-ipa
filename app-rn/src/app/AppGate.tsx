@@ -9,6 +9,7 @@ import {RootNavigator} from './navigation/RootNavigator';
 import {appLinking} from './navigation/linking';
 import {setCrashRoute} from './crashLog';
 import {setStatsAppVersion, trackAppLaunch, trackAppLaunchDone, noteAppPage, noteAppForegroundChange} from './appStats';
+import {recordScreen} from './recorder/recorder';
 import {OnboardingScreen} from '../features/onboarding/OnboardingScreen';
 import {watchConnection} from '../ble/connection';
 import {auth} from '../ble/auth';
@@ -274,7 +275,9 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
       onReady={() => {
         try {
           const r = navRef.current?.getCurrentRoute?.();
-          noteAppPage(String(r?.name || 'Home'));
+          const name = String(r?.name || 'Home');
+          noteAppPage(name);
+          recordScreen(name);
         } catch {
           /* 忽略 */
         }
@@ -286,6 +289,7 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
           if (name) {
             setCrashRoute(name);
             noteAppPage(name);
+            recordScreen(name);
           }
         } catch {
           /* 忽略 */

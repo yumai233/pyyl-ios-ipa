@@ -23,6 +23,8 @@ import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
 import {enforceCacheLimit, getCacheLimitMb} from '../../data/local/cachePolicy';
 import {photoDataUrl} from '../editor/panels/photoData';
 import {readShowFullEditor, writeShowFullEditor} from '../../data/local/uiPrefs';
+import {getRecorderState, setRecordModeEnabled, subscribeRecorder} from '../../app/recorder/recorder';
+import {useSyncExternalStore} from 'react';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -40,6 +42,7 @@ export function SettingsScreen({version}: {version: string}) {
   const [usage, setUsage] = useState({files: 0, bytes: 0});
   const [devOpen, setDevOpen] = useState(false);
   const [showFullEditor, setShowFullEditor] = useState(false);
+  const recorderState = useSyncExternalStore(subscribeRecorder, getRecorderState, getRecorderState);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
   const [guide, setGuide] = useState(false);
   const [showLicenses, setShowLicenses] = useState(false);
@@ -155,6 +158,26 @@ export function SettingsScreen({version}: {version: string}) {
             仅在当前设置页临时可见；离开设置后会重新隐藏。
           </Text>
           <View style={styles.devCard}>
+            <View style={styles.devRowItem}>
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
+                  记录模式
+                </Text>
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
+                  开启后屏幕出现悬浮小球：点小球开始录制，显示红色手指轨迹并保存触摸与函数调用日志
+                </Text>
+              </View>
+              <Switch
+                value={recorderState.enabled}
+                onValueChange={next => {
+                  void setRecordModeEnabled(next).catch(() => {});
+                  toast.show(next ? '记录模式已开启，点屏幕上的小球开始录制' : '记录模式已关闭', 'ok');
+                }}
+                trackColor={{false: colors.line, true: colors.accent}}
+                thumbColor="#FFFFFF"
+                accessibilityLabel="记录模式"
+              />
+            </View>
             <View style={styles.devRowItem}>
               <View style={styles.devRowMeta}>
                 <Text variant="secondary" weight="700" style={styles.devRowTitle}>
