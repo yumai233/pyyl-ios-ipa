@@ -1,4 +1,4 @@
-name: ios-build-unsigned-dev-14
+name: ios-build-unsigned-dev-15
 
 # ============================================================================
 # 仅开发验证：未签名 Release iOS IPA（CODE_SIGNING_ALLOWED=NO）。
@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
