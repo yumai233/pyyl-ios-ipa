@@ -13,6 +13,8 @@
  */
 import {API_BASE} from '../remote/RemoteMarketRepository';
 import {downloadBytesWithProgress, type DownloadResult} from './downloadBytes';
+import {encodeBase64, decodeBase64} from './base64';
+import {sha256Hex} from '../../engine/sha256';
 
 type ProgressListener = (ratio: number | null) => void;
 type DownloadJob = {
@@ -23,10 +25,81 @@ type DownloadJob = {
 const CACHE_TTL_MS = 60_000;
 const CACHE_MAX_ENTRIES = 16;
 const CACHE_MAX_BYTES = 24 * 1024 * 1024;
+/* 落盘缓存：安装后再点改编、或重启 App 后再打开同一作品，直接复用已经下载过的源包。
+   有 packageSha256 时先验哈希；作者更新后目录里的哈希变化会自然失效并重新下载。 */
+const DISK_CACHE_MAX_FILES = 8;
 
 const inflight = new Map<string, DownloadJob>();
-const cache = new Map<string, {bytes: Uint8Array; at: number}>();
+const cache = new Map<string, {bytes: Uint8Array; at: number; sha: string}>();
 let cacheBytes = 0;
+let diskCacheDirReady = false;
+
+function diskFs(): any {
+  try {
+    /* 延迟 require：单元测试环境没有原生 FS 模块，不能因为缓存功能把整条下载路径带崩。 */
+    return require('react-native-fs');
+  } catch {
+    return null;
+  }
+}
+
+function diskCacheDir(): string {
+  const fs = diskFs();
+  const base = fs?.CachesDirectoryPath || fs?.TemporaryDirectoryPath || '';
+  return base ? `${base}/design-packages` : '';
+}
+
+function diskCacheBase(key: string): string {
+  const dir = diskCacheDir();
+  if (!dir) return '';
+  const safe = String(key || '').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
+  return safe ? `${dir}/${safe}` : '';
+}
+
+async function readDiskCache(key: string, expectedSha?: string): Promise<Uint8Array | null> {
+  try {
+    const base = diskCacheBase(key);
+    const fs = diskFs();
+    if (!base || !fs?.exists) return null;
+    if (!(await fs.exists(`${base}.zip`))) return null;
+    const b64 = await fs.readFile(`${base}.zip`, 'base64');
+    if (!b64) return null;
+    const bytes = decodeBase64(b64);
+    if (!bytes?.length) return null;
+    const sha = sha256Hex(bytes);
+    if (expectedSha && sha !== expectedSha.toLowerCase()) return null;
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+async function writeDiskCache(key: string, bytes: Uint8Array): Promise<void> {
+  try {
+    const dir = diskCacheDir();
+    const base = diskCacheBase(key);
+    const fs = diskFs();
+    if (!dir || !base || !bytes?.length || !fs?.writeFile) return;
+    if (!diskCacheDirReady) {
+      if (fs.exists && !(await fs.exists(dir)) && fs.mkdir) await fs.mkdir(dir);
+      diskCacheDirReady = true;
+    }
+    await fs.writeFile(`${base}.zip`, encodeBase64(bytes), 'base64');
+    try {
+      const names = await fs.readDir(dir);
+      const zips = names
+        .filter((f: any) => /\.zip$/i.test(String(f?.name || '')))
+        .sort((a: any, b: any) => Number(b?.mtime || 0) - Number(a?.mtime || 0));
+      for (const stale of zips.slice(DISK_CACHE_MAX_FILES)) {
+        await fs.unlink(`${dir}/${stale.name}`).catch(() => {});
+      }
+    } catch {
+      /* 清理旧缓存失败不影响本次使用 */
+    }
+  } catch {
+    /* 磁盘缓存只是加速，写失败退回纯网络 + 内存缓存 */
+  }
+}
 
 function cacheDelete(key: string): void {
   const hit = cache.get(key);
@@ -35,10 +108,10 @@ function cacheDelete(key: string): void {
   cacheBytes -= hit.bytes.length;
 }
 
-function cacheGet(key: string): Uint8Array | null {
+function cacheGet(key: string, expectedSha?: string): Uint8Array | null {
   const hit = cache.get(key);
   if (!hit) return null;
-  if (Date.now() - hit.at > CACHE_TTL_MS) {
+  if (Date.now() - hit.at > CACHE_TTL_MS || (expectedSha && hit.sha !== expectedSha.toLowerCase())) {
     cacheDelete(key);
     return null;
   }
@@ -56,7 +129,7 @@ function cachePut(key: string, bytes: Uint8Array): void {
     if (oldest === undefined) break;
     cacheDelete(oldest);
   }
-  cache.set(key, {bytes, at: Date.now()});
+  cache.set(key, {bytes, at: Date.now(), sha: sha256Hex(bytes)});
   cacheBytes += bytes.length;
 }
 
@@ -65,18 +138,26 @@ export function resetDesignPackageSourceForTests(): void {
   inflight.clear();
   cache.clear();
   cacheBytes = 0;
+  diskCacheDirReady = false;
 }
 
 /**
  * 取一份公开作品的设计源包。
  * 同一个 key 正在下载时，后到的调用者直接挂到同一个 Promise 上（不再发第二个请求）；
  * 进度回调会广播给所有等待者。
+ * 第三个参数 expectedSha256 来自公开目录的 packageSha256：有值时缓存必须先通过哈希校验，
+ * 作者更新后旧缓存自动失效；无值时也优先复用本机已下载的源包，避免安装后再改编重复下载。
  */
-export function fetchPublicDesignPackage(key: string, onProgress?: ProgressListener): Promise<DownloadResult> {
+export function fetchPublicDesignPackage(
+  key: string,
+  onProgress?: ProgressListener,
+  expectedSha256?: string,
+): Promise<DownloadResult> {
   const k = String(key || '').trim();
+  const expectedSha = String(expectedSha256 || '').trim().toLowerCase();
   if (!k) return Promise.resolve({ok: false, status: 400, bytes: null, error: '缺少作品标识'});
 
-  const cached = cacheGet(k);
+  const cached = cacheGet(k, expectedSha || undefined);
   if (cached) {
     onProgress?.(1);
     return Promise.resolve({ok: true, status: 200, bytes: cached});
@@ -85,26 +166,40 @@ export function fetchPublicDesignPackage(key: string, onProgress?: ProgressListe
   let job = inflight.get(k);
   if (!job) {
     const listeners = new Set<ProgressListener>();
-    const promise = downloadBytesWithProgress(
-      `${API_BASE}/api/public/design-package?key=${encodeURIComponent(k)}`,
-      {
-        label: '正在下载表盘…',
-        silent: true,
-        onProgress: ratio => {
-          for (const listener of listeners) {
-            try {
-              listener(ratio);
-            } catch {
-              /* 单个订阅者抛错不能影响其它订阅者和下载本身 */
-            }
-          }
+    const broadcast = (ratio: number | null) => {
+      for (const listener of listeners) {
+        try {
+          listener(ratio);
+        } catch {
+          /* 单个订阅者抛错不能影响其它订阅者和下载本身 */
+        }
+      }
+    };
+    const promise = (async (): Promise<DownloadResult> => {
+      const fs = diskFs();
+      const canUseDisk = Boolean(fs?.exists && fs?.readFile && diskCacheBase(k));
+      if (canUseDisk) {
+        const onDisk = await readDiskCache(k, expectedSha || undefined);
+        if (onDisk) {
+          cachePut(k, onDisk);
+          broadcast(1);
+          return {ok: true, status: 200, bytes: onDisk};
+        }
+      }
+      const result = await downloadBytesWithProgress(
+        `${API_BASE}/api/public/design-package?key=${encodeURIComponent(k)}`,
+        {
+          label: '正在下载表盘…',
+          silent: true,
+          onProgress: broadcast,
         },
-      },
-    )
-      .then(result => {
-        if (result.ok && result.bytes?.length) cachePut(k, result.bytes);
-        return result;
-      })
+      );
+      if (result.ok && result.bytes?.length) {
+        cachePut(k, result.bytes);
+        if (canUseDisk) void writeDiskCache(k, result.bytes);
+      }
+      return result;
+    })()
       .finally(() => {
         inflight.delete(k);
       });

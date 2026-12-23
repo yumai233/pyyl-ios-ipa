@@ -44,6 +44,8 @@ export type EnsureInstallPackageInput = {
   name: string;
   coverUrl?: string;
   targetId: string;
+  /** 公开目录里的设计源包 SHA-256；有值时复用落盘缓存前先校验，作者更新后自动重新下载。 */
+  packageSha256?: string;
   /** FX-2685：作者本人安装自己的 App 投稿（含未上架草稿）→ 走账号包端点。 */
   owner?: boolean;
   /** 0..1 的真实阶段进度（下载按 loaded/total 映射到 0..DOWNLOAD_END，编译/保存按阶段推进）；label 是给按钮/圆盘看的短句。 */
@@ -92,7 +94,7 @@ export async function ensureInstallPackage(input: EnsureInstallPackageInput): Pr
     pkg = await fetchPublicDesignPackage(key, ratio => {
       if (ratio == null) return;
       report(ratio * PREP_DOWNLOAD_END, '正在下载表盘…');
-    });
+    }, input.packageSha256);
   }
   if (pkg.ok && pkg.bytes) {
     track('download_ok', {ok: true, ms: Date.now() - downloadStartedAt});

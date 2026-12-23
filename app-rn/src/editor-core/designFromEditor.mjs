@@ -1048,11 +1048,18 @@ function mergeLegacyComponent(comp, layer, index, styleKeys) {
  * 2026-12-16：预览与编译共用这一份混合稿 —— 以前只有编译叠回源稿，预览仍用简化图层，
  * 导致背景里烧好的图标被引擎再画一套、天气/电量/槽位图标错位或消失（Link 不会出现）。
  */
+const sourceDesignJsonCache = new WeakMap();
 export function buildHybridDesignFromSource(design) {
   const src = design && typeof design === 'object' ? design.sourceDesign : null;
   if (!src || typeof src !== 'object' || !Array.isArray(src.components)) return null;
   design = normalizeTimeAmPmOwnership(design);
-  const hybrid = JSON.parse(JSON.stringify(src));
+  /* FX-PERF（26.12.25）：源稿对象在一次编辑生命周期内不变，缓存 JSON 文本避免每次滑杆/拖动都重新 stringify。 */
+  let srcJson = sourceDesignJsonCache.get(src);
+  if (!srcJson) {
+    srcJson = JSON.stringify(src);
+    sourceDesignJsonCache.set(src, srcJson);
+  }
+  const hybrid = JSON.parse(srcJson);
   const modelVersion = Number(design?.sourceEditModel?.version || 0);
   const hasV2 = modelVersion >= SOURCE_EDIT_MODEL_VERSION;
   const deleted = new Set((Array.isArray(design?.sourceEditModel?.deleted) ? design.sourceEditModel.deleted : []).map(String));

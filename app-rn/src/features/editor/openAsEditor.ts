@@ -51,20 +51,16 @@ export function isFullDesign(design: unknown): boolean {
   return Array.isArray(d?.components) && !Array.isArray(d?.layers);
 }
 
-/** 继续编辑一份草稿：完整设计进完整编辑器，其余一律进简易编辑器。 */
+/** 继续编辑一份草稿：默认一律进简易编辑器（完整设计稿由 Wizard 载入时按源包快照转成简易稿）；
+ *  只有创作中心/详情页的开发者模式入口才会显式直达完整编辑器。 */
 export function openDraftInEditor(
   nav: Nav,
   id: string,
-  design: unknown,
+  _design: unknown,
   fromCreate = true,
   extra?: {resubmitWorkKey?: string},
 ): void {
   const resubmitWorkKey = String(extra?.resubmitWorkKey || '').trim();
-  if (isFullDesign(design)) {
-    mark(`nav:EditorPro:${id}`);
-    nav.navigate('EditorPro', {designId: id, fromCreate, ...(resubmitWorkKey ? {resubmitWorkKey} : null)});
-    return;
-  }
   mark(`nav:Wizard:${id}`);
   nav.navigate('Wizard', {designId: id, fromCreate, ...(resubmitWorkKey ? {resubmitWorkKey} : null)});
 }
@@ -115,7 +111,7 @@ export async function prepareMarketDesignRemix(
   const downloadOnce = () => fetchPublicDesignPackage(sourceKey, ratio => {
     if (ratio == null) return;
     onProgress?.(ratio * 0.78, '正在下载表盘…');
-  });
+  }, design.packageSha256);
   /* FX-2661：网络抖动/超时自动重试一次（只对 status 0 或 5xx，4xx 原样报错），
      不让一次短暂断流就让「改编」白点、草稿没进创作中心。 */
   let pkg = await downloadOnce();

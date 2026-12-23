@@ -30,7 +30,7 @@ import {
   publishPreparedDraft,
 } from '../publish/draftPublish';
 import {exportFileBase, exportStamp, renderDraftPreviewPair} from '../publish/draftExport';
-import {savePngToPhone, saveZipToPhone} from '../../data/local/mediaExport';
+import {savePngToPhone, saveZipWithPicker} from '../../data/local/mediaExport';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import RNFS from 'react-native-fs';
 import {accountCall, accountGetImageUri} from '../../web/account/client';
@@ -262,6 +262,8 @@ export function CreateTabScreen({
   const [menuFor, setMenuFor] = useState<DraftMeta | null>(null);
   const [renameFor, setRenameFor] = useState<DraftMeta | null>(null);
   const [renameText, setRenameText] = useState('');
+  /* 等「⋯」菜单抽屉完全卸载后再弹重命名抽屉，避免两个 RN Modal 同帧切换把创作中心卡死。 */
+  const pendingRenameRef = useRef<DraftMeta | null>(null);
   /* FX-2724：草稿「⋯」菜单里的「上传到市场」——直接复用编辑器发布链与网页/后台同一条审核口。 */
   const [uploadFor, setUploadFor] = useState<{draft: Draft; workKey: string} | null>(null);
   const [uploadName, setUploadName] = useState('');
@@ -1261,9 +1263,17 @@ export function CreateTabScreen({
           if (label) setExportStage(label);
         });
         const base = exportFileBase(out.draft.name, meta.name || '表盘');
-        const saved = await saveZipToPhone(out.archiveZip, `${base}-${stamp}.zip`);
+        /* 先收起草稿菜单，避免 RN Modal 还开着时叠系统「保存到」界面（安卓会吞返回/卡住）。 */
         setMenuFor(null);
-        toast.show(`已导出草稿到${saved.location || '手机'}`, 'ok');
+        await new Promise<void>(resolve => setTimeout(resolve, 320));
+        let saved;
+        try {
+          saved = await saveZipWithPicker(out.archiveZip, `${base}-${stamp}.zip`);
+        } catch (pickError) {
+          if (isErrorWithCode(pickError) && pickError.code === errorCodes.OPERATION_CANCELED) return;
+          throw pickError;
+        }
+        toast.show(`已导出草稿到${saved.location || '所选位置'}`, 'ok');
       } else {
         const out = await renderDraftPreviewPair(meta.id, label => {
           if (label) setExportStage(label);
@@ -1377,9 +1387,8 @@ export function CreateTabScreen({
   };
 
   const startRename = (d: DraftMeta) => {
+    pendingRenameRef.current = d;
     setMenuFor(null);
-    setRenameFor(d);
-    setRenameText(d.name || '');
   };
 
   const commitRename = async () => {
@@ -1389,18 +1398,23 @@ export function CreateTabScreen({
       toast.show('名字不能为空', 'err');
       return;
     }
-    await renameDraft(renameFor.id, name);
-    setDrafts(await listDrafts());
-    setRenameFor(null);
-    toast.show('已重命名', 'ok');
+    try {
+      await renameDraft(renameFor.id, name);
+      setDrafts(await listDrafts());
+      setRenameFor(null);
+      toast.show('已重命名', 'ok');
+    } catch (error) {
+      toast.show(String((error as Error)?.message || '重命名失败，请重试'), 'err');
+    }
   };
 
   const openDraft = useCallback((d: DraftMeta) => {
-    const advanced = d.editorMode === 'advanced';
+    /* 默认一律进简易编辑器；只有开发者在设置里开启完整编辑器后才允许直达完整编辑器。 */
+    const advanced = d.editorMode === 'advanced' && showFullEditor;
     leaveOverlay();
     mark(`nav:${advanced ? 'EditorPro' : 'Wizard'}:${d.id}`);
     nav.navigate(advanced ? 'EditorPro' : 'Wizard', {designId: d.id, fromCreate: true});
-  }, [leaveOverlay, nav]);
+  }, [leaveOverlay, nav, showFullEditor]);
   const toggleSelectDraft = useCallback((id: string) => {
     setSelected(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
   }, []);
@@ -1452,7 +1466,7 @@ export function CreateTabScreen({
 
   if (uploadFor) {
     const draft = uploadFor.draft;
-    const cover = (draft as any).coverUri as string | undefined;
+    const cover = String((draft as any).coverUri || draft.design?.coverUri || '');
     return (
       <View style={[styles.uploadScreen, {paddingTop: insets.top}]}>
         <PageHeader
@@ -1465,27 +1479,21 @@ export function CreateTabScreen({
           contentContainerStyle={[styles.uploadPageBody, {paddingBottom: Math.max(insets.bottom, 16) + 24}]}
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}>
-          <View style={styles.uploadPreviewCard}>
+          {/* 顶部圆形预览与创作中心草稿卡片同一份封面；不再堆叠大段说明文字。 */}
+          <View style={styles.uploadHero}>
             {cover ? (
-              <Image source={{uri: cover}} style={styles.uploadPreviewImg} resizeMode="cover" fadeDuration={0} />
+              <Image source={{uri: cover}} style={styles.uploadHeroImg} resizeMode="cover" fadeDuration={0} />
             ) : (
-              <View style={[styles.uploadPreviewImg, styles.uploadPreviewEmpty]}>
-                <Icon name={draft.editorMode === 'advanced' ? 'sliders' : 'dial'} size={34} color="muted2" />
+              <View style={[styles.uploadHeroImg, styles.uploadPreviewEmpty]}>
+                <Icon name="dial" size={42} color="muted2" />
               </View>
             )}
-            <View style={styles.uploadPreviewMeta}>
-              <Text variant="secondary" weight="700" numberOfLines={2}>
-                {draft.name || '未命名草稿'}
-              </Text>
-              <Text variant="label" color="muted2">
-                {draft.editorMode === 'advanced' ? '完整编辑器' : '简易编辑器'} · {(draft as any).elements ?? 0} 个元素
-              </Text>
-              <Text variant="label" color="muted" style={styles.uploadPreviewHint}>
-                {uploadFor.workKey
-                  ? '这份草稿已关联一个投稿，提交后会更新原投稿并重新审核；通过后会重新上架。'
-                  : '将编译当前草稿并提交官方审核，通过后会出现在表盘市场。'}
-              </Text>
-            </View>
+            <Text variant="secondary" weight="700" numberOfLines={1} style={styles.uploadHeroName}>
+              {draft.name || '未命名草稿'}
+            </Text>
+            {uploadFor.workKey ? (
+              <Text variant="label" color="muted2">将更新已发布投稿并重新审核</Text>
+            ) : null}
           </View>
 
           <View style={styles.uploadFieldCard}>
@@ -1500,7 +1508,6 @@ export function CreateTabScreen({
               style={styles.uploadInput}
               maxLength={60}
               editable={!uploading}
-              autoFocus
             />
             <Text variant="label" weight="600" color="muted" style={styles.uploadFieldLabel}>
               简介（选填）
@@ -1508,7 +1515,7 @@ export function CreateTabScreen({
             <TextInput
               value={uploadDesc}
               onChangeText={setUploadDesc}
-              placeholder="简单介绍一下设计亮点、适配机型或使用说明"
+              placeholder="选填"
               placeholderTextColor={colors.muted2}
               style={[styles.uploadInput, styles.uploadDescInput]}
               maxLength={500}
@@ -1524,12 +1531,6 @@ export function CreateTabScreen({
               </Text>
             </View>
           ) : null}
-
-          <View style={styles.uploadTipBox}>
-            <Text variant="label" color="muted" style={styles.uploadTipText}>
-              提交后可在「我的投稿」查看审核状态。审核通过前不会公开展示；通过后即可被其他用户安装和改编。
-            </Text>
-          </View>
 
           <Button
             label={uploading ? uploadStage || '正在上传到市场…' : '提交审核'}
@@ -2113,6 +2114,14 @@ export function CreateTabScreen({
         onClose={() => {
           if (!exportingRef.current) setMenuFor(null);
         }}
+        onClosed={() => {
+          /* 菜单抽屉卸载后再切重命名抽屉（FX-2725 修复：同帧换 Modal 会消失并卡死）。 */
+          const pending = pendingRenameRef.current;
+          if (!pending) return;
+          pendingRenameRef.current = null;
+          setRenameText(pending.name || '');
+          setRenameFor(pending);
+        }}
         heightRatio={0.74}>
         {Boolean(menuFor) ? (
           <>
@@ -2181,8 +2190,7 @@ export function CreateTabScreen({
               const d = menuFor;
               setMenuFor(null);
               if (!d) return;
-              leaveOverlay();
-              nav.navigate(d.editorMode === 'advanced' ? 'EditorPro' : 'Wizard', {designId: d.id, fromCreate: true});
+              afterClose(() => openDraft(d));
             }}
             style={styles.sheetGap}
           />
@@ -2467,20 +2475,18 @@ const styles = StyleSheet.create({
   draftName: {flex: 1, minWidth: 0},
   uploadScreen: {flex: 1, backgroundColor: colors.bg},
   uploadPageBody: {paddingHorizontal: space.screenPadding, paddingTop: space.s, gap: space.m},
-  uploadPreviewCard: {
-    backgroundColor: colors.panel,
-    borderRadius: radius.xl,
-    padding: space.l,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.m,
+  uploadHero: {alignItems: 'center', paddingTop: space.s, paddingBottom: space.s, gap: 8},
+  uploadHeroImg: {
+    width: 156,
+    height: 156,
+    borderRadius: 78,
+    backgroundColor: colors.panel2,
+    borderWidth: 3,
+    borderColor: colors.panel,
+    ...shadow.sm,
   },
-  uploadPreviewImg: {width: 84, height: 84, borderRadius: 42, backgroundColor: colors.panel2},
+  uploadHeroName: {maxWidth: '86%', marginTop: 4},
   uploadPreviewEmpty: {alignItems: 'center', justifyContent: 'center'},
-  uploadPreviewMeta: {flex: 1, minWidth: 0, gap: 4},
-  uploadPreviewHint: {lineHeight: 18, marginTop: 2},
   uploadFieldCard: {
     backgroundColor: colors.panel,
     borderRadius: radius.xl,
@@ -2490,6 +2496,7 @@ const styles = StyleSheet.create({
     gap: space.s,
   },
   uploadFieldLabel: {marginTop: 2},
+  uploadDescInput: {minHeight: 112, textAlignVertical: 'top'},
   uploadInput: {
     minHeight: 48,
     borderRadius: radius.md,
@@ -2506,12 +2513,6 @@ const styles = StyleSheet.create({
     borderColor: colors.err,
     padding: space.m,
   },
-  uploadTipBox: {
-    borderRadius: radius.md,
-    backgroundColor: colors.panel2,
-    padding: space.m,
-  },
-  uploadTipText: {lineHeight: 18},
   uploadSubmit: {marginTop: space.s},
   uploadingHint: {marginTop: space.s, lineHeight: 18},
   empty: {paddingVertical: space.xxl, alignItems: 'center', gap: space.m},
@@ -2520,12 +2521,6 @@ const styles = StyleSheet.create({
   galleryBody: {flex: 1},
   sheetHint: {marginTop: 4, marginBottom: space.m},
   sheetGap: {marginTop: space.m},
-  uploadDescInput: {
-    height: 88,
-    marginTop: space.m,
-    paddingTop: 12,
-    textAlignVertical: 'top',
-  },
   uploadError: {marginTop: space.s},
   exportStage: {marginTop: -4, marginBottom: space.s, lineHeight: 18},
   uploadNote: {marginTop: space.s, lineHeight: 18},

@@ -394,8 +394,6 @@ export function ElementsStep({
   onSelect,
   onDelete,
   onPatch,
-  onConvertDate,
-  onRestoreLegacyDate,
   onFollowLight,
 }: {
   design: EditorDesign;
@@ -406,10 +404,6 @@ export function ElementsStep({
   onSelect: (id: string) => void;
   onDelete?: (id: string) => void;
   onPatch?: (id: string, patch: Partial<Layer>) => void;
-  /** FX-2713：旧稿「12月18日 周二」一键改成「12/22 周二」（移除锁定「日」层，月改数字）。 */
-  onConvertDate?: () => void;
-  /** FX-2721：用迁移前保留的原稿备份恢复旧日期写法。 */
-  onRestoreLegacyDate?: () => void;
   /** FX-2714：第 6 步一键把亮屏元素迁移/铺到息屏。 */
   onFollowLight?: () => void;
 }) {
@@ -576,9 +570,6 @@ export function ElementsStep({
     {label: '星期二', parts: [dateWeekFull]},
     {label: '12月', parts: [dateMonthLabel]},
   ];
-  const hasLegacyDatePreset = design.layers.some(l =>
-    (l.kind === 'date' && l.datePart === 'month' && l.monthFormat === 'labels')
-    || (l.kind === 'text' && l.textLocked && String(l.text || '').trim() === '日'));
 
   return (
     <View style={styles.step}>
@@ -602,23 +593,6 @@ export function ElementsStep({
             正在改：{current.name}
           </Text>
         </View>
-      ) : null}
-      {hasLegacyDatePreset && onConvertDate ? (
-        <Button
-          label="把日期改成 12/22 周二"
-          onPress={onConvertDate}
-          full
-          style={styles.imageBtn}
-        />
-      ) : null}
-      {design.legacyDateBackup && onRestoreLegacyDate ? (
-        <Button
-          label="恢复旧日期写法"
-          variant="secondary"
-          onPress={onRestoreLegacyDate}
-          full
-          style={styles.imageBtn}
-        />
       ) : null}
 
       <View style={styles.chipGrid}>

@@ -1,7 +1,6 @@
-import {useFocusEffect} from '@react-navigation/native';
 import {PageHeader} from '../../ui/PageHeader';
-import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Alert, BackHandler, Clipboard, Image, Linking, ScrollView, StyleSheet, Switch, View} from 'react-native';
+import React, {useCallback, useEffect, useState} from 'react';
+import {Alert, BackHandler, Clipboard, Image, ScrollView, StyleSheet, Switch, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -24,13 +23,6 @@ import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
 import {enforceCacheLimit, getCacheLimitMb} from '../../data/local/cachePolicy';
 import {photoDataUrl} from '../editor/panels/photoData';
 import {readShowFullEditor, writeShowFullEditor} from '../../data/local/uiPrefs';
-import {readAppIntegrity, identityFromIntegrity, fetchOfficialVersion, type AppIntegrityInfo} from '../../app/appIntegrity';
-import {
-  OFFICIAL_DOWNLOAD_URL,
-  isOfficialHttpsUrl,
-  validateOfficialPolicy,
-  type PolicyShape,
-} from '../../app/updatePolicy';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -46,74 +38,17 @@ export function SettingsScreen({version}: {version: string}) {
   const toast = useToast();
   const [limit, setLimit] = useState(300);
   const [usage, setUsage] = useState({files: 0, bytes: 0});
-  const [devMode, setDevMode] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
   const [showFullEditor, setShowFullEditor] = useState(false);
-  const versionTapsRef = useRef(0);
-  const lastVersionTapRef = useRef(0);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
   const [guide, setGuide] = useState(false);
-  const [appInfo, setAppInfo] = useState<AppIntegrityInfo | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<PolicyShape | null>(null);
   const [showLicenses, setShowLicenses] = useState(false);
-
-  /* FX-2709：开发者模式不再持久化 —— 每次进设置都要重新连续点版本号 5 次才出现，
-     离开设置页就收回入口（避免旧版本留下的已开启状态一直露在外面）。 */
-  useFocusEffect(
-    useCallback(() => {
-      setDevMode(false);
-      setDevOpen(false);
-      versionTapsRef.current = 0;
-      return () => {
-        setDevMode(false);
-        versionTapsRef.current = 0;
-      };
-    }, []),
-  );
 
   useEffect(() => {
     void getCacheLimitMb().then(setLimit);
     void files.storageUsage().then(setUsage);
     void readShowFullEditor().then(setShowFullEditor);
-    void readAppIntegrity().then(setAppInfo).catch(() => {});
   }, []);
-
-  /* FX-SECURITY-P1：检查官方更新（HTTPS + 官方域 + 包名/签名身份/SHA-256/防回退校验）。 */
-  const checkOfficialUpdate = useCallback(async () => {
-    if (checkingUpdate) return;
-    setCheckingUpdate(true);
-    try {
-      const info = (await readAppIntegrity().catch(() => null)) || appInfo;
-      if (info) setAppInfo(info);
-      const local = identityFromIntegrity(info, {version: version});
-      const res = await fetchOfficialVersion(local);
-      const checked = validateOfficialPolicy(res.body, local);
-      if (res.status !== 200 || !checked.ok) {
-        throw new Error(checked.ok ? `HTTP ${res.status}` : `更新信息校验失败（${checked.reason}）`);
-      }
-      const p = checked.policy;
-      setUpdateInfo(p);
-      const latest = p.latest;
-      if (p.mustUpdate || (latest && latest.versionCode > (local.versionCode || local.buildNumber || 0))) {
-        const url = isOfficialHttpsUrl(p.updateUrl) ? p.updateUrl! : OFFICIAL_DOWNLOAD_URL;
-        Alert.alert(
-          `发现新版本 v${latest?.version || ''}`,
-          `${latest?.notes?.slice(0, 4).map(n => `· ${n}`).join('\n') || '请通过官方渠道下载最新版本。'}\n\n官方页面：pyyl.club`,
-          [
-            {text: '稍后', style: 'cancel'},
-            {text: '去官网下载', onPress: () => void Linking.openURL(url)},
-          ],
-        );
-      } else {
-        Alert.alert('已是最新版本', `当前版本 v${version} 已是官方最新版。`);
-      }
-    } catch (e) {
-      Alert.alert('检查更新失败', `请确认网络正常后重试；更新只从官方渠道 https://pyyl.club/download 获取。\n${String((e as Error)?.message || e)}`);
-    } finally {
-      setCheckingUpdate(false);
-    }
-  }, [appInfo, checkingUpdate, version]);
 
   const toggleFullEditor = useCallback(
     (next: boolean) => {
@@ -145,18 +80,17 @@ export function SettingsScreen({version}: {version: string}) {
     return () => sub.remove();
   }, [guide]);
 
-  const onVersionTap = useCallback(() => {
-    /* FX-SECURITY-P0：正式包不提供隐藏开发者入口，仅开发构建可连点开启。 */
-    if (!__DEV__) return;
-    const now = Date.now();
-    if (now - lastVersionTapRef.current > 1200) versionTapsRef.current = 0;
-    lastVersionTapRef.current = now;
-    versionTapsRef.current += 1;
-    if (versionTapsRef.current >= 5) {
-      versionTapsRef.current = 0;
-      setDevMode(true);
-      toast.show('开发者模式已开启', 'ok');
-    }
+  /* 开发者模式：正式包也可用，长按「版本」这一行直接进入（普通用户不会误触）。 */
+  const onVersionLongPress = useCallback(() => {
+    setDevOpen(true);
+    toast.show('开发者模式已开启', 'ok');
+  }, [toast]);
+
+  const openWechatGuide = useCallback(() => {
+    Clipboard.setString(DEFAULT_FOLLOW_CONFIG.wechatName);
+    void openFollowTarget('wechat-oa', DEFAULT_FOLLOW_CONFIG).then(result => {
+      if (!result.ok) toast.show(result.hint, 'err');
+    });
   }, [toast]);
 
   const confirmClear = useCallback(() => {
@@ -207,7 +141,7 @@ export function SettingsScreen({version}: {version: string}) {
   if (guide) {
     return <OnboardingScreen onDone={() => setGuide(false)} />;
   }
-  if (devOpen && __DEV__) {
+  if (devOpen) {
     const rowOptions: {id: FollowTargetId; label: string}[] = [
       {id: 'wechat', label: '打开微信'},
       {id: 'wechat-oa', label: '微信公众号（引导关注）'},
@@ -370,42 +304,21 @@ export function SettingsScreen({version}: {version: string}) {
             关于
           </Text>
           <Row label="应用" value="引力表盘" />
-          {/* FX-2678：开发者模式不再留开关入口 —— 连点版本号 5 下才出现「开发者模式」入口，点一下进入。 */}
-          <Pressable onPress={onVersionTap} scaleTo={0.98} style={styles.row} accessibilityLabel="版本号">
+          {/* 长按版本号进入开发者模式（正式包同样可用，界面不出现入口提示）。 */}
+          <Pressable
+            onPress={() => {}}
+            onLongPress={onVersionLongPress}
+            delayLongPress={450}
+            scaleTo={0.98}
+            style={styles.row}
+            accessibilityLabel="版本号"
+            accessibilityHint="长按进入开发者模式">
             <Text variant="caption" color="muted">
               版本
             </Text>
             <Text variant="caption">{version}</Text>
           </Pressable>
-          {appInfo ? (
-            <>
-              <Row
-                label="包标识"
-                value={String(appInfo.packageName || appInfo.bundleId || (appInfo.platform === 'ios' ? 'club.pyyl.watchface' : ''))}
-              />
-              {appInfo.versionCode != null || appInfo.buildNumber ? (
-                <Row
-                  label="构建号"
-                  value={String(appInfo.platform === 'ios' ? appInfo.buildNumber : appInfo.versionCode)}
-                />
-              ) : null}
-              {appInfo.signingCertSha256 ? (
-                <View style={styles.row}>
-                  <Text variant="caption" color="muted">
-                    签名校验码
-                  </Text>
-                  <Text variant="label" color="muted2" style={styles.fingerprint} selectable>
-                    {String(appInfo.signingCertSha256).toUpperCase().replace(/(.{2})(?=.)/g, '$1:')}
-                  </Text>
-                </View>
-              ) : null}
-            </>
-          ) : null}
-          <Text variant="label" color="muted2" style={styles.note}>
-            与网页端同一账号、同一套表盘。
-          </Text>
 
-          {/* FX-SECURITY-P1：统一免费声明 + 官方渠道 + 更新检查 + 反馈 + 开源许可。 */}
           <View style={styles.freeBox}>
             <Text variant="secondary" weight="700" style={styles.freeTitle}>
               引力表盘永久免费
@@ -414,45 +327,27 @@ export function SettingsScreen({version}: {version: string}) {
               官方不收取软件下载费、安装费及基础功能使用费。
             </Text>
             <Text variant="label" color="muted" style={styles.freeLine}>
-              请通过官方渠道获取最新版本，谨防非官方修改及第三方收费。
-            </Text>
-            <Text variant="label" weight="600" color="accent" style={styles.freeLine}>
-              官方网站：pyyl.club
+              请通过官方微信公众号获取最新版本，谨防非官方修改及第三方收费。
             </Text>
           </View>
-          <Pressable
-            onPress={() => void checkOfficialUpdate()}
-            scaleTo={0.98}
-            style={styles.linkRow}
-            accessibilityRole="button"
-            accessibilityLabel="检查更新">
-            <Text variant="caption" color="accent">
-              {checkingUpdate ? '正在检查更新…' : updateInfo ? '检查更新（官方渠道）' : '检查更新'}
+
+          {/* 关于页只保留唯一的官方更新/下载指引：微信公众号「跑有引力」。 */}
+          <View style={styles.wechatBox}>
+            <Text variant="secondary" weight="700" style={styles.wechatTitle}>
+              关注微信公众号「{DEFAULT_FOLLOW_CONFIG.wechatName}」
             </Text>
-            <Icon name="chevronRight" size={16} color="muted2" />
-          </Pressable>
-          <Pressable
-            onPress={() => void Linking.openURL(OFFICIAL_DOWNLOAD_URL)}
-            scaleTo={0.98}
-            style={styles.linkRow}
-            accessibilityRole="button"
-            accessibilityLabel="官方下载渠道">
-            <Text variant="caption" color="accent">
-              官方下载渠道：pyyl.club/download
+            <Text variant="label" color="muted" style={styles.wechatLine}>
+              最新版本、更新与官方下载只在这个公众号发布；请从公众号获取，其他渠道均非官方。
             </Text>
-            <Icon name="chevronRight" size={16} color="muted2" />
-          </Pressable>
-          <Pressable
-            onPress={() => void Linking.openURL('https://pyyl.club/download#report')}
-            scaleTo={0.98}
-            style={styles.linkRow}
-            accessibilityRole="button"
-            accessibilityLabel="非官方收费及盗版反馈">
-            <Text variant="caption" color="accent">
-              非官方收费及盗版反馈
-            </Text>
-            <Icon name="chevronRight" size={16} color="muted2" />
-          </Pressable>
+            {wechatQr ? (
+              <Image source={{uri: wechatQr}} style={styles.qrImage} resizeMode="contain" fadeDuration={0} />
+            ) : null}
+            <View style={styles.followRow}>
+              <Button label="复制公众号名" variant="secondary" size="small" onPress={copyWechatName} style={styles.wechatBtn} />
+              <Button label="打开微信" size="small" onPress={openWechatGuide} style={styles.wechatBtn} />
+            </View>
+          </View>
+
           <Pressable
             onPress={() => setShowLicenses(v => !v)}
             scaleTo={0.98}
@@ -470,27 +365,6 @@ export function SettingsScreen({version}: {version: string}) {
                 引力表盘包含并改编自开源组件：CorosLink（C-LINK）表盘编译 / 渲染 / BIN-ZIP 解析逻辑，以及 React Native、Hermes 等依赖。相关版权与许可归各自作者所有；本项目自有代码、品牌与用户作品版权归各自权利人所有。用户作品保留作者归属与原始版权信息。
               </Text>
             </View>
-          ) : null}
-          {devMode && __DEV__ ? (
-            <>
-              <View style={styles.gap} />
-              <Pressable
-                onPress={() => setDevOpen(true)}
-                scaleTo={0.98}
-                style={styles.themeRow}
-                accessibilityRole="button"
-                accessibilityLabel="开发者模式">
-                <View style={styles.themeMeta}>
-                  <Text variant="secondary" weight="600">
-                    开发者模式
-                  </Text>
-                  <Text variant="label" color="muted2">
-                    点击进入
-                  </Text>
-                </View>
-                <Icon name="chevronRight" size={18} color="muted2" />
-              </Pressable>
-            </>
           ) : null}
         </View>
 
@@ -581,6 +455,18 @@ const styles = StyleSheet.create({
   },
   freeTitle: {lineHeight: 20},
   freeLine: {lineHeight: 18},
+  wechatBox: {
+    marginTop: space.s,
+    padding: space.m,
+    borderRadius: radius.md,
+    backgroundColor: colors.accentSoft,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    gap: 4,
+  },
+  wechatTitle: {lineHeight: 20},
+  wechatLine: {lineHeight: 18},
+  wechatBtn: {flex: 1},
   licenseBox: {
     marginTop: space.s,
     padding: space.m,

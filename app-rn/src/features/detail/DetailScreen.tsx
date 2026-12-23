@@ -41,7 +41,6 @@ import {DEFAULT_FOLLOW_CONFIG, openFollowTarget} from '../../app/follow-links';
 import {
   openMarketRemixInEditor,
   prepareMarketDesignRemix,
-  type MarketRemixPrepared,
   type RemixEditorMode,
 } from '../editor/openAsEditor';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
@@ -208,24 +207,8 @@ export function DetailScreen() {
   const [remixBusy, setRemixBusy] = useState(false);
   const [remixProgress, setRemixProgress] = useState<number | null | undefined>(undefined);
   const [remixStage, setRemixStage] = useState('');
-  const [remixPrepared, setRemixPrepared] = useState<MarketRemixPrepared | null>(null);
-  /* FX-2711：完整编辑器默认隐藏，只有开发者在设置里手动打开才在改编选择中出现。 */
+  /* FX-2711：完整编辑器默认隐藏，只有开发者在设置里手动打开才直达完整编辑器；其余一律直接进简易编辑器。 */
   const [showFullEditor, setShowFullEditor] = useState(false);
-  /* FX-2661：同步防连点 + 等「用哪个编辑器改编？」的 Modal 退场后再导航。 */
-  const remixOpeningRef = useRef(false);
-  const remixSheetClosedRef = useRef<(() => void) | null>(null);
-  const waitForRemixSheetClosed = useCallback(() => new Promise<void>(resolve => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      remixSheetClosedRef.current = null;
-      resolve();
-    };
-    remixSheetClosedRef.current = finish;
-    /* 兜底：Sheet 520ms 强制卸载；再留一点余量不让流程卡死。 */
-    setTimeout(finish, 700);
-  }), []);
   /* FX-2323：详情页点安装先在按钮里跑完「下载 → 编译 → 保存」读条，再进入安装屏发送到手表。 */
   const [installBusy, setInstallBusy] = useState(false);
   const [installProgress, setInstallProgress] = useState<number | undefined>(undefined);
@@ -266,8 +249,8 @@ export function DetailScreen() {
      同一次点击只允许一个流程在跑，避免双倍请求、手机同时编译两份和导航互相抢。 */
   const actionLockRef = useRef(false);
 
-  /* 2026-12-16：改编第一步 —— 下载这款表盘的设计源包（按 Link cloneAsRemix 生成改编稿并先入创作中心），
-     完成后弹出「用哪个编辑器改编？」让用户选简易或完整。 */
+  /* 2026-12-16：改编第一步 —— 下载这款表盘的设计源包（按 Link cloneAsRemix 生成改编稿并先入创作中心）。
+     12-23 起不再弹「用哪个编辑器」：直接进入简易编辑器；只有开发者开启完整编辑器时直达完整编辑器。 */
   const startRemix = useCallback(async () => {
     if (!design || actionLockRef.current) return;
     actionLockRef.current = true;
@@ -289,14 +272,19 @@ export function DetailScreen() {
       emitter.push(1);
       emitter.flush();
       if (!mountedRef.current) return;
-      await new Promise<void>(resolve => setTimeout(resolve, 140));
-      if (!mountedRef.current) return;
-      setRemixPrepared(prepared);
-      setRemixStage('');
-      toast.show(`已下载「${prepared.name}」并放进创作中心，请选择改编方式`, 'ok');
+      const mode: RemixEditorMode = showFullEditor ? 'full' : 'simple';
+      setRemixStage(mode === 'full' ? '正在打开完整编辑器…' : '正在打开简易编辑器…');
+      try {
+        await openMarketRemixInEditor(nav, prepared, mode);
+      } catch (e) {
+        if (mode !== 'simple' || !showFullEditor) throw e;
+        setRemixStage('正在打开完整编辑器…');
+        await openMarketRemixInEditor(nav, prepared, 'full');
+      }
+      toast.show(`已下载「${prepared.name}」并放进创作中心`, 'ok');
     } catch (e) {
       if (mountedRef.current) {
-        toast.show(e instanceof Error ? `改编失败：${e.message}` : '改编失败', 'err');
+        toast.show(e instanceof Error ? `改编失败：${e.message}。改编稿已保存在创作中心` : '改编失败，改编稿已保存在创作中心', 'err');
       }
     } finally {
       emitter.cancel();
@@ -308,7 +296,7 @@ export function DetailScreen() {
         setRemixStage('');
       }
     }
-  }, [design, toast]);
+  }, [design, nav, showFullEditor, toast]);
 
   const prepareAndOpenInstall = useCallback(async () => {
     if (!design || actionLockRef.current) return;
@@ -358,6 +346,7 @@ export function DetailScreen() {
           name: design.name,
           coverUrl: design.coverUrl,
           targetId,
+          packageSha256: design.packageSha256,
           onProgress: (ratio, label) => {
             if (!mountedRef.current) return;
             emitter?.push(ratio);
@@ -389,46 +378,7 @@ export function DetailScreen() {
     }
   }, [design, downloaded, nav, toast]);
 
-  /* 2026-12-18（站长：点了改编没反应、只看到「已放进创作中心」）：
-     以前选「简易编辑器」时，只要元素映射不出图层就直接抛错 → 只弹一句 toast，用户停在原地
-     「什么都没发生」。现在简易走不通就自动改走完整编辑器（改编稿本来就已经按完整工程存好），
-     只有两条路都失败才报错。 */
-  const chooseRemixEditor = useCallback(async (mode: RemixEditorMode) => {
-    const prepared = remixPrepared;
-    if (!prepared || remixBusy || remixOpeningRef.current || actionLockRef.current) return;
-    remixOpeningRef.current = true;
-    actionLockRef.current = true;
-    setRemixPrepared(null);
-    setRemixBusy(true);
-    setRemixProgress(undefined);
-    setRemixStage(mode === 'full' ? '正在打开完整编辑器…' : '正在打开简易编辑器…');
-    try {
-      /* FX-2661：Sheet 是 RN Modal。以前关 Sheet 后马上 nav.navigate，Modal 还在 dismiss，
-         新编辑器偶尔被吞/盖住——表现就是点了「简易/完整编辑器」没正常进去。
-         先等它真正退场（onClosed；最多 700ms 兜底）再导航。 */
-      await waitForRemixSheetClosed();
-      try {
-        await openMarketRemixInEditor(nav, prepared, mode);
-      } catch (e) {
-        if (mode !== 'simple' || !showFullEditor) throw e;
-        setRemixStage('正在打开完整编辑器…');
-        await openMarketRemixInEditor(nav, prepared, 'full');
-      }
-    } catch (e) {
-      toast.show(
-        e instanceof Error ? `改编失败：${e.message}。改编稿已保存在创作中心` : '改编失败，改编稿已保存在创作中心',
-        'err',
-      );
-    } finally {
-      remixOpeningRef.current = false;
-      actionLockRef.current = false;
-      if (mountedRef.current) {
-        setRemixBusy(false);
-        setRemixStage('');
-      }
-    }
-  }, [nav, remixBusy, remixPrepared, showFullEditor, toast, waitForRemixSheetClosed]);
-
+  
   const toggleFavorite = useCallback(async () => {
     if (!design) return;
     /* FX-2711：收藏也必须登录引力号。 */
@@ -888,62 +838,7 @@ export function DetailScreen() {
         />
       </View>
 
-      {/* 2026-12-16（Link 逻辑）：下载完表盘后问用户用简易还是完整编辑器改编。 */}
-      <Sheet visible={Boolean(remixPrepared)} onClose={() => setRemixPrepared(null)} heightRatio={0.46}
-        onClosed={() => {
-          const finish = remixSheetClosedRef.current;
-          remixSheetClosedRef.current = null;
-          finish?.();
-        }}>
-        <View style={styles.remixSheet}>
-          <Text variant="headline" weight="700">{showFullEditor ? '用哪个编辑器改编？' : '开始改编'}</Text>
-          <Text variant="caption" color="muted" style={styles.remixLead}>
-            {remixPrepared ? `已下载「${remixPrepared.name}」并放进创作中心；改编稿从原表盘原样开始。` : ''}
-          </Text>
-          {showFullEditor ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="用完整编辑器改编"
-            onPress={() => void chooseRemixEditor('full')}
-            scaleTo={0.98}
-            style={styles.remixRow}>
-            <View style={styles.remixIcon}>
-              <Icon name="sliders" size={22} color="accent" />
-            </View>
-            <View style={styles.remixMeta}>
-              <View style={styles.remixTitleRow}>
-                <Text variant="secondary" weight="700">完整编辑器</Text>
-                <Text variant="label" weight="700" color="muted2" style={styles.remixBeta}>beta 版</Text>
-              </View>
-              <Text variant="label" color="muted2" style={styles.remixDesc}>
-                全部页签 + 原始键，适合深度调整。
-              </Text>
-            </View>
-            <Icon name="chevronRight" size={16} color="muted2" />
-          </Pressable>
-          ) : null}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="用简易编辑器改编"
-            onPress={() => void chooseRemixEditor('simple')}
-            scaleTo={0.98}
-            style={styles.remixRow}>
-            <View style={styles.remixIcon}>
-              <Icon name="dial" size={22} color="accent" />
-            </View>
-            <View style={styles.remixMeta}>
-              <Text variant="secondary" weight="700">简易编辑器</Text>
-              <Text variant="label" color="muted2" style={styles.remixDesc}>
-                步骤式修改这块表盘；官方字体和背景会一起带过去。
-              </Text>
-            </View>
-            <Icon name="chevronRight" size={16} color="muted2" />
-          </Pressable>
-          <Button label="取消" variant="ghost" full onPress={() => setRemixPrepared(null)} />
-        </View>
-      </Sheet>
-
-        <ShareSheet
+      <ShareSheet
           visible={shareOpen}
           onClose={() => setShareOpen(false)}
           title="分享这款表盘"
@@ -1036,29 +931,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  /* 2026-12-16：改编编辑器选择（与创作中心同一套文案/样式）。 */
-  remixSheet: {paddingHorizontal: space.l, paddingBottom: space.l, gap: space.s},
-  remixLead: {lineHeight: 20},
-  remixRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.m,
-    padding: space.m,
-    borderRadius: radius.lg,
-    backgroundColor: colors.panel2,
-  },
-  remixIcon: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.accentSoft,
-  },
-  remixMeta: {flex: 1, minWidth: 0},
-  remixTitleRow: {flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap'},
-  remixBeta: {fontSize: 11},
-  remixDesc: {marginTop: 2, lineHeight: 16},
   /* FX-2237cm：自定义「更多」抽屉。 */
   moreSheet: {paddingHorizontal: space.l, paddingBottom: space.l, gap: space.s},
   moreInfo: {

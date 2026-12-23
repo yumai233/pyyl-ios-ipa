@@ -291,6 +291,120 @@ function sourceBaseKeyOf(screen: number, options: SourceWizardOptions): string {
   ].join('|');
 }
 
+type CachedSourceResolution = {
+  resolved: Record<string, any>;
+  hybridDesign: Record<string, any>;
+  sourceComponents: any[];
+  sourceBackground: any;
+};
+
+/* FX-PERF（26.12.25）：官方源包预览曾经每改一次尺寸/位置都完整重跑 resolveImportSourceAssets
+   —— 重扫 300+ 源条目、字模目录、透传图标，滑杆/拖动直接卡死。
+   这里按「素材解析真正依赖的引用/字模/状态帧」做签名缓存；几何/颜色等不影响素材解析的改动命中缓存，
+   再把解析器对组件的补丁（状态帧 / 控件图标 / 电量%）按差异叠回新混合稿。 */
+const sourceResolutionCache = new WeakMap<object, Map<string, CachedSourceResolution>>();
+
+function isRecord(value: any): boolean {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function resolutionSignatureOf(hybrid: Record<string, any>): string {
+  const comps = Array.isArray(hybrid.components) ? hybrid.components : [];
+  const parts: any[] = [
+    hybrid.background || null,
+    hybrid.modeOverrides?.aod?.background || null,
+    hybrid.stateFrameFills || null,
+  ];
+  for (const comp of comps) {
+    const style = comp?.style || {};
+    const binding = comp?.binding || {};
+    parts.push([
+      comp?.id,
+      comp?.type,
+      comp?.visible !== false,
+      binding.metric,
+      binding.controlPreview,
+      Array.isArray(binding.controlMetrics) ? binding.controlMetrics : null,
+      Array.isArray(binding.controlSlots)
+        ? binding.controlSlots.map((slot: any) => [slot?.id, slot?.icon, slot?.icon?.file, slot?.icon?.assetId])
+        : null,
+      binding.frames || null,
+      style.iconAssetId,
+      style.percentIconAssetId,
+      style.slotImage || null,
+      style.chartPage || null,
+      style.iconSet || null,
+      style.iconGlyph,
+      style.iconColor,
+      style.officialFont || null,
+      style.slotFonts || null,
+      style.aodFont || null,
+      style.langFonts || null,
+    ]);
+  }
+  try {
+    return JSON.stringify(parts);
+  } catch {
+    return '';
+  }
+}
+
+function applyResolverDiff(base: any, patched: any, target: any): any {
+  if (patched === base) return target;
+  if (!isRecord(patched) || !isRecord(base) || !isRecord(target)) return patched;
+  let out: any = target;
+  let changed = false;
+  for (const key of Object.keys(patched)) {
+    const pv = patched[key];
+    const bv = base[key];
+    const tv = target[key];
+    if (pv === bv) continue;
+    let nv: any;
+    if (isRecord(pv) && isRecord(bv) && isRecord(tv)) nv = applyResolverDiff(bv, pv, tv);
+    else nv = pv;
+    if (nv !== tv) {
+      if (!changed) {
+        out = {...target};
+        changed = true;
+      }
+      out[key] = nv;
+    }
+  }
+  return changed ? out : target;
+}
+
+function reapplyResolvedDesign(cached: CachedSourceResolution, hybrid: Record<string, any>): Record<string, any> {
+  const patched = cached.resolved.design || {};
+  if (patched === cached.hybridDesign) return hybrid;
+  const base = {
+    background: cached.sourceBackground,
+    components: cached.sourceComponents,
+  };
+  let out: Record<string, any> = hybrid;
+  if (patched.background !== base.background) {
+    out = {
+      ...out,
+      background: applyResolverDiff(base.background || {}, patched.background || {}, hybrid.background || {}),
+    };
+  }
+  if (patched.components !== base.components
+    && Array.isArray(patched.components)
+    && Array.isArray(hybrid.components)
+    && patched.components.length === hybrid.components.length) {
+    let changed = false;
+    const next = hybrid.components.map((comp: any, index: number) => {
+      const bc = base.components[index];
+      const pc = patched.components[index];
+      if (!bc || !pc || String(bc.id || '') !== String(pc.id || '')) return comp;
+      const merged = applyResolverDiff(bc, pc, comp);
+      if (merged !== comp) changed = true;
+      return merged;
+    });
+    if (changed) out = {...out, components: next};
+  }
+  return out;
+}
+
 async function buildSourceBackedBase(
   design: EditorDesign,
   screen: number,
@@ -396,7 +510,34 @@ async function buildSourceBackedBase(
       entries.push({path: `${dir}/AODbg.png`, dataUrl: aodBgDataUrl, width: 0, height: 0});
     }
   }
-  const resolved = resolveImportSourceAssets({design: hybrid, entries}) as Record<string, any>;
+  const resolutionKey = resolutionSignatureOf(hybrid);
+  let perSource = sourceResolutionCache.get(sourceFiles as object);
+  if (!perSource) {
+    perSource = new Map();
+    sourceResolutionCache.set(sourceFiles as object, perSource);
+  }
+  const cachedResolution = resolutionKey ? perSource.get(resolutionKey) : undefined;
+  let resolved: Record<string, any>;
+  if (cachedResolution) {
+    resolved = {
+      ...cachedResolution.resolved,
+      design: reapplyResolvedDesign(cachedResolution, hybrid),
+    };
+  } else {
+    resolved = resolveImportSourceAssets({design: hybrid, entries}) as Record<string, any>;
+    if (resolutionKey) {
+      perSource.set(resolutionKey, {
+        resolved,
+        hybridDesign: hybrid,
+        sourceComponents: Array.isArray(hybrid.components) ? hybrid.components : [],
+        sourceBackground: hybrid.background,
+      });
+      if (perSource.size > 24) {
+        const oldest = perSource.keys().next().value;
+        if (oldest != null) perSource.delete(oldest);
+      }
+    }
+  }
   /* FX-2665：简易图层上新选/换的官方字模帧合并进预览（优先于源稿旧 sourceDir 解析结果）；
      无效/种类不匹配的官方引用清掉，与编译端一样回退默认字，避免预览字号正常但表上退回小字模。 */
   {

@@ -2,6 +2,7 @@ import {BackButton} from '../../ui/BackButton';
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {
+  ActivityIndicator,
   Alert,
   AppState,
   BackHandler,
@@ -53,7 +54,10 @@ import {readOfficialFontFrames} from '../../data/remote/officialFonts';
 import {OfficialFontPicker} from '../../components/OfficialFontPicker';
 import {OpenFontPicker} from '../editor-pro/panels/OpenFontPicker';
 import {kv} from '../../data/local/kv';
-import {registerFont, renderDesignPreview, validationErrors, normalizeTargetId} from '../../engine/bridge';
+import {registerFont, renderDesignPreview, validationErrors, normalizeTargetId, editorDesignFromPackage} from '../../engine/bridge';
+import {materializeDesignAssets} from '../../data/local/materialize';
+import {loadSourceSnapshot, sourceSnapshotEntryFileUri} from '../../data/local/sourceSnapshot';
+import {isFullDesign} from './openAsEditor';
 import {compileSimpleDesign} from '../publish/compilePipeline';
 import {buildWizardPayload} from './wizard/wizardPreview';
 import {publishPackage} from '../../data/remote/binPublish';
@@ -86,9 +90,6 @@ import {
   migrateSimpleDefaultSizes,
   migrateSlotIconsToIconLayers,
   migrateSplitDateDesign,
-  convertLegacyDatePresetLayers,
-  restoreLegacySimpleDateDesign,
-  withSimpleLegacyDateBackup,
   placeLayer,
   placeLayerGroup,
   SINGLETON_KINDS,
@@ -683,7 +684,52 @@ export function WizardScreen() {
       }
       /* FX-2667 / FX-2695：新建空白稿优先用「用户当前已连接的手表」；没有连接时才退回入口选的机型 / PACE 4。 */
       const connectedTargetId = bleSession.connected?.target?.id || '';
-      const baseRaw = pending ?? draft?.design ?? createBlankDesign(connectedTargetId || route.params?.targetId);
+      let baseRaw: EditorDesign = pending ?? draft?.design ?? createBlankDesign(connectedTargetId || route.params?.targetId);
+      /* 默认一律进简易编辑器：完整设计稿（改编/导入/旧完整稿）载入时用源包快照转成简易图层；
+         开发者模式在创作中心/详情页显式选择完整编辑器时才会绕过这里直接进 EditorPro。 */
+      if (!pending && draft && isFullDesign(baseRaw)) {
+        mark('wizard:load:simple-convert');
+        try {
+          const snap = await loadSourceSnapshot(draft.id).catch(() => null);
+          if (snap && Array.isArray(snap.entries) && snap.entries.length) {
+            const entryUriByEntry = new Map<object, string>();
+            snap.entries.forEach((entry, index) => {
+              const name = String((entry as any).path || (entry as any).name || '').replace(/\\/g, '/');
+              if (/\.png$/i.test(name)) entryUriByEntry.set(entry as unknown as object, sourceSnapshotEntryFileUri(draft.id, index));
+            });
+            const converted = editorDesignFromPackage(
+              snap.manifest || {},
+              snap.design || {},
+              normalizeTargetId(draft.targetId || snap.manifest?.targetId || connectedTargetId || 'pace-4'),
+              snap.entries,
+              {entryUri: (entry: unknown) => entryUriByEntry.get(entry as object) || ''},
+            );
+            if (converted.layers?.length) {
+              const simple = await materializeDesignAssets(converted);
+              simple.id = draft.id;
+              simple.name = draft.name;
+              simple.targetId = normalizeTargetId(draft.targetId || simple.targetId);
+              baseRaw = simple;
+              if (alive) {
+                void saveDraft({
+                  ...draft,
+                  design: simple,
+                  editorMode: 'wizard',
+                  wizardStep: 'model',
+                  updatedAt: new Date().toISOString(),
+                } as any).catch(() => {});
+              }
+            }
+          }
+        } catch {
+          /* 快照损坏/不可读时继续按原稿走下面的载入检查（不会覆盖原稿） */
+        }
+        if (!alive) return;
+        if (!Array.isArray((baseRaw as any)?.layers)) {
+          setLoadError('这份完整设计稿暂时无法转成简易稿（源包快照缺失），请返回重试或在开发者模式里打开完整编辑器。');
+          return;
+        }
+      }
       /* 官方导入的草稿 targetId 可能是 W336 这类硬件码，先收敛成 App 的机型 id。 */
       const rawAod = baseRaw.aod;
       /* 如实保留草稿里的息屏模式与图层（follow/custom 不再在载入时被强制改写）。 */
@@ -1092,34 +1138,6 @@ export function WizardScreen() {
       : '已把亮屏元素铺到息屏，之后可以单独调', 'ok');
   }, [design, commit, toast]);
 
-
-  /* FX-2713：旧日期预设（12月18日 周二 + 锁定「日」）一键改为 12/22 周二；保留颜色/字号/位置中心。 */
-  const convertLegacyDate = useCallback((scope: 'light' | 'aod') => {
-    const cur = latest.current.design ?? design;
-    if (!cur) return;
-    const baseDesign = scope === 'aod' ? materializeAodDesign(cur) : cur;
-    const sourceLayers = scope === 'aod' ? baseDesign.aod.layers : baseDesign.layers;
-    const layers = convertLegacyDatePresetLayers(sourceLayers);
-    if (layers === sourceLayers) return;
-    const backed = withSimpleLegacyDateBackup(baseDesign);
-    if (scope === 'aod') commit({...backed, aod: {...backed.aod, mode: 'custom', layers}});
-    else commit({...backed, layers});
-    toast.show('日期已改成 12/22 周二（已保留原稿备份）', 'ok');
-  }, [design, commit, toast]);
-
-  /* FX-2721：旧日期迁移后用原稿备份回退（只还原日期相关层，保留之后其它编辑）。 */
-  const restoreLegacyDate = useCallback(() => {
-    const cur = latest.current.design ?? design;
-    if (!cur) return;
-    if (!cur.legacyDateBackup) {
-      toast.show('没有可恢复的旧日期备份', 'normal');
-      return;
-    }
-    const restored = restoreLegacySimpleDateDesign(cur);
-    if (restored === cur) return;
-    commit(restored);
-    toast.show('已恢复旧日期写法（已使用原稿备份）', 'ok');
-  }, [design, commit, toast]);
 
   /* FX-2714（站长）：第 7 步一键把所有息屏元素描边化 —— 外层描原色边、内部填息屏背景色（默认纯黑）。 */
   const outlineAllAodElements = useCallback(() => {
@@ -3025,11 +3043,23 @@ export function WizardScreen() {
     dragBaseDecodedUri === dragBaseUri &&
     spriteDecodedUri === dragSpriteUri,
   );
-  const slicePlanActive = Boolean(editingLayer && (dragging || settleDrag || idleSliceReady));
+  /* 滑杆 onLive 实时改尺寸/位置：新引擎帧还没回来时，继续用上一份已解码的「底图 + 切片」，
+     由 EditorCanvas 按新旧几何差即时缩放，做到松手前就看得到大小变化（不再等 80ms+ 的整帧）。 */
+  const liveHoldActive = Boolean(
+    !dragActive && editingLayer && !previewOverride && !previewUri &&
+    Date.now() - liveEditingAtRef.current < 450 &&
+    dragBaseUri && dragSpriteUri &&
+    dragCache.current?.id === editingLayer && dragLayerCache.current?.id === editingLayer &&
+    dragCache.current?.uri === dragBaseUri && dragLayerCache.current?.uri === dragSpriteUri &&
+    dragBaseDecodedUri === dragBaseUri && spriteDecodedUri === dragSpriteUri,
+  );
+  const slicePlanActive = Boolean(editingLayer && (dragging || settleDrag || idleSliceReady || liveHoldActive));
   const dragPlan = resolveDragPlan({
     active: slicePlanActive,
     currentFrameUri: previewUri ?? fallbackPreviewUri,
-    currentKey: dragging || !settleDrag ? dragBaseKey : (dragUriKeys.current.base || dragBaseKey),
+    currentKey: dragging || !settleDrag
+      ? (liveHoldActive ? (dragCache.current?.key || dragBaseKey) : dragBaseKey)
+      : (dragUriKeys.current.base || dragBaseKey),
     baseKey: dragUriKeys.current.base,
     baseUri: dragBaseUri,
     spriteKey: dragUriKeys.current.sprite,
@@ -3252,6 +3282,9 @@ export function WizardScreen() {
           </View>
         </View>
         <View style={styles.loading}>
+          {!loadError ? (
+            <ActivityIndicator size="large" color={colors.accent} style={styles.loadingSpinner} />
+          ) : null}
           <Text variant="caption" color={loadError ? 'err' : 'muted'} align="center" style={{lineHeight: 20}}>
             {loadError || '正在打开设计稿…'}
           </Text>
@@ -3723,8 +3756,6 @@ export function WizardScreen() {
             }}
             onDelete={id => removeLayer('light', id)}
             onPatch={(id, patch) => patchLayer(id, patch, 'light', true)}
-            onConvertDate={() => convertLegacyDate('light')}
-            onRestoreLegacyDate={restoreLegacyDate}
           />
         ) : null}
         {step === 'style' ? (
@@ -3767,8 +3798,6 @@ export function WizardScreen() {
               onSelect={selectAodLayer}
               onDelete={id => removeLayer('aod', id)}
               onPatch={(id, patch) => patchLayer(id, patch, 'aod', true)}
-              onConvertDate={() => convertLegacyDate('aod')}
-              onRestoreLegacyDate={restoreLegacyDate}
               onFollowLight={followLightInAod}
             />
           </>
@@ -4371,6 +4400,7 @@ function PublishBody({
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   loading: {flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.bg},
+  loadingSpinner: {marginBottom: space.m},
   header: {
     flexDirection: 'row',
     alignItems: 'center',

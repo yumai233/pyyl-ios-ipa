@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Image, StyleSheet, View} from 'react-native';
+import {Image, Pressable as RNPressable, StyleSheet, View} from 'react-native';
 import Animated, {
   runOnJS,
   useAnimatedStyle,
@@ -8,8 +8,6 @@ import Animated, {
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
 import {colors, radius} from '../../../design/tokens';
 import type {EditorDesign, Layer} from '../../../domain/types';
-import {Pressable} from '../../../ui/Pressable';
-/* FX-2664：命中盒估算 + 小面积优先的层级 + 拖动同尺寸引导（纯函数，见 SimpleHit.mjs）。 */
 import {hitSizeOfLayer, hitZIndexOf, nearestDragSizeTarget} from '../../../editor-core/SimpleHit.mjs';
 
 type Patch = Partial<Pick<Layer, 'x' | 'y' | 'scale' | 'rotation' | 'w' | 'h' | 'fontSize'>>;
@@ -109,6 +107,9 @@ export function EditorCanvas({
     }
     return {size, boxes};
   }, [layers, size]);
+  /* 稳定的 shared 引用：编辑某层时不换 snapInfo 对象身份，避免全部图层的手势/组件每帧重建。 */
+  const snapInfoShared = useSharedValue(snapInfo);
+  snapInfoShared.value = snapInfo;
 
   return (
     <View style={{width: size, height: size}}>
@@ -120,11 +121,11 @@ export function EditorCanvas({
           transparentBase && styles.baseTransparent,
         ]}
       />
-      <Pressable
+      {/* 空白处取消选择必须用原生 Pressable：带按压缩放的 Pressable 会让整个画布莫名缩一下。 */}
+      <RNPressable
         onPress={() => stableSelect(null)}
         accessibilityLabel="取消选择"
-        containerStyle={[StyleSheet.absoluteFillObject, styles.deselect]}
-        style={StyleSheet.absoluteFillObject}
+        style={[StyleSheet.absoluteFillObject, styles.deselect]}
       />
       {layers
         .slice()
@@ -142,11 +143,11 @@ export function EditorCanvas({
             selected={selectedId === layer.id}
             handles={handles}
             contentProvider={contentProvider}
-            dragSpriteUri={dragSpriteUri}
-            dragSpriteActive={dragSpriteActive}
-            settleActive={settleActive}
+            dragSpriteUri={selectedId === layer.id ? dragSpriteUri : null}
+            dragSpriteActive={selectedId === layer.id ? dragSpriteActive : false}
+            settleActive={selectedId === layer.id ? settleActive : false}
             snap={snap}
-            snapInfo={snapInfo}
+            snapInfo={snapInfoShared}
             onSpriteDecoded={stableSpriteDecoded}
             onSelect={stableSelect}
             onChange={stableChange}
@@ -296,7 +297,7 @@ function DraggableLayer({
   dragSpriteActive?: boolean;
   settleActive?: boolean;
   snap?: boolean;
-  snapInfo: SnapInfo;
+  snapInfo: {value: SnapInfo};
   onSpriteDecoded?: (uri: string | null) => void;
   onSelect: (id: string | null) => void;
   onChange: (id: string, patch: Patch) => void;
@@ -365,7 +366,7 @@ function DraggableLayer({
   const [decodedSpriteUri, setDecodedSpriteUri] = useState<string | null>(null);
   /* 切片是哪一份几何渲染出来的：拖完 commit 后 layer.x/w 会变，但旧切片还是按旧几何画，
      必须继续用切片自己的原点定位，否则松手到新整帧回来之间内容会错位/消失。 */
-  const [spriteMeta, setSpriteMeta] = useState<{uri: string; x: number; y: number; w: number; h: number} | null>(null);
+  const [spriteMeta, setSpriteMeta] = useState<{uri: string; x: number; y: number; w: number; h: number; scale: number; rotation: number; fontSize: number} | null>(null);
   const latestSpriteUri = useRef<string | null>(dragSpriteUri);
   latestSpriteUri.current = dragSpriteUri;
   useEffect(() => {
@@ -375,11 +376,11 @@ function DraggableLayer({
     }
     setSpriteMeta(prev => (prev && prev.uri === dragSpriteUri
       ? prev
-      : {uri: dragSpriteUri, x: layer.x, y: layer.y, w: normW, h: normH}));
-  }, [dragSpriteUri, layer.x, layer.y, normW, normH]);
+      : {uri: dragSpriteUri, x: layer.x, y: layer.y, w: normW, h: normH, scale: layer.scale, rotation: layer.rotation, fontSize: layer.fontSize}));
+  }, [dragSpriteUri, layer.x, layer.y, normW, normH, layer.scale, layer.rotation, layer.fontSize]);
   const origin = spriteMeta && spriteMeta.uri === dragSpriteUri
     ? spriteMeta
-    : {uri: dragSpriteUri || '', x: layer.x, y: layer.y, w: normW, h: normH};
+    : {uri: dragSpriteUri || '', x: layer.x, y: layer.y, w: normW, h: normH, scale: layer.scale, rotation: layer.rotation, fontSize: layer.fontSize};
   /* 改尺寸松手后的「冻结」：新整帧上屏前，继续用旧盒子×最终缩放绘制（=新尺寸），
      避免松手瞬间先缩回旧尺寸再跳到新尺寸。 */
   const [resizeFreeze, setResizeFreeze] = useState<ResizeFreeze | null>(null);
@@ -596,7 +597,7 @@ function DraggableLayer({
               liveH.value = Math.max(0.15, 1 + (e.translationY * sy) / size / Math.max(0.05, startH.value));
               if (snap) {
                 const th = Math.max(6, size * 0.03);
-                const targets = snapTargetsFor(snapInfo.boxes, layerId, size);
+                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
                 const rawW = startBoxW.value * liveW.value;
                 const rawH = startBoxH.value * liveH.value;
                 const sameW = nearestSameSize(rawW, targets.widths, th);
@@ -633,7 +634,7 @@ function DraggableLayer({
               }
               if (snap) {
                 const th = Math.max(6, size * 0.03);
-                const targets = snapTargetsFor(snapInfo.boxes, layerId, size);
+                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
                 const rawW = startBoxW.value * liveFont.value;
                 const rawH = startBoxH.value * liveFont.value;
                 const sameW = nearestSameSize(rawW, targets.widths, th);
@@ -787,7 +788,7 @@ function DraggableLayer({
           let hLine = -1;
           if (snap) {
             const th = Math.max(6, size * 0.03);
-            const targets = snapTargetsFor(snapInfo.boxes, layerId, size);
+            const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
             const hitX = nearestSnapDelta(
               [nx - renderBoxW / 2, nx, nx + renderBoxW / 2],
               targets.vLines,
@@ -810,7 +811,7 @@ function DraggableLayer({
                （sizeTh 内），把分针的宽高/字号实时吸附成和时针一致并画参考线；松手落盘。 */
             const sizeTh = Math.max(10, size * 0.06);
             const same = nearestDragSizeTarget(
-              snapInfo.boxes, layerId, nx, ny, renderBoxW, renderBoxH, th, sizeTh,
+              snapInfo.value.boxes, layerId, nx, ny, renderBoxW, renderBoxH, th, sizeTh,
             ) as {snapW: boolean; snapH: boolean; w: number; h: number; changed: boolean; gv: number; gh: number} | null;
             let sizeApplied = false;
             if (same) {
@@ -1059,16 +1060,38 @@ function DraggableLayer({
      真机上就表现为「框先过去了，元素过一会才到」；改尺寸时选框 width/height 每帧 layout 也卡。
      translate 放最外层（父坐标像素），后面的 scale/rotate/scaleX/scaleY 都绕自身中心，
      与旧 left/top + transform 的几何完全等价。 */
-  const anim = useAnimatedStyle(() => ({
-    transform: [
-      {translateX: x.value - renderBoxW / 2 + liveShiftX.value},
-      {translateY: y.value - renderBoxH / 2 + liveShiftY.value},
-      {scale: scale.value},
-      {rotate: `${rotation.value}deg`},
-      {scaleX: boxLayer ? liveW.value : liveFont.value},
-      {scaleY: boxLayer ? liveH.value : liveFont.value},
-    ],
-  }));
+  const anim = useAnimatedStyle(() => {
+    /* 切片已经把烘焙时的 scale/rotation 画进像素里了：外层只叠加「相对烘焙值的变化量」，
+       否则选中时元素会被再放大/旋转一次，取消选择或松手又缩回去。 */
+    const bakedScale = origin.scale || 1;
+    const relScale = scale.value / bakedScale;
+    const relRotation = rotation.value - (origin.rotation || 0);
+    /* 外部滑杆正在实时改 w/h/字号、引擎新帧还没回来时：旧切片继续显示，
+       按「新几何 / 烘焙几何」即时缩放，做到拖动条跟手预览；手势/冻结期间仍走 liveW/H。 */
+    const externalGeom = !dragging.value && !settleActive;
+    const geomX = externalGeom
+      ? (boxLayer
+          ? normW / Math.max(1e-6, origin.w || normW)
+          : (Number(layer.fontSize) || 1) / Math.max(1, Number(origin.fontSize) || Number(layer.fontSize) || 1))
+      : 1;
+    const geomY = externalGeom
+      ? (boxLayer
+          ? normH / Math.max(1e-6, origin.h || normH)
+          : (Number(layer.fontSize) || 1) / Math.max(1, Number(origin.fontSize) || Number(layer.fontSize) || 1))
+      : 1;
+    const liveKx = (boxLayer ? liveW.value : liveFont.value) * geomX;
+    const liveKy = (boxLayer ? liveH.value : liveFont.value) * geomY;
+    return {
+      transform: [
+        {translateX: x.value - renderBoxW / 2 + liveShiftX.value},
+        {translateY: y.value - renderBoxH / 2 + liveShiftY.value},
+        {scale: relScale},
+        {rotate: `${relRotation}deg`},
+        {scaleX: liveKx},
+        {scaleY: liveKy},
+      ],
+    };
+  });
 
   /* FX-2657：选框和四角把手单独一层，不跟元素一起被 scaleX/scaleY 拉大拉扁
      （以前拖把手时把手越拖越大、边框变粗；放手后框又缩回原尺寸和数字对不上）。
@@ -1147,8 +1170,8 @@ function DraggableLayer({
               pointerEvents="none"
               style={{
                 position: 'absolute',
-                left: -((origin.x - origin.w / 2) * size),
-                top: -((origin.y - origin.h / 2) * size),
+                left: -((origin.x - origin.w / 2) * size) + (renderBoxW - origin.w * size) / 2,
+                top: -((origin.y - origin.h / 2) * size) + (renderBoxH - origin.h * size) / 2,
                 width: size,
                 height: size,
               }}>

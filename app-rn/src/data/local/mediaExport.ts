@@ -13,6 +13,16 @@ import RNFS from 'react-native-fs';
 import {encodeBase64} from './base64';
 import {isIOS, requestLegacyStoragePermission} from '../../design/platform';
 
+function saveDocumentsNative(): ((options: Record<string, unknown>) => Promise<unknown>) | null {
+  try {
+    /* 延迟 require：单元测试/极老设备没有这个原生模块时，普通导出路径不受影响，只有调系统保存器时才报错。 */
+    const picker = require('@react-native-documents/picker');
+    return typeof picker?.saveDocuments === 'function' ? picker.saveDocuments : null;
+  } catch {
+    return null;
+  }
+}
+
 export type SavedExport = {
   uri: string;
   path: string;
@@ -102,7 +112,44 @@ export function savePngToPhone(bytes: Uint8Array, fileName: string): Promise<Sav
   return exportBytes(bytes, fileName, 'image');
 }
 
-/** 保存手表可读的草稿 ZIP 到手机下载/文件目录。 */
+/** 保存手表可读的草稿 ZIP 到手机下载/文件目录（兼容旧调用）。 */
 export function saveZipToPhone(bytes: Uint8Array, fileName: string): Promise<SavedExport> {
   return exportBytes(bytes, fileName, 'file');
+}
+
+/**
+ * 导出草稿 ZIP 时调用系统「保存到」界面，由用户选择保存位置。
+ * Android 走 SAF（ACTION_CREATE_DOCUMENT），iOS 走 UIDocumentPicker 导出；不再静默写入下载目录。
+ */
+export async function saveZipWithPicker(bytes: Uint8Array, rawName: string): Promise<SavedExport> {
+  if (!bytes?.length) throw new Error('没有可导出的内容。');
+  const saveDocuments = saveDocumentsNative();
+  if (!saveDocuments) throw new Error('系统保存选择器不可用，请稍后重试。');
+  const name = safeFileName(rawName, 'watchface.zip');
+  const tempDir = RNFS.CachesDirectoryPath || RNFS.TemporaryDirectoryPath || RNFS.DocumentDirectoryPath;
+  if (!tempDir) throw new Error('本机没有可用的临时目录。');
+  const tempPath = `${tempDir}/pyyl-export-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${name}`;
+  await RNFS.writeFile(tempPath, encodeBase64(bytes), 'base64');
+  try {
+    const result = await saveDocuments({
+      sourceUris: [`file://${tempPath}`],
+      fileName: name,
+      mimeType: 'application/zip',
+      copy: true,
+    });
+    const first = Array.isArray(result) ? result[0] : (result as {uri?: string} | undefined);
+    const uri = String(first?.uri || '');
+    return {
+      uri,
+      path: uri.replace(/^file:\/\//, ''),
+      name,
+      location: '所选位置',
+    };
+  } finally {
+    try {
+      await RNFS.unlink(tempPath);
+    } catch {
+      /* 清理临时文件失败不影响导出结果 */
+    }
+  }
 }
