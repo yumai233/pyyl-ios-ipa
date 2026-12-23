@@ -91,7 +91,7 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/PyylApp.app build/Payload/
           cd build
           zip -qry PyylApp-unsigned.ipa Payload
-          VERSION="$(node -p "require('../package.json').version")"
+          VERSION="$(node -p "require('../../package.json').version")"
           cp PyylApp-unsigned.ipa "引力表盘-${VERSION}-unsigned.ipa"
           sha256sum PyylApp-unsigned.ipa "引力表盘-${VERSION}-unsigned.ipa"
 
