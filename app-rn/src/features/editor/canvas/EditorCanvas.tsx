@@ -438,26 +438,48 @@ function DraggableLayer({
     }
   }, [resizeFreeze, layer.x, layer.y, liveShiftX, liveShiftY]);
 
+  /* 归一化后的冻结盒已与目标尺寸等大、live 也都是 1：留在原位保持画面稳定；
+     只有外部又改了尺寸（滑杆等）时才撤掉，让新尺寸立即生效。 */
+  useEffect(() => {
+    if (!resizeFreeze) return;
+    if (Math.abs(resizeFreeze.kx - 1) > 1e-4 || Math.abs(resizeFreeze.ky - 1) > 1e-4) return;
+    if (Math.abs(boxW - resizeFreeze.boxW) >= 0.75 || Math.abs(boxH - resizeFreeze.boxH) >= 0.75) {
+      setResizeFreeze(null);
+    }
+  }, [resizeFreeze, boxW, boxH]);
+
   /* 冻结结束：父层新整帧真正上屏（settleActive true→false）才撤；没有父层 settle 的场景兜底超时。 */
   useEffect(() => {
     if (!resizeFreeze) return;
+    const settleFreeze = () => {
+      const f = resizeFreeze;
+      if (Math.abs(f.kx - 1) > 1e-4 || Math.abs(f.ky - 1) > 1e-4) {
+        setResizeFreeze({...f, boxW: f.boxW * f.kx, boxH: f.boxH * f.ky, kx: 1, ky: 1});
+      }
+      /* 与上面 state 更新同一时刻归 1：此刻冻结盒已是目标尺寸，不再叠一次 live 缩放。 */
+      liveW.value = 1;
+      liveH.value = 1;
+      liveFont.value = 1;
+      if (Math.abs(layer.x - f.nx) < 1e-4 && Math.abs(layer.y - f.ny) < 1e-4) {
+        liveShiftX.value = 0;
+        liveShiftY.value = 0;
+      }
+    };
     if (settleActive) {
       sawSettleRef.current = true;
       return;
     }
     if (sawSettleRef.current) {
       sawSettleRef.current = false;
-      setResizeFreeze(null);
-      resetLiveResize();
+      settleFreeze();
       return;
     }
     const timer = setTimeout(() => {
       if (sawSettleRef.current) return;
-      setResizeFreeze(null);
-      resetLiveResize();
+      settleFreeze();
     }, 600);
     return () => clearTimeout(timer);
-  }, [settleActive, resizeFreeze, resetLiveResize]);
+  }, [settleActive, resizeFreeze, boxW, boxH, layer.x, layer.y, liveW, liveH, liveFont, liveShiftX, liveShiftY]);
 
   const layerId = layer.id;
   const layerLocked = Boolean(layer.locked);

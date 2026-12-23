@@ -12,11 +12,13 @@
 		B0A1D0F0000000000000A003 /* PyylFontLoader.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0F0000000000000A002 /* PyylFontLoader.m */; };
 		B0A1D0F1000000000000A003 /* PyylHaptics.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0F1000000000000A002 /* PyylHaptics.m */; };
 		B0A1D0F4000000000000A003 /* PyylMediaExport.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0F4000000000000A002 /* PyylMediaExport.m */; };
+		B0A1D0F5000000000000A003 /* PyylSecureStore.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0F5000000000000A002 /* PyylSecureStore.m */; };
 		B0A1D0F2000000000000A002 /* PyylNativeTabBar.m in Sources */ = {isa = PBXBuildFile; fileRef = B0A1D0F2000000000000A001 /* PyylNativeTabBar.m */; };
 		00E356F31AD99517003FC87E /* PyylAppTests.m in Sources */ = {isa = PBXBuildFile; fileRef = 00E356F21AD99517003FC87E /* PyylAppTests.m */; };
 		0C80B921A6F3F58F76C31292 /* libPods-PyylApp.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 5DCACB8F33CDC322A6C60F78 /* libPods-PyylApp.a */; };
 		13B07FBC1A68108700A75B9A /* AppDelegate.mm in Sources */ = {isa = PBXBuildFile; fileRef = 13B07FB01A68108700A75B9A /* AppDelegate.mm */; };
 		13B07FBF1A68108700A75B9A /* Images.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 13B07FB51A68108700A75B9A /* Images.xcassets */; };
+		13B07FC21A68108700A75B9A /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 13B07FB81A68108700A75B9A /* PrivacyInfo.xcprivacy */; };
 		13B07FC11A68108700A75B9A /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 13B07FB71A68108700A75B9A /* main.m */; };
 		7699B88040F8A987B510C191 /* libPods-PyylApp-PyylAppTests.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 19F6CBCC0A4E27FBF8BF4A61 /* libPods-PyylApp-PyylAppTests.a */; };
 		81AB9BB82411601600AC10FF /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */; };
@@ -41,6 +43,8 @@
 		B0A1D0F1000000000000A002 /* PyylHaptics.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = PyylHaptics.m; path = PyylApp/PyylHaptics.m; sourceTree = "<group>"; };
 		B0A1D0F4000000000000A001 /* PyylMediaExport.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = PyylMediaExport.h; path = PyylApp/PyylMediaExport.h; sourceTree = "<group>"; };
 		B0A1D0F4000000000000A002 /* PyylMediaExport.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = PyylMediaExport.m; path = PyylApp/PyylMediaExport.m; sourceTree = "<group>"; };
+		B0A1D0F5000000000000A001 /* PyylSecureStore.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = PyylSecureStore.h; path = PyylApp/PyylSecureStore.h; sourceTree = "<group>"; };
+		B0A1D0F5000000000000A002 /* PyylSecureStore.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = PyylSecureStore.m; path = PyylApp/PyylSecureStore.m; sourceTree = "<group>"; };
 		B0A1D0F2000000000000A001 /* PyylNativeTabBar.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = PyylNativeTabBar.m; path = PyylApp/PyylNativeTabBar.m; sourceTree = "<group>"; };
 		B0A1D0F3000000000000A001 /* PyylApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = PyylApp.entitlements; path = PyylApp/PyylApp.entitlements; sourceTree = "<group>"; };
 		00E356EE1AD99517003FC87E /* PyylAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PyylAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -113,6 +117,8 @@
 				B0A1D0F1000000000000A002 /* PyylHaptics.m */,
 				B0A1D0F4000000000000A001 /* PyylMediaExport.h */,
 				B0A1D0F4000000000000A002 /* PyylMediaExport.m */,
+				B0A1D0F5000000000000A001 /* PyylSecureStore.h */,
+				B0A1D0F5000000000000A002 /* PyylSecureStore.m */,
 				B0A1D0F2000000000000A001 /* PyylNativeTabBar.m */,
 				B0A1D0F3000000000000A001 /* PyylApp.entitlements */,
 				13B07FB51A68108700A75B9A /* Images.xcassets */,
@@ -270,6 +276,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				81AB9BB82411601600AC10FF /* LaunchScreen.storyboard in Resources */,
+				13B07FC21A68108700A75B9A /* PrivacyInfo.xcprivacy in Resources */,
 				13B07FBF1A68108700A75B9A /* Images.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -425,6 +432,7 @@
 				B0A1D0F0000000000000A003 /* PyylFontLoader.m in Sources */,
 				B0A1D0F1000000000000A003 /* PyylHaptics.m in Sources */,
 				B0A1D0F4000000000000A003 /* PyylMediaExport.m in Sources */,
+				B0A1D0F5000000000000A003 /* PyylSecureStore.m in Sources */,
 				B0A1D0F2000000000000A002 /* PyylNativeTabBar.m in Sources */,
 				13B07FBC1A68108700A75B9A /* AppDelegate.mm in Sources */,
 				13B07FC11A68108700A75B9A /* main.m in Sources */,
@@ -500,7 +508,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = PyylApp/PyylApp.entitlements;
-				CURRENT_PROJECT_VERSION = 342;
+				CURRENT_PROJECT_VERSION = 343;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = PyylApp/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
@@ -508,11 +516,12 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 3.42.247;
+				MARKETING_VERSION = 26.12.24;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-ObjC",
 					"-lc++",
+					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "club.pyyl.watchface";
 				PRODUCT_NAME = PyylApp;
@@ -529,21 +538,26 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = PyylApp/PyylApp.entitlements;
-				CURRENT_PROJECT_VERSION = 342;
+				CURRENT_PROJECT_VERSION = 343;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				INFOPLIST_FILE = PyylApp/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.1;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 3.42.247;
+				MARKETING_VERSION = 26.12.24;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-ObjC",
 					"-lc++",
+					"-lz",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "club.pyyl.watchface";
 				PRODUCT_NAME = PyylApp;
+				STRIP_INSTALLED_PRODUCT = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;
 				VERSIONING_SYSTEM = "apple-generic";
 			};
@@ -653,10 +667,12 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";
 				COPY_PHASE_STRIP = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "";
 				GCC_C_LANGUAGE_STANDARD = gnu99;
+				GCC_OPTIMIZATION_LEVEL = s;
 				GCC_NO_COMMON_BLOCKS = YES;
 				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
 				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
@@ -684,6 +700,9 @@
 					"-DFOLLY_HAVE_CLOCK_GETTIME=1",
 				);
 				SDKROOT = iphoneos;
+				STRIP_INSTALLED_PRODUCT = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				VALIDATE_PRODUCT = YES;
 			};
 			name = Release;

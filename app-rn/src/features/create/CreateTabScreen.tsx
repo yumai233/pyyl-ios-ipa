@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActivityIndicator, Alert, FlatList, Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
+import {ActivityIndicator, Alert, BackHandler, FlatList, Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
 import Animated, {Easing, useAnimatedStyle, useSharedValue, withRepeat, withTiming} from 'react-native-reanimated';
 import {useFocusEffect} from '@react-navigation/native';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
@@ -12,6 +12,7 @@ import {Text} from '../../ui/Text';
 import {Pressable} from '../../ui/Pressable';
 import {Button} from '../../ui/Button';
 import {HeaderPill} from '../../ui/HeaderPill';
+import {PageHeader} from '../../ui/PageHeader';
 import {openFollowTarget, DEFAULT_FOLLOW_CONFIG} from '../../app/follow-links';
 import {Icon} from '../../ui/Icon';
 import {Sheet} from '../../ui/Sheet';
@@ -132,9 +133,14 @@ const dateText = (iso: string) => {
   return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
 };
 
-/** FX-2677：草稿卡单独 memo —— 打开/关闭「开始创作」菜单、切换选择态时，
- *  没变化的卡片不再整批重渲染（每张卡以前都带 2 个 Reanimated 节点 + SVG 图标）。
- *  FX-2678（站长：Android 水波纹的遮罩很难看）：不再用原生水波纹，保留原来的按压缩放反馈。 */
+/*
+ * FX-SECURITY-P1（9.5）：站长反复反馈「更多按钮点不到、跑到卡片外」。
+ * 根因是「⋯」用 absolute + zIndex/elevation 悬浮在卡片上，FlatList removeClippedSubviews 与
+ * 卡片 Pressable 的缩放/圆角会吞掉点击。现在把它改成卡片内部正常文档流的一行：
+ *   [名称 ............ ⋯]
+ *   [整块可点内容（预览 + 元信息）]
+ * 不再绝对定位、不再和外层 Pressable 争层级，按钮永远在卡片内且一定点得到。
+ */
 const DraftCard = React.memo(function DraftCard({
   draft: d,
   cardWidth,
@@ -162,17 +168,26 @@ const DraftCard = React.memo(function DraftCard({
   const advanced = d.editorMode === 'advanced';
   const elementCount = d.elements ?? 0;
   return (
-    /* FX-2708：卡片本体与「⋯」改成兄弟节点（不再嵌套 Pressable）——
-       以前「⋯」嵌在卡片 Pressable 里，点它时常连同外层卡片一起触发 onPress，
-       直接进了编辑器，菜单根本打不开。
-       FX-2724：卡片的背景/圆角/阴影移到外层容器，内容 Pressable 铺满容器，
-       右上角「⋯」作为外层容器内的兄弟节点定位，保证按钮始终压在卡片范围内。 */
     <View
       style={[
         styles.draftCard,
         {width: cardWidth},
         selectMode && selected && {borderWidth: 2, borderColor: colors.accent},
       ]}>
+      <View style={styles.draftTopRow}>
+        <Text variant="secondary" weight="600" numberOfLines={1} style={styles.draftName}>
+          {d.name}
+        </Text>
+        <Pressable
+          onPress={() => openMenu(d)}
+          scaleTo={0.9}
+          hitSlop={10}
+          style={styles.draftMore}
+          accessibilityRole="button"
+          accessibilityLabel="草稿菜单：上传到市场 / 导出草稿 / 导出预览图 / 重命名 / 编辑 / 删除">
+          <Icon name="more" size={18} color="muted" />
+        </Pressable>
+      </View>
       <Pressable
         onPress={() => {
           if (selectMode) {
@@ -211,23 +226,12 @@ const DraftCard = React.memo(function DraftCard({
             </View>
           )}
         </View>
-        <Text variant="secondary" weight="600" numberOfLines={1} style={styles.draftName}>
-          {d.name}
-        </Text>
         <Text variant="label" color="muted2" numberOfLines={1}>
           {advanced ? '完整编辑器' : '简易编辑器'} · {elementCount} 个元素
         </Text>
         <Text variant="label" color="muted2">
           {dateText(d.updatedAt)} · {target.label}
         </Text>
-      </Pressable>
-      <Pressable
-        onPress={() => openMenu(d)}
-        scaleTo={0.9}
-        hitSlop={8}
-        style={styles.draftMore}
-        accessibilityLabel="草稿菜单：上传到市场 / 导出草稿 / 导出预览图 / 重命名 / 编辑 / 删除">
-        <Icon name="more" size={16} color="muted2" />
       </Pressable>
     </View>
   );
@@ -1435,6 +1439,115 @@ export function CreateTabScreen({
   }, [showFullEditor, leaveOverlay, nav, activeModelId]);
 
   const headH = 58;
+  /* FX-SECURITY-P1（9.5）：上传到市场改为独立全屏页面，硬件返回键与顶栏返回一致。 */
+  useEffect(() => {
+    if (!uploadFor) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (uploadingRef.current) return true;
+      setUploadFor(null);
+      return true;
+    });
+    return () => sub.remove();
+  }, [uploadFor]);
+
+  if (uploadFor) {
+    const draft = uploadFor.draft;
+    const cover = (draft as any).coverUri as string | undefined;
+    return (
+      <View style={[styles.uploadScreen, {paddingTop: insets.top}]}>
+        <PageHeader
+          title="上传到市场"
+          onBack={() => {
+            if (!uploadingRef.current) setUploadFor(null);
+          }}
+        />
+        <ScrollView
+          contentContainerStyle={[styles.uploadPageBody, {paddingBottom: Math.max(insets.bottom, 16) + 24}]}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}>
+          <View style={styles.uploadPreviewCard}>
+            {cover ? (
+              <Image source={{uri: cover}} style={styles.uploadPreviewImg} resizeMode="cover" fadeDuration={0} />
+            ) : (
+              <View style={[styles.uploadPreviewImg, styles.uploadPreviewEmpty]}>
+                <Icon name={draft.editorMode === 'advanced' ? 'sliders' : 'dial'} size={34} color="muted2" />
+              </View>
+            )}
+            <View style={styles.uploadPreviewMeta}>
+              <Text variant="secondary" weight="700" numberOfLines={2}>
+                {draft.name || '未命名草稿'}
+              </Text>
+              <Text variant="label" color="muted2">
+                {draft.editorMode === 'advanced' ? '完整编辑器' : '简易编辑器'} · {(draft as any).elements ?? 0} 个元素
+              </Text>
+              <Text variant="label" color="muted" style={styles.uploadPreviewHint}>
+                {uploadFor.workKey
+                  ? '这份草稿已关联一个投稿，提交后会更新原投稿并重新审核；通过后会重新上架。'
+                  : '将编译当前草稿并提交官方审核，通过后会出现在表盘市场。'}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.uploadFieldCard}>
+            <Text variant="label" weight="600" color="muted" style={styles.uploadFieldLabel}>
+              表盘名
+            </Text>
+            <TextInput
+              value={uploadName}
+              onChangeText={setUploadName}
+              placeholder="给表盘起个名字"
+              placeholderTextColor={colors.muted2}
+              style={styles.uploadInput}
+              maxLength={60}
+              editable={!uploading}
+              autoFocus
+            />
+            <Text variant="label" weight="600" color="muted" style={styles.uploadFieldLabel}>
+              简介（选填）
+            </Text>
+            <TextInput
+              value={uploadDesc}
+              onChangeText={setUploadDesc}
+              placeholder="简单介绍一下设计亮点、适配机型或使用说明"
+              placeholderTextColor={colors.muted2}
+              style={[styles.uploadInput, styles.uploadDescInput]}
+              maxLength={500}
+              multiline
+              editable={!uploading}
+            />
+          </View>
+
+          {uploadError ? (
+            <View style={styles.uploadErrorBox}>
+              <Text variant="caption" color="err">
+                {uploadError}
+              </Text>
+            </View>
+          ) : null}
+
+          <View style={styles.uploadTipBox}>
+            <Text variant="label" color="muted" style={styles.uploadTipText}>
+              提交后可在「我的投稿」查看审核状态。审核通过前不会公开展示；通过后即可被其他用户安装和改编。
+            </Text>
+          </View>
+
+          <Button
+            label={uploading ? uploadStage || '正在上传到市场…' : '提交审核'}
+            full
+            disabled={uploading}
+            onPress={() => void submitDraftUpload()}
+            style={styles.uploadSubmit}
+          />
+          {uploading ? (
+            <Text variant="label" color="muted2" align="center" style={styles.uploadingHint}>
+              {uploadStage || '正在编译并上传，请保持页面打开…'}
+            </Text>
+          ) : null}
+        </ScrollView>
+      </View>
+    );
+  }
+
   return (
     <Animated.View style={{flex: 1}}>
       <TopBarBackdrop height={insets.top + 8 + headH} />
@@ -2112,66 +2225,7 @@ export function CreateTabScreen({
         ) : null}
       </Sheet>
 
-      {/* FX-2724：草稿直接上传市场 —— 先本地编译，再走现有 /api/editor/publish-package（字段不新增）。 */}
-      <Sheet
-        visible={Boolean(uploadFor)}
-        onClose={() => {
-          if (!uploadingRef.current) setUploadFor(null);
-        }}
-        heightRatio={0.64}>
-        {Boolean(uploadFor) ? (
-          <View style={styles.sheetBody}>
-            <Text variant="headline" weight="700">上传到市场</Text>
-            <Text variant="caption" color="muted" style={styles.uploadNote}>
-              {uploadFor?.workKey
-                ? '这份草稿已关联一个投稿，上传后会更新原投稿并重新审核；通过后会重新上架。'
-                : '将编译当前草稿并提交审核，通过后会出现在表盘市场。'}
-            </Text>
-            <TextInput
-              value={uploadName}
-              onChangeText={setUploadName}
-              placeholder="表盘名（必填）"
-              placeholderTextColor={colors.muted2}
-              style={styles.importLinkInput}
-              maxLength={60}
-              editable={!uploading}
-              autoFocus
-            />
-            <TextInput
-              value={uploadDesc}
-              onChangeText={setUploadDesc}
-              placeholder="简介（选填）"
-              placeholderTextColor={colors.muted2}
-              style={[styles.importLinkInput, styles.uploadDescInput]}
-              maxLength={500}
-              multiline
-              editable={!uploading}
-            />
-            {uploadError ? (
-              <Text variant="caption" color="err" style={styles.uploadError}>
-                {uploadError}
-              </Text>
-            ) : null}
-            <View style={styles.importPickList}>
-              <Button
-                label={uploading ? uploadStage || '正在上传到市场…' : '上传到市场'}
-                full
-                disabled={uploading}
-                onPress={() => void submitDraftUpload()}
-              />
-              <Button
-                label="取消"
-                variant="ghost"
-                full
-                disabled={uploading}
-                onPress={() => {
-                  if (!uploadingRef.current) setUploadFor(null);
-                }}
-              />
-            </View>
-          </View>
-        ) : null}
-      </Sheet>
+      {/* FX-2724：草稿直接上传市场 —— 已改为独立全屏页面（见上方 if (uploadFor) 渲染），不再使用半屏 Sheet。 */}
 
       <Sheet visible={Boolean(uploadedFor)} onClose={() => setUploadedFor(null)} heightRatio={0.46}>
         {Boolean(uploadedFor) ? (
@@ -2369,14 +2423,24 @@ const styles = StyleSheet.create({
   grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.m, marginTop: space.m},
   gridRow: {flexDirection: 'row', gap: space.m, marginTop: space.m},
   draftCard: {
-    position: 'relative',
     backgroundColor: colors.panel,
     borderRadius: radius.xl,
     ...shadow.sm,
+    overflow: 'visible',
+  },
+  draftTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: space.m,
+    paddingRight: 6,
+    paddingTop: 6,
+    gap: 4,
   },
   draftCardBody: {
     borderRadius: radius.xl,
-    padding: space.m,
+    paddingHorizontal: space.m,
+    paddingBottom: space.m,
+    paddingTop: 2,
   },
   draftPreview: {alignItems: 'center', justifyContent: 'center', marginBottom: space.m},
   draftProPreview: {
@@ -2391,22 +2455,65 @@ const styles = StyleSheet.create({
   },
   /* FX-2237ap：没有封面时用静态占位，不再在列表里现算一张表盘。 */
   draftProEmpty: {backgroundColor: colors.panel2},
+  /* FX-SECURITY-P1：正常文档流内的「⋯」按钮 —— 不用 absolute / zIndex / elevation。 */
   draftMore: {
-    position: 'absolute',
-    top: 6,
-    right: 6,
-    width: 28,
-    height: 28,
-    borderRadius: 14,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: 'center',
     justifyContent: 'center',
+    backgroundColor: colors.panel2,
+  },
+  draftName: {flex: 1, minWidth: 0},
+  uploadScreen: {flex: 1, backgroundColor: colors.bg},
+  uploadPageBody: {paddingHorizontal: space.screenPadding, paddingTop: space.s, gap: space.m},
+  uploadPreviewCard: {
     backgroundColor: colors.panel,
+    borderRadius: radius.xl,
+    padding: space.l,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
-    zIndex: 3,
-    elevation: 3,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.m,
   },
-  draftName: {marginBottom: 2},
+  uploadPreviewImg: {width: 84, height: 84, borderRadius: 42, backgroundColor: colors.panel2},
+  uploadPreviewEmpty: {alignItems: 'center', justifyContent: 'center'},
+  uploadPreviewMeta: {flex: 1, minWidth: 0, gap: 4},
+  uploadPreviewHint: {lineHeight: 18, marginTop: 2},
+  uploadFieldCard: {
+    backgroundColor: colors.panel,
+    borderRadius: radius.xl,
+    padding: space.l,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    gap: space.s,
+  },
+  uploadFieldLabel: {marginTop: 2},
+  uploadInput: {
+    minHeight: 48,
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    paddingHorizontal: space.m,
+    paddingVertical: 12,
+    color: colors.text,
+    fontSize: 15,
+  },
+  uploadErrorBox: {
+    borderRadius: radius.md,
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.err,
+    padding: space.m,
+  },
+  uploadTipBox: {
+    borderRadius: radius.md,
+    backgroundColor: colors.panel2,
+    padding: space.m,
+  },
+  uploadTipText: {lineHeight: 18},
+  uploadSubmit: {marginTop: space.s},
+  uploadingHint: {marginTop: space.s, lineHeight: 18},
   empty: {paddingVertical: space.xxl, alignItems: 'center', gap: space.m},
   sheetBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
   /* 预览列表用 FlatList 虚拟化，必须让容器吃满面板剩余高度。 */

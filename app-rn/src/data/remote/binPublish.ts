@@ -8,6 +8,7 @@
 import {encodeBase64} from '../local/base64';
 import {accountCall, APP_DEVICE_NAME} from '../../web/account/client';
 import {WATCH_TARGETS} from '../../domain/fixtures';
+import {optimizeArchiveForRnUpload} from '../../engine/compression/rnCompressionAdapter';
 
 export type PublishBinInput = {
   name: string;
@@ -48,6 +49,8 @@ export type PublishPackageInput = {
   packages?: {targetId?: string; models?: string[]; zip: Uint8Array; name?: string}[];
   /** FX-2688：作者改稿重提 —— 传已有 App 投稿 key，原地覆盖设计包并重新进审核。 */
   workKey?: string;
+  /** P0 FX-2727：取消正在进行的上传前无损优化（取消后不删草稿/原包）。 */
+  signal?: AbortSignal;
 };
 
 export type PublishPackageResult = {
@@ -77,13 +80,46 @@ export async function publishPackage(input: PublishPackageInput): Promise<Publis
   const fontsScreen = Number(input.fontsScreen) > 0
     ? Number(input.fontsScreen)
     : Number(target?.screen ?? target?.width) || 0;
-  const packages = rawPackages
-    .filter(p => p && p.zip && p.zip.length)
-    .map(p => ({
-      zipBase64: encodeBase64(p.zip),
-      ...(p.name ? {name: p.name} : null),
-      ...(fontsScreen > 0 ? {fontsScreen} : null),
-    }));
+  /* P0 FX-2727：上传前对每个设计源包做像素无损优化（即使 <10MB 也主动精简）；
+     有界并发（2）+ 取消支持；无损后仍 >10MB 抛可恢复错误（草稿/原包保留），绝不偷偷降质上传。 */
+  const candidates = rawPackages.filter(p => p && p.zip && p.zip.length);
+  const packages: {zipBase64: string; name?: string; fontsScreen?: number}[] = new Array(candidates.length);
+  let cursor = 0;
+  let abortErr: unknown = null;
+  const worker = async () => {
+    while (!abortErr) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= candidates.length) return;
+      const p = candidates[idx];
+      if (input.signal?.aborted) {
+        abortErr = Object.assign(new Error('已取消上传'), {code: 'ABORTED', status: 0});
+        return;
+      }
+      const optimized = await optimizeArchiveForRnUpload(p.zip, {signal: input.signal});
+      if (!optimized.ok && optimized.reason === 'aborted') {
+        abortErr = Object.assign(new Error('已取消上传'), {code: 'ABORTED', status: 0});
+        return;
+      }
+      if (!optimized.ok && optimized.reason === 'still-too-large') {
+        const err = new Error('设计包无损优化后仍超过 10MB，请减少图片或帧数后再试（草稿已保留）。') as Error & {
+          code?: string;
+          status?: number;
+        };
+        err.code = 'ARCHIVE_TOO_LARGE';
+        err.status = 413;
+        throw err;
+      }
+      const zip = optimized.changed && optimized.bytes?.length ? optimized.bytes : p.zip;
+      packages[idx] = {
+        zipBase64: encodeBase64(zip),
+        ...(p.name ? {name: p.name} : null),
+        ...(fontsScreen > 0 ? {fontsScreen} : null),
+      };
+    }
+  };
+  await Promise.all(Array.from({length: Math.min(2, candidates.length)}, () => worker()));
+  if (abortErr) throw abortErr;
   if (!packages.length) throw new Error('设计包为空，先编译一次');
   const body = {
     name: input.name.trim(),

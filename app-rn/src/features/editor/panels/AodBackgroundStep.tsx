@@ -37,10 +37,10 @@ export function AodBackgroundStep({design, onChange, mip}: Props) {
 
   const pickWallpaper = () => {
     void launchImageLibrary(
-      {mediaType: 'photo', includeBase64: true, maxWidth: 800, maxHeight: 800, quality: 0.9},
+      {mediaType: 'photo'},
       res => {
         const asset = res.assets?.[0];
-        void photoDataUrl(asset).then(data => {
+        void photoDataUrl(asset, 'aod').then(data => {
           if (!data) return;
           onChange({
             backgroundImage: data,

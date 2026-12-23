@@ -297,7 +297,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
     setBusyKey('photo');
     setPhotoError('');
     void launchImageLibrary(
-      {mediaType: 'photo', selectionLimit: 1, includeBase64: true, maxWidth: 1024, maxHeight: 1024, quality: 0.9},
+      {mediaType: 'photo', selectionLimit: 1},
       res => {
         const asset = res.assets?.[0];
         if (!asset) {
@@ -306,7 +306,7 @@ export function IconPickerSheet({visible, onClose, onPick, title = '换图标', 
         }
         void (async () => {
           try {
-            let dataUrl = await photoDataUrl(asset);
+            let dataUrl = await photoDataUrl(asset, 'icon');
             if (!dataUrl) {
               setPhotoError('读取这张图片失败（相册没有返回图片数据），请换一张再试');
               return;

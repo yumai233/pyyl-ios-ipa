@@ -200,13 +200,13 @@ export function StyleControls({
   const batteryHasCustomFrames = Boolean(Array.isArray(layer.batteryFrames) && layer.batteryFrames.length);
   const pickBatteryFrameSet = () => {
     void launchImageLibrary(
-      {mediaType: 'photo', selectionLimit: 12, includeBase64: true, maxWidth: 512, maxHeight: 512, quality: 0.9},
+      {mediaType: 'photo', selectionLimit: 12},
       res => {
         const assets = [...(res.assets || [])]
           .filter(a => Boolean(a?.base64 || a?.uri))
           .sort((a, b) => String(a.fileName || '').localeCompare(String(b.fileName || ''), undefined, {numeric: true}));
         if (!assets.length) return;
-        void Promise.all(assets.map(a => photoDataUrl(a))).then(urls => {
+        void Promise.all(assets.map(a => photoDataUrl(a, 'animation'))).then(urls => {
           const list = urls.filter((u): u is string => Boolean(u));
           if (!list.length) return;
           const next: string[] = [];
@@ -289,10 +289,10 @@ export function StyleControls({
 
   const pickImage = () =>
     launchImageLibrary(
-      {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
+      {mediaType: 'photo'},
       res => {
         const asset = res.assets?.[0];
-        void photoDataUrl(asset).then(data => {
+        void photoDataUrl(asset, 'foreground').then(data => {
           if (!data) return;
           onCommit({
             imageData: data,

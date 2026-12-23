@@ -6,6 +6,8 @@
 //  「引力表盘」里直接可见、可分享。
 //
 #import "PyylMediaExport.h"
+#import <CommonCrypto/CommonDigest.h>
+#import <zlib.h>
 @import Photos;
 @import UIKit;
 
@@ -130,5 +132,190 @@ RCT_EXPORT_METHOD(saveFile:(NSString *)sourcePath
     });
   });
 }
+
+#pragma mark - P0 FX-2727 平台压缩能力（后台 zlib + 相册照片优化副本）
+
+static NSString *PyylSha256Hex(NSData *data) {
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+  NSMutableString *out = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+  for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [out appendFormat:@"%02x", digest[i]];
+  return out;
+}
+
+static NSData *PyylZlibDeflate(NSData *input, int level, NSError **error) {
+  z_stream stream;
+  memset(&stream, 0, sizeof(stream));
+  int rc = deflateInit2(&stream, level, Z_DEFLATED, MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
+  if (rc != Z_OK) {
+    if (error) *error = [NSError errorWithDomain:@"PyylCompression" code:rc userInfo:@{NSLocalizedDescriptionKey: @"deflateInit2 失败"}];
+    return nil;
+  }
+  NSMutableData *out = [NSMutableData dataWithLength:NSMaxRange(NSMakeRange(0, MAX((NSUInteger)256, input.length / 2)))];
+  stream.next_in = (Bytef *)input.bytes;
+  stream.avail_in = (uInt)input.length;
+  int status = Z_OK;
+  do {
+    if (stream.total_out >= out.length) [out increaseLengthBy:32 * 1024];
+    stream.next_out = (Bytef *)out.mutableBytes + stream.total_out;
+    stream.avail_out = (uInt)(out.length - stream.total_out);
+    status = deflate(&stream, Z_FINISH);
+  } while (status == Z_OK);
+  deflateEnd(&stream);
+  if (status != Z_STREAM_END) {
+    if (error) *error = [NSError errorWithDomain:@"PyylCompression" code:status userInfo:@{NSLocalizedDescriptionKey: @"压缩失败"}];
+    return nil;
+  }
+  out.length = stream.total_out;
+  return out;
+}
+
+static NSData *PyylZlibInflate(NSData *input, NSUInteger maxOutput, NSError **error) {
+  z_stream stream;
+  memset(&stream, 0, sizeof(stream));
+  int rc = inflateInit2(&stream, MAX_WBITS);
+  if (rc != Z_OK) {
+    if (error) *error = [NSError errorWithDomain:@"PyylCompression" code:rc userInfo:@{NSLocalizedDescriptionKey: @"inflateInit2 失败"}];
+    return nil;
+  }
+  NSUInteger cap = maxOutput > 0 ? maxOutput : (256u * 1024u * 1024u);
+  NSMutableData *out = [NSMutableData dataWithLength:MIN(cap, (NSUInteger)64 * 1024)];
+  stream.next_in = (Bytef *)input.bytes;
+  stream.avail_in = (uInt)input.length;
+  int status = Z_OK;
+  do {
+    if (stream.total_out >= cap) {
+      inflateEnd(&stream);
+      if (error) *error = [NSError errorWithDomain:@"PyylCompression" code:-2 userInfo:@{NSLocalizedDescriptionKey: @"解压输出超过上限"}];
+      return nil;
+    }
+    if (stream.total_out >= out.length) {
+      NSUInteger grow = MIN(cap - stream.total_out, (NSUInteger)64 * 1024);
+      [out increaseLengthBy:grow];
+    }
+    stream.next_out = (Bytef *)out.mutableBytes + stream.total_out;
+    stream.avail_out = (uInt)MIN(out.length - stream.total_out, cap - stream.total_out);
+    status = inflate(&stream, Z_NO_FLUSH);
+  } while (status == Z_OK);
+  inflateEnd(&stream);
+  if (status != Z_STREAM_END) {
+    if (error) *error = [NSError errorWithDomain:@"PyylCompression" code:status userInfo:@{NSLocalizedDescriptionKey: @"解压失败"}];
+    return nil;
+  }
+  out.length = stream.total_out;
+  return out;
+}
+
+RCT_EXPORT_METHOD(zlibDeflateBase64:(NSString *)base64
+                  level:(double)level
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+{
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSData *input = [[NSData alloc] initWithBase64Encoded:base64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!input) { reject(@"ZLIB_INPUT_INVALID", @"压缩输入不是有效 base64", nil); return; }
+    int lv = MAX(1, MIN(9, (int)level));
+    NSError *error = nil;
+    NSData *out = PyylZlibDeflate(input, lv, &error);
+    if (!out) { reject(@"ZLIB_DEFLATE_FAILED", error.localizedDescription ?: @"压缩失败", error); return; }
+    resolve([out base64EncodedStringWithOptions:0]);
+  });
+}
+
+RCT_EXPORT_METHOD(zlibInflateBase64:(NSString *)base64
+                  maxOutput:(double)maxOutput
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+{
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSData *input = [[NSData alloc] initWithBase64Encoded:base64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!input) { reject(@"ZLIB_INPUT_INVALID", @"解压输入不是有效 base64", nil); return; }
+    NSError *error = nil;
+    NSData *out = PyylZlibInflate(input, maxOutput > 0 ? (NSUInteger)maxOutput : 0, &error);
+    if (!out) { reject(@"ZLIB_INFLATE_FAILED", error.localizedDescription ?: @"解压失败", error); return; }
+    resolve([out base64EncodedStringWithOptions:0]);
+  });
+}
+
+static NSData *PyylReadImageInput(NSString *input) {
+  if ([input hasPrefix:@"data:"]) {
+    NSRange comma = [input rangeOfString:@","];
+    if (comma.location == NSNotFound) return nil;
+    return [[NSData alloc] initWithBase64Encoded:[input substringFromIndex:comma.location + 1] options:NSDataBase64DecodingIgnoreUnknownCharacters];
+  }
+  NSString *path = [input hasPrefix:@"file://"] ? [NSURL URLWithString:input].path : input;
+  return [NSData dataWithContentsOfFile:path];
+}
+
+RCT_EXPORT_METHOD(optimizeImage:(NSString *)input
+                  kind:(NSString *)kind
+                  maxSize:(double)maxSize
+                  format:(NSString *)format
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+{
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSTimeInterval t0 = [[NSDate date] timeIntervalSince1970];
+    NSData *original = PyylReadImageInput(input);
+    if (!original.length) { reject(@"IMAGE_INPUT_MISSING", @"没有图片或文件不存在", nil); return; }
+    UIImage *image = [UIImage imageWithData:original];
+    if (!image) { reject(@"IMAGE_DECODE_FAILED", @"图片解码失败", nil); return; }
+    NSUInteger target = (NSUInteger)MAX(64, MIN(2048, (int)maxSize));
+    CGFloat maxDim = MAX(image.size.width, image.size.height);
+    CGSize size = image.size;
+    if (maxDim > target && maxDim > 0) {
+      CGFloat scale = target / maxDim;
+      size = CGSizeMake(MAX(1, round(image.size.width * scale)), MAX(1, round(image.size.height * scale)));
+    }
+    CGImageAlphaInfo alphaInfo = CGImageGetAlphaInfo(image.CGImage);
+    BOOL hasAlpha = alphaInfo != kCGImageAlphaNone && alphaInfo != kCGImageAlphaNoneSkipLast && alphaInfo != kCGImageAlphaNoneSkipFirst;
+    BOOL wantPng = [[format lowercaseString] isEqualToString:@"png"] || hasAlpha;
+    UIGraphicsImageRendererFormat *renderFormat = [UIGraphicsImageRendererFormat defaultFormat];
+    renderFormat.scale = 1.0;
+    renderFormat.opaque = !wantPng;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:renderFormat];
+    UIImage *scaled = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+      [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+    }];
+    NSData *bytes = wantPng ? UIImagePNGRepresentation(scaled) : UIImageJPEGRepresentation(scaled, 0.92);
+    if (!bytes.length) { reject(@"IMAGE_ENCODE_FAILED", @"图片编码失败", nil); return; }
+    NSString *digest = PyylSha256Hex(bytes);
+    NSString *ext = wantPng ? @"png" : @"jpg";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *cache = [[fm URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask] firstObject];
+    NSURL *dir = [cache URLByAppendingPathComponent:@"pyyl-assets-opt" isDirectory:YES];
+    NSError *dirError = nil;
+    if (![fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:&dirError]) {
+      reject(@"IMAGE_CACHE_FAILED", dirError.localizedDescription ?: @"创建缓存目录失败", dirError);
+      return;
+    }
+    NSURL *file = [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", digest, ext]];
+    BOOL cacheHit = NO;
+    NSData *existing = [NSData dataWithContentsOfURL:file];
+    if (existing.length == bytes.length && [PyylSha256Hex(existing) isEqualToString:digest]) cacheHit = YES;
+    if (!cacheHit) {
+      NSError *writeError = nil;
+      if (![bytes writeToURL:file options:NSDataWritingAtomic error:&writeError]) {
+        reject(@"IMAGE_CACHE_FAILED", writeError.localizedDescription ?: @"写入优化缓存失败", writeError);
+        return;
+      }
+    }
+    resolve(@{
+      @"uri": file.absoluteString,
+      @"path": file.path,
+      @"width": @((int)round(size.width)),
+      @"height": @((int)round(size.height)),
+      @"size": @(bytes.length),
+      @"originalSize": @(original.length),
+      @"optimizedBytes": @(bytes.length),
+      @"sha256": digest,
+      @"format": ext,
+      @"cacheHit": @(cacheHit),
+      @"elapsedMs": @((long)(([[NSDate date] timeIntervalSince1970] - t0) * 1000)),
+      @"kind": kind ?: @"",
+    });
+  });
+}
+
 
 @end

@@ -11,6 +11,8 @@
 import React, {useState} from 'react';
 import {Image, StyleSheet, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
+import {photoDataUrl} from '../../editor/panels/photoData';
+import {decodeBase64} from '../../../data/local/base64';
 import {colors, radius, space} from '../../../design/tokens';
 
 /* 14×6 的纯色小条（浅色 #F4EFE6），打包进 JS，不再依赖截图库。 */
@@ -49,24 +51,33 @@ export function ConfigAssetCards({editor}: {editor: ProEditor}) {
   };
 
   const pickPng = (key: string) => {
-    void launchImageLibrary({mediaType: 'photo', selectionLimit: 1, includeBase64: true}, response => {
+    void launchImageLibrary({mediaType: 'photo', selectionLimit: 1}, response => {
       const asset = response.assets?.[0];
-      const data = String(asset?.base64 || '');
-      if (!data) return;
-      const type = String(asset?.type || '');
-      if (type && !/png/i.test(type)) {
-        editor.say('请选择 PNG 图片（编辑器只认 PNG 部件）');
-        return;
-      }
-      const width = Number(asset?.width) || 14;
-      const height = Number(asset?.height) || 6;
-      setBusy(key);
-      const result = editor.setConfigAsset(key, {
-        enabled: true,
-        replacement: {dataUrl: `data:image/png;base64,${data}`, width, height},
-      });
-      setBusy('');
-      if (result?.ok === false) editor.say('部件样式没写进去：先解锁图层再试');
+      if (!asset) return;
+      void (async () => {
+        const dataUrl = await photoDataUrl(asset, 'icon');
+        if (!/^data:image\/png;base64,/i.test(dataUrl)) {
+          editor.say('这张图读不出来，请换一张 PNG 图片再试');
+          return;
+        }
+        let width = Number(asset?.width) || 14;
+        let height = Number(asset?.height) || 6;
+        try {
+          const raw = decodeBase64(dataUrl.slice(dataUrl.indexOf(',') + 1));
+          if (raw.length >= 24) {
+            width = ((raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19]) >>> 0;
+            height = ((raw[20] << 24) | (raw[21] << 16) | (raw[22] << 8) | raw[23]) >>> 0;
+          }
+        } catch { /* 读不到尺寸用原值 */ }
+        const data = dataUrl.slice(dataUrl.indexOf(',') + 1);
+        setBusy(key);
+        const result = editor.setConfigAsset(key, {
+          enabled: true,
+          replacement: {dataUrl: `data:image/png;base64,${data}`, width, height},
+        });
+        setBusy('');
+        if (result?.ok === false) editor.say('部件样式没写进去：先解锁图层再试');
+      })();
     });
   };
 

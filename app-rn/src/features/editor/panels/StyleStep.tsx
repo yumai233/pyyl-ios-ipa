@@ -29,6 +29,8 @@ type Props = {
   onFixLayout?: () => void;
   /** FX-2714：第 7 步一键把所有息屏元素描边化（内填背景色）。 */
   onOutlineAll?: () => void;
+  /** FX-SECURITY-P1（9.5）：只给当前选中的息屏元素单独描边化。 */
+  onOutlineSelected?: () => void;
   slotPreviewOverride?: string;
 };
 
@@ -45,6 +47,7 @@ export function StyleStep({
   onOpenFonts,
   onFixLayout,
   onOutlineAll,
+  onOutlineSelected,
   slotPreviewOverride = '',
 }: Props) {
   const layers = scope === 'aod' ? design.aod.layers : design.layers;
@@ -65,12 +68,22 @@ export function StyleStep({
 
   return (
     <View style={styles.root}>
+      {/* FX-SECURITY-P1（9.5）：描边化入口只在息屏（scope === 'aod'）出现，亮屏样式里绝不显示/生效。 */}
       {scope === 'aod' && onOutlineAll ? (
         <Button
           label="所有息屏元素描边化"
           variant="secondary"
           full
           onPress={onOutlineAll}
+          style={styles.outlineBtn}
+        />
+      ) : null}
+      {scope === 'aod' && selected && onOutlineSelected ? (
+        <Button
+          label={`只描边选中元素${selected.name ? `（${selected.name}）` : ''}`}
+          variant="secondary"
+          full
+          onPress={onOutlineSelected}
           style={styles.outlineBtn}
         />
       ) : null}

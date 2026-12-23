@@ -13,6 +13,7 @@ import { DEFAULT_DATE_LANGUAGE } from '../../../../src/watchfaces/editor/DateLan
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, BackHandler, Modal, ScrollView, StyleSheet, TextInput, useWindowDimensions, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
+import {photoFileUri} from '../editor/panels/photoData';
 import {useRoute} from '@react-navigation/native';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -919,8 +920,11 @@ export function EditorProScreen() {
           icon: 'image' as const,
           run: add(() => {
             void launchImageLibrary({mediaType: 'photo', selectionLimit: 1}, response => {
-              const uri = response.assets?.[0]?.uri;
-              if (uri) editor.addImageFromUri(uri);
+              const asset = response.assets?.[0];
+              if (!asset) return;
+              void photoFileUri(asset, 'foreground').then(uri => {
+                if (uri) editor.addImageFromUri(uri);
+              });
             });
           }),
         },

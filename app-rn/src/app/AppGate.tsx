@@ -12,20 +12,20 @@ import {setStatsAppVersion, trackAppLaunch, trackAppLaunchDone, noteAppPage, not
 import {OnboardingScreen} from '../features/onboarding/OnboardingScreen';
 import {watchConnection} from '../ble/connection';
 import {auth} from '../ble/auth';
+import {readAppIntegrity, identityFromIntegrity} from './appIntegrity';
+import {
+  OFFICIAL_API_BASE,
+  OFFICIAL_DOWNLOAD_URL,
+  computeMustUpdate,
+  validateOfficialPolicy,
+  type PolicyShape,
+} from './updatePolicy';
 
 const POLICY_KEY = 'app:version-policy';
 const ONBOARDING_KEY = 'onboarding:done';
-const API = 'https://pyyl.club';
-/* 站长 2026-12-10：强制更新只引导去公众号，不再给网页下载页。 */
-const APP_UPDATE_URL = 'https://weixin.qq.com/r/mp/OBFyatLEkI-vrZYJ90Qq';
+const API = OFFICIAL_API_BASE;
 
-type Policy = {
-  mustUpdate: boolean;
-  latest: {version: string; versionCode: number; size: number; notes?: string[]} | null;
-  policy: {forceUpdate: boolean; minVersionCode: number; note: string; disabled?: boolean};
-  updateUrl?: string;
-  message: string;
-};
+type Policy = PolicyShape;
 
 function routeNameOf(state: any): string {
   try {
@@ -164,26 +164,32 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
     }, 5000);
     (async () => {
       try {
+        /* FX-SECURITY-P1：先用本机安装包身份核对官方更新元数据（包名 / 签名证书指纹 / SHA-256 / 防回退）。 */
+        const integrity = await readAppIntegrity().catch(() => null);
+        const local = identityFromIntegrity(integrity, {versionCode: appVersionCode});
         const res = await fetch(`${API}/api/public/app/version?versionCode=${appVersionCode}`, {
           headers: {Accept: 'application/json'},
         });
         const body = (await res.json()) as Policy & {ok?: boolean};
-        if (!res.ok || body?.ok !== true) throw new Error(`HTTP ${res.status}`);
-        await kv.set(POLICY_KEY, {at: Date.now(), ...body}).catch(() => {});
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const checked = validateOfficialPolicy(body, local);
+        if (!checked.ok) throw new Error(`policy rejected: ${checked.reason}`);
+        const clean = checked.policy;
+        await kv.set(POLICY_KEY, {at: Date.now(), ...clean}).catch(() => {});
         if (!alive) return;
         clearTimeout(timer);
-        setPolicy(body);
-        setState(body.mustUpdate ? 'blocked' : 'ok');
+        setPolicy(clean);
+        setState(clean.mustUpdate ? 'blocked' : 'ok');
       } catch {
-        /* 断网：用上次缓存的策略；没有缓存就放行，不能把离线用户锁死。 */
+        /* 断网或响应不可信：只使用上次已校验的缓存策略；没有合法缓存就放行，不能把离线用户锁死。 */
         const cached = await kv.get<Policy & {at?: number}>(POLICY_KEY).catch(() => null);
         if (!alive) return;
         clearTimeout(timer);
-        const required = Number(cached?.policy?.minVersionCode) || 0;
-        const disabled = cached?.policy?.disabled === true;
-        const must = disabled || Boolean(cached?.latest && appVersionCode > 0 && appVersionCode < required);
-        if (must) {
-          setPolicy(cached);
+        const integrity = await readAppIntegrity().catch(() => null);
+        const local = identityFromIntegrity(integrity, {versionCode: appVersionCode});
+        const checked = validateOfficialPolicy(cached, local);
+        if (checked.ok && computeMustUpdate(checked.policy, appVersionCode)) {
+          setPolicy(checked.policy);
           setState('blocked');
         } else {
           setState('ok');
@@ -229,15 +235,15 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
           </View>
         ) : null}
         <Button
-          label="去公众号下载最新版"
+          label="去官网下载最新版"
           full
           onPress={() => {
-            void Linking.openURL(policy?.updateUrl || APP_UPDATE_URL);
+            void Linking.openURL(policy?.updateUrl || OFFICIAL_DOWNLOAD_URL);
           }}
           style={styles.blockedBtn}
         />
         <Text variant="label" color="muted2" align="center" style={styles.blockedHint}>
-          在微信里打开「跑有引力」公众号，下载最新版覆盖安装，不会丢数据。
+          请只通过官方渠道 pyyl.club 下载最新版。若系统提示签名不一致，请先回草稿页导出草稿与预览图备份，再卸载重装并重新导入。
         </Text>
       </View>
     );

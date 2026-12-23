@@ -1,17 +1,16 @@
-name: ios-build
+name: ios-build-unsigned-dev
 
-# Build an unsigned Release iOS IPA on GitHub's macOS runner (FX-2700).
-# The IPA must be signed with Sideloadly / AltStore / TrollStore before installing.
-# macOS 26 = Xcode 26 (iOS 26 SDK): system UI (UITabBar / native stack / alerts / sheets)
-# adopts Liquid Glass on iOS 26 automatically; older iOS keeps native system styles.
+# ============================================================================
+# 仅开发验证：未签名 Release iOS IPA（CODE_SIGNING_ALLOWED=NO）。
+# FX-SECURITY-P0：正式发行必须走 `tools/ios-release.yml`（Apple Distribution 正式签名 +
+# Export 与上架能力）。本工作流不再随 v* tag 自动发版，避免把未签名包当正式包。
+# 生成的未签名 IPA 需用 Sideloadly / AltStore / TrollStore 自签后才能安装。
+# ============================================================================
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -73,6 +72,16 @@ jobs:
           grep -qi "Assets.car" build/app-files.txt
           echo "native modules, JS bundle and asset catalog verified"
 
+      - name: Archive unsigned Release dSYM (internal)
+        working-directory: app-rn/ios
+        run: |
+          set -euo pipefail
+          mkdir -p build/symbols
+          cp -R build/Build/Products/Release-iphoneos/PyylApp.app.dSYM build/symbols/ 2>/dev/null || true
+          if [ -d build/symbols/PyylApp.app.dSYM ]; then
+            ditto -c -k --keepParent build/symbols/PyylApp.app.dSYM build/symbols/PyylApp-unsigned-dSYM.zip
+          fi
+
       - name: Package Payload/PyylApp.app as .ipa
         working-directory: app-rn/ios
         run: |
@@ -82,16 +91,21 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/PyylApp.app build/Payload/
           cd build
           zip -qry PyylApp-unsigned.ipa Payload
-          sha256sum PyylApp-unsigned.ipa
+          cp PyylApp-unsigned.ipa "引力表盘-26.12.24-unsigned.ipa"
+          sha256sum PyylApp-unsigned.ipa "引力表盘-26.12.24-unsigned.ipa"
 
       - uses: actions/upload-artifact@v4
         with:
           name: PyylApp-unsigned-ipa
-          path: app-rn/ios/build/PyylApp-unsigned.ipa
+          path: |
+            app-rn/ios/build/PyylApp-unsigned.ipa
+            app-rn/ios/build/引力表盘-26.12.24-unsigned.ipa
           if-no-files-found: error
 
-      - name: Publish release (only on v* tag)
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('app-rn/ios/build/symbols/PyylApp-unsigned-dSYM.zip') != '' }}
         with:
-          files: app-rn/ios/build/PyylApp-unsigned.ipa
+          name: PyylApp-unsigned-dSYM-internal
+          path: app-rn/ios/build/symbols/PyylApp-unsigned-dSYM.zip
+          if-no-files-found: ignore
+

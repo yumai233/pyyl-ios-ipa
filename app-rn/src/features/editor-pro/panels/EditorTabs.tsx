@@ -9,6 +9,7 @@ import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {Image, ScrollView, StyleSheet, Switch, TextInput, View} from 'react-native';
 import Slider from '@react-native-community/slider';
 import {launchImageLibrary} from 'react-native-image-picker';
+import {photoFileUri} from '../../editor/panels/photoData';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import {colors, radius, space} from '../../../design/tokens';
 import {useSafeNavigation as useNavigation} from '../../../app/navigation/useSafeNavigation';
@@ -977,14 +978,18 @@ export function EditorTabs({editor, tab, onChangeTab, onAdd, onLayers, multiIds 
               label={animFrames.length ? '重新选帧' : '选择帧（可多选）'}
               onPress={() => {
                 void launchImageLibrary({mediaType: 'photo', selectionLimit: MAX_ANIMATION_FRAMES}, response => {
-                  const urls = (response.assets ?? []).map(asset => String(asset.uri || '')).filter(Boolean);
-                  if (!urls.length) return;
-                  if (urls.length > MAX_ANIMATION_FRAMES) {
+                  const assets = (response.assets ?? []).filter(Boolean);
+                  if (!assets.length) return;
+                  if (assets.length > MAX_ANIMATION_FRAMES) {
                     editor.say(`最多 ${MAX_ANIMATION_FRAMES} 帧`);
                     return;
                   }
-                  void editor.setAnimation(urls);
-                  setAnimIndex(0);
+                  void Promise.all(assets.map(asset => photoFileUri(asset, 'animation'))).then(files => {
+                    const urls = files.filter(Boolean);
+                    if (!urls.length) return;
+                    void editor.setAnimation(urls);
+                    setAnimIndex(0);
+                  });
                 });
               }}
             />

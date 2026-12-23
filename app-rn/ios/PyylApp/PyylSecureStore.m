@@ -1,0 +1,96 @@
+#import "PyylSecureStore.h"
+#import <Security/Security.h>
+
+@implementation PyylSecureStore
+
+RCT_EXPORT_MODULE(PyylSecureStore);
+
++ (BOOL)requiresMainQueueSetup { return NO; }
+
++ (NSString *)service { return @"club.pyyl.watchface.session"; }
+
++ (NSMutableDictionary *)baseQuery:(NSString *)key {
+  return [@{
+    (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+    (__bridge id)kSecAttrService: [self service],
+    (__bridge id)kSecAttrAccount: key
+  } mutableCopy];
+}
+
+RCT_EXPORT_METHOD(setItem:(NSString *)key value:(NSString *)value resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  if (key.length == 0) { reject(@"SECURE_STORE_BAD_KEY", @"empty key", nil); return; }
+  NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+  NSMutableDictionary *q = [PyylSecureStore baseQuery:key];
+  SecItemDelete((__bridge CFDictionaryRef)q);
+  [q setObject:data forKey:(__bridge id)kSecValueData];
+  [q setObject:(__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly forKey:(__bridge id)kSecAttrAccessible];
+  OSStatus st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+  if (st != errSecSuccess) { reject(@"SECURE_STORE_WRITE_FAILED", [NSString stringWithFormat:@"keychain %d", (int)st], nil); return; }
+  resolve(@YES);
+}
+
+RCT_EXPORT_METHOD(getItem:(NSString *)key resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  NSMutableDictionary *q = [PyylSecureStore baseQuery:key];
+  [q setObject:(__bridge id)kSecReturnData forKey:(__bridge id)kSecReturnData];
+  [q setObject:(__bridge id)kSecMatchLimitOne forKey:(__bridge id)kSecMatchLimit];
+  CFTypeRef out = NULL;
+  OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
+  if (st != errSecSuccess || out == NULL) { resolve([NSNull null]); return; }
+  NSData *data = (__bridge_transfer NSData *)out;
+  NSString *value = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+  resolve(value ?: [NSNull null]);
+}
+
+RCT_EXPORT_METHOD(removeItem:(NSString *)key resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  NSMutableDictionary *q = [PyylSecureStore baseQuery:key];
+  OSStatus st = SecItemDelete((__bridge CFDictionaryRef)q);
+  if (st != errSecSuccess && st != errSecItemNotFound) { reject(@"SECURE_STORE_REMOVE_FAILED", [NSString stringWithFormat:@"keychain %d", (int)st], nil); return; }
+  resolve(@YES);
+}
+
+@end
+
+/* FX-SECURITY-P1：只读返回本机 App 身份（Bundle ID / 版本 / 构建号 / Team ID / 是否 Debug 构建）。
+   用于官方发行信息核对与安全更新校验；不用于向服务端授予权限。 */
+@interface PyylAppIntegrity : NSObject <RCTBridgeModule>
+@end
+
+@implementation PyylAppIntegrity
+
+RCT_EXPORT_MODULE(PyylAppIntegrity);
+
++ (BOOL)requiresMainQueueSetup { return NO; }
+
+RCT_EXPORT_METHOD(getAppInfo:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+{
+  NSBundle *bundle = [NSBundle mainBundle];
+  NSString *teamId = @"";
+  SecCodeRef code = NULL;
+  if (SecCodeCopySelf(kSecCSDefaultFlags, &code) == errSecSuccess && code != NULL) {
+    CFDictionaryRef info = NULL;
+    if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info) == errSecSuccess && info != NULL) {
+      NSDictionary *dict = (__bridge_transfer NSDictionary *)info;
+      id t = dict[(__bridge NSString *)kSecCodeInfoTeamIdentifier];
+      if ([t isKindOfClass:[NSString class]]) teamId = t;
+    }
+    CFRelease(code);
+  }
+#if DEBUG
+  BOOL isDebug = YES;
+#else
+  BOOL isDebug = NO;
+#endif
+  resolve(@{
+    @"platform": @"ios",
+    @"bundleId": bundle.bundleIdentifier ?: @"",
+    @"versionName": [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"",
+    @"buildNumber": [bundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"",
+    @"teamId": teamId,
+    @"isDebug": @(isDebug),
+  });
+}
+
+@end

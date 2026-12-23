@@ -19,13 +19,16 @@
  * RNFS.exists 桥调用。
  */
 import RNFS from 'react-native-fs';
-import {stableHash, extOfUri} from '../../../../src/watchfaces/editor/ResourceResolver.mjs';
+import {extOfUri} from '../../../../src/watchfaces/editor/ResourceResolver.mjs';
+import {decodeBase64} from '../../../../src/watchfaces/clink/base64Core.mjs';
+import {sha256Hex} from '../../../../src/watchfaces/clink/sha256Core.mjs';
 
 const THRESHOLD = 24 * 1024; // 24KB 以上才落文件（小图标留着更省事）
 const MATERIALIZE_CONCURRENCY = 8;
 const DIR = `${RNFS.DocumentDirectoryPath}/pyyl-assets`;
 
 let dirReady = false;
+const verifiedCache = new Map<string, number>();
 
 async function ensureDir(): Promise<boolean> {
   if (dirReady) return true;
@@ -38,12 +41,11 @@ async function ensureDir(): Promise<boolean> {
   }
 }
 
-/** 全量确定性指纹（不再隔字符抽样；同长度不同图不会撞到同一文件）。 */
-function hashOf(text: string): string {
-  return `${stableHash(text)}${text.length.toString(36)}`;
-}
-
-/** data:image/png;base64,xxxx → file:///.../pyyl-assets/<hash>.png */
+/**
+ * P0 FX-2727：真正按图片字节做 sha256 内容寻址（不再按 data URL 文本做 FNV 指纹）。
+ * 同内容不同头部/换行复用同一文件；跨草稿、跨进程复用；
+ * 已存在文件先回读校验 sha256，损坏则原子重写；内存缓存已校验路径避免重复 I/O。
+ */
 async function toFile(uri: string): Promise<string> {
   if (uri.length < THRESHOLD) return uri;
   const m = /^data:image\/([a-z0-9.+-]+);base64,(.+)$/i.exec(uri);
@@ -51,10 +53,42 @@ async function toFile(uri: string): Promise<string> {
   const ok = await ensureDir();
   if (!ok) return uri;
   const ext = extOfUri(uri, 'png');
-  const path = `${DIR}/${hashOf(uri)}.${ext}`;
+  let bytes: Uint8Array;
   try {
-    /* 保留原始 base64（`decodeBase64` 只接受纯 base64，去掉头部即可）。 */
-    await RNFS.writeFile(path, m[2], 'base64');
+    bytes = decodeBase64(m[2]);
+  } catch {
+    return uri;
+  }
+  if (!bytes.length) return uri;
+  const sha = sha256Hex(bytes);
+  const path = `${DIR}/${sha}.${ext}`;
+  try {
+    if (verifiedCache.get(path) === bytes.length) return `file://${path}`;
+    let valid = false;
+    try {
+      if (await RNFS.exists(path)) {
+        const existing = await RNFS.readFile(path, 'base64');
+        valid = sha256Hex(decodeBase64(existing)) === sha;
+      }
+    } catch {
+      valid = false;
+    }
+    if (!valid) {
+      if (typeof RNFS.moveFile === 'function' && typeof RNFS.unlink === 'function') {
+        const tmp = `${path}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+        await RNFS.writeFile(tmp, m[2], 'base64');
+        try {
+          if (await RNFS.exists(path)) await RNFS.unlink(path).catch(() => {});
+          await RNFS.moveFile(tmp, path);
+        } catch (e) {
+          await RNFS.unlink(tmp).catch(() => {});
+          throw e;
+        }
+      } else {
+        await RNFS.writeFile(path, m[2], 'base64');
+      }
+    }
+    verifiedCache.set(path, bytes.length);
     return `file://${path}`;
   } catch {
     return uri;

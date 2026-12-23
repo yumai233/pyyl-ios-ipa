@@ -100,6 +100,8 @@ export function OfficialFontPicker({
   const [picking, setPicking] = useState('');
   /* FX-2209：收藏（本机记住，和网页一样「收藏的排最前」）。 */
   const [favs, setFavs] = useState<string[]>([]);
+  /* FX-SECURITY-P1（9.5）：上次使用 —— 按类别记住最近一次选用的官方字模（其他元素也能看到）。 */
+  const [lastUsed, setLastUsed] = useState<OfficialFontItem | null>(null);
   /* 服务端 screens 桶到达前先请求「全部」；之后只有确实存在该机型的专属桶才传 screen 过滤。 */
   const screensRef = useRef<{screen: number; count: number}[]>([]);
   const loadSeq = useRef(0);
@@ -122,6 +124,34 @@ export function OfficialFontPicker({
     setKind(initialKind);
     setRole('');
   }, [visible, initialKind]);
+
+  /* FX-SECURITY-P1（9.5）：读取当前类别「上次使用」的官方字模。 */
+  useEffect(() => {
+    if (!visible) return;
+    let alive = true;
+    void kv
+      .get<Record<string, OfficialFontItem>>('official-fonts:last-used')
+      .then(map => {
+        if (!alive) return;
+        const item = map && typeof map === 'object' ? map[kind] : null;
+        setLastUsed(item && item.id ? item : null);
+      })
+      .catch(() => { if (alive) setLastUsed(null); });
+    return () => { alive = false; };
+  }, [visible, kind]);
+
+  const rememberLastUsed = async (font: OfficialFontItem) => {
+    try {
+      const map = (await kv.get<Record<string, OfficialFontItem>>('official-fonts:last-used').catch(() => null)) || {};
+      const snapshot: OfficialFontItem = {
+        ...font,
+        previews: Array.isArray(font.previews) ? font.previews.slice(0, 4) : font.previews,
+      };
+      const next = {...(map && typeof map === 'object' ? map : {}), [kind]: snapshot};
+      await kv.set('official-fonts:last-used', next).catch(() => {});
+      setLastUsed(snapshot);
+    } catch { /* 记住上次使用失败不影响选择 */ }
+  };
 
   const toggleFav = async (id: string) => {
     const next = favs.includes(id) ? favs.filter(x => x !== id) : [...favs, id];
@@ -271,6 +301,7 @@ export function OfficialFontPicker({
     setPicking(font.id);
     try {
       await onPick(font);
+      await rememberLastUsed(font);
       onClose();
     } finally {
       setPicking('');
@@ -387,6 +418,22 @@ export function OfficialFontPicker({
             showsVerticalScrollIndicator={false}
             scrollEventThrottle={100}
             onScroll={onListScroll}>
+            {lastUsed ? (
+              <View style={styles.recoBox} accessibilityLabel="上次使用的官方字模">
+                <Text variant="label" color="muted2" style={styles.recoHint}>
+                  上次使用 · 其他元素最近选用的字模
+                </Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.recoRow}>
+                  <FontMiniCard
+                    font={lastUsed}
+                    favorited={favs.includes(lastUsed.id)}
+                    onPress={() => void pickOfficial(lastUsed)}
+                    onToggleFav={() => void toggleFav(lastUsed.id)}
+                    accessibilityPrefix="上次使用字模"
+                  />
+                </ScrollView>
+              </View>
+            ) : null}
             {reco.length ? (
               <View style={styles.recoBox}>
                 <Text variant="label" color="muted2" style={styles.recoHint}>
@@ -394,26 +441,14 @@ export function OfficialFontPicker({
                 </Text>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.recoRow}>
                   {reco.map(({item: font}) => (
-                    <Pressable
+                    <FontMiniCard
                       key={`reco-${font.id}`}
+                      font={font}
+                      favorited={favs.includes(font.id)}
                       onPress={() => void pickOfficial(font)}
-                      style={styles.recoCard}
-                      accessibilityRole="button"
-                      accessibilityLabel={`推荐字模 ${font.name || font.roleLabel || font.id}`}>
-                      {font.previews && font.previews.length ? (
-                        <View style={styles.recoPreviewRow}>
-                          {font.previews.slice(0, 3).map((src, index) => (
-                            <Image key={`reco-${font.id}-${index}`} source={{uri: src}} style={styles.recoGlyph} resizeMode="contain" />
-                          ))}
-                        </View>
-                      ) : null}
-                      <Text variant="label" weight="700" numberOfLines={1}>
-                        {font.name || font.roleLabel || font.id}
-                      </Text>
-                      <Text variant="label" color="muted2" numberOfLines={1}>
-                        {font.kindLabel || font.kind}
-                      </Text>
-                    </Pressable>
+                      onToggleFav={() => void toggleFav(font.id)}
+                      accessibilityPrefix="推荐字模"
+                    />
                   ))}
                 </ScrollView>
               </View>
@@ -485,6 +520,53 @@ export function OfficialFontPicker({
   );
 }
 
+/* FX-SECURITY-P1（9.5）：智能推荐 / 上次使用共用的小卡片，带一键收藏星标（两区都可收藏）。 */
+function FontMiniCard({
+  font,
+  favorited,
+  onPress,
+  onToggleFav,
+  accessibilityPrefix,
+}: {
+  font: OfficialFontItem;
+  favorited: boolean;
+  onPress: () => void;
+  onToggleFav: () => void;
+  accessibilityPrefix: string;
+}) {
+  return (
+    <View style={styles.recoCard}>
+      <Pressable
+        onPress={onPress}
+        style={styles.recoMain}
+        accessibilityRole="button"
+        accessibilityLabel={`${accessibilityPrefix} ${font.name || font.roleLabel || font.id}`}>
+        {font.previews && font.previews.length ? (
+          <View style={styles.recoPreviewRow}>
+            {font.previews.slice(0, 3).map((src, index) => (
+              <Image key={`mini-${font.id}-${index}`} source={{uri: src}} style={styles.recoGlyph} resizeMode="contain" />
+            ))}
+          </View>
+        ) : null}
+        <Text variant="label" weight="700" numberOfLines={1}>
+          {font.name || font.roleLabel || font.id}
+        </Text>
+        <Text variant="label" color="muted2" numberOfLines={1}>
+          {font.kindLabel || font.kind}
+        </Text>
+      </Pressable>
+      <Pressable
+        onPress={onToggleFav}
+        hitSlop={10}
+        style={styles.recoFavBtn}
+        accessibilityRole="button"
+        accessibilityLabel={favorited ? '取消收藏这套字模' : '收藏这套字模 (一键收藏)'}>
+        <Icon name="star" size={15} color={favorited ? 'accent' : 'muted2'} filled={favorited} />
+      </Pressable>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   body: {paddingHorizontal: space.l, paddingBottom: space.l, flex: 1},
   hint: {marginTop: space.xs, marginBottom: space.m, lineHeight: 18},
@@ -552,7 +634,9 @@ const styles = StyleSheet.create({
   recoBox: {marginBottom: 8, paddingVertical: 8, paddingHorizontal: 8, borderRadius: radius.md, backgroundColor: colors.panel2, gap: 6},
   recoHint: {paddingHorizontal: 2},
   recoRow: {flexDirection: 'row', alignItems: 'stretch', gap: 8, paddingRight: 6},
-  recoCard: {width: 118, padding: 7, borderRadius: radius.md, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line, gap: 2},
+  recoCard: {width: 118, padding: 7, paddingRight: 28, borderRadius: radius.md, backgroundColor: colors.panel, borderWidth: 1, borderColor: colors.line, gap: 2, position: 'relative'},
+  recoMain: {gap: 2},
+  recoFavBtn: {position: 'absolute', top: 4, right: 4, width: 26, height: 26, alignItems: 'center', justifyContent: 'center', zIndex: 2},
   recoPreviewRow: {flexDirection: 'row', gap: 2, alignItems: 'center', justifyContent: 'center', paddingBottom: 2},
   recoGlyph: {flex: 1, height: 30, borderRadius: 5, backgroundColor: colors.sand},
 });

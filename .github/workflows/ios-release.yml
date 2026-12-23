@@ -1,0 +1,192 @@
+name: ios-release-signed
+
+# 正式签名 iOS 发布工作流（FX-SECURITY-P0）。
+# 与 `ios-build.yml`（未签名开发验证，CODE_SIGNING_ALLOWED=NO）严格区分：
+#   · 本工作流只用项目负责人真实拥有并授权的 Apple Developer Team / 证书 / Profile / App Store Connect API Key；
+#   · 缺少任一 Secrets 时在第一步明确失败，不会退回未签名包；
+#   · 自动 Archive → Export 正式签名 IPA → 校验签名/版本 → 可选上传 TestFlight。
+on:
+  workflow_dispatch:
+    inputs:
+      upload_testflight:
+        description: "导出后上传 TestFlight（需要 App Store Connect API Key）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  signed:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check required signing secrets
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_DISTRIBUTION_CERT_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERT_P12_BASE64 }}
+          IOS_DISTRIBUTION_CERT_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          IOS_PROVISIONING_PROFILE_NAME: ${{ secrets.IOS_PROVISIONING_PROFILE_NAME }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_PRIVATE_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for n in APPLE_TEAM_ID IOS_DISTRIBUTION_CERT_P12_BASE64 IOS_DISTRIBUTION_CERT_PASSWORD IOS_PROVISIONING_PROFILE_BASE64 IOS_PROVISIONING_PROFILE_NAME APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_PRIVATE_KEY_BASE64; do
+            if [ -z "${!n:-}" ]; then missing+=("$n"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::缺少正式 iOS 签名材料 Secrets：${missing[*]}"
+            exit 1
+          fi
+          echo "正式签名材料 Secrets 齐全"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install JS dependencies
+        working-directory: app-rn
+        run: npm install --no-audit --no-fund
+
+      - name: CocoaPods
+        working-directory: app-rn/ios
+        env:
+          RCT_NEW_ARCH_ENABLED: "0"
+        run: pod install
+
+      - name: Point Xcode at Node
+        working-directory: app-rn/ios
+        run: echo "export NODE_BINARY=$(which node)" > .xcode.env.local
+
+      - name: Import Apple Distribution Certificate and Provisioning Profile
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_DISTRIBUTION_CERT_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_CERT_P12_BASE64 }}
+          IOS_DISTRIBUTION_CERT_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_CERT_PASSWORD }}
+          IOS_PROVISIONING_PROFILE_BASE64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          echo "$IOS_DISTRIBUTION_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist-cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/dist-cert.p12" -P "$IOS_DISTRIBUTION_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+          echo "$IOS_PROVISIONING_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          UUID="$(security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" | /usr/libexec/PlistBuddy -c 'Print UUID' /dev/stdin)"
+          cp "$RUNNER_TEMP/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+          rm -f "$RUNNER_TEMP/dist-cert.p12" "$RUNNER_TEMP/profile.mobileprovision"
+
+      - name: Archive (Manual Apple Distribution signing)
+        working-directory: app-rn/ios
+        env:
+          NODE_OPTIONS: "--max-old-space-size=4096"
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_PROVISIONING_PROFILE_NAME: ${{ secrets.IOS_PROVISIONING_PROFILE_NAME }}
+        run: |
+          set -euo pipefail
+          SWIFT_LIB="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos"
+          xcodebuild \
+            -workspace PyylApp.xcworkspace \
+            -scheme PyylApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            -archivePath build/PyylApp.xcarchive \
+            -allowProvisioningUpdates \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$IOS_PROVISIONING_PROFILE_NAME" \
+            OTHER_LDFLAGS="\$(inherited) -L$SWIFT_LIB" \
+            archive
+
+      - name: Archive Release dSYM symbols (internal only)
+        working-directory: app-rn/ios
+        run: |
+          set -euo pipefail
+          mkdir -p build/symbols/dSYM
+          cp -R build/PyylApp.xcarchive/dSYMs/. build/symbols/dSYM/
+          ditto -c -k --keepParent build/symbols/dSYM build/symbols/PyylApp-26.12.24-dSYM.zip
+          shasum -a 256 build/symbols/PyylApp-26.12.24-dSYM.zip > build/symbols/dSYM.sha256
+          cat build/symbols/dSYM.sha256
+
+      - name: Upload internal dSYM symbols
+        uses: actions/upload-artifact@v4
+        with:
+          name: PyylApp-dSYM-internal
+          path: |
+            app-rn/ios/build/symbols/PyylApp-26.12.24-dSYM.zip
+            app-rn/ios/build/symbols/dSYM.sha256
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Export signed IPA
+        working-directory: app-rn/ios
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_PROVISIONING_PROFILE_NAME: ${{ secrets.IOS_PROVISIONING_PROFILE_NAME }}
+        run: |
+          set -euo pipefail
+          cat > build/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict><key>club.pyyl.watchface</key><string>${IOS_PROVISIONING_PROFILE_NAME}</string></dict>
+            <key>destination</key><string>export</string>
+            <key>stripSwiftSymbols</key><true/>
+            <key>compileBitcode</key><false/>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath build/PyylApp.xcarchive \
+            -exportPath build/export \
+            -exportOptionsPlist build/ExportOptions.plist \
+            -allowProvisioningUpdates
+          APP=build/export/PyylApp.ipa
+          test -f "$APP"
+          codesign --verify --deep --strict --verbose=2 build/PyylApp.xcarchive/Products/Applications/PyylApp.app
+          cp "$APP" build/PyylApp-signed.ipa
+          shasum -a 256 build/PyylApp-signed.ipa
+
+      - name: Upload signed IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PyylApp-signed-ipa
+          path: app-rn/ios/build/PyylApp-signed.ipa
+          if-no-files-found: error
+
+      - name: Upload to TestFlight
+        if: ${{ inputs.upload_testflight }}
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_PRIVATE_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          echo "$APP_STORE_CONNECT_PRIVATE_KEY_BASE64" | base64 --decode > "$HOME/.appstoreconnect/private_keys/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+          chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+          xcrun altool --upload-app \
+            --type ios \
+            --file app-rn/ios/build/PyylApp-signed.ipa \
+            --apiKey "$APP_STORE_CONNECT_API_KEY_ID" \
+            --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"

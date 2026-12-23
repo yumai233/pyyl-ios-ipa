@@ -300,9 +300,9 @@ export function WallpaperStep({
           size="small"
           onPress={() => {
             launchImageLibrary(
-              {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
+              {mediaType: 'photo'},
               res => {
-                void photoDataUrl(res.assets?.[0]).then(data => {
+                void photoDataUrl(res.assets?.[0], 'background').then(data => {
                   if (data) onChange({backgroundImage: data, backgroundOverscan: true});
                 });
               },
@@ -441,9 +441,9 @@ export function ElementsStep({
     const layer = onAdd(kind, extra);
     if ((kind === 'image' || kind === 'bgImage') && onPatch) {
       launchImageLibrary(
-        {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
+        {mediaType: 'photo'},
         res => {
-          void photoDataUrl(res.assets?.[0]).then(data => {
+          void photoDataUrl(res.assets?.[0], kind === 'bgImage' ? 'background' : 'foreground').then(data => {
             if (!data) {
               onDelete?.(layer.id);
               return;
@@ -689,9 +689,9 @@ export function ElementsStep({
           onPress={() => {
             if (!onPatch) return;
             launchImageLibrary(
-              {mediaType: 'photo', maxWidth: 800, maxHeight: 800, includeBase64: true, quality: 0.9},
+              {mediaType: 'photo'},
               res => {
-                void photoDataUrl(res.assets?.[0]).then(data => {
+                void photoDataUrl(res.assets?.[0], 'foreground').then(data => {
                   if (!data) return;
                   onPatch(current.id, {
                     imageData: data,

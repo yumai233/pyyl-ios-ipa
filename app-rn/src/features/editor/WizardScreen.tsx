@@ -125,7 +125,7 @@ import {
   type WallpaperTone,
 } from './wizard/wallpaperTone';
 import {aodFollowLightLayers, buildHybridDesignFromSource, componentOfLayer, dedupeSingletonLayers, designJsonFromEditor, simpleAodBackgroundOverscan, simpleBackgroundOverscan, sourceDateAddConflict} from '../../editor-core/designFromEditor.mjs';
-import {outlineAodLayers} from '../../editor-core/aodOutline.mjs';
+import {outlineAodLayer, outlineAodLayers} from '../../editor-core/aodOutline.mjs';
 import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
 import {
@@ -1135,6 +1135,29 @@ export function WizardScreen() {
     commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
     toast.show('已把所有息屏元素描边化（内部填充为背景色）', 'ok');
   }, [design, commit, toast]);
+
+  /* FX-SECURITY-P1（9.5）：只给当前选中的息屏元素单独描边化（亮屏层原样不动），
+     描边粗细/颜色写入同一套 strokeWidth/strokeColor（形状为 shapeStrokeWidth/shapeStrokeColor），
+     下方「描边」控件直接回显、可继续调。 */
+  const outlineSelectedAodElement = useCallback(() => {
+    const cur = latest.current.design ?? design;
+    if (!cur || !selectedAod) return;
+    const baseDesign = materializeAodDesign(cur);
+    const hit = baseDesign.aod.layers.find(l => l.id === selectedAod);
+    if (!hit) {
+      toast.show('先在画布上选中一个息屏元素', 'normal');
+      return;
+    }
+    const bg = baseDesign.aod.backgroundColor || '#000000';
+    const outlined = outlineAodLayer(hit, bg);
+    if (outlined === hit) {
+      toast.show('这个元素不支持描边（图标/图片没有内部填充）', 'normal');
+      return;
+    }
+    const layers = baseDesign.aod.layers.map(l => (l.id === hit.id ? outlined : l));
+    commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
+    toast.show(`已描边「${hit.name || '所选元素'}」（内部填充为背景色）`, 'ok');
+  }, [design, selectedAod, commit, toast]);
 
   /* FX-2714：息屏面板点选入口（包含隐藏的控件槽图标层）；点可见层时清掉隐藏选中豁免。 */
   const selectAodLayer = useCallback((id: string | null) => {
@@ -2439,6 +2462,11 @@ export function WizardScreen() {
     busy: boolean;
     pending: {alive: () => boolean; run: () => Promise<void>} | null;
   }>({busy: false, pending: null});
+  /* FX-SECURITY-P1（9.5）：滑杆/连续调整的「最大合并等待」+ 实时快帧 + 松手后补最终 2× 帧。
+     以前每次改动都重置 80ms 防抖：手还在滑时定时器永远被取消，预览完全不动。 */
+  const previewPendingSinceRef = useRef(0);
+  const previewLastChangeAtRef = useRef(0);
+  const previewLiveFinalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const aodEditing = step === 'aodBackground' || step === 'aodElements' || step === 'aodStyle';
   const isEditingStep = ['elements', 'style', 'aodBackground', 'aodElements', 'aodStyle'].includes(step);
   /* FX-2633：第 8 步的亮/息屏只有一个状态源 simAod；以前同时让 previewAod 覆盖它，
@@ -2522,6 +2550,12 @@ export function WizardScreen() {
     const key = previewKey;
     let alive = true;
     const seq = previewGate.begin(previewKey);
+    const changeAt = Date.now();
+    const prevChangeAt = previewLastChangeAtRef.current;
+    previewLastChangeAtRef.current = changeAt;
+    /* 连续改动（滑杆/时间条/尺寸条）：两次改动间隔很短，或 260ms 内刚有 onLive 标记。 */
+    const rapidChange = changeAt - prevChangeAt < 260;
+    const liveNow = rapidChange || changeAt - liveEditingAtRef.current < 260;
     setPreviewError('');
     /* FX-2658：命中缓存（含后台预取的控件槽其它页）立即上屏，不重烘、不进加载态。 */
     const cached = previewFrameCache.current.get(key);
@@ -2581,6 +2615,18 @@ export function WizardScreen() {
       if (!isAlive()) return '';
       return out.dataUrl;
     };
+    const scheduleIdleFinal = () => {
+      if (previewLiveFinalTimerRef.current) {
+        clearTimeout(previewLiveFinalTimerRef.current);
+        previewLiveFinalTimerRef.current = null;
+      }
+      previewLiveFinalTimerRef.current = setTimeout(() => {
+        previewLiveFinalTimerRef.current = null;
+        if (!isAlive()) return;
+        /* 松手/停止调整后没有新 key 了：主动重试一次同一 key，走 2× 最终帧。 */
+        setPreviewAttempt(v => v + 1);
+      }, 300);
+    };
     const runAttempt = async (n: number): Promise<void> => {
       if (!isAlive()) return;
       try {
@@ -2593,6 +2639,11 @@ export function WizardScreen() {
           if (!isAlive() || !fastUri) return;
           commitFrame(fastUri, false);
           mark('wiz:preview:fast:ok');
+          /* 还在连续调整：立刻交出单槽让下一帧 1× 跟手上屏，不在这里占着等 2×。 */
+          if (liveNow || Date.now() - liveEditingAtRef.current < 260) {
+            scheduleIdleFinal();
+            return;
+          }
           await new Promise<void>(resolve => setTimeout(resolve, PREVIEW_FINAL_SETTLE_MS));
           if (!isAlive()) return;
           try {
@@ -2608,10 +2659,11 @@ export function WizardScreen() {
           return;
         }
         /* 第 8 步滑杆连续 onLive 仍保留 1× 快速帧；松手后 2×。 */
-        const liveFrame = Date.now() - liveEditingAtRef.current < 250;
+        const liveFrame = liveNow || Date.now() - liveEditingAtRef.current < 250;
         const uri = await renderAt(liveFrame ? Math.max(240, Math.round(canvasSize)) : canvasSize * 2);
         if (!isAlive() || !uri) return;
         commitFrame(uri, !liveFrame);
+        if (liveFrame) scheduleIdleFinal();
         mark('wiz:preview:ok');
       } catch (error) {
         if (!isAlive()) return;
@@ -2645,6 +2697,7 @@ export function WizardScreen() {
     const task = {alive: isAlive, run: async () => { await runAttempt(0); }};
     const launch = (nextTask: {alive: () => boolean; run: () => Promise<void>}) => {
       job.busy = true;
+      previewPendingSinceRef.current = 0;
       void nextTask.run().catch(() => {}).finally(() => {
         job.busy = false;
         const queued = job.pending;
@@ -2653,17 +2706,28 @@ export function WizardScreen() {
       });
     };
     job.pending = task;
-    /* FX-2712：样式/字体改动合并窗口 80ms（只保留最新一份）；第 8 步保留 24ms 合并滑杆抖动。
-       真正连续改动的稳态由上面的单槽队列保证：最多一个在渲染 + 最新一份排队，旧结果一律丢弃。 */
-    const timer = setTimeout(() => {
+    /* FX-2712/FX-SECURITY-P1：有最大等待的合并窗口 —— 连续滑杆时不再无限重置防抖；
+       最多等 mergeMs 就立即开跑最新一份（单槽队列保证还是最多一个在渲染）。 */
+    const mergeMs = step === 'publish' ? 24 : PREVIEW_STYLE_DEBOUNCE_MS;
+    const launchNow = Date.now();
+    if (!previewPendingSinceRef.current) previewPendingSinceRef.current = launchNow;
+    const waitMs = Math.max(0, mergeMs - (launchNow - previewPendingSinceRef.current));
+    const fire = () => {
       if (!isAlive() || job.busy) return;
       const queued = job.pending;
       job.pending = null;
       if (queued && queued.alive()) launch(queued);
-    }, step === 'publish' ? 24 : PREVIEW_STYLE_DEBOUNCE_MS);
+    };
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (waitMs <= 0) fire();
+    else timer = setTimeout(fire, waitMs);
     return () => {
       alive = false;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      if (previewLiveFinalTimerRef.current) {
+        clearTimeout(previewLiveFinalTimerRef.current);
+        previewLiveFinalTimerRef.current = null;
+      }
       if (job.pending === task) job.pending = null;
       if (previewRetry.current) {
         clearTimeout(previewRetry.current);
@@ -3476,19 +3540,7 @@ export function WizardScreen() {
             反馈
           </Text>
         </Pressable>
-        {/* FX-2695：右上角「安装」直接编译并进入最终安装页（InstallScreen），不再经过 PublishActions 过渡页。 */}
-        <Pressable
-          onPress={startDirectInstall}
-          disabled={busy}
-          accessibilityLabel="安装到手表"
-          scaleTo={0.94}
-          style={[styles.headerPill, styles.headerPillAccent, busy && styles.headDisabled]}>
-          <Icon name="download" size={14} color="onAccent" />
-          <Text variant="label" weight="700" color="onAccent">
-            {busy ? '编译中' : '安装'}
-          </Text>
-        </Pressable>
-      </View>
+              </View>
 
       {publishError ? (
         <View style={styles.publishErrorBox} accessibilityRole="alert">
@@ -3740,6 +3792,7 @@ export function WizardScreen() {
               onMove={(id, dir) => moveLayer('aod', id, dir)}
               onFixLayout={() => fixLayoutNow('aod')}
               onOutlineAll={outlineAllAodElements}
+              onOutlineSelected={outlineSelectedAodElement}
               slotPreviewOverride={currentControlPage.startsWith('slot:') ? currentControlPage.slice(5) : ''}
             />
           ) : (
@@ -4357,8 +4410,7 @@ const styles = StyleSheet.create({
     gap: 4,
     marginLeft: 4,
   },
-  headerPillAccent: {backgroundColor: colors.accent, borderColor: colors.accent},
-  handlesBtn: {
+    handlesBtn: {
     paddingHorizontal: space.m,
     paddingVertical: 8,
     borderRadius: radius.pill,

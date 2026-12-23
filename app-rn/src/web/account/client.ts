@@ -3,13 +3,15 @@
  *
  * App 使用原生 Bearer 会话通道；它与网页共用账号数据，不依赖网页页面或 Cookie。
  * 登录：`POST /api/account/login` 直接拿会话 token（服务端同时接受 `Authorization: Bearer`）。
- * token 存在 AsyncStorage；每次请求带 Bearer，服务端 `siteTokenOf()` 落回同一个
- * `accountRepo.sessionUser()`，所以账号数据只有一份，不靠网页页面。
+ * token 存原生安全存储（Android Keystore / iOS Keychain，FX-SECURITY-P0）；旧版
+ * AsyncStorage 里的 token 首次读取时自动迁移并删除明文。每次请求带 Bearer，服务端
+ * `siteTokenOf()` 落回同一个 `accountRepo.sessionUser()`，所以账号数据只有一份。
  */
 import {Platform} from 'react-native';
 import RNFS from 'react-native-fs';
 import {kv} from '../../data/local/kv';
 import {encodeBase64} from '../../data/local/base64';
+import {secureGet, secureRemove, secureSet} from '../../data/local/secureStore';
 
 export const ACCOUNT_TOKEN_KEY = 'account:token';
 const API_BASE = 'https://pyyl.club';
@@ -31,15 +33,33 @@ function appUserAgent(): string {
 const APP_UA = appUserAgent();
 
 export async function getAccountToken(): Promise<string> {
-  return (await kv.get<string>(ACCOUNT_TOKEN_KEY)) || '';
+  const secure = await secureGet(ACCOUNT_TOKEN_KEY).catch(() => '');
+  if (secure) return secure;
+  /* 从旧版 AsyncStorage 迁移：先写安全存储成功，再删除明文。 */
+  const legacy = (await kv.get<string>(ACCOUNT_TOKEN_KEY).catch(() => '')) || '';
+  if (!legacy) return '';
+  try {
+    await secureSet(ACCOUNT_TOKEN_KEY, legacy);
+    await kv.remove(ACCOUNT_TOKEN_KEY);
+    return legacy;
+  } catch {
+    /* 安全存储不可写：不把明文当成安全存储继续用；旧版本回退可读。 */
+    return legacy;
+  }
 }
 
 export async function setAccountToken(token: string): Promise<void> {
-  if (token) await kv.set(ACCOUNT_TOKEN_KEY, token);
-  else await kv.remove(ACCOUNT_TOKEN_KEY);
+  if (token) {
+    await secureSet(ACCOUNT_TOKEN_KEY, token);
+    await kv.remove(ACCOUNT_TOKEN_KEY);
+  } else {
+    await secureRemove(ACCOUNT_TOKEN_KEY);
+    await kv.remove(ACCOUNT_TOKEN_KEY);
+  }
 }
 
 export async function clearAccountToken(): Promise<void> {
+  await secureRemove(ACCOUNT_TOKEN_KEY);
   await kv.remove(ACCOUNT_TOKEN_KEY);
 }
 
