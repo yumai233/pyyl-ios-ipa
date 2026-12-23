@@ -11,6 +11,12 @@
 	</array>
 	<key>CFBundleDisplayName</key>
 	<string>引力表盘</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>保存导出的表盘预览图到相册</string>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>连接 COROS 手表以安装表盘</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>

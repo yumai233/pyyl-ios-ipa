@@ -72,7 +72,7 @@ const LIVE_METRIC_LABELS: Record<string, string> = {
   today_run: '今日跑步', today_bike: '今日骑行', today_swim: '今日游泳', today_elev: '今日爬升',
   week_run: '本周跑步', week_bike: '本周骑行', date_year: '年份',
 };
-function prepareLoadedProDesign(design: any): any {
+export function prepareLoadedProDesign(design: any): any {
   const normalized = normalizeDesignLiveMetricAliases(design);
   return migrateLegacyProDateDesign(normalized);
 }

@@ -59,6 +59,8 @@ export type CompileOutcome = {
   packageZip?: Uint8Array;
   /** FX-2707：includeArchive 时引擎产出的 COROS 表盘 ZIP（反馈附件用：高驰能读懂、能编译）。 */
   archiveZip?: Uint8Array;
+  /** FX-2724：本次编译同口径生成的预览 PNG（草稿直接上传市场时作为封面）。 */
+  previewPng?: Uint8Array;
 };
 
 type FontSourceMap = Record<string, {kind: string; images: string[]; prebaked?: boolean}>;
@@ -1093,6 +1095,7 @@ export async function compileSimpleDesign(
     magic: result.magic,
     warnings: result.warnings,
     packageZip: pkg.zip,
+    ...(previewPng?.length ? {previewPng} : null),
     ...(result.archiveZip?.length ? {archiveZip: result.archiveZip} : null),
   };
 }
@@ -2028,6 +2031,7 @@ export async function compileFullProject(
     magic: result.magic,
     warnings: result.warnings,
     packageZip: packaged.zip,
+    ...(previewPng?.length ? {previewPng} : null),
     ...(result.archiveZip?.length ? {archiveZip: result.archiveZip} : null),
   };
 }

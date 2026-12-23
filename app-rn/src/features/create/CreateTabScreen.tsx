@@ -19,7 +19,17 @@ import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Skeleton} from '../../ui/Skeleton';
 import {useToast} from '../../ui/Toast';
 import {AccountLoginSheet} from '../../components/AccountLoginSheet';
-import {deleteDraft, listDrafts, renameDraft, saveDraft, subscribeDrafts, type DraftMeta} from '../../data/local/drafts';
+import {deleteDraft, getDraft, listDrafts, renameDraft, saveDraft, subscribeDrafts, type DraftMeta} from '../../data/local/drafts';
+import {publishedWorkForDraft} from '../../data/local/publishedLinks';
+import {enqueuePublishFailure} from '../../data/local/outboxRunner';
+import {
+  draftPublishRightsError,
+  exportDraftArchive,
+  prepareDraftForPublish,
+  publishPreparedDraft,
+} from '../publish/draftPublish';
+import {exportFileBase, exportStamp, renderDraftPreviewPair} from '../publish/draftExport';
+import {savePngToPhone, saveZipToPhone} from '../../data/local/mediaExport';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import RNFS from 'react-native-fs';
 import {accountCall, accountGetImageUri} from '../../web/account/client';
@@ -154,8 +164,15 @@ const DraftCard = React.memo(function DraftCard({
   return (
     /* FX-2708：卡片本体与「⋯」改成兄弟节点（不再嵌套 Pressable）——
        以前「⋯」嵌在卡片 Pressable 里，点它时常连同外层卡片一起触发 onPress，
-       直接进了编辑器，菜单根本打不开。 */
-    <View style={{width: cardWidth}}>
+       直接进了编辑器，菜单根本打不开。
+       FX-2724：卡片的背景/圆角/阴影移到外层容器，内容 Pressable 铺满容器，
+       右上角「⋯」作为外层容器内的兄弟节点定位，保证按钮始终压在卡片范围内。 */
+    <View
+      style={[
+        styles.draftCard,
+        {width: cardWidth},
+        selectMode && selected && {borderWidth: 2, borderColor: colors.accent},
+      ]}>
       <Pressable
         onPress={() => {
           if (selectMode) {
@@ -166,7 +183,7 @@ const DraftCard = React.memo(function DraftCard({
         }}
         onLongPress={() => onLongPress(d.id)}
         scaleTo={0.985}
-        style={[styles.draftCard, selectMode && selected && {borderWidth: 2, borderColor: colors.accent}]}>
+        style={styles.draftCardBody}>
         {selectMode ? (
           <View style={[styles.selectMark, selected && styles.selectMarkOn]}>
             {selected ? <Icon name="check" size={15} color="onAccent" /> : null}
@@ -207,9 +224,9 @@ const DraftCard = React.memo(function DraftCard({
       <Pressable
         onPress={() => openMenu(d)}
         scaleTo={0.9}
-        hitSlop={10}
+        hitSlop={8}
         style={styles.draftMore}
-        accessibilityLabel="草稿菜单：重命名 / 编辑 / 删除">
+        accessibilityLabel="草稿菜单：上传到市场 / 导出草稿 / 导出预览图 / 重命名 / 编辑 / 删除">
         <Icon name="more" size={16} color="muted2" />
       </Pressable>
     </View>
@@ -241,6 +258,20 @@ export function CreateTabScreen({
   const [menuFor, setMenuFor] = useState<DraftMeta | null>(null);
   const [renameFor, setRenameFor] = useState<DraftMeta | null>(null);
   const [renameText, setRenameText] = useState('');
+  /* FX-2724：草稿「⋯」菜单里的「上传到市场」——直接复用编辑器发布链与网页/后台同一条审核口。 */
+  const [uploadFor, setUploadFor] = useState<{draft: Draft; workKey: string} | null>(null);
+  const [uploadName, setUploadName] = useState('');
+  const [uploadDesc, setUploadDesc] = useState('');
+  const [uploadError, setUploadError] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const [uploadStage, setUploadStage] = useState('');
+  const [uploadedFor, setUploadedFor] = useState<{name: string; updated: boolean; message: string} | null>(null);
+  const pendingUploadRef = useRef<Draft | null>(null);
+  const uploadingRef = useRef(false);
+  /* FX-2725：草稿「⋯」里的导出草稿 ZIP / 亮屏+息屏预览图。 */
+  const [exportingKind, setExportingKind] = useState<'' | 'zip' | 'preview'>('');
+  const [exportStage, setExportStage] = useState('');
+  const exportingRef = useRef(false);
   const toast = useToast();
   const [modeOpen, setModeOpen] = useState(false);
   /* 关掉抽屉再进下一屏/开下一个抽屉：iOS 上连续 present 两个 Modal 时，
@@ -1146,7 +1177,7 @@ export function CreateTabScreen({
   }, [nav, toast]);
 
   const cardWidth = (width - space.screenPadding * 2 - space.m) / 2;
-  const previewSize = Math.max(96, Math.round(cardWidth - space.l));
+  const previewSize = Math.max(96, Math.round(cardWidth - space.m * 2));
 
   /* 2026-12-14：删除必须二次确认（网页端有确认），批量删除也一样。 */
   const confirmDelete = (ids: string[], label: string) => {
@@ -1170,6 +1201,175 @@ export function CreateTabScreen({
 
   const openMenu = (d: DraftMeta) => {
     setMenuFor(d);
+  };
+
+  const openUploadSheet = async (draft: Draft) => {
+    let workKey = '';
+    try {
+      workKey = await publishedWorkForDraft(draft.id);
+    } catch {
+      /* 没查到关联就按首次投稿处理 */
+    }
+    setUploadName('');
+    setUploadDesc('');
+    setUploadError('');
+    setUploadStage('');
+    setUploading(false);
+    uploadingRef.current = false;
+    setUploadFor({draft, workKey});
+  };
+
+  /** 点「上传到市场」：先按 PublishRights 判权属，再要求登录，最后打开上传表单。 */
+  const beginDraftUpload = async (meta: DraftMeta) => {
+    try {
+      const draft = await getDraft(meta.id);
+      if (!draft?.design) {
+        toast.show('这份草稿已经不在本机，请刷新后重试', 'err');
+        return;
+      }
+      const rightsError = draftPublishRightsError(draft.design);
+      if (rightsError) {
+        toast.show(rightsError, 'err');
+        return;
+      }
+      if (!account.user) {
+        pendingUploadRef.current = draft;
+        setLoginHint('请先登录引力号，再上传到市场');
+        setLoginOpen(true);
+        return;
+      }
+      await openUploadSheet(draft);
+    } catch (error) {
+      toast.show(String((error as Error)?.message || '读取草稿失败'), 'err');
+    }
+  };
+
+  /** 点「导出草稿 / 导出预览图」：实时编译或渲染草稿，再存到手机（不发布、不上传）。 */
+  const beginDraftExport = async (meta: DraftMeta, kind: 'zip' | 'preview') => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    setExportingKind(kind);
+    setExportStage(kind === 'zip' ? '正在编译手表 ZIP…' : '正在生成亮屏/息屏预览图…');
+    try {
+      const stamp = exportStamp();
+      if (kind === 'zip') {
+        const out = await exportDraftArchive(meta.id, label => {
+          if (label) setExportStage(label);
+        });
+        const base = exportFileBase(out.draft.name, meta.name || '表盘');
+        const saved = await saveZipToPhone(out.archiveZip, `${base}-${stamp}.zip`);
+        setMenuFor(null);
+        toast.show(`已导出草稿到${saved.location || '手机'}`, 'ok');
+      } else {
+        const out = await renderDraftPreviewPair(meta.id, label => {
+          if (label) setExportStage(label);
+        });
+        const base = exportFileBase(out.draft.name, meta.name || '表盘');
+        const bright = await savePngToPhone(out.brightPng, `${base}-亮屏-${stamp}.png`);
+        if (out.hasAod && out.aodPreviewPng?.length) {
+          try {
+            await savePngToPhone(out.aodPreviewPng, `${base}-息屏-${stamp}.png`);
+          } catch (error) {
+            throw new Error(
+              `亮屏图已保存到${bright.location || '手机'}；息屏图保存失败：${String((error as Error)?.message || '请重试')}`,
+            );
+          }
+        }
+        setMenuFor(null);
+        toast.show(
+          out.hasAod
+            ? `已保存亮屏、息屏预览图到${bright.location || '手机'}`
+            : `已保存亮屏预览图到${bright.location || '手机'}（当前机型没有息屏显示）`,
+          'ok',
+        );
+      }
+    } catch (error) {
+      toast.show(`导出失败：${String((error as Error)?.message || '请稍后再试')}`, 'err');
+    } finally {
+      exportingRef.current = false;
+      setExportingKind('');
+      setExportStage('');
+    }
+  };
+
+  const submitDraftUpload = async () => {
+    const job = uploadFor;
+    if (!job || uploadingRef.current) return;
+    const name = uploadName.trim();
+    if (!name) {
+      setUploadError('请先填写表盘名。');
+      return;
+    }
+    if (!account.user) {
+      setUploadError('请先登录引力号，再上传到市场。');
+      return;
+    }
+    const authorName = String(account.user.displayName || account.user.handle || '').trim();
+    const description = uploadDesc.trim();
+    uploadingRef.current = true;
+    setUploading(true);
+    setUploadError('');
+    setUploadStage('正在准备草稿…');
+    let prepared: Awaited<ReturnType<typeof prepareDraftForPublish>>;
+    try {
+      prepared = await prepareDraftForPublish(job.draft.id, label => {
+        if (label) setUploadStage(label);
+      });
+    } catch (error) {
+      uploadingRef.current = false;
+      setUploading(false);
+      setUploadStage('');
+      setUploadError(`编译失败：${String((error as Error)?.message || '请打开草稿检查后再试')}`);
+      return;
+    }
+    setUploadStage('正在上传到市场…');
+    try {
+      const out = await publishPreparedDraft(prepared, {name, authorName, description});
+      uploadingRef.current = false;
+      setUploading(false);
+      setUploadStage('');
+      setUploadFor(null);
+      afterClose(() => {
+        setUploadedFor({
+          name,
+          updated: out.updated === true,
+          message: out.message || (out.updated ? '已更新投稿，重新进入审核。' : '已提交审核，通过后会出现在市场。'),
+        });
+      });
+    } catch (error) {
+      const err = error as Error & {status?: number};
+      const message = String(err?.message || '上传失败，请稍后再试');
+      const status = Number(err?.status) || 0;
+      let nextMessage = message;
+      if (status === 0 || status >= 500) {
+        try {
+          await enqueuePublishFailure({
+            draftId: job.draft.id,
+            editorMode: job.draft.editorMode === 'advanced' || isFullDesign(job.draft.design) ? 'advanced' : 'wizard',
+            name,
+            author: authorName,
+            description,
+            targetId: prepared.targetId,
+            ...(prepared.workKey ? {workKey: prepared.workKey} : null),
+          }, message);
+          nextMessage = `${message}；已加入待上传，联网后可在离线中心重试。`;
+        } catch {
+          /* 入队失败只展示原始错误 */
+        }
+      }
+      uploadingRef.current = false;
+      setUploading(false);
+      setUploadStage('');
+      setUploadError(nextMessage);
+    }
+  };
+
+  const viewMySubmissions = () => {
+    setUploadedFor(null);
+    afterClose(() => {
+      leaveOverlay();
+      nav.navigate('Submissions');
+    });
   };
 
   const startRename = (d: DraftMeta) => {
@@ -1794,8 +1994,13 @@ export function CreateTabScreen({
           </>
         ) : null}
       </Sheet>
-      {/* 2026-12-14：草稿的 ⋯ 菜单（网页端同款操作） */}
-      <Sheet visible={Boolean(menuFor)} onClose={() => setMenuFor(null)} heightRatio={0.4}>
+      {/* 2026-12-14：草稿的 ⋯ 菜单（网页端同款操作 + FX-2724 上传到市场 + FX-2725 导出草稿/预览图） */}
+      <Sheet
+        visible={Boolean(menuFor)}
+        onClose={() => {
+          if (!exportingRef.current) setMenuFor(null);
+        }}
+        heightRatio={0.74}>
         {Boolean(menuFor) ? (
           <>
         <View style={styles.sheetBody}>
@@ -1805,15 +2010,60 @@ export function CreateTabScreen({
           <Text variant="caption" color="muted" style={styles.sheetHint}>
             {menuFor ? `${menuFor.editorMode === 'advanced' ? '完整编辑器' : '简易编辑器'} · ${menuFor.elements ?? 0} 个元素` : ''}
           </Text>
+          {exportingKind ? (
+            <Text variant="caption" color="muted" style={styles.exportStage}>
+              {exportStage || (exportingKind === 'zip' ? '正在导出草稿…' : '正在导出预览图…')}
+            </Text>
+          ) : null}
+          <Button
+            label="上传到市场"
+            full
+            disabled={Boolean(exportingKind)}
+            onPress={() => {
+              const d = menuFor;
+              setMenuFor(null);
+              if (!d) return;
+              afterClose(() => void beginDraftUpload(d));
+            }}
+          />
+          <Button
+            label="导出草稿（手表 ZIP）"
+            variant="secondary"
+            full
+            loading={exportingKind === 'zip'}
+            disabled={Boolean(exportingKind)}
+            onPress={() => {
+              const d = menuFor;
+              if (!d) return;
+              void beginDraftExport(d, 'zip');
+            }}
+            style={styles.sheetGap}
+          />
+          <Button
+            label="导出预览图（亮屏 + 息屏）"
+            variant="secondary"
+            full
+            loading={exportingKind === 'preview'}
+            disabled={Boolean(exportingKind)}
+            onPress={() => {
+              const d = menuFor;
+              if (!d) return;
+              void beginDraftExport(d, 'preview');
+            }}
+            style={styles.sheetGap}
+          />
           <Button
             label="重命名"
             variant="secondary"
             full
+            disabled={Boolean(exportingKind)}
             onPress={() => { if (menuFor) startRename(menuFor); }}
+            style={styles.sheetGap}
           />
           <Button
             label="打开编辑"
             full
+            disabled={Boolean(exportingKind)}
             onPress={() => {
               const d = menuFor;
               setMenuFor(null);
@@ -1827,6 +2077,7 @@ export function CreateTabScreen({
             label="删除"
             variant="ghost"
             full
+            disabled={Boolean(exportingKind)}
             onPress={() => { if (menuFor) confirmDelete([menuFor.id], `「${menuFor.name}」`); }}
             style={styles.sheetGap}
           />
@@ -1860,6 +2111,88 @@ export function CreateTabScreen({
           </>
         ) : null}
       </Sheet>
+
+      {/* FX-2724：草稿直接上传市场 —— 先本地编译，再走现有 /api/editor/publish-package（字段不新增）。 */}
+      <Sheet
+        visible={Boolean(uploadFor)}
+        onClose={() => {
+          if (!uploadingRef.current) setUploadFor(null);
+        }}
+        heightRatio={0.64}>
+        {Boolean(uploadFor) ? (
+          <View style={styles.sheetBody}>
+            <Text variant="headline" weight="700">上传到市场</Text>
+            <Text variant="caption" color="muted" style={styles.uploadNote}>
+              {uploadFor?.workKey
+                ? '这份草稿已关联一个投稿，上传后会更新原投稿并重新审核；通过后会重新上架。'
+                : '将编译当前草稿并提交审核，通过后会出现在表盘市场。'}
+            </Text>
+            <TextInput
+              value={uploadName}
+              onChangeText={setUploadName}
+              placeholder="表盘名（必填）"
+              placeholderTextColor={colors.muted2}
+              style={styles.importLinkInput}
+              maxLength={60}
+              editable={!uploading}
+              autoFocus
+            />
+            <TextInput
+              value={uploadDesc}
+              onChangeText={setUploadDesc}
+              placeholder="简介（选填）"
+              placeholderTextColor={colors.muted2}
+              style={[styles.importLinkInput, styles.uploadDescInput]}
+              maxLength={500}
+              multiline
+              editable={!uploading}
+            />
+            {uploadError ? (
+              <Text variant="caption" color="err" style={styles.uploadError}>
+                {uploadError}
+              </Text>
+            ) : null}
+            <View style={styles.importPickList}>
+              <Button
+                label={uploading ? uploadStage || '正在上传到市场…' : '上传到市场'}
+                full
+                disabled={uploading}
+                onPress={() => void submitDraftUpload()}
+              />
+              <Button
+                label="取消"
+                variant="ghost"
+                full
+                disabled={uploading}
+                onPress={() => {
+                  if (!uploadingRef.current) setUploadFor(null);
+                }}
+              />
+            </View>
+          </View>
+        ) : null}
+      </Sheet>
+
+      <Sheet visible={Boolean(uploadedFor)} onClose={() => setUploadedFor(null)} heightRatio={0.46}>
+        {Boolean(uploadedFor) ? (
+          <View style={styles.sheetBody}>
+            <Text variant="headline" weight="700">
+              {uploadedFor?.updated ? '已更新投稿' : '已提交审核'}
+            </Text>
+            <Text variant="secondary" color="muted" style={styles.sheetHint}>
+              {uploadedFor?.message}
+            </Text>
+            <Text variant="caption" color="muted" style={styles.uploadNote}>
+              「{uploadedFor?.name}」已进入审核；进度和结果可在「我的投稿」查看。
+            </Text>
+            <View style={styles.importPickList}>
+              <Button label="查看我的投稿" full onPress={viewMySubmissions} />
+              <Button label="完成" variant="ghost" full onPress={() => setUploadedFor(null)} />
+            </View>
+          </View>
+        ) : null}
+      </Sheet>
+
       <Sheet visible={Boolean(mipWarnFor)} onClose={() => setMipWarnFor(null)} heightRatio={0.5}>
         {mipWarnFor ? (
           <View style={styles.sheetBody}>
@@ -1884,8 +2217,11 @@ export function CreateTabScreen({
           setLoginOpen(false);
           const pending = pendingGalleryRef.current;
           pendingGalleryRef.current = null;
-          /* 登录态刷新 + 登录卡片退场后再打开刚才点的官方目录（避免 iOS 连续 present 被吞）。 */
+          const pendingUpload = pendingUploadRef.current;
+          pendingUploadRef.current = null;
+          /* 登录态刷新 + 登录卡片退场后再打开刚才点的官方目录 / 草稿上传表单（避免 iOS 连续 present 被吞）。 */
           if (pending) setTimeout(() => void openGallery(pending, activeModelId), 560);
+          if (pendingUpload) setTimeout(() => void openUploadSheet(pendingUpload), 560);
         }}
       />
       {openingEditor ? (
@@ -2033,10 +2369,14 @@ const styles = StyleSheet.create({
   grid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.m, marginTop: space.m},
   gridRow: {flexDirection: 'row', gap: space.m, marginTop: space.m},
   draftCard: {
+    position: 'relative',
     backgroundColor: colors.panel,
     borderRadius: radius.xl,
-    padding: space.m,
     ...shadow.sm,
+  },
+  draftCardBody: {
+    borderRadius: radius.xl,
+    padding: space.m,
   },
   draftPreview: {alignItems: 'center', justifyContent: 'center', marginBottom: space.m},
   draftProPreview: {
@@ -2051,7 +2391,21 @@ const styles = StyleSheet.create({
   },
   /* FX-2237ap：没有封面时用静态占位，不再在列表里现算一张表盘。 */
   draftProEmpty: {backgroundColor: colors.panel2},
-  draftMore: {position: 'absolute', top: space.s, right: space.s, width: 28, height: 28, alignItems: 'center', justifyContent: 'center', zIndex: 2},
+  draftMore: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.panel,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    zIndex: 3,
+    elevation: 3,
+  },
   draftName: {marginBottom: 2},
   empty: {paddingVertical: space.xxl, alignItems: 'center', gap: space.m},
   sheetBody: {paddingHorizontal: space.xl, paddingTop: space.l, paddingBottom: space.xl},
@@ -2059,6 +2413,15 @@ const styles = StyleSheet.create({
   galleryBody: {flex: 1},
   sheetHint: {marginTop: 4, marginBottom: space.m},
   sheetGap: {marginTop: space.m},
+  uploadDescInput: {
+    height: 88,
+    marginTop: space.m,
+    paddingTop: 12,
+    textAlignVertical: 'top',
+  },
+  uploadError: {marginTop: space.s},
+  exportStage: {marginTop: -4, marginBottom: space.s, lineHeight: 18},
+  uploadNote: {marginTop: space.s, lineHeight: 18},
   mipWarnText: {marginTop: space.m, lineHeight: 21},
   importRow: {
     flexDirection: 'row',

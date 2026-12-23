@@ -101,7 +101,13 @@ export async function publishPackage(input: PublishPackageInput): Promise<Publis
   };
   const res = await accountCall('POST', '/api/editor/publish-package', body, 180000);
   if (res.status !== 200 || res.body?.ok !== true) {
-    throw new Error(String(res.body?.message || res.body?.code || '上架失败'));
+    const err = new Error(String(res.body?.message || res.body?.code || res.error || '上架失败')) as Error & {
+      status?: number;
+      code?: string;
+    };
+    err.status = Number(res.status) || 0;
+    err.code = String(res.body?.code || '');
+    throw err;
   }
   const item = res.body.item as Record<string, unknown> | undefined;
   return {

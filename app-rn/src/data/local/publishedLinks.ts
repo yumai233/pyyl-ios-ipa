@@ -30,6 +30,17 @@ export async function draftIdForPublishedWork(workKey: string): Promise<string> 
   return String(map[w] || '').trim();
 }
 
+/** 反向查草稿对应的投稿 key（复用同一张本机映射表，不新增存储键）。 */
+export async function publishedWorkForDraft(draftId: string): Promise<string> {
+  const d = String(draftId || '').trim();
+  if (!d) return '';
+  const map = await readMap();
+  for (const [workKey, linkedDraftId] of Object.entries(map)) {
+    if (String(linkedDraftId || '').trim() === d) return String(workKey || '').trim();
+  }
+  return '';
+}
+
 export async function unlinkPublishedWork(workKey: string): Promise<void> {
   const w = String(workKey || '').trim();
   if (!w) return;

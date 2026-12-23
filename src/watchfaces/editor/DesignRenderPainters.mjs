@@ -460,7 +460,9 @@ function officialCell(info, entry) {
      Map 上带 `baseWidth`（归一化时的母版宽度）时，按 `master.width / baseWidth`
      换算；没有这个字段的旧 map（测试/第三方）保持原行为 = 1。 */
   const masterWidth = Number(info.master?.width) || 800;
-  const baseWidth = Number(info.officialFonts?.baseWidth) || 0;
+  /* FX-2726：App 预览已按目标屏像素归一（entry.w/h 在 screen 坐标系、entry.baseWidth=screen），
+     必须优先读 entry.baseWidth；map.baseWidth 保留给网页 ensureOfficialFonts 的整表口径。 */
+  const baseWidth = Number(entry?.baseWidth) || Number(info.officialFonts?.baseWidth) || 0;
   const space = baseWidth > 0 ? masterWidth / baseWidth : 1;
   return {
     w: Math.max(1, (Number(entry.w) || 1) * space * scale),

@@ -19,6 +19,7 @@ import {describeLinkTemplate} from '../../../../src/watchfaces/editor/LinkStudio
 import {aodPreviewDesign} from '../../../../src/watchfaces/editor/AodPreview.mjs';
 import {currentPreviewLanguage, localizePreviewDateDesign} from '../../../../src/watchfaces/editor/PreviewDateLanguage.mjs';
 import {previewValues} from '../../../../src/watchfaces/editor/PreviewSamples.mjs';
+import {applyNestedOfficialFontSizesToPreview} from '../../editor-core/officialFontSizing.mjs';
 import type {EditorProject} from '../../editor-core';
 import type {LinkRenderPayload, RenderDesignPayload} from '../../engine/bridge';
 
@@ -180,6 +181,14 @@ export function buildRenderPayload(
   /* FX-2237l：息屏走编译链同一份 AOD 视图（专属背景 / 丢烘焙层），
      不再让「亮屏渲染图 + 自绘压暗」装成息屏。 */
   const design = (mode === 'aod' ? aodPreviewDesign(resolvedDesign) : resolvedDesign) as Record<string, any>;
+  /* FX-2726：完整编辑器预览也补上源包嵌套字模（langFonts / slotFonts / aodFont）的字号换算——
+     与简易编辑器 wizardPreview、编译端 buildFontPlan 同一份 officialFontSizing 口径。 */
+  const sourceScreenForFonts = Number(design?.importMeta?.sourceConfig?.screen) || 0;
+  const sizedOfficialFonts = applyNestedOfficialFontSizesToPreview(
+    design,
+    resolvedOfficialFonts,
+    sourceScreenForFonts || 800,
+  ) || resolvedOfficialFonts;
 
   const assets: Record<string, string[]> = {};
   for (const [key, value] of resolved.assets) assets[key] = value.frames;
@@ -215,7 +224,7 @@ export function buildRenderPayload(
     assets: assetsOut,
     fonts: collectFonts(project, design),
     batteryFrames: Object.keys(batteryFrames).length ? batteryFrames : undefined,
-    officialFonts: Object.keys(resolvedOfficialFonts).length ? resolvedOfficialFonts : undefined,
+    officialFonts: Object.keys(sizedOfficialFonts).length ? sizedOfficialFonts : undefined,
     iconFrames: Object.keys(resolved.iconFrames).length ? resolved.iconFrames : undefined,
     passthrough: resolved.passthrough.length ? resolved.passthrough : undefined,
     values: sample?.values ?? previewValues(),

@@ -104,9 +104,10 @@ export async function retryOutboxItem(item: OutboxItem): Promise<{ok: boolean; m
       coverDataUrl,
       ...(String(payload?.workKey || '').trim() ? {workKey: String(payload?.workKey || '').trim()} : null),
     });
-    if (String(payload?.workKey || '').trim()) {
+    const linkedKey = String(out.key || out.id || payload?.workKey || '').trim();
+    if (linkedKey) {
       try {
-        await linkPublishedDraft(String(payload?.workKey || '').trim(), draftId);
+        await linkPublishedDraft(linkedKey, draftId);
       } catch { /* 关联失败不影响上传结果 */ }
     }
     await removeOutboxItem(item.id);

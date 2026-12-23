@@ -13,6 +13,7 @@ import {sha256Hex} from './sha256';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {callEngine, isEngineReady} from './host/client';
 import {componentOfLayer} from '../editor-core/designFromEditor.mjs';
+import {applyNestedOfficialFontSizesToPreview, officialFontFrameHeight} from '../editor-core/officialFontSizing.mjs';
 import {SOURCE_EDIT_MODEL_VERSION, makeSourceRef, uiSourceId} from '../editor-core/SourceEditModel.mjs';
 import {WATCH_TARGETS} from '../domain/fixtures';
 import {normalizeTargetId} from './targetId';
@@ -395,7 +396,17 @@ export type RenderDesignPayload = {
   assets?: Record<string, string[]>;
   fonts?: Record<string, {dataUrl: string}>;
   batteryFrames?: Record<string, string[]>;
-  officialFonts?: Record<string, {kind: string; images: string[]; w?: number; h?: number; baseWidth?: number}>;
+  officialFonts?: Record<string, {
+    kind: string;
+    images: string[];
+    w?: number;
+    h?: number;
+    baseWidth?: number;
+    /** FX-2726：已按目标屏像素归一好的归档帧（与编译端 buildFontPlan 同源）。 */
+    normalized?: boolean;
+    /** 源包嵌套字模的 800 母版字号。 */
+    fontSize?: number;
+  }>;
   iconFrames?: Record<string, string | string[]>;
   passthrough?: Array<{assetId: string; x: number; y: number; width: number; height: number; masterScale?: number; configKey?: string}>;
   values?: Record<string, number>;
@@ -412,8 +423,184 @@ export type RenderDesignPayload = {
   };
 };
 
+const PREVIEW_FONT_CACHE = new Map<string, Record<string, any>>();
+const PREVIEW_FONT_CACHE_MAX = 8;
+
+function previewFontMeta(value: any) {
+  const src = value && typeof value === 'object' ? value : {};
+  return {
+    id: src.id,
+    kind: src.kind,
+    source: src.source,
+    sourceDir: src.sourceDir,
+    recolor: src.recolor,
+    mask: src.mask,
+    fontSize: src.fontSize,
+  };
+}
+
+function previewFontPlanKey(
+  payload: RenderDesignPayload,
+  fonts: Record<string, any>,
+  screen: number,
+  sourceScreen: number,
+): string {
+  const design = (payload.design || {}) as Record<string, any>;
+  const comps = [
+    ...(Array.isArray(design?.modeOverrides?.aod?.components) ? design.modeOverrides.aod.components : []),
+    ...(Array.isArray(design?.components) ? design.components : []),
+  ];
+  const styles = comps.map((comp: any) => {
+    const s = comp?.style && typeof comp.style === 'object' ? comp.style : {};
+    const slotFonts = s.slotFonts && typeof s.slotFonts === 'object'
+      ? {high: previewFontMeta(s.slotFonts.high), low: previewFontMeta(s.slotFonts.low)}
+      : null;
+    const aodFont = s.aodFont ? previewFontMeta(s.aodFont) : null;
+    let langFonts: any = null;
+    if (s.langFonts && typeof s.langFonts === 'object') {
+      langFonts = {};
+      for (const [role, byLang] of Object.entries(s.langFonts)) {
+        const table = byLang && typeof byLang === 'object' ? byLang as Record<string, any> : {};
+        if (!table.id) {
+          langFonts[role] = {};
+          for (const [lang, info] of Object.entries(table)) langFonts[role][lang] = previewFontMeta(info);
+        } else {
+          langFonts[role] = previewFontMeta(table);
+        }
+      }
+    }
+    return [
+      String(comp?.id || ''),
+      s.fontSize, s.color, previewFontMeta(s.officialFont), slotFonts, aodFont, langFonts,
+      s.strokeWidth, s.strokeColor, s.shadowBlur, s.shadowAlpha, s.shadowColor, s.shadowOffsetX, s.shadowOffsetY,
+      s.glow, s.glowAlpha, s.glowColor, s.italicAngle, s.skewX,
+    ];
+  });
+  const fontSig = Object.entries(fonts).map(([key, entry]) => {
+    const images = Array.isArray(entry?.images) ? entry.images : [];
+    return [
+      key,
+      String(entry?.kind || ''),
+      Number(entry?.fontSize) || 0,
+      entry?.normalized === true,
+      images.map((url: any) => {
+        const text = String(url || '');
+        return `${text.length}:${text.slice(-40)}`;
+      }),
+    ];
+  });
+  return JSON.stringify([screen, sourceScreen, styles, fontSig]);
+}
+
+/**
+ * FX-2726：预览也直接消费编译端同一份字模尺寸契约（officialFontSizing + normalizeOfficialFont）。
+ * 以前预览把原始帧交给引擎页面按 style.fontSize 现场归一，编译端走 buildFontPlan；
+ * 两边在嵌套字模（langFonts / slotFonts / aodFont）与描边/阴影/蒙版上会分叉。
+ * 这里把 raw officialFonts 先归一成目标屏像素帧（normalized:true, baseWidth=screen），
+ * 引擎拿到后按原生格子 1:1 贴图 —— 与旧 studio 看归档 PNG 同一条路径。
+ */
+async function normalizePreviewOfficialFonts(payload: RenderDesignPayload): Promise<RenderDesignPayload> {
+  const raw = payload.officialFonts;
+  if (!raw || !Object.keys(raw).length) return payload;
+  const pending = Object.keys(raw).some((key) => {
+    const entry: any = (raw as any)[key];
+    return entry && entry.normalized !== true && Array.isArray(entry.images) && entry.images.length;
+  });
+  if (!pending) return payload;
+  const design = (payload.design || {}) as Record<string, any>;
+  const screen = Number(payload.screen) > 0 ? Number(payload.screen) : 800;
+  const sourceScreen = Number(design?.importMeta?.sourceConfig?.screen) || Number(payload.sourceScreen) || 800;
+  const sized = (applyNestedOfficialFontSizesToPreview(design, raw, sourceScreen) || raw) as Record<string, any>;
+  const cacheKey = previewFontPlanKey(payload, sized, screen, sourceScreen);
+  const cached = PREVIEW_FONT_CACHE.get(cacheKey);
+  if (cached) return {...payload, officialFonts: cached};
+
+  const styles = new Map<string, any>();
+  const addComps = (list: any, exclusive = false) => {
+    if (!Array.isArray(list)) return;
+    for (const comp of list) {
+      const id = String(comp?.id || '');
+      if (!id) continue;
+      if (exclusive && styles.has(id)) continue;
+      const prev = styles.get(id) || {};
+      styles.set(id, {...prev, ...(comp?.style && typeof comp.style === 'object' ? comp.style : {})});
+    }
+  };
+  addComps(design?.modeOverrides?.aod?.components, true);
+  addComps(design?.components, false);
+
+  const out: Record<string, any> = {};
+  let changed = false;
+  for (const [fontKey, entry] of Object.entries(sized)) {
+    const src = entry && typeof entry === 'object' ? entry as any : null;
+    if (!src || !Array.isArray(src.images) || !src.images.length) continue;
+    if (src.normalized === true) {
+      out[fontKey] = src;
+      continue;
+    }
+    const style = styles.get(String(fontKey).split(':')[0]) || {};
+    const official = style.officialFont && typeof style.officialFont === 'object' ? style.officialFont : {};
+    const declared = Number(src.fontSize) > 0
+      ? Number(src.fontSize)
+      : (Number(style.fontSize) > 0 ? Number(style.fontSize) : 40);
+    const height = officialFontFrameHeight(declared, screen);
+    const importedFont = String(official.source || '') === 'zip-import';
+    const colorOk = /^#[0-9a-f]{6}$/i.test(String(style.color || ''));
+    const wantsRecolor = official.recolor === true || (importedFont && official.mask === true);
+    const recolor = colorOk && wantsRecolor ? String(style.color).toLowerCase() : '';
+    const k = screen / 800;
+    const effectValues = {
+      strokeWidth: Number(style.strokeWidth) || 0,
+      strokeColor: style.strokeColor || style.color || '#000000',
+      shadowBlur: Number(style.shadowBlur) || 0,
+      shadowAlpha: Number(style.shadowAlpha) || 0,
+      shadowColor: style.shadowColor || '#000000',
+      shadowOffsetX: Number(style.shadowOffsetX) || 0,
+      shadowOffsetY: Number(style.shadowOffsetY) || 0,
+      glow: Number(style.glow) || 0,
+      glowAlpha: Number(style.glowAlpha) || 0,
+      glowColor: style.glowColor || style.color || '#ffffff',
+      italicAngle: Number(style.italicAngle) || Number(style.skewX) || 0,
+    };
+    const hasFx = effectValues.strokeWidth > 0
+      || (effectValues.shadowBlur > 0 && effectValues.shadowAlpha > 0)
+      || (effectValues.glow > 0 && effectValues.glowAlpha > 0)
+      || Math.abs(effectValues.italicAngle) > 0.01;
+    try {
+      const norm = await normalizeOfficialFont(src.images.map(String), height, {
+        ...(recolor ? {recolor} : null),
+        ...(importedFont && official.mask === true ? {maskKey: true} : null),
+        ...(importedFont && official.mask === true && official.recolor !== true ? {autoMask: true} : null),
+        ...(hasFx ? {effects: effectValues, effectScale: k} : null),
+      });
+      if (norm.dataUrls?.length) {
+        out[fontKey] = {
+          kind: String(src.kind || official.kind || 'digits'),
+          images: norm.dataUrls,
+          w: norm.w,
+          h: norm.h,
+          normalized: true,
+          baseWidth: screen,
+        };
+        changed = true;
+        continue;
+      }
+    } catch {
+      /* 单套字模失败保留原始帧，让引擎页兜底，不让整张预览变空白。 */
+    }
+    out[fontKey] = src;
+  }
+  const result = changed ? out : (raw as Record<string, any>);
+  if (changed) {
+    if (PREVIEW_FONT_CACHE.size >= PREVIEW_FONT_CACHE_MAX) PREVIEW_FONT_CACHE.clear();
+    PREVIEW_FONT_CACHE.set(cacheKey, result);
+  }
+  return {...payload, officialFonts: result};
+}
+
 export async function renderDesignPreview(payload: RenderDesignPayload): Promise<{dataUrl: string; warnings: string[]}> {
-  const res = await callEngine('renderDesign', payload, 45000);
+  const readyPayload = await normalizePreviewOfficialFonts(payload);
+  const res = await callEngine('renderDesign', readyPayload, 45000);
   if (res.ok === false) throw new Error(String(res.message || '画布渲染失败'));
   const dataUrl = String(res.dataUrl || '');
   if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('画布没有生成 PNG');

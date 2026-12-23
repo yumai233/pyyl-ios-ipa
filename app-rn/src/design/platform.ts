@@ -1,4 +1,4 @@
-import {Platform} from 'react-native';
+import {PermissionsAndroid, Platform} from 'react-native';
 import {radius} from './tokens';
 
 /**
@@ -43,3 +43,17 @@ export const nav = {
 
 /** 触控最小面积：M3 48dp，HIG 44pt（不可见，仅决定 hitSlop/最小盒）。 */
 export const minTouch = isAndroid ? 48 : 44;
+
+/**
+ * Android 9 及以下写公共相册/下载目录需要旧存储权限（Android 10+ 走 MediaStore 不需要）。
+ * 返回是否已授权；iOS / 新 Android 直接 true。
+ */
+export async function requestLegacyStoragePermission(): Promise<boolean> {
+  if (!isAndroid || Number(Platform.Version) >= 29) return true;
+  try {
+    const granted = await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.WRITE_EXTERNAL_STORAGE);
+    return granted === PermissionsAndroid.RESULTS.GRANTED;
+  } catch {
+    return false;
+  }
+}
