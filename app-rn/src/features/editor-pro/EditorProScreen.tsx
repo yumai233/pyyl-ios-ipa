@@ -45,6 +45,7 @@ import {normalizeDesignForPublish} from '../../../../src/watchfaces/editor/Desig
 import {compileFullProject} from '../publish/compilePipeline';
 import {prepareDesignFonts} from '../../data/local/fonts';
 import {encodeBase64} from '../../data/local/base64';
+import {subscribeDraftName} from '../../data/local/drafts';
 import {
   createGenerationGate,
   dragCacheKeyOf,
@@ -72,6 +73,15 @@ export function EditorProScreen() {
   const insets = useSafeAreaInsets();
   const {width, height} = useWindowDimensions();
   const editor = useProEditor({designId: route.params?.designId, targetId: route.params?.targetId});
+  /* FX-2758：安装页改名后同步回当前工程名，避免完整编辑器返回保存时把草稿名盖回旧值。 */
+  useEffect(
+    () =>
+      subscribeDraftName((id, name) => {
+        if (id !== String(editor.draftId || '')) return;
+        editor.syncProjectName(name);
+      }),
+    [editor.draftId, editor.syncProjectName],
+  );
   const [tab, setTab] = useState<EditorTabId>('home');
   const [sheet, setSheet] = useState<SheetId | null>(null);
   const [zoom, setZoom] = useState(1);

@@ -257,7 +257,11 @@ export function componentOfLayer(layer, index) {
     style.strokeWidth = px(layer.strokeWidth);
     if (layer.strokeColor) style.strokeColor = String(layer.strokeColor);
   }
-  if (Number(layer.letterSpacing)) style.letterSpacing = px(layer.letterSpacing);
+  /* FX-2755：letterSpacing 是「字号的百分比比例」（-0.35～+0.25，C-LINK 同口径），不是 px；
+     以前走 px() 乘了 1.716 且再被引擎当作比例使用，字距被放大/与 BIN 编译不一致。 */
+  if (Number(layer.letterSpacing)) {
+    style.letterSpacing = Math.max(-0.35, Math.min(0.25, Number(layer.letterSpacing)));
+  }
   if (Number(layer.shadowBlur)) {
     style.shadowBlur = px(layer.shadowBlur);
     if (layer.shadowColor) style.shadowColor = String(layer.shadowColor);

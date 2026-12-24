@@ -497,7 +497,9 @@ export function ElementsStep({
 
   /* 2026-12-14（站长）：不再有「整段时间」和「分开调」两种模式 —— 任何格式都直接放
      时 / 分（/ 秒）/ 冒号 独立图层，永远可以分别选中、分别调。 */
-  const colon = (x: number) => ({kind: 'text' as LayerKind, extra: {x, y: 0.44, text: ':', name: '冒号', fontSize: 44, textLocked: true}});
+  /* FX-2755：冒号显式带合理的布局盒（不再落到 0.3×0.12 默认盒）；
+     字形尺寸由 fontSize 决定，应用开源字体后字号/位置/盒尺寸都保持不变。 */
+  const colon = (x: number) => ({kind: 'text' as LayerKind, extra: {x, y: 0.44, w: 0.12, h: 0.3, text: ':', name: '冒号', fontSize: 44, textLocked: true}});
   type FormatOption = {
     label: string;
     sample?: string;

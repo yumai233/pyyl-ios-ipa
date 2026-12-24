@@ -1,29 +1,48 @@
 /**
  * 记录模式全局覆盖层（只在开发者模式手动开启后出现）：
- *  · 不拦截任何业务触摸：根 View 仅在录制时挂 onTouch* 冒泡监听，子组件完全照常工作；
- *  · 红色光标 + 最近 4.5 秒手指轨迹（单指/双指/拖动/点击）；
- *  · 悬浮小球点开 → 开始录制 / 停止录制 / 导出日志 / 分享日志 / 关闭记录模式。
+ *  · 不拦截任何业务触摸：Android 由原生 dispatchTouchEvent 旁路采集，iOS/兜底走根 View 冒泡；
+ *  · 红色光标跟住每一根手指（单指/双指/拖动把手/滑杆/滑动都不丢点），触点以圆点留在屏幕上，
+ *    不再画折线；抬手后圆点保留 4.5 秒淡出；
+ *  · 悬浮小球可自由拖动，靠边自动夹紧；点一下打开菜单；
+ *  · 菜单：开始录制 / 停止录制并保存 / 导出日志 / 分享日志 / 关闭记录模式。
  */
-import React, {useCallback, useEffect, useRef, useState, useSyncExternalStore} from 'react';
-import {Alert, Pressable as RNPressable, StyleSheet, Text as RNText, View} from 'react-native';
-import {Svg, Circle, Polyline} from 'react-native-svg';
+import React, {useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore} from 'react';
+import {
+  Alert,
+  DeviceEventEmitter,
+  PanResponder,
+  Pressable as RNPressable,
+  StyleSheet,
+  Text as RNText,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+import {Svg, Circle} from 'react-native-svg';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius} from '../../design/tokens';
 import {
   exportLastLogWithPicker,
   getRecorderState,
+  hasNativeTouchRecorder,
+  pollNativeTouches,
   pruneTrails,
+  recorderCursors,
+  recorderNativeTouch,
   recorderTouchEnd,
   recorderTouchMove,
   recorderTouchStart,
   recorderTrails,
   setRecordModeEnabled,
   setRecorderMenuOpen,
+  setRecorderRootOffset,
   shareLastLog,
   startRecording,
   stopRecording,
   subscribeRecorder,
 } from './recorder';
+
+const BALL = 46;
+const MENU_W = 252;
 
 function clock(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
@@ -32,20 +51,94 @@ function clock(ms: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
 export function RecordModeOverlay({children}: {children: React.ReactNode}) {
   const insets = useSafeAreaInsets();
+  const {width: winW, height: winH} = useWindowDimensions();
   const state = useSyncExternalStore(subscribeRecorder, getRecorderState, getRecorderState);
   const rootRef = useRef<View>(null);
   const offsetRef = useRef({x: 0, y: 0});
   const [, setFrame] = useState(0);
+  const [ballPos, setBallPos] = useState<{x: number; y: number} | null>(null);
+  const [menuH, setMenuH] = useState(340);
+  const [busy, setBusy] = useState<'' | 'export' | 'share'>('');
+  const nativeTouch = hasNativeTouchRecorder();
+
+  const bounds = useMemo(() => {
+    const minX = 4;
+    const maxX = Math.max(minX, winW - BALL - 4);
+    const minY = insets.top + 4;
+    const maxY = Math.max(minY, winH - insets.bottom - BALL - 4);
+    return {minX, maxX, minY, maxY};
+  }, [insets.bottom, insets.top, winH, winW]);
+
+  const pos = ballPos ?? {
+    x: bounds.maxX - 6,
+    y: clamp(insets.top + 72, bounds.minY, bounds.maxY),
+  };
+  const posRef = useRef(pos);
+  posRef.current = pos;
+  const boundsRef = useRef(bounds);
+  boundsRef.current = bounds;
+  const dragRef = useRef({x: pos.x, y: pos.y, moved: false});
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        dragRef.current = {x: posRef.current.x, y: posRef.current.y, moved: false};
+      },
+      onPanResponderMove: (_evt, g) => {
+        if (Math.abs(g.dx) + Math.abs(g.dy) > 3) dragRef.current.moved = true;
+        const b = boundsRef.current;
+        setBallPos({
+          x: clamp(dragRef.current.x + g.dx, b.minX, b.maxX),
+          y: clamp(dragRef.current.y + g.dy, b.minY, b.maxY),
+        });
+      },
+      onPanResponderRelease: () => {
+        if (!dragRef.current.moved) {
+          setRecorderMenuOpen(!getRecorderState().menuOpen);
+        }
+      },
+      onPanResponderTerminate: () => {},
+    }),
+  ).current;
+
+  useEffect(() => {
+    if (ballPos) setBallPos({x: clamp(ballPos.x, bounds.minX, bounds.maxX), y: clamp(ballPos.y, bounds.minY, bounds.maxY)});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bounds.minX, bounds.maxX, bounds.minY, bounds.maxY]);
+
+  const measureRoot = useCallback(() => {
+    try {
+      rootRef.current?.measureInWindow?.((x, y) => {
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          offsetRef.current = {x, y};
+          /* FX-2762：根视图窗口偏移同步给记录器坐标换算（只在这里量一次 dp，不再与物理像素混算）。 */
+          setRecorderRootOffset({x, y});
+        }
+      });
+    } catch {
+      /* 忽略 */
+    }
+  }, []);
 
   useEffect(() => {
     if (!state.recording) return undefined;
+    /* 录制刚开始时再量一次根视图偏移，保证会话元数据里的坐标系与当前方向/安全区一致。 */
+    measureRoot();
     let raf = 0;
     let last = 0;
     const tick = (t: number) => {
       if (t - last >= 33) {
         last = t;
+        if (nativeTouch) pollNativeTouches(offsetRef.current);
         pruneTrails();
         setFrame(v => v + 1);
       }
@@ -53,17 +146,15 @@ export function RecordModeOverlay({children}: {children: React.ReactNode}) {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [state.recording]);
+  }, [state.recording, measureRoot, nativeTouch]);
 
-  const measureRoot = useCallback(() => {
-    try {
-      rootRef.current?.measureInWindow?.((x, y) => {
-        if (Number.isFinite(x) && Number.isFinite(y)) offsetRef.current = {x, y};
-      });
-    } catch {
-      /* 忽略 */
-    }
-  }, []);
+  useEffect(() => {
+    if (!nativeTouch) return undefined;
+    const sub = DeviceEventEmitter.addListener('PyylTouchRecorder', payload => {
+      recorderNativeTouch(payload, offsetRef.current);
+    });
+    return () => sub.remove();
+  }, [nativeTouch]);
 
   const onTouchStart = useCallback((e: any) => {
     recorderTouchStart(e?.nativeEvent || {}, offsetRef.current);
@@ -87,25 +178,35 @@ export function RecordModeOverlay({children}: {children: React.ReactNode}) {
   }, []);
 
   const onExport = useCallback(async () => {
+    if (busy) return;
+    setBusy('export');
     try {
       await exportLastLogWithPicker();
     } catch (error) {
       Alert.alert('导出日志失败', String((error as Error)?.message || error || '请重试'));
+    } finally {
+      setBusy('');
     }
-  }, []);
+  }, [busy]);
 
   const onShare = useCallback(async () => {
+    if (busy) return;
+    setBusy('share');
     try {
       await shareLastLog();
     } catch (error) {
       Alert.alert('分享日志失败', String((error as Error)?.message || error || '请重试'));
+    } finally {
+      setBusy('');
     }
-  }, []);
+  }, [busy]);
 
   const trails = state.recording ? recorderTrails() : [];
+  const cursors = state.recording ? recorderCursors() : [];
   const elapsed = state.recording ? Math.max(0, state.now - state.startedAt) : 0;
-  const ballTop = Math.max(insets.top + 8, 10) + 64;
-  const touchProps = state.recording
+  const now = Date.now();
+  const useJsTouch = state.recording && !nativeTouch;
+  const touchProps = useJsTouch
     ? {
         onTouchStart,
         onTouchMove,
@@ -113,6 +214,13 @@ export function RecordModeOverlay({children}: {children: React.ReactNode}) {
         onTouchCancel,
       }
     : {};
+
+  const menuLeft = clamp(pos.x + BALL - MENU_W, 8, Math.max(8, winW - MENU_W - 8));
+  const belowTop = pos.y + BALL + 8;
+  const menuTop =
+    belowTop + menuH > winH - insets.bottom - 8
+      ? Math.max(insets.top + 8, pos.y - menuH - 8)
+      : belowTop;
 
   return (
     <View ref={rootRef} style={styles.root} onLayout={measureRoot} {...touchProps}>
@@ -124,59 +232,78 @@ export function RecordModeOverlay({children}: {children: React.ReactNode}) {
             {trails.map(stroke => {
               const pts = stroke.points;
               if (!pts.length) return null;
-              const last = pts[pts.length - 1];
               const active = stroke.endedAt === 0;
-              const age = active ? 0 : Date.now() - stroke.endedAt;
-              const fade = active ? 1 : Math.max(0.15, 1 - age / 4500);
-              const points = pts.map(p => `${p.x},${p.y}`).join(' ');
+              const age = active ? 0 : now - stroke.endedAt;
+              const fade = active ? 1 : Math.max(0.08, 1 - age / 4500);
+              const lastIdx = pts.length - 1;
               return (
                 <React.Fragment key={stroke.id}>
-                  {pts.length > 1 ? (
-                    <Polyline
-                      points={points}
-                      fill="none"
-                      stroke="#FF2D2D"
-                      strokeOpacity={0.72 * fade}
-                      strokeWidth={3.2}
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
+                  {pts.map((p, idx) => {
+                    const isLast = idx === lastIdx;
+                    return (
+                      <Circle
+                        key={`${stroke.id}-${idx}`}
+                        cx={p.x}
+                        cy={p.y}
+                        r={isLast ? 5.5 : 3}
+                        fill="#FF2D2D"
+                        fillOpacity={(isLast ? 0.92 : 0.55) * fade}
+                      />
+                    );
+                  })}
+                  {!active && pts[lastIdx] ? (
+                    <Circle
+                      cx={pts[lastIdx].x}
+                      cy={pts[lastIdx].y}
+                      r={16}
+                      fill="#FF2D2D"
+                      fillOpacity={0.1 * fade}
                     />
                   ) : null}
-                  <Circle cx={last.x} cy={last.y} r={15} fill="#FF2D2D" fillOpacity={active ? 0.2 : 0.08 * fade} />
-                  <Circle
-                    cx={last.x}
-                    cy={last.y}
-                    r={7}
-                    fill="#FF2D2D"
-                    fillOpacity={active ? 0.95 : 0.45 * fade}
-                    stroke="#FFFFFF"
-                    strokeWidth={1.5}
-                    strokeOpacity={active ? 0.95 : 0.5 * fade}
-                  />
                 </React.Fragment>
               );
             })}
+            {cursors.map(c => (
+              <React.Fragment key={`cursor-${c.id}`}>
+                <Circle cx={c.x} cy={c.y} r={22} fill="#FF2D2D" fillOpacity={0.2} />
+                <Circle
+                  cx={c.x}
+                  cy={c.y}
+                  r={11}
+                  fill="#FF2D2D"
+                  fillOpacity={0.96}
+                  stroke="#FFFFFF"
+                  strokeWidth={2}
+                  strokeOpacity={0.96}
+                />
+              </React.Fragment>
+            ))}
           </Svg>
         </View>
       ) : null}
 
       {state.enabled ? (
         <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
-          <RNPressable
+          <View
+            {...panResponder.panHandlers}
             accessibilityRole="button"
-            accessibilityLabel={state.recording ? '记录模式录制中，点击打开菜单' : '打开记录模式菜单'}
-            onPress={() => setRecorderMenuOpen(!state.menuOpen)}
+            accessibilityLabel={state.recording ? '记录模式录制中，可拖动，点击打开菜单' : '记录模式悬浮球，可拖动，点击打开菜单'}
             style={[
               styles.ball,
-              {top: ballTop, right: 10},
+              {left: pos.x, top: pos.y},
               state.recording ? styles.ballRec : null,
             ]}>
             <View style={[styles.ballInner, state.recording ? styles.ballInnerRec : null]} />
             <RNText style={styles.ballLabel}>{state.recording ? 'REC' : 'R'}</RNText>
-          </RNPressable>
+          </View>
 
           {state.menuOpen ? (
-            <View style={[styles.menu, {top: ballTop + 54, right: 10}]}>
+            <View
+              style={[styles.menu, {left: menuLeft, top: menuTop}]}
+              onLayout={e => {
+                const h = Math.round(e.nativeEvent.layout.height);
+                if (h > 0 && Math.abs(h - menuH) > 2) setMenuH(h);
+              }}>
               <View style={styles.menuHeader}>
                 <RNText style={styles.menuTitle}>记录模式</RNText>
                 <RNText style={styles.menuStatus}>
@@ -194,7 +321,7 @@ export function RecordModeOverlay({children}: {children: React.ReactNode}) {
                 </RNPressable>
               ) : (
                 <RNPressable
-                  style={[styles.menuBtn, styles.startBtn]}
+                  style={[styles.menuBtn, styles.startBtn, state.saving ? styles.btnDisabled : null]}
                   disabled={state.saving}
                   onPress={() => startRecording()}>
                   <RNText style={styles.startBtnText}>开始录制</RNText>
@@ -211,11 +338,17 @@ export function RecordModeOverlay({children}: {children: React.ReactNode}) {
                     {state.lastLog.location}
                   </RNText>
                   <View style={styles.row}>
-                    <RNPressable style={[styles.smallBtn, {marginRight: 8}]} onPress={() => void onExport()}>
-                      <RNText style={styles.smallBtnText}>导出日志</RNText>
+                    <RNPressable
+                      style={[styles.smallBtn, {marginRight: 8}, busy ? styles.btnDisabled : null]}
+                      disabled={!!busy}
+                      onPress={() => void onExport()}>
+                      <RNText style={styles.smallBtnText}>{busy === 'export' ? '导出中…' : '导出日志'}</RNText>
                     </RNPressable>
-                    <RNPressable style={styles.smallBtn} onPress={() => void onShare()}>
-                      <RNText style={styles.smallBtnText}>分享日志</RNText>
+                    <RNPressable
+                      style={[styles.smallBtn, busy ? styles.btnDisabled : null]}
+                      disabled={!!busy}
+                      onPress={() => void onShare()}>
+                      <RNText style={styles.smallBtnText}>{busy === 'share' ? '打开分享…' : '分享日志'}</RNText>
                     </RNPressable>
                   </View>
                 </>
@@ -240,9 +373,9 @@ const styles = StyleSheet.create({
   root: {flex: 1},
   ball: {
     position: 'absolute',
-    width: 46,
-    height: 46,
-    borderRadius: 23,
+    width: BALL,
+    height: BALL,
+    borderRadius: BALL / 2,
     backgroundColor: 'rgba(17,24,39,0.88)',
     alignItems: 'center',
     justifyContent: 'center',
@@ -267,7 +400,7 @@ const styles = StyleSheet.create({
   ballLabel: {color: '#FFFFFF', fontSize: 11, fontWeight: '800', letterSpacing: 0.4},
   menu: {
     position: 'absolute',
-    width: 252,
+    width: MENU_W,
     borderRadius: radius.lg,
     backgroundColor: '#FFFFFF',
     padding: 14,
@@ -288,6 +421,7 @@ const styles = StyleSheet.create({
   startBtnText: {color: '#FFFFFF', fontSize: 13, fontWeight: '800'},
   stopBtn: {backgroundColor: '#D91F26'},
   stopBtnText: {color: '#FFFFFF', fontSize: 13, fontWeight: '800'},
+  btnDisabled: {opacity: 0.55},
   lastTitle: {marginTop: 10, fontSize: 12, fontWeight: '700', color: colors.text},
   lastMeta: {marginTop: 2, fontSize: 10, lineHeight: 14, color: colors.muted2},
   row: {flexDirection: 'row', marginTop: 8},

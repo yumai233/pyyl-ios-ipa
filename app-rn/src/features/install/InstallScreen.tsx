@@ -33,7 +33,7 @@ import {RollingDigits} from '../../ui/RollingDigits';
 import {bleSession} from '../../ble/session';
 import {auth} from '../../ble/auth';
 import {files} from '../../data/local/files';
-import {getDraft} from '../../data/local/drafts';
+import {getDraft, renameDraft} from '../../data/local/drafts';
 import {kv} from '../../data/local/kv';
 import {listSlotFaces, rememberSlotFace, type SlotFace} from '../../data/local/slotFaces';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
@@ -84,6 +84,47 @@ export function InstallScreen() {
   );
   const cleanName = name.trim();
   const nameReady = Boolean(cleanName) && cleanName !== '未命名表盘';
+  /* FX-2758（站长）：安装页填写的「表盘名」就是这份表盘草稿的名字。
+     输入时只改本地 state；失焦、点安装、离开页面时统一 renameDraft 落盘（带最新名字 ref，避免闭包旧值）。 */
+  const nameRef = useRef(name);
+  const persistedNameRef = useRef(initialName === '未命名表盘' ? '' : initialName);
+  useEffect(() => {
+    nameRef.current = name;
+  }, [name]);
+  const persistDraftName = useCallback(
+    async (value?: string) => {
+      if (!allowRename) return;
+      const next = String(value ?? nameRef.current).trim();
+      if (!next || next === '未命名表盘') return;
+      if (persistedNameRef.current === next) return;
+      const previous = persistedNameRef.current;
+      persistedNameRef.current = next;
+      try {
+        await renameDraft(designId, next);
+      } catch (e) {
+        persistedNameRef.current = previous;
+        trackInstallStep('draft_rename_fail', {
+          ok: false,
+          mode: 'ble',
+          watchfaceId: watchKey,
+          firmwareType: bleSession.connected?.target?.id || '',
+          message: e instanceof Error ? e.message : String(e),
+        });
+      }
+    },
+    [allowRename, designId, watchKey],
+  );
+  const persistDraftNameRef = useRef(persistDraftName);
+  useEffect(() => {
+    persistDraftNameRef.current = persistDraftName;
+  }, [persistDraftName]);
+  useEffect(
+    () => () => {
+      /* 未点安装直接返回也要把填过的名字写回草稿；已同步过/只读安装会在内部 no-op。 */
+      if (allowRename) void persistDraftNameRef.current(nameRef.current);
+    },
+    [allowRename],
+  );
   const coverUrl = route.params?.coverUrl;
   const [slots, setSlots] = useState<number[] | null>(null);
   const [slotsError, setSlotsError] = useState('');
@@ -189,6 +230,8 @@ export function InstallScreen() {
         );
         return;
       }
+      /* FX-2758：安装前先把安装页填写的表盘名写回草稿（含 design.name 与草稿索引）。 */
+      await persistDraftName(cleanName);
       /* FX-2658：蓝牙没连上绝不允许开始发送（以前断连/空连接直接进传输层会闪退）。 */
       if (!bleSession.connected || !transport.isConnected) {
         track('blocked_disconnected', {ok: false, message: 'no_ble_connection'});
@@ -336,7 +379,7 @@ export function InstallScreen() {
         if (bleSession.connected) void loadSlots();
       }
     },
-    [allowRename, cleanName, coverUrl, designId, loadSlots, nameReady, slots, stage, transport, watchKey],
+    [allowRename, cleanName, coverUrl, designId, loadSlots, nameReady, persistDraftName, slots, stage, transport, watchKey],
   );
 
 
@@ -534,9 +577,11 @@ export function InstallScreen() {
               <TextInput
                 value={name}
                 onChangeText={value => {
+                  nameRef.current = value;
                   setName(value);
                   if (error) setError('');
                 }}
+                onBlur={() => void persistDraftName()}
                 placeholder="输入表盘名"
                 placeholderTextColor={colors.muted2}
                 maxLength={40}

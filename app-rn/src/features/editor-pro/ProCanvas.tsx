@@ -96,6 +96,24 @@ type HitLayer = {
   order: number;
 };
 
+/** FX-2757：所有手势 worklet 异常统一回 JS 记录（gesture/phase/layerId/sessionId/message/stack），禁止 catch {}。 */
+function reportProGestureError(detail: {
+  gesture: string;
+  phase: string;
+  layerId?: string;
+  sessionId?: number;
+  message: string;
+}) {
+  try {
+    const stack = new Error().stack || '';
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[ProCanvas] gesture callback failed:', JSON.stringify({...detail, stack}));
+    }
+  } catch {
+    /* 日志失败不影响恢复 */
+  }
+}
+
 /** UI 线程命中：可见 + 包含落点，面积最小优先，同面积按 order 从上到下。 */
 function hitLayerWorklet(layers: HitLayer[], x: number, y: number): HitLayer | null {
   'worklet';
@@ -197,6 +215,8 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
   const guidePosSV = useSharedValue(0);
   const snapV = useSharedValue(-1);
   const snapH = useSharedValue(-1);
+  const gestureSessionSeq = useSharedValue(0);
+  const gestureSessionId = useSharedValue(0);
   const tapRef = useRef<{id: string; at: number} | null>(null);
   const dragRef = useRef<{started: boolean; dx: number; dy: number; others: {box: {x: number; y: number; w: number; h: number}; visible: boolean}[]; guide?: {kind: 'v' | 'h'; index: number} | null}>({started: false, dx: 0, dy: 0, others: [], guide: null});
   const dragStartBoxRef = useRef<{x: number; y: number; w: number; h: number} | null>(null);
@@ -411,6 +431,8 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
       .maxPointers(1)
       .onBegin(e => {
         try {
+          gestureSessionSeq.value += 1;
+          gestureSessionId.value = gestureSessionSeq.value;
           const z = Math.max(0.05, zoomSV.value);
           const sx = ((e.x - sizePx / 2) / z + sizePx / 2) / scale;
           const sy = ((e.y - sizePx / 2) / z + sizePx / 2) / scale;
@@ -444,7 +466,15 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           hitIdSV.value = found ? found.id : '';
           dragStartedSV.value = 0;
           runOnJS(handlePressHit)(found ? {id: found.id} : null);
-        } catch {}
+        } catch (err) {
+          hitIdSV.value = '';
+          dragStartedSV.value = 0;
+          snapV.value = -1;
+          snapH.value = -1;
+          runOnJS(reportProGestureError)({
+            gesture: 'pan', phase: 'begin', layerId: hitIdSV.value, sessionId: gestureSessionId.value, message: String(err),
+          });
+        }
       })
       .onStart(() => {
         try {
@@ -459,7 +489,16 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           snapH.value = -1;
           dragStartedSV.value = 1;
           runOnJS(beginDrag)({id, box: {x: box.x, y: box.y, w: box.w, h: box.h}});
-        } catch {}
+        } catch (err) {
+          dragStartedSV.value = 0;
+          dragX.value = 0;
+          dragY.value = 0;
+          snapV.value = -1;
+          snapH.value = -1;
+          runOnJS(reportProGestureError)({
+            gesture: 'pan', phase: 'start', layerId: hitIdSV.value, sessionId: gestureSessionId.value, message: String(err),
+          });
+        }
       })
       .onUpdate(e => {
         try {
@@ -486,7 +525,19 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           snapV.value = snapped.gv;
           snapH.value = snapped.gh;
           if (hasDragMove) runOnJS(reportDragMove)(snapped.dx, snapped.dy);
-        } catch {}
+        } catch (err) {
+          dragStartedSV.value = 0;
+          dragX.value = 0;
+          dragY.value = 0;
+          snapV.value = -1;
+          snapH.value = -1;
+          const layerId = hitIdSV.value;
+          hitIdSV.value = '';
+          runOnJS(reportProGestureError)({
+            gesture: 'pan', phase: 'update', layerId, sessionId: gestureSessionId.value, message: String(err),
+          });
+          runOnJS(cancelDragJs)();
+        }
       })
       .onEnd((_e, success) => {
         try {
@@ -516,7 +567,18 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
             dragY.value = 0;
             runOnJS(cancelDragJs)();
           }
-        } catch {}
+        } catch (err) {
+          dragStartedSV.value = 0;
+          hitIdSV.value = '';
+          dragX.value = 0;
+          dragY.value = 0;
+          snapV.value = -1;
+          snapH.value = -1;
+          runOnJS(reportProGestureError)({
+            gesture: 'pan', phase: 'end', layerId: hitIdSV.value, sessionId: gestureSessionId.value, message: String(err),
+          });
+          runOnJS(cancelDragJs)();
+        }
       })
       .onFinalize((_e, success) => {
         try {
@@ -534,25 +596,51 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
             }
             hitIdSV.value = '';
           }
-        } catch {}
+        } catch (err) {
+          dragStartedSV.value = 0;
+          dragX.value = 0;
+          dragY.value = 0;
+          snapV.value = -1;
+          snapH.value = -1;
+          runOnJS(reportProGestureError)({
+            gesture: 'pan', phase: 'finalize', layerId: hitIdSV.value, sessionId: gestureSessionId.value, message: String(err),
+          });
+          runOnJS(cancelDragJs)();
+        }
       });
 
     const pinch = Gesture.Pinch()
       .onBegin(() => {
         try {
+          gestureSessionSeq.value += 1;
+          gestureSessionId.value = gestureSessionSeq.value;
           pinchStartZoom.value = zoomSV.value;
-        } catch {}
+        } catch (err) {
+          runOnJS(reportProGestureError)({
+            gesture: 'pinch', phase: 'begin', sessionId: gestureSessionId.value, message: String(err),
+          });
+        }
       })
       .onUpdate(e => {
         try {
           const next = pinchStartZoom.value * e.scale;
           zoomSV.value = next < 0.5 ? 0.5 : (next > 4 ? 4 : next);
-        } catch {}
+        } catch (err) {
+          zoomSV.value = pinchStartZoom.value;
+          runOnJS(reportProGestureError)({
+            gesture: 'pinch', phase: 'update', sessionId: gestureSessionId.value, message: String(err),
+          });
+        }
       })
       .onEnd((_e, success) => {
         try {
           if (success) runOnJS(syncZoom)(zoomSV.value);
-        } catch {}
+        } catch (err) {
+          zoomSV.value = pinchStartZoom.value;
+          runOnJS(reportProGestureError)({
+            gesture: 'pinch', phase: 'end', sessionId: gestureSessionId.value, message: String(err),
+          });
+        }
       });
 
     const longPress = Gesture.LongPress()
@@ -565,14 +653,18 @@ export function ProCanvas({scene, size, selectedId, selectedIds, zoom, onSelect,
           const sy = ((e.y - sizePx / 2) / z + sizePx / 2) / scale;
           const found = hitLayerWorklet(hitLayers, sx, sy);
           if (found) runOnJS(triggerLongPress)(found.id);
-        } catch {}
+        } catch (err) {
+          runOnJS(reportProGestureError)({
+            gesture: 'longPress', phase: 'start', layerId: hitIdSV.value, sessionId: gestureSessionId.value, message: String(err),
+          });
+        }
       });
 
     return Gesture.Simultaneous(pan, pinch, longPress);
   }, [hitLayers, guideVals, canDragGuide, sizePx, scale, sceneTarget, snap, hasDragMove,
     handlePressHit, beginDrag, reportDragMove, finishDrag, cancelDragJs, prepareGuide, commitGuide,
     triggerLongPress, syncZoom, zoomSV, pinchStartZoom, hitIdSV, dragStartedSV, guideKindSV, guideIndexSV,
-    guidePosSV, dragX, dragY, snapV, snapH]);
+    guidePosSV, dragX, dragY, snapV, snapH, gestureSessionSeq, gestureSessionId]);
 
   return (
     <View style={[styles.wrap, {width: size, height: size}]}>

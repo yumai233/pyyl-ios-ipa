@@ -8,6 +8,7 @@
  */
 import {componentBelongsToLayer} from './designFromEditor.mjs';
 import {boxSizeOfLayer} from './SimpleHit.mjs';
+import {geometryAliasesOfLayer} from './CanvasGeometry.mjs';
 
 export const DRAG_PART = Object.freeze({
   FULL: 'full',
@@ -198,23 +199,58 @@ export function dragLayerDesignParts(design, layerId) {
   };
 }
 
+/* FX-2760：设计稿里常带整段 base64（背景/图标/字体包），每次拖动都 JSON.stringify 整份设计
+   会把主线程拖进几十 ms 的 GC/序列化。大资源内容由 resourceDigest 单独做精确校验，
+   这里只保留一个轻量标记（类型+长度+前缀）参与结构指纹，并对同一设计对象做 WeakMap 记忆。 */
+const HEAVY_ASSET_KEYS = new Set([
+  'backgroundImage', 'iconImage', 'iconPaint', 'imageData', 'imageUri', 'dataUrl',
+  'glyph', 'raw', 'svg', 'fontData', 'fontBytes', 'sourceEntries',
+]);
+const FINGERPRINT_CACHE = new WeakMap();
+
+function compactAssetForFingerprint(value) {
+  if (typeof value === 'string') {
+    if (value.length <= 128) return value;
+    return `@asset:${value.length}:${value.slice(0, 32)}`;
+  }
+  if (Array.isArray(value)) return `@asset[]:${value.length}`;
+  if (isRecord(value)) return `@asset{}:${Object.keys(value).length}`;
+  return value;
+}
+
 /** 规范化语义指纹：忽略 updatedAt 等时间戳以及选中层自身的 x/y（纯位移可复用旧像素）。 */
 export function dragDesignReuseFingerprint(design, layerId, scope = 'light') {
   const id = String(layerId || '');
+  const cacheKey = `${id}\u0001${scope}\u0001${String(design?.updatedAt ?? '')}`;
+  if (isRecord(design)) {
+    const cached = FINGERPRINT_CACHE.get(design);
+    if (cached && cached.has(cacheKey)) return cached.get(cacheKey);
+  }
   const relevant = isRecord(design)
     ? (scope === 'aod' && design.aod && design.aod.mode === 'custom'
         ? {...design, layers: design.aod.layers || []}
         : design)
     : design;
   try {
-    return JSON.stringify(relevant, (key, value) => {
+    const fingerprint = JSON.stringify(relevant, (key, value) => {
       if (key === 'updatedAt' || key === 'savedAt' || key === 'modifiedAt' || key === 'revision') return undefined;
+      if (HEAVY_ASSET_KEYS.has(key)) return compactAssetForFingerprint(value);
       if (isRecord(value) && layerIdOf(value) === id && 'x' in value && 'y' in value && ('kind' in value || 'w' in value || 'h' in value)) {
         const {x: _x, y: _y, ...rest} = value;
         return rest;
       }
       return value;
     });
+    if (isRecord(design)) {
+      let map = FINGERPRINT_CACHE.get(design);
+      if (!map) {
+        map = new Map();
+        FINGERPRINT_CACHE.set(design, map);
+      }
+      if (map.size > 16) map.clear();
+      map.set(cacheKey, fingerprint);
+    }
+    return fingerprint;
   } catch {
     return '';
   }
@@ -331,18 +367,26 @@ export function withDragSliceEvidence(meta, out, screen) {
   };
 }
 
-/** FX-2752：把引擎完整帧的 paintRects 按简易图层归组，得到每个图层的可见绘制边界（归一化 0~1）。
- * 父版 800 坐标直接除以 masterWidth（与渲染 screen 无关）；派生日期/数字组件用 componentBelongsToLayer 合并。 */
-export function paintBoundsOfLayerFromRects(paintRects, layerId, masterWidth = 800) {
-  if (!Array.isArray(paintRects) || !layerId) return null;
+/** FX-2752 / FX-2761：把引擎完整帧的 paintRects 按简易图层归组，得到每个图层的可见绘制边界（归一化 0~1）。
+ * 父版 800 坐标直接除以 masterWidth（与渲染 screen 无关）；派生日期/数字组件用 componentBelongsToLayer 合并。
+ * FX-2761：必须同时接受 layer 对象 —— 官方导入层 UI id 可能与源组件原始 id 不同，
+ * 引擎 paintRects 给的是 sourceRef.id / 清洗后的 id；旧实现只比对 layer.id，导致官方层全部匹配不到 paintRect
+ * 而回退设计盒（点击小时选中别处、选框偏移 200px 的直接根因之一）。 */
+export function paintBoundsOfLayerFromRects(paintRects, layerOrId, masterWidth = 800) {
+  const aliases = geometryAliasesOfLayer(layerOrId);
+  if (!Array.isArray(paintRects) || !aliases.length) return null;
   const master = Number(masterWidth) > 0 ? Number(masterWidth) : 800;
   let x0 = Infinity;
   let y0 = Infinity;
   let x1 = -Infinity;
   let y1 = -Infinity;
   for (const rect of paintRects) {
-    if (!rect || !rect.paint) continue;
-    if (!componentBelongsToDragLayer({id: rect.componentId, sourceLayerId: rect.sourceLayerId}, layerId)) continue;
+    if (!rect || !rect.paint || rect.skipped === true) continue;
+    const belongs = aliases.some((alias) => componentBelongsToDragLayer(
+      {id: rect.componentId, sourceLayerId: rect.sourceLayerId},
+      alias,
+    ));
+    if (!belongs) continue;
     const p = rect.paint;
     const x = Number(p.x);
     const y = Number(p.y);
@@ -370,6 +414,8 @@ export function visibleBoundsMapOfLayers(layers, paintRects, masterWidth = 800) 
   const list = Array.isArray(layers) ? layers : [];
   for (const layer of list) {
     if (!layer || !layer.id) continue;
+    /* FX-2756：隐藏图层不参与可见边界/命中，绝不能让隐藏控件槽用默认大盒抢走可见元素触摸。 */
+    if (layer.visible === false) continue;
     const id = String(layer.id);
     const kind = String(layer.kind || '');
     const fixedBox = kind === 'image' || kind === 'bgImage' || kind === 'shape';
@@ -379,15 +425,10 @@ export function visibleBoundsMapOfLayers(layers, paintRects, masterWidth = 800) 
       const cy = Number.isFinite(Number(layer.y)) ? Math.min(1, Math.max(0, Number(layer.y))) : 0.5;
       out[id] = {x: cx - box.w / 2, y: cy - box.h / 2, w: box.w, h: box.h};
     } else {
-      const paint = paintBoundsOfLayerFromRects(paintRects, id, masterWidth);
-      if (paint) {
-        out[id] = paint;
-      } else {
-        const box = boxSizeOfLayer(layer);
-        const cx = Number.isFinite(Number(layer.x)) ? Math.min(1, Math.max(0, Number(layer.x))) : 0.5;
-        const cy = Number.isFinite(Number(layer.y)) ? Math.min(1, Math.max(0, Number(layer.y))) : 0.5;
-        out[id] = {x: cx - box.w / 2, y: cy - box.h / 2, w: box.w, h: box.h};
-      }
+      /* FX-2761：传整个 layer（含 sourceRef 原始 id 别名）而不是仅 UI id。 */
+      const paint = paintBoundsOfLayerFromRects(paintRects, layer, masterWidth);
+      /* FX-2756：非固定盒元素缺真实绘制边界时不回退估算大盒 —— 交给调用方暂不显示选框/热区。 */
+      if (paint) out[id] = paint;
     }
   }
   return out;

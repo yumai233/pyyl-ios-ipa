@@ -6,7 +6,7 @@
  *
  * 约定：所有采集只在 recording=true 时工作；未开启记录模式时零订阅、零定时器、零网络。
  */
-import {AppState, Dimensions, NativeModules, Share} from 'react-native';
+import {AppState, Dimensions, NativeModules, PixelRatio, Share} from 'react-native';
 import RNFS from 'react-native-fs';
 import {kv} from '../../data/local/kv';
 import {isIOS, osVersion} from '../../design/platform';
@@ -18,6 +18,7 @@ export type RecorderLogInfo = {
   name: string;
   path: string;
   localPath?: string;
+  uri?: string;
   location: string;
   bytes: number;
   durationMs: number;
@@ -36,8 +37,184 @@ export type RecorderState = {
   lastLog: RecorderLogInfo | null;
 };
 
-export type TrailPoint = {x: number; y: number};
+export type TrailPoint = {x: number; y: number; t?: number};
 export type TrailStroke = {id: number; points: TrailPoint[]; endedAt: number};
+export type LiveCursor = {id: string; x: number; y: number};
+
+/**
+ * FX-2762：记录模式坐标系版本。
+ * Android 原生事件给的是物理像素（screen px），而 SVG 覆盖层与 measureInWindow 是 dp；
+ * 旧代码直接把物理像素减 dp 偏移，密度 3 时轨迹会跑到屏外/和手指对不上。
+ * 现约定：
+ *   screenDp  = screenPx / density                      （屏幕原点，物理像素只除一次 density）
+ *   windowDp  = windowPx / density                      （窗口/decorView 原点，含窗口内状态栏）
+ *   localDp   = windowDp - rootOffsetDp                  （覆盖层根视图原点，SVG 绘制坐标）
+ * 日志同时保留原始物理坐标与上述各级坐标，便于旧记录兼容与事后校验。
+ */
+export const TOUCH_COORD_VERSION = 'pyyl-touch-v2';
+export const TOUCH_COORD_VERSION_NUMBER = 2;
+type Vec2 = {x: number; y: number};
+export type TouchCoordContext = {
+  rootOffsetDp: Vec2;
+  density: number;
+  viewportDp: {width: number; height: number};
+  decorOriginPx?: Vec2;
+};
+export type NormalizedTouch = {
+  x: number;
+  y: number;
+  localX: number;
+  localY: number;
+  windowX: number;
+  windowY: number;
+  screenX: number;
+  screenY: number;
+  rawX: number;
+  rawY: number;
+  rawUnit: 'px' | 'dp';
+  density: number;
+  coordVersion: string;
+  source: 'native' | 'js';
+  clamped: boolean;
+  legacy?: boolean;
+};
+
+let rootOffsetDp: Vec2 = {x: 0, y: 0};
+
+function finiteOr(value: unknown, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function currentTouchDensity(): number {
+  const d = Number(PixelRatio.get());
+  return Number.isFinite(d) && d > 0 ? d : 1;
+}
+
+function currentViewportDp(): {width: number; height: number} {
+  try {
+    const dims = Dimensions.get('window');
+    return {
+      width: Math.max(0, finiteOr(dims?.width, 0)),
+      height: Math.max(0, finiteOr(dims?.height, 0)),
+    };
+  } catch {
+    return {width: 0, height: 0};
+  }
+}
+
+export function setRecorderRootOffset(offset: Vec2 | null | undefined): void {
+  if (!offset) return;
+  rootOffsetDp = {x: finiteOr(offset.x, 0), y: finiteOr(offset.y, 0)};
+}
+
+function clampLocal(value: number, max: number): {value: number; clamped: boolean} {
+  if (max <= 0) return {value, clamped: false};
+  if (value < 0) return {value: 0, clamped: true};
+  if (value > max) return {value: max, clamped: true};
+  return {value, clamped: false};
+}
+
+/**
+ * 原生事件点规范化：只在这里做一次「物理像素 → dp」，再减去根视图窗口偏移得到画布局部 dp。
+ * 新原生载荷带 sx/sy（屏幕物理 px）、wx/wy（窗口物理 px）、density；旧载荷只有 x/y（屏幕物理 px），
+ * 这里按屏幕物理 px 兼容换算，不能再次除以 density。
+ */
+export function normalizeNativeTouchPoint(
+  point: {x?: number; y?: number; sx?: number; sy?: number; wx?: number; wy?: number},
+  ctx: TouchCoordContext,
+): NormalizedTouch {
+  const density = Number.isFinite(Number(ctx.density)) && Number(ctx.density) > 0 ? Number(ctx.density) : 1;
+  const rawX = Number.isFinite(Number(point?.sx)) ? Number(point.sx) : finiteOr(point?.x, 0);
+  const rawY = Number.isFinite(Number(point?.sy)) ? Number(point.sy) : finiteOr(point?.y, 0);
+  const decorX = finiteOr(ctx.decorOriginPx?.x, 0);
+  const decorY = finiteOr(ctx.decorOriginPx?.y, 0);
+  const legacy = !Number.isFinite(Number(point?.sx)) && !Number.isFinite(Number(point?.wx));
+  const windowPxX = Number.isFinite(Number(point?.wx)) ? Number(point.wx) : rawX - decorX;
+  const windowPxY = Number.isFinite(Number(point?.wy)) ? Number(point.wy) : rawY - decorY;
+  const screenX = rawX / density;
+  const screenY = rawY / density;
+  const windowX = windowPxX / density;
+  const windowY = windowPxY / density;
+  const localXRaw = windowX - finiteOr(ctx.rootOffsetDp?.x, 0);
+  const localYRaw = windowY - finiteOr(ctx.rootOffsetDp?.y, 0);
+  const clampX = clampLocal(localXRaw, finiteOr(ctx.viewportDp?.width, 0));
+  const clampY = clampLocal(localYRaw, finiteOr(ctx.viewportDp?.height, 0));
+  return {
+    x: round1(clampX.value),
+    y: round1(clampY.value),
+    localX: round1(localXRaw),
+    localY: round1(localYRaw),
+    windowX: round1(windowX),
+    windowY: round1(windowY),
+    screenX: round1(screenX),
+    screenY: round1(screenY),
+    rawX: round1(rawX),
+    rawY: round1(rawY),
+    rawUnit: 'px',
+    density,
+    coordVersion: TOUCH_COORD_VERSION,
+    source: 'native',
+    clamped: clampX.clamped || clampY.clamped,
+    ...(legacy ? {legacy: true} : null),
+  };
+}
+
+/** JS 根层触摸（iOS/兜底）：pageX/pageY 是 RN 窗口 dp，减根视图偏移得到画布局部 dp。 */
+export function normalizeJsTouchPoint(
+  touch: {pageX?: number; pageY?: number; locationX?: number; locationY?: number},
+  ctx: TouchCoordContext,
+): NormalizedTouch {
+  const windowX = finiteOr(touch?.pageX ?? touch?.locationX, 0);
+  const windowY = finiteOr(touch?.pageY ?? touch?.locationY, 0);
+  const localXRaw = windowX - finiteOr(ctx.rootOffsetDp?.x, 0);
+  const localYRaw = windowY - finiteOr(ctx.rootOffsetDp?.y, 0);
+  const clampX = clampLocal(localXRaw, finiteOr(ctx.viewportDp?.width, 0));
+  const clampY = clampLocal(localYRaw, finiteOr(ctx.viewportDp?.height, 0));
+  return {
+    x: round1(clampX.value),
+    y: round1(clampY.value),
+    localX: round1(localXRaw),
+    localY: round1(localYRaw),
+    windowX: round1(windowX),
+    windowY: round1(windowY),
+    screenX: round1(windowX),
+    screenY: round1(windowY),
+    rawX: round1(windowX),
+    rawY: round1(windowY),
+    rawUnit: 'dp',
+    density: finiteOr(ctx.density, 1),
+    coordVersion: TOUCH_COORD_VERSION,
+    source: 'js',
+    clamped: clampX.clamped || clampY.clamped,
+  };
+}
+
+/** 写入日志的坐标字段（只保留短标量，不写画面/凭据）。 */
+export function touchCoordFields(t: NormalizedTouch): Record<string, unknown> {
+  return {
+    x: t.x,
+    y: t.y,
+    localX: t.localX,
+    localY: t.localY,
+    windowX: t.windowX,
+    windowY: t.windowY,
+    screenX: t.screenX,
+    screenY: t.screenY,
+    rawX: t.rawX,
+    rawY: t.rawY,
+    rawUnit: t.rawUnit,
+    density: t.density,
+    coordVersion: t.coordVersion,
+    coordSource: t.source,
+    ...(t.clamped ? {coordClamped: true} : null),
+    ...(t.legacy ? {coordLegacy: true} : null),
+  };
+}
 
 type LogEvent = Record<string, unknown>;
 type TouchLike = {identifier?: number | string; pageX?: number; pageY?: number; locationX?: number; locationY?: number};
@@ -72,6 +249,7 @@ let rawLogTimer: ReturnType<typeof setInterval> | null = null;
 let rawEventsSinceFlush = 0;
 const lastMoveLog = new Map<string, {t: number; x: number; y: number}>();
 const activeTrails = new Map<string, TrailStroke>();
+const livePositions = new Map<string, {x: number; y: number}>();
 let finishedTrails: TrailStroke[] = [];
 
 function emit() {
@@ -258,7 +436,57 @@ function ensureHooks() {
 
 function resetTrails() {
   activeTrails.clear();
+  livePositions.clear();
   finishedTrails = [];
+}
+
+export function hasNativeTouchRecorder(): boolean {
+  try {
+    const native = (NativeModules as unknown as {PyylTouchRecorder?: {setEnabled?: (on: boolean) => void}}).PyylTouchRecorder;
+    return !!(native && typeof native.setEnabled === 'function');
+  } catch {
+    return false;
+  }
+}
+
+let nativeDrainBusy = false;
+
+/** FX-2756：原生队列轮询入口（Android 新架构下旧桥事件会静默丢，改用 promise 拉取）。 */
+export function pollNativeTouches(offset: {x: number; y: number}) {
+  setRecorderRootOffset(offset);
+  if (!state.recording || nativeDrainBusy) return;
+  try {
+    const native = (NativeModules as unknown as {PyylTouchRecorder?: {drain?: () => Promise<NativeTouchPayload[]>}}).PyylTouchRecorder;
+    if (!native || typeof native.drain !== 'function') return;
+    nativeDrainBusy = true;
+    native
+      .drain()
+      .then(list => {
+        if (Array.isArray(list)) list.forEach(p => recorderNativeTouch(p, offset));
+      })
+      .catch(() => {})
+      .finally(() => {
+        nativeDrainBusy = false;
+      });
+  } catch {
+    nativeDrainBusy = false;
+  }
+}
+
+function setNativeTouchEnabled(enabled: boolean) {
+  try {
+    const native = (NativeModules as unknown as {PyylTouchRecorder?: {setEnabled?: (on: boolean) => void}}).PyylTouchRecorder;
+    if (native && typeof native.setEnabled === 'function') native.setEnabled(enabled);
+  } catch {
+    /* 原生采集不可用时退回 JS 根层监听 */
+  }
+}
+
+export function recorderCursors(): LiveCursor[] {
+  if (!state.recording) return [];
+  const out: LiveCursor[] = [];
+  for (const [id, pos] of livePositions) out.push({id, x: pos.x, y: pos.y});
+  return out;
 }
 
 function touchIdOf(touch: TouchLike, fallback: number): string {
@@ -266,31 +494,72 @@ function touchIdOf(touch: TouchLike, fallback: number): string {
   return id === undefined || id === null ? `p${fallback}` : `t${String(id)}`;
 }
 
-function coordinatesOf(touch: TouchLike, offset: {x: number; y: number}): {x: number; y: number} {
-  const rawX = Number(touch?.pageX ?? touch?.locationX ?? 0);
-  const rawY = Number(touch?.pageY ?? touch?.locationY ?? 0);
-  return {
-    x: Math.round(Math.max(0, rawX - offset.x) * 10) / 10,
-    y: Math.round(Math.max(0, rawY - offset.y) * 10) / 10,
-  };
+function coordinatesOf(touch: TouchLike, offset: {x: number; y: number}): NormalizedTouch {
+  setRecorderRootOffset(offset);
+  return normalizeJsTouchPoint(touch, {
+    rootOffsetDp: offset,
+    density: currentTouchDensity(),
+    viewportDp: currentViewportDp(),
+  });
 }
 
-function recordTrailPoint(id: string, x: number, y: number, ts: number) {
+const DOT_MIN_PX = 7;
+const DOT_MIN_MS = 55;
+
+function recordTrailPoint(id: string, x: number, y: number, ts: number, coord?: NormalizedTouch) {
   if (!state.recording) return;
+  livePositions.set(id, {x, y});
   const stroke = activeTrails.get(id);
-  const points = stroke?.points;
-  const last = points?.[points.length - 1];
-  if (last && Math.hypot(x - last.x, y - last.y) < 1.2) return;
-  if (stroke) {
-    stroke.points.push({x, y});
-    if (stroke.points.length > 1200) stroke.points.shift();
+  if (!stroke) {
+    activeTrails.set(id, {id: Date.now() + activeTrails.size, points: [{x, y, t: ts}], endedAt: 0});
+  } else {
+    const last = stroke.points[stroke.points.length - 1];
+    const dist = last ? Math.hypot(x - last.x, y - last.y) : 999;
+    const dt = last ? ts - (last.t || 0) : 999;
+    if (dist >= DOT_MIN_PX || dt >= DOT_MIN_MS) {
+      stroke.points.push({x, y, t: ts});
+      if (stroke.points.length > 260) stroke.points.shift();
+    }
   }
   const prev = lastMoveLog.get(id);
   const farEnough = !prev || Math.hypot(x - prev.x, y - prev.y) >= MOVE_LOG_MIN_PX;
   if (!prev || ts - prev.t >= MOVE_LOG_MIN_MS || farEnough) {
     lastMoveLog.set(id, {t: ts, x, y});
-    pushEvent({t: ts, kind: 'touch', action: 'move', id, x, y});
+    pushEvent({t: ts, kind: 'touch', action: 'move', id, ...(coord ? touchCoordFields(coord) : {x, y})});
   }
+}
+
+function touchDown(id: string, x: number, y: number, ts: number, fingers: number, coord?: NormalizedTouch) {
+  livePositions.set(id, {x, y});
+  if (!activeTrails.has(id)) {
+    activeTrails.set(id, {id: Date.now() + activeTrails.size, points: [{x, y, t: ts}], endedAt: 0});
+  }
+  lastMoveLog.delete(id);
+  pushEvent({t: ts, kind: 'touch', action: 'down', id, ...(coord ? touchCoordFields(coord) : {x, y}), fingers});
+}
+
+function touchMove(id: string, x: number, y: number, ts: number, coord?: NormalizedTouch) {
+  livePositions.set(id, {x, y});
+  recordTrailPoint(id, x, y, ts, coord);
+}
+
+function touchUp(id: string, x: number, y: number, ts: number, cancelled: boolean, fingers: number, coord?: NormalizedTouch) {
+  livePositions.delete(id);
+  const active = activeTrails.get(id);
+  if (active) {
+    active.endedAt = ts;
+    finishedTrails.push(active);
+    activeTrails.delete(id);
+  }
+  lastMoveLog.delete(id);
+  pushEvent({
+    t: ts,
+    kind: 'touch',
+    action: cancelled ? 'cancel' : 'up',
+    id,
+    ...(coord ? touchCoordFields(coord) : {x, y}),
+    fingers,
+  });
 }
 
 export type TouchCapture = {
@@ -302,18 +571,17 @@ export function recorderTouchStart(e: TouchCapture, offset: {x: number; y: numbe
   if (!state.recording) return;
   const ts = Date.now();
   const list = (e.changedTouches?.length ? e.changedTouches : e.touches) || [];
-  (e.touches || []).forEach((touch, index) => {
+  const all = e.touches || [];
+  /* 先把所有还在屏上的手指位置刷新一遍，避免多指抬起/落下时另一根手指的残影停住。 */
+  all.forEach((touch, index) => {
+    const coord = coordinatesOf(touch, offset);
     const id = touchIdOf(touch, index);
-    if (!activeTrails.has(id)) {
-      const {x, y} = coordinatesOf(touch, offset);
-      activeTrails.set(id, {id: Date.now() + index, points: [{x, y}], endedAt: 0});
-    }
+    if (livePositions.has(id)) livePositions.set(id, {x: coord.x, y: coord.y});
   });
   list.forEach((touch, index) => {
     const id = touchIdOf(touch, index);
-    const {x, y} = coordinatesOf(touch, offset);
-    if (!activeTrails.has(id)) activeTrails.set(id, {id: Date.now() + index, points: [{x, y}], endedAt: 0});
-    pushEvent({t: ts, kind: 'touch', action: 'down', id, x, y, fingers: e.touches?.length || 1});
+    const coord = coordinatesOf(touch, offset);
+    touchDown(id, coord.x, coord.y, ts, all.length || 1, coord);
   });
 }
 
@@ -322,9 +590,8 @@ export function recorderTouchMove(e: TouchCapture, offset: {x: number; y: number
   const ts = Date.now();
   (e.touches || []).forEach((touch, index) => {
     const id = touchIdOf(touch, index);
-    const {x, y} = coordinatesOf(touch, offset);
-    if (!activeTrails.has(id)) activeTrails.set(id, {id: Date.now() + index, points: [{x, y}], endedAt: 0});
-    recordTrailPoint(id, x, y, ts);
+    const coord = coordinatesOf(touch, offset);
+    touchMove(id, coord.x, coord.y, ts, coord);
   });
 }
 
@@ -332,26 +599,88 @@ export function recorderTouchEnd(e: TouchCapture, offset: {x: number; y: number}
   if (!state.recording) return;
   const ts = Date.now();
   const list = (e.changedTouches?.length ? e.changedTouches : e.touches) || [];
+  const all = e.touches || [];
+  all.forEach((touch, index) => {
+    const coord = coordinatesOf(touch, offset);
+    const id = touchIdOf(touch, index);
+    if (livePositions.has(id)) livePositions.set(id, {x: coord.x, y: coord.y});
+  });
   list.forEach((touch, index) => {
     const id = touchIdOf(touch, index);
-    const {x, y} = coordinatesOf(touch, offset);
-    const active = activeTrails.get(id);
-    if (active) {
-      active.endedAt = ts;
-      finishedTrails.push(active);
-      activeTrails.delete(id);
-    }
-    lastMoveLog.delete(id);
-    pushEvent({
-      t: ts,
-      kind: 'touch',
-      action: cancelled ? 'cancel' : 'up',
-      id,
-      x,
-      y,
-      fingers: e.touches?.length || 0,
-    });
+    const coord = coordinatesOf(touch, offset);
+    touchUp(id, coord.x, coord.y, ts, cancelled, all.length || 0, coord);
   });
+}
+
+type NativeTouchPoint = {
+  id: number;
+  x: number;
+  y: number;
+  /* FX-2762：原生新字段（物理像素）—— sx/sy 屏幕坐标，wx/wy 窗口坐标。 */
+  sx?: number;
+  sy?: number;
+  wx?: number;
+  wy?: number;
+};
+type NativeTouchPayload = {
+  t?: number;
+  action?: string;
+  touches?: NativeTouchPoint[];
+  changed?: NativeTouchPoint[];
+  /** FX-2762：采集时的设备密度 + 窗口/decor 的屏幕原点（物理像素），整条事件一致。 */
+  density?: number;
+  coordVersion?: number;
+  decorX?: number;
+  decorY?: number;
+};
+
+/** FX-2754/2762：Android 原生 dispatchTouchEvent 旁路采集（不会被 RNGH / 滑杆 / WebView 抢走）。 */
+export function recorderNativeTouch(payload: NativeTouchPayload, offset: {x: number; y: number}) {
+  if (!state.recording || !payload) return;
+  setRecorderRootOffset(offset);
+  const ts = Number(payload.t) || Date.now();
+  const action = String(payload.action || '');
+  const touches = Array.isArray(payload.touches) ? payload.touches : [];
+  const changed = Array.isArray(payload.changed) && payload.changed.length ? payload.changed : touches;
+  const idOf = (p: NativeTouchPoint) => `a${Number(p.id)}`;
+  const ctx: TouchCoordContext = {
+    rootOffsetDp: offset,
+    density: Number(payload.density) > 0 ? Number(payload.density) : currentTouchDensity(),
+    viewportDp: currentViewportDp(),
+    decorOriginPx: {x: finiteOr(payload.decorX, 0), y: finiteOr(payload.decorY, 0)},
+  };
+  const pos = (p: NativeTouchPoint) => normalizeNativeTouchPoint(p, ctx);
+  /* 双指等场景：每次事件先把所有在屏手指的位置同步，未变化的手指也不会丢。 */
+  touches.forEach(p => {
+    const id = idOf(p);
+    if (action === 'move' && livePositions.has(id)) {
+      const coord = pos(p);
+      livePositions.set(id, {x: coord.x, y: coord.y});
+    }
+  });
+  if (action === 'down') {
+    changed.forEach(p => {
+      const id = idOf(p);
+      const coord = pos(p);
+      touchDown(id, coord.x, coord.y, ts, touches.length || 1, coord);
+    });
+    return;
+  }
+  if (action === 'move') {
+    touches.forEach(p => {
+      const id = idOf(p);
+      const coord = pos(p);
+      touchMove(id, coord.x, coord.y, ts, coord);
+    });
+    return;
+  }
+  if (action === 'up' || action === 'cancel') {
+    changed.forEach(p => {
+      const id = idOf(p);
+      const coord = pos(p);
+      touchUp(id, coord.x, coord.y, ts, action === 'cancel', Math.max(0, touches.length - 1), coord);
+    });
+  }
 }
 
 export function recorderTrails(): TrailStroke[] {
@@ -385,6 +714,7 @@ export function traceAction(action: string, detail?: unknown) {
 
 function freshSessionMeta() {
   const dims = Dimensions.get('window');
+  const density = currentTouchDensity();
   return {
     schema: 'pyyl.record-mode.v1',
     appSession: sessionSeq,
@@ -392,6 +722,18 @@ function freshSessionMeta() {
     platformVersion: osVersion,
     screen: currentScreen,
     window: {width: Math.round(dims.width), height: Math.round(dims.height), scale: dims.scale, fontScale: dims.fontScale},
+    /* FX-2762：坐标系契约写进会话元数据，旧记录（没有该字段）仍按旧坐标读取。 */
+    touchCoord: {
+      version: TOUCH_COORD_VERSION,
+      coordVersion: TOUCH_COORD_VERSION_NUMBER,
+      unit: 'dp',
+      origin: 'overlay-root',
+      density,
+      rootOffsetDp: {x: round1(rootOffsetDp.x), y: round1(rootOffsetDp.y)},
+      viewportDp: currentViewportDp(),
+      nativeUnit: 'px',
+      legacyCompatible: true,
+    },
     startedAt: recordingStartedAt,
     startedAtIso: nowIso(recordingStartedAt),
   };
@@ -436,6 +778,7 @@ export function setRecorderAppVersion(version: string): void {
 
 export async function hydrateRecorder(): Promise<void> {
   ensureHooks();
+  setNativeTouchEnabled(false);
   try {
     const enabled = (await kv.get<boolean>(RECORD_MODE_KEY)) === true;
     setState({enabled});
@@ -494,12 +837,14 @@ export function startRecording(): void {
   }
   setState({recording: true, startedAt: ts, now: ts, eventCount: 0, menuOpen: false, saving: false});
   pushEvent({t: ts, kind: 'session', action: 'start', meta: freshSessionMeta()});
+  setNativeTouchEnabled(true);
   startTimers();
   flushRawLog();
 }
 
 export async function stopRecording(): Promise<RecorderLogInfo | null> {
   if (!state.recording) return state.lastLog;
+  setNativeTouchEnabled(false);
   const endedAt = Date.now();
   const durationMs = Math.max(0, endedAt - recordingStartedAt);
   pushEvent({t: endedAt, kind: 'session', action: 'stop', durationMs, eventCount: events.length});
@@ -531,6 +876,7 @@ export async function stopRecording(): Promise<RecorderLogInfo | null> {
   const localPath = recordingFilePath || `${RNFS.DocumentDirectoryPath}/pyyl-recordings/${fileName}`;
   let location = 'App 文档/pyyl-recordings';
   let finalPath = localPath;
+  let shareUri = '';
   try {
     const dir = `${RNFS.DocumentDirectoryPath}/pyyl-recordings`;
     if (!(await RNFS.exists(dir))) await RNFS.mkdir(dir);
@@ -540,6 +886,8 @@ export async function stopRecording(): Promise<RecorderLogInfo | null> {
       try {
         const saved = await native.saveFile(localPath, fileName);
         if (saved?.path) finalPath = String(saved.path);
+        if (saved?.uri) shareUri = String(saved.uri);
+        else if (finalPath.startsWith('content://')) shareUri = finalPath;
         if (saved?.location) location = String(saved.location);
       } catch {
         /* 原生另存失败仍保留 App 文档目录里的日志 */
@@ -552,6 +900,7 @@ export async function stopRecording(): Promise<RecorderLogInfo | null> {
     name: fileName,
     path: finalPath,
     localPath,
+    uri: shareUri || (finalPath.startsWith('content://') ? finalPath : undefined),
     location,
     bytes: json.length,
     durationMs,
@@ -572,8 +921,24 @@ export async function shareLastLog(): Promise<void> {
   const info = state.lastLog;
   if (!info) throw new Error('还没有保存过录制日志');
   const localPath = info.localPath || info.path;
-  const native = (NativeModules as unknown as {PyylMediaExport?: {shareFile?: (sourcePath: string, displayName: string) => Promise<unknown>}}).PyylMediaExport;
-  if (native && typeof native.shareFile === 'function') {
+  const native = (NativeModules as unknown as {
+    PyylMediaExport?: {
+      shareFile?: (sourcePath: string, displayName: string) => Promise<unknown>;
+      shareUri?: (uri: string, displayName: string) => Promise<unknown>;
+    };
+  }).PyylMediaExport;
+  const shareUri = String(info.uri || (info.path.startsWith('content://') ? info.path : '')).trim();
+  /* FX-2754：优先直接分享停止录制时已经写入 MediaStore 的内容 URI，
+     不再在点击分享时起线程读文件 / 重新插表，避免分享日志卡死或闪退。 */
+  if (shareUri && native && typeof native.shareUri === 'function') {
+    try {
+      await native.shareUri(shareUri, info.name);
+      return;
+    } catch {
+      /* 继续走文件分享或文本兜底 */
+    }
+  }
+  if (native && typeof native.shareFile === 'function' && !localPath.startsWith('content://')) {
     try {
       await native.shareFile(localPath, info.name);
       return;
@@ -581,8 +946,8 @@ export async function shareLastLog(): Promise<void> {
       /* 原生分享不可用时退回 RN 系统分享 */
     }
   }
-  const fileUri = localPath.startsWith('file://') ? localPath : `file://${localPath}`;
   if (isIOS) {
+    const fileUri = localPath.startsWith('file://') ? localPath : `file://${localPath}`;
     await Share.share({title: info.name, url: fileUri});
     return;
   }

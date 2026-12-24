@@ -152,6 +152,7 @@ export const SNAP_RELEASE_DP = 8;
 
 /** 普通移动提交：只输出 x/y 的归一化值；不做任何强制居中、不改尺寸/缩放/角度。 */
 export function movePatchFromCanvas(xPx, yPx, size) {
+  'worklet';
   const safeSize = Math.max(1, Number(size) || 1);
   const nx = Number(xPx) / safeSize;
   const ny = Number(yPx) / safeSize;
@@ -163,6 +164,7 @@ export function movePatchFromCanvas(xPx, yPx, size) {
 
 /** 松手时是否形成可见移动：零位移/轻触不写撤销栈。 */
 export function shouldCommitMove(startX, startY, endX, endY, minMovePx = 0.5) {
+  'worklet';
   const dx = Math.abs(Number(endX) - Number(startX));
   const dy = Math.abs(Number(endY) - Number(startY));
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return false;
@@ -171,6 +173,7 @@ export function shouldCommitMove(startX, startY, endX, endY, minMovePx = 0.5) {
 
 /** 主动缩放/旋转提交：只输出 scale/rotation，不触碰位置与尺寸盒。 */
 export function transformPatchFromValues(scale, rotation) {
+  'worklet';
   const s = Number(scale);
   const r = Number(rotation);
   return {

@@ -479,10 +479,20 @@ export function resolveDrawPlan({
   };
 }
 
+/** FX-2761：StableImage 的 frameKey 必须是「真正上屏 URI 所属帧」的身份。
+ * 旧帧兜底时绝不能标成新 previewKey，否则元数据与像素几何脱节（选框/命中退回估算盒）。 */
+export function paintedFrameKeyOf({exactUri, exactKey, planUri, fallbackKey}) {
+  if (exactUri) return exactKey || 'none';
+  if (!planUri) return 'none';
+  if (fallbackKey) return fallbackKey;
+  return `fallback:${String(planUri).slice(-24)}`;
+}
+
 /**
- * 拖动阶段画面选择：
+ * FX-2760（第 2 轮）拖动阶段画面选择：
  * - base 与 sprite 都属于当前 key 时才切到 engine-drag-base + engine-drag-slice（真实切片）；
- * - sprite 未就绪 -> 保留完整当前帧（上一帧正确画面），选框单独移动，并给出 waiting；
+ * - 只有切片先到、底图还没到时也绝不把切片叠在含原位置元素的完整帧上（会产生原位置残影/双份元素）；
+ *   此时保留完整当前帧并标 waiting，手势位移继续在 UI 线程累计，content 与选框等底图+切片齐了原子接管；
  * - 绝不用矢量 layerNode/layerIcon 自绘替代。
  */
 export function resolveDragPlan({
@@ -514,17 +524,6 @@ export function resolveDragPlan({
       provider: 'engine-drag-slice',
     };
   }
-  /* 底图比切片慢（官方源稿整张底图要重烘）：切片先到时先叠在当前整帧上跟着选框走，
-     底图回来后再换成「无选中层底图 + 切片」，避免底图没回来前只剩选框在动。 */
-  if (spriteReady) {
-    return {
-      uri: currentFrameUri || null,
-      surface: currentFrameUri ? 'engine-current' : 'waiting',
-      sprite: spriteUri,
-      waiting: true,
-      provider: 'waiting-drag-slice',
-    };
-  }
   return {
     uri: currentFrameUri || null,
     surface: currentFrameUri ? 'engine-current' : 'waiting',
@@ -542,4 +541,146 @@ export function putFrameCache(cache, key, value, limit = 24) {
     if (first.done) break;
     cache.delete(first.value);
   }
+}
+
+/**
+ * FX-2762（第 4 轮）：画面交接身份校验。
+ * 只有请求身份（key + scopeKey）与当前目标完全一致的帧，才允许解除只读/接管交互；
+ * 旧帧只能配旧帧身份，绝不把旧帧标成新 key。
+ */
+export function frameIdentityMatches(frame, target) {
+  if (!frame || !frame.uri || !target) return false;
+  const frameKey = String(frame.key ?? '');
+  const targetKey = String(target.key ?? '');
+  const frameScope = String(frame.scopeKey ?? '');
+  const targetScope = String(target.scopeKey ?? '');
+  if (!frameKey || frameKey !== targetKey) return false;
+  if (targetScope && frameScope !== targetScope) return false;
+  return true;
+}
+
+/**
+ * FX-2762：编辑器舞台的画面交接决定（亮/息屏切换、步骤切换、改样式共用）。
+ * - exact 当前帧就绪：立刻接管，允许交互；
+ * - 同 scope 上一张完整帧：保留画面直到新帧解码完成（非空窗），短暂只读；
+ * - 跨模式（亮↔息屏）上一张完整帧：允许保留作只读过渡，避免整块灰屏；禁止在旧画面上操作新图层；
+ * - 没有任何完整帧：才进入等待态（才允许显示 previewWaiting 兜底）。
+ */
+export function resolveStageFrameHandoff({
+  key,
+  scopeKey,
+  exactUri,
+  sameScopeFrame = null,
+  otherModeFrame = null,
+  allowReadOnlyHandoff = true,
+}) {
+  const targetKey = String(key ?? '');
+  const targetScope = String(scopeKey ?? '');
+  if (exactUri) {
+    return {
+      uri: exactUri,
+      key: targetKey,
+      scopeKey: targetScope,
+      exact: true,
+      readOnly: false,
+      waiting: false,
+      updating: false,
+      provider: 'engine-current',
+      frame: null,
+    };
+  }
+  const same = sameScopeFrame && sameScopeFrame.uri ? sameScopeFrame : null;
+  if (same) {
+    return {
+      uri: same.uri,
+      key: String(same.key ?? ''),
+      scopeKey: String(same.scopeKey ?? targetScope),
+      exact: false,
+      readOnly: true,
+      waiting: false,
+      updating: true,
+      provider: 'engine-last-same-scope-readonly',
+      frame: same,
+    };
+  }
+  const other = allowReadOnlyHandoff && otherModeFrame && otherModeFrame.uri ? otherModeFrame : null;
+  if (other) {
+    return {
+      uri: other.uri,
+      key: String(other.key ?? ''),
+      scopeKey: String(other.scopeKey ?? ''),
+      exact: false,
+      readOnly: true,
+      waiting: false,
+      updating: true,
+      provider: 'engine-last-other-mode-readonly',
+      frame: other,
+    };
+  }
+  return {
+    uri: null,
+    key: targetKey,
+    scopeKey: targetScope,
+    exact: false,
+    readOnly: false,
+    waiting: true,
+    updating: false,
+    provider: 'waiting',
+    frame: null,
+  };
+}
+
+/** FX-2762：按真实内存成本估算一张预览帧（data URL 的 base64 按 3/4 字节 + 几何元数据）。 */
+export function previewFrameByteCost(value) {
+  if (!value) return 0;
+  const uri = typeof value === 'string' ? value : String(value.uri ?? '');
+  let bytes = 0;
+  if (/^data:/i.test(uri)) {
+    const comma = uri.indexOf(',');
+    const body = comma >= 0 ? uri.length - comma - 1 : uri.length;
+    bytes += Math.ceil(body * 0.75);
+  } else if (uri) {
+    bytes += 192 * 1024;
+  }
+  const rects = value && typeof value === 'object' && Array.isArray(value.paintRects) ? value.paintRects.length : 0;
+  bytes += rects * 96;
+  return bytes;
+}
+
+/**
+ * FX-2762：有界 LRU/内存预算缓存淘汰。Map 的插入顺序即最近使用顺序（命中方先 touch 再 set）。
+ * 按实际帧字节成本淘汰最旧条目，而不只是数条数；即使单帧超预算也保留最新一帧，避免必然灰屏。
+ */
+export function trimFrameCache(cache, {limit = 32, maxBytes = 64 * 1024 * 1024} = {}) {
+  if (!cache || typeof cache.keys !== 'function') return {size: 0, bytes: 0, evicted: 0};
+  const byteLimit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : 64 * 1024 * 1024;
+  const itemLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : 32;
+  let total = 0;
+  const costs = new Map();
+  for (const [key, value] of cache.entries()) {
+    const cost = previewFrameByteCost(value);
+    costs.set(key, cost);
+    total += cost;
+  }
+  let evicted = 0;
+  while (cache.size > itemLimit || (total > byteLimit && cache.size > 1)) {
+    const first = cache.keys().next();
+    if (first.done) break;
+    const key = first.value;
+    const cost = costs.get(key) ?? previewFrameByteCost(cache.get(key));
+    cache.delete(key);
+    costs.delete(key);
+    total = Math.max(0, total - cost);
+    evicted += 1;
+  }
+  return {size: cache.size, bytes: total, evicted};
+}
+
+/** FX-2762：让缓存命中变成 LRU（把 key 移到 Map 末尾）。 */
+export function touchFrameCache(cache, key) {
+  if (!cache || typeof cache.get !== 'function' || typeof cache.delete !== 'function') return;
+  if (!cache.has(key)) return;
+  const value = cache.get(key);
+  cache.delete(key);
+  cache.set(key, value);
 }

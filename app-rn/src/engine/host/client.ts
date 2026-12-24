@@ -35,6 +35,9 @@ type Pending = {
 let inject: ((js: string) => void) | null = null;
 let hostReady = false;
 let seq = 0;
+/* FX-2762：引擎舱 WebView 每次重新就绪（重载/崩溃恢复）都换一个文档代数；
+   bridge 用它作字体注册去重键的一部分，重载后不会误以为字体还在。 */
+let engineEpoch = 0;
 const pending = new Map<string, Pending>();
 const readyWaiters = new Set<() => void>();
 
@@ -56,6 +59,8 @@ function failPending(reason: Error): void {
 }
 
 export function markEngineReady(ready: boolean): void {
+  if (ready && !hostReady) engineEpoch += 1;
+  if (!ready && hostReady) engineEpoch += 1;
   hostReady = ready;
   if (ready && inject) {
     for (const done of [...readyWaiters]) done();
@@ -91,6 +96,11 @@ export function isEngineReady(): boolean {
   return hostReady;
 }
 
+/** FX-2762：当前引擎 WebView 文档代数（重载/崩溃恢复后递增）。 */
+export function getEngineEpoch(): number {
+  return engineEpoch;
+}
+
 /** 仅测试用：清掉注入与挂起请求。 */
 export function __resetEngineHostForTests(): void {
   pending.forEach(p => clearTimeout(p.timer));
@@ -99,6 +109,7 @@ export function __resetEngineHostForTests(): void {
   inject = null;
   hostReady = false;
   seq = 0;
+  engineEpoch = 0;
   engineChain = Promise.resolve();
 }
 

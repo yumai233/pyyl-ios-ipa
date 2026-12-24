@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {StyleSheet, Switch, TextInput, View} from 'react-native';
 import {colors, radius, space} from '../../../design/tokens';
 import type {Layer} from '../../../domain/types';
@@ -93,6 +93,7 @@ function RangeRow({
   max,
   step = 1,
   unit = '',
+  formatValue,
   onLive,
   onCommit,
 }: {
@@ -102,6 +103,7 @@ function RangeRow({
   max: number;
   step?: number;
   unit?: string;
+  formatValue?: (v: number) => string;
   onLive?: (v: number) => void;
   onCommit: (v: number) => void;
 }) {
@@ -114,10 +116,108 @@ function RangeRow({
         <Slider value={value} min={min} max={max} step={step} onLive={onLive} onCommit={onCommit} accessibilityLabel={label} />
       </View>
       <Text variant="label" color="muted2" style={styles.rangeValue}>
-        {Number.isInteger(value) ? Math.round(value) : value.toFixed(2)}
-        {unit}
+        {formatValue ? formatValue(value) : `${Number.isInteger(value) ? Math.round(value) : value.toFixed(2)}${unit}`}
       </Text>
     </View>
+  );
+}
+
+/** FX-2755：稳定文字输入 —— 本地受控状态 + 最新值 ref，键盘弹出/父组件重渲/异步草稿更新都不会打断输入法组合态或把光标跳回。
+ *  FX-2762：输入框内容即时响应；渲染预览按「停止输入 180ms」合并，不再每敲一个字就重建整张画布。
+ *  失焦只提交一次终稿（不再 live + commit 重复写两遍）；中文拼音组合/选区修改/连续删除都留在本地受控输入框内。 */
+export const TEXT_LIVE_DEBOUNCE_MS = 180;
+function StableTextInput({
+  layerId,
+  initialText,
+  onLive,
+  onCommit,
+}: {
+  layerId: string;
+  initialText: string;
+  onLive: (patch: Partial<Layer>) => void;
+  onCommit: (patch: Partial<Layer>) => void;
+}) {
+  const [value, setValue] = useState(initialText);
+  const latestRef = useRef(initialText);
+  const committedRef = useRef(initialText);
+  const lastLiveRef = useRef(initialText);
+  const focusedRef = useRef(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveRef = useRef(onLive);
+  const commitRef = useRef(onCommit);
+  liveRef.current = onLive;
+  commitRef.current = onCommit;
+  const clearTimer = () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = null;
+  };
+  /* 切图层：重置本地草稿；同一图层父组件异步回写不覆盖正在输入的内容，避免打断拼音/移动光标。 */
+  useEffect(() => {
+    clearTimer();
+    focusedRef.current = false;
+    latestRef.current = initialText;
+    committedRef.current = initialText;
+    lastLiveRef.current = initialText;
+    setValue(initialText);
+    return () => {
+      clearTimer();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layerId]);
+  /* 同一图层未聚焦时（撤销/重做/草稿恢复）同步外部文本；聚焦中一律不回写。 */
+  useEffect(() => {
+    if (focusedRef.current) return;
+    if (initialText === latestRef.current) return;
+    latestRef.current = initialText;
+    committedRef.current = initialText;
+    lastLiveRef.current = initialText;
+    setValue(initialText);
+  }, [initialText]);
+  const scheduleLive = () => {
+    clearTimer();
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      const next = latestRef.current;
+      if (next === lastLiveRef.current) return;
+      /* FX-2762：live 可能已经把设计稿改成中间态；即使回退到原文本也必须再发一次，
+         否则输入框显示 A、画布仍是 AB（此前用 next !== committedRef 会漏掉回退）。 */
+      lastLiveRef.current = next;
+      liveRef.current({text: next});
+    }, TEXT_LIVE_DEBOUNCE_MS);
+  };
+  const commitOnBlur = () => {
+    clearTimer();
+    focusedRef.current = false;
+    const next = latestRef.current;
+    /* 输入框与设计稿都已是终稿才跳过；只和 committedRef 比会在「AB→A 后失焦」时漏提交，
+       让 live 预览的 AB 留在设计稿里。 */
+    if (next === committedRef.current && next === lastLiveRef.current) return;
+    committedRef.current = next;
+    lastLiveRef.current = next;
+    /* 终稿只提交一次（之前的 180ms 合并预览是 live，不写历史；这里统一落历史）。 */
+    commitRef.current({text: next});
+  };
+  return (
+    <TextInput
+      value={value}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onChangeText={text => {
+        latestRef.current = text;
+        setValue(text);
+        scheduleLive();
+      }}
+      onBlur={commitOnBlur}
+      placeholder="输入文字"
+      placeholderTextColor={colors.muted2}
+      style={styles.input}
+      blurOnSubmit={false}
+      autoCorrect={false}
+      autoCapitalize="none"
+      spellCheck={false}
+      underlineColorAndroid="transparent"
+    />
   );
 }
 
@@ -355,13 +455,11 @@ export function StyleControls({
 
       {layer.kind === 'text' && !layer.textLocked && String(layer.text || '').trim() !== ':' ? (
         <Section title="文字内容">
-          <TextInput
-            defaultValue={layer.text || ''}
-            onChangeText={text => onLive({text})}
-            onBlur={() => onCommit({text: layer.text})}
-            placeholder="输入文字"
-            placeholderTextColor={colors.muted2}
-            style={styles.input}
+          <StableTextInput
+            layerId={layer.id}
+            initialText={layer.text || ''}
+            onLive={onLive}
+            onCommit={onCommit}
           />
         </Section>
       ) : null}
@@ -554,6 +652,23 @@ export function StyleControls({
               onCommit={v => onCommit({fontSize: v, fontSizeTouched: true})}
             />
             {onOpenFonts ? (
+              /* FX-2762：当前字体名常驻显示 —— 异步换字体/关掉字体面板后仍能一眼确认当前用的是哪套字体。 */
+              <View style={styles.currentFontRow}>
+                <Text variant="caption" color="muted2">
+                  当前字体
+                </Text>
+                <Text
+                  variant="label"
+                  weight="600"
+                  color="text"
+                  numberOfLines={1}
+                  accessibilityLabel="当前字体"
+                  style={styles.currentFontName}>
+                  {layer.officialFont?.name || layer.fontFamily || '默认字体'}
+                </Text>
+              </View>
+            ) : null}
+            {onOpenFonts ? (
               /* FX-2207：三个入口改成等宽卡片（图标 + 一行文字），不再是一排小字按钮；
                  不显示任何「多大」的信息，避免挤出第二行。 */
               <View style={styles.fontRow}>
@@ -600,13 +715,16 @@ export function StyleControls({
                 onCommit={v => onCommit({fontWeight: v})}
               />
             ) : null}
-            {layer.kind === 'time' || (layer.kind === 'text' && (layer.text || '').trim().length > 1) ? (
+            {['time', 'hours', 'minutes', 'seconds'].includes(String(layer.kind))
+              || (layer.kind === 'text' && (layer.text || '').trim().length > 1) ? (
               <RangeRow
                 label="字距"
-                value={layer.letterSpacing ?? 0}
+                value={Math.max(-0.35, Math.min(0.25, Number(layer.letterSpacing) || 0))}
                 min={-0.35}
                 max={0.25}
                 step={0.01}
+                formatValue={v => `${Math.round(Number(v) * 100)}%`}
+                onLive={v => onLive({letterSpacing: v})}
                 onCommit={v => onCommit({letterSpacing: v})}
               />
             ) : null}
@@ -1183,6 +1301,8 @@ const styles = StyleSheet.create({
   },
   toggleOn: {backgroundColor: colors.accentSoft, borderColor: colors.accent},
   fontRow: {flexDirection: 'row', gap: space.s, marginBottom: space.m},
+  currentFontRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: space.s, marginBottom: space.s},
+  currentFontName: {flex: 1, textAlign: 'right'},
   fontBtnWrap: {flex: 1, minWidth: 0},
   fontBtn: {
     width: '100%',

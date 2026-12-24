@@ -17,14 +17,13 @@ import {readAppIntegrity, identityFromIntegrity} from './appIntegrity';
 import {
   OFFICIAL_API_BASE,
   OFFICIAL_DOWNLOAD_URL,
-  computeMustUpdate,
   validateOfficialPolicy,
   type PolicyShape,
 } from './updatePolicy';
 
-const POLICY_KEY = 'app:version-policy';
 const ONBOARDING_KEY = 'onboarding:done';
 const API = OFFICIAL_API_BASE;
+const CHECK_TIMEOUT_MS = 10000;
 
 type Policy = PolicyShape;
 
@@ -60,18 +59,16 @@ const navTheme = {
 };
 
 /**
- * 启动只做一件事：联网读版本策略。
- * - 默认允许多个版本同时用；
- * - 后台点了「强制最新」/ 设了最低 versionCode，低于它的 App 锁在更新页；
- * - 不做开屏动画；检查期间只有一块纯色底。
+ * 启动先联网校验版本，再决定进主界面 / 更新提示 / 重试页。
+ * - 2026-12-24 站长新口径：每次启动都必须实时联网核对，不允许用本地缓存或断网放行绕过；
+ * - 低于最低 versionCode、被后台禁用或强制更新时，显示后台可配置的提示内容；
+ * - 网络失败/响应不可信 ⇒ 停在重试页，不进入主界面；
+ * - 校验通过后正常进入 App；不做开屏动画。
  */
 export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVersionCode: number}) {
-  /* 2026-12-14（站长「不能秒开、先灰屏再白屏」）：
-     启动**不再等版本接口**。以前 `state` 从 checking 开始，要等网络（最长 5s）才进主界面，
-     期间只有一块纯色底 —— 看起来就是灰屏/白屏。现在先用本机缓存策略直接进，
-     后台再核对；只有确实需要强制更新时才切到更新页。 */
-  const [state, setState] = useState<'checking' | 'ok' | 'blocked'>('ok');
+  const [state, setState] = useState<'checking' | 'ok' | 'blocked' | 'error'>('checking');
   const [policy, setPolicy] = useState<Policy | null>(null);
+  const [retryKey, setRetryKey] = useState(0);
   const [onboarded, setOnboarded] = useState<boolean | null>(null);
   /* 2026-12-15（FX-2290 收尾）：冷启动先进引导页时 NavigationContainer 还没挂载，
      React Navigation 的 Linking 监听还没开始；这期间到达的深链（pyyl://face/<key>）
@@ -160,63 +157,89 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
 
   useEffect(() => {
     let alive = true;
-    const timer = setTimeout(() => {
-      if (alive) setState('ok');
-    }, 5000);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CHECK_TIMEOUT_MS);
     (async () => {
       try {
-        /* FX-SECURITY-P1：先用本机安装包身份核对官方更新元数据（包名 / 签名证书指纹 / SHA-256 / 防回退）。 */
+        /* FX-SECURITY-P1：先用本机安装包身份核对官方更新元数据（包名 / 签名证书指纹 / SHA-256 / 防回退）。
+           FX-2764：每次启动实时联网校验，cache: 'no-store' + 时间戳，不读本地策略缓存，失败也不放行。 */
         const integrity = await readAppIntegrity().catch(() => null);
         const local = identityFromIntegrity(integrity, {versionCode: appVersionCode});
-        const res = await fetch(`${API}/api/public/app/version?versionCode=${appVersionCode}`, {
-          headers: {Accept: 'application/json'},
+        const res = await fetch(`${API}/api/public/app/version?versionCode=${appVersionCode}&_=${Date.now()}`, {
+          headers: {Accept: 'application/json', 'Cache-Control': 'no-cache'},
+          cache: 'no-store',
+          signal: controller.signal,
         });
         const body = (await res.json()) as Policy & {ok?: boolean};
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const checked = validateOfficialPolicy(body, local);
         if (!checked.ok) throw new Error(`policy rejected: ${checked.reason}`);
-        const clean = checked.policy;
-        await kv.set(POLICY_KEY, {at: Date.now(), ...clean}).catch(() => {});
         if (!alive) return;
         clearTimeout(timer);
-        setPolicy(clean);
-        setState(clean.mustUpdate ? 'blocked' : 'ok');
+        setPolicy(checked.policy);
+        setState(checked.policy.mustUpdate ? 'blocked' : 'ok');
       } catch {
-        /* 断网或响应不可信：只使用上次已校验的缓存策略；没有合法缓存就放行，不能把离线用户锁死。 */
-        const cached = await kv.get<Policy & {at?: number}>(POLICY_KEY).catch(() => null);
         if (!alive) return;
         clearTimeout(timer);
-        const integrity = await readAppIntegrity().catch(() => null);
-        const local = identityFromIntegrity(integrity, {versionCode: appVersionCode});
-        const checked = validateOfficialPolicy(cached, local);
-        if (checked.ok && computeMustUpdate(checked.policy, appVersionCode)) {
-          setPolicy(checked.policy);
-          setState('blocked');
-        } else {
-          setState('ok');
-        }
+        setPolicy(null);
+        setState('error');
       }
     })();
     return () => {
       alive = false;
       clearTimeout(timer);
+      controller.abort();
     };
-  }, [appVersionCode]);
+  }, [appVersionCode, retryKey]);
+
+  const retryCheck = () => {
+    setPolicy(null);
+    setState('checking');
+    setRetryKey(k => k + 1);
+  };
 
   if (state === 'checking') {
-    return <View style={styles.checking} />;
+    return (
+      <View style={styles.checking}>
+        <Text variant="label" color="muted2" align="center">
+          正在检查版本…
+        </Text>
+      </View>
+    );
+  }
+
+  if (state === 'error') {
+    return (
+      <View style={styles.blocked}>
+        <Text variant="headline" weight="700" align="center">
+          无法验证版本
+        </Text>
+        <Text variant="caption" color="muted" align="center" style={styles.blockedText}>
+          当前无法联网核对版本信息，请检查网络后重试。
+        </Text>
+        <Button
+          label="重新检查"
+          full
+          onPress={retryCheck}
+          style={styles.blockedBtn}
+        />
+      </View>
+    );
   }
 
   if (state === 'blocked') {
     const latest = policy?.latest;
+    const promptTitle = policy?.prompt?.title || '需要更新';
+    const promptMessage =
+      policy?.message || policy?.prompt?.message || `当前版本 v${appVersion} 已停止服务，请更新到最新版后继续使用。`;
+    const promptButton = policy?.prompt?.buttonLabel || '去官网下载最新版';
     return (
       <View style={styles.blocked}>
         <Text variant="headline" weight="700" align="center">
-          需要更新
+          {promptTitle}
         </Text>
         <Text variant="caption" color="muted" align="center" style={styles.blockedText}>
-          {policy?.message ||
-            `当前版本 v${appVersion} 已停止服务，请更新到最新版后继续使用。`}
+          {promptMessage}
         </Text>
         {latest ? (
           <Text variant="label" color="muted2" align="center" style={styles.blockedMeta}>
@@ -236,7 +259,7 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
           </View>
         ) : null}
         <Button
-          label="去官网下载最新版"
+          label={promptButton}
           full
           onPress={() => {
             void Linking.openURL(policy?.updateUrl || OFFICIAL_DOWNLOAD_URL);
@@ -301,7 +324,7 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
 }
 
 const styles = StyleSheet.create({
-  checking: {flex: 1, backgroundColor: colors.bg},
+  checking: {flex: 1, backgroundColor: colors.bg, alignItems: 'center', justifyContent: 'center'},
   blocked: {
     flex: 1,
     backgroundColor: colors.bg,

@@ -723,13 +723,17 @@ export function layoutSplitTimeRow(
 
   const rowCenterX = Number.isFinite(Number(options?.rowCenterX)) ? Number(options?.rowCenterX) : 0.5;
   let cursor = CANVAS * rowCenterX - total / 2;
-  const placed = new Map<string, {x: number; y: number; fontSize: number}>();
+  const placed = new Map<string, {x: number; y: number; w: number; h: number; fontSize: number}>();
   for (const layer of sorted) {
     const w = widthOf(layer);
+    const fs = Number(layer.fontSize) || hoursSize;
     placed.set(layer.id, {
       x: (cursor + w / 2) / CANVAS,
       y: options?.preserveY ? (Number(layer.y) || 0.44) : 0.44,
-      fontSize: Number(layer.fontSize) || hoursSize,
+      /* FX-2755：拆分时间每层都带与字号匹配的稳定布局盒；冒号不再靠默认 0.3×0.12 盒。 */
+      w: layer.kind === 'text' ? Math.max(0.08, 0.32 * fs / CANVAS) : Math.max(0.12, w / CANVAS),
+      h: Math.max(0.12, 1.15 * fs / CANVAS),
+      fontSize: fs,
     });
     cursor += w + gap;
   }

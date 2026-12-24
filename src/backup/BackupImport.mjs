@@ -9,7 +9,7 @@
  *
  * 原子性：
  * - 全部写入包在一个 SQLite transaction 里；任何错误 ROLLBACK，当前库不动；
- * - overwrite 模式在动手前把当前 watchfaces+bindings 导出为 JSON 快照文件（真实回滚保护）。
+ * - overwrite 模式在动手前把当前 watchfaces 导出为 JSON 快照文件（真实回滚保护）。
  */
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -146,8 +146,8 @@ function finishBackupParse({ byName, entryNames = [] }) {
 
 /** Backup watchface 条目 → PC watchfaces 行。
  *  同时兼容两种真实格式（字段名以 Android V25 实际 schema 为准做回退链）：
- *  - PC node-web：oTemplateId / shareUrl / expireTimestamp / deviceType / targetCell
- *  - Android V25：watchFaceTemplateId / currentShareUrl|originalShareUrl / currentExpireAt / category / feishuTargetCell
+ *  - PC node-web：oTemplateId / shareUrl / expireTimestamp / deviceType
+ *  - Android V25：watchFaceTemplateId / currentShareUrl|originalShareUrl / currentExpireAt / category
  *  字段缺失/非法的条目会被跳过并给出原因。 */
 export function mapBackupWatchface(entry) {
   const templateId = String(entry?.oTemplateId ?? entry?.watchFaceTemplateId ?? "").trim();
@@ -168,8 +168,6 @@ export function mapBackupWatchface(entry) {
     if (!Number.isNaN(parsed.getTime())) expireAt = parsed.toISOString();
   }
   if (!expireAt) return { skipped: true, reason: "缺少过期时间（expireTimestamp / currentExpireAt）" };
-  // 历史 Binding 候选：targetCell（PC）/ feishuTargetCell（Android）；设备：deviceType（PC）/ category（Android）。
-  const rawCell = typeof entry?.targetCell === "string" && entry.targetCell.trim() ? entry.targetCell : entry?.feishuTargetCell;
   return {
     skipped: false,
     row: {
@@ -183,9 +181,6 @@ export function mapBackupWatchface(entry) {
       currentShareUrl: shareUrl,
       currentExpireAt: expireAt,
       previewImageUrl: typeof entry?.previewImageUrl === "string" && entry.previewImageUrl ? entry.previewImageUrl : null,
-      historicalTargetCell: typeof rawCell === "string" ? rawCell.trim().toUpperCase() : null,
-      // 设备归一化与飞书表格解析一致（P2P3→P2/P3、PRO/Pace Pro→Pro），保证历史候选能与识别建议匹配
-      historicalDevice: deviceTypeOf(String(entry?.deviceType ?? entry?.category ?? "").trim()),
     },
   };
 }
@@ -195,12 +190,11 @@ export function mapBackupWatchface(entry) {
  * @param {{
  *   driver: SqliteDriver,                       // 需要支持 .transaction(fn)
  *   watchfaceRepo: { upsert(record): any, list(): any[] },
- *   bindingRepo: { bind(input): any },          // targetCell 唯一 SQL 写入口（不直接 UPDATE）
  *   backupBytes: Buffer|Uint8Array,
  *   mode?: "merge"|"overwrite",
  *   snapshotDir?: string,                       // overwrite 前的数据快照目录（真实回滚保护）
  * }} input
- * @returns {Promise<{imported:number, skipped:{templateId:string, reason:string}[], rebound:number, mode:string, snapshotPath:string|null, checksumWarnings:string[]}>}
+ * @returns {Promise<{imported:number, skipped:{templateId:string, reason:string}[], mode:string, snapshotPath:string|null, checksumWarnings:string[]}>}
  */
 export async function importBackupZip(input) {
   const { driver, watchfaceRepo, backupBytes, backupFile = "", mode = "merge", snapshotDir = null } = input;
@@ -231,7 +225,7 @@ export async function importBackupZip(input) {
   const restoreHistoryStats = { linkHistory: 0, renewalLogs: 0, historySkipped: 0, historyDuplicates: 0 };
   driver.transaction(() => {
     if (mode === "overwrite") {
-      // 顺序：先删依赖方；飞书两张表已在迁移 046 删除（FX-1452），这里不再碰。
+      // 顺序：先删依赖方；历史外部同步表已随迁移 046 清理，这里不再碰。
       driver.prepare("DELETE FROM renewal_logs").run();
       driver.prepare("DELETE FROM link_history").run();
       driver.prepare("DELETE FROM watchfaces").run();
@@ -264,34 +258,13 @@ export async function importBackupZip(input) {
     }
   });
 
-  // Phase 1.1：导入不是用户对当前 Sheet 布局的确认，不能自动写 targetCell。
-  // 历史 Binding 信息持久化在 watchfaces.historical_* 列（Migration 004，§15 与 feishu_bindings 明确区分）；
-  // 用户应读取当前表格后在动态 Preview 中明确确认（USER_BULK_LAYOUT_CONFIRM）。
-  const bindingCandidates = rows
-    .filter((row) => row.historicalTargetCell && /^E[1-9]\d*$/.test(row.historicalTargetCell) && row.historicalDevice)
-    .map((row) => ({ name: row.name, device: row.historicalDevice, historicalTargetCell: row.historicalTargetCell }));
-  const rebindWarnings = bindingCandidates.length
-    ? [`已导入 ${bindingCandidates.length} 条历史 Binding 信息，但未自动恢复 Target Cell；请读取当前飞书表格并在动态预览中确认。`]
-    : [];
-
   return {
     imported: rows.length,
     skipped,
-    rebound: 0,
-    bindingCandidates,
-    rebindWarnings,
     history: restoreHistoryStats,
     mode,
     snapshotPath,
     checksumWarnings: parsed.checksumWarnings,
     manifest: parsed.manifest,
   };
-}
-
-function deviceTypeOf(label) {
-  const text = label == null ? "" : String(label).trim();
-  if (/^P2\/P3$/i.test(text) || /^P2P3$/i.test(text) || /^P2 \/ P3$/i.test(text)) return "P2/P3";
-  if (/^P4$/i.test(text)) return "P4";
-  if (/^Pro$/i.test(text) || /^PRO$/i.test(text) || /^Pace Pro$/i.test(text)) return "Pro";
-  return null;
 }

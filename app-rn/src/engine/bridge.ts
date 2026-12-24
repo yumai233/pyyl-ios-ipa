@@ -11,7 +11,7 @@
 import type {Design, EditorDesign, Layer} from '../domain/types';
 import {sha256Hex} from './sha256';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
-import {callEngine, isEngineReady} from './host/client';
+import {callEngine, getEngineEpoch, isEngineReady} from './host/client';
 import {componentOfLayer} from '../editor-core/designFromEditor.mjs';
 import {applyNestedOfficialFontSizesToPreview, officialFontFrameHeight} from '../editor-core/officialFontSizing.mjs';
 import {SOURCE_EDIT_MODEL_VERSION, makeSourceRef, uiSourceId} from '../editor-core/SourceEditModel.mjs';
@@ -427,6 +427,78 @@ export type RenderDesignPayload = {
 
 const PREVIEW_FONT_CACHE = new Map<string, Record<string, any>>();
 const PREVIEW_FONT_CACHE_MAX = 8;
+const PREVIEW_FONT_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+let previewFontCacheBytes = 0;
+/* FX-2762：同一引擎 WebView 文档内已经注册成功的字体按内容摘要去重，避免每次选字体/重复打开
+   都把整份字体字节再 base64 一遍并跨桥传输；引擎重载后 epoch 变化会自动重新注册。 */
+const REGISTERED_FONT_KEYS = new Set<string>();
+const REGISTERED_FONT_LIMIT = 64;
+
+function utf8BytesOfText(text: string): Uint8Array {
+  try {
+    const TE = (globalThis as any).TextEncoder;
+    if (typeof TE === 'function') return new TE().encode(text);
+  } catch {
+    /* 回退手写 UTF-8 */
+  }
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    let code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        code = ((code - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+        i += 1;
+      }
+    }
+    if (code < 0x80) out.push(code);
+    else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    else if (code < 0x10000) out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    else out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+  }
+  return new Uint8Array(out);
+}
+
+function previewFontCacheCost(value: Record<string, any>): number {
+  let bytes = 0;
+  for (const entry of Object.values(value || {})) {
+    const images = Array.isArray((entry as any)?.images) ? (entry as any).images : [];
+    for (const url of images) bytes += Math.ceil(String(url || '').length * 0.75);
+  }
+  return bytes + 512;
+}
+
+function previewFontCacheTouch(key: string, value: Record<string, any>): void {
+  if (PREVIEW_FONT_CACHE.has(key)) {
+    const old = PREVIEW_FONT_CACHE.get(key) as Record<string, any>;
+    previewFontCacheBytes = Math.max(0, previewFontCacheBytes - previewFontCacheCost(old));
+    PREVIEW_FONT_CACHE.delete(key);
+  }
+  PREVIEW_FONT_CACHE.set(key, value);
+  previewFontCacheBytes += previewFontCacheCost(value);
+  while (PREVIEW_FONT_CACHE.size > 1 && (PREVIEW_FONT_CACHE.size > PREVIEW_FONT_CACHE_MAX || previewFontCacheBytes > PREVIEW_FONT_CACHE_MAX_BYTES)) {
+    const first = PREVIEW_FONT_CACHE.keys().next();
+    if (first.done) break;
+    const evicted = PREVIEW_FONT_CACHE.get(first.value);
+    PREVIEW_FONT_CACHE.delete(first.value);
+    previewFontCacheBytes = Math.max(0, previewFontCacheBytes - previewFontCacheCost(evicted || {}));
+  }
+}
+
+/** 测试/排查用：当前预览字模缓存与注册去重状态。 */
+export function __previewFontCacheStatsForTests() {
+  return {
+    entries: PREVIEW_FONT_CACHE.size,
+    bytes: previewFontCacheBytes,
+    registered: REGISTERED_FONT_KEYS.size,
+    epoch: getEngineEpoch(),
+  };
+}
+export function __resetPreviewFontCachesForTests() {
+  for (const key of Array.from(PREVIEW_FONT_CACHE.keys())) PREVIEW_FONT_CACHE.delete(key);
+  previewFontCacheBytes = 0;
+  REGISTERED_FONT_KEYS.clear();
+}
 
 function previewFontMeta(value: any) {
   const src = value && typeof value === 'object' ? value : {};
@@ -487,7 +559,9 @@ function previewFontPlanKey(
       entry?.normalized === true,
       images.map((url: any) => {
         const text = String(url || '');
-        return `${text.length}:${text.slice(-40)}`;
+        /* FX-2762：以前只取长度 + 末尾 40 字符，不同内容可能撞键；改为整串 SHA-256，
+           同时保留长度，缓存命中才真正可信。 */
+        return `${text.length}:${sha256Hex(utf8BytesOfText(text))}`;
       }),
     ];
   });
@@ -515,7 +589,11 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload): Prom
   const sized = (applyNestedOfficialFontSizesToPreview(design, raw, sourceScreen) || raw) as Record<string, any>;
   const cacheKey = previewFontPlanKey(payload, sized, screen, sourceScreen);
   const cached = PREVIEW_FONT_CACHE.get(cacheKey);
-  if (cached) return {...payload, officialFonts: cached};
+  if (cached) {
+    /* FX-2762：命中刷新 LRU，不再原样返回后很快被清空。 */
+    previewFontCacheTouch(cacheKey, cached);
+    return {...payload, officialFonts: cached};
+  }
 
   const styles = new Map<string, any>();
   const addComps = (list: any, exclusive = false) => {
@@ -594,8 +672,8 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload): Prom
   }
   const result = changed ? out : (raw as Record<string, any>);
   if (changed) {
-    if (PREVIEW_FONT_CACHE.size >= PREVIEW_FONT_CACHE_MAX) PREVIEW_FONT_CACHE.clear();
-    PREVIEW_FONT_CACHE.set(cacheKey, result);
+    /* FX-2762：按真实图片字节数有上限淘汰 LRU 最旧项；不再超 8 套就 clear() 全部清空。 */
+    previewFontCacheTouch(cacheKey, result);
   }
   return {...payload, officialFonts: result};
 }
@@ -767,13 +845,23 @@ export async function registerFont(
   weight: number,
   bytes: Uint8Array,
 ): Promise<void> {
-  if (!family.trim()) throw new Error('字体名为空');
+  const cleanFamily = family.trim();
+  if (!cleanFamily) throw new Error('字体名为空');
   if (!bytes.length) throw new Error('字体字节为空');
+  const key = `${getEngineEpoch()}:${cleanFamily}:${weight || 400}:${sha256Hex(bytes)}`;
+  /* FX-2762：同一份字体已经注册进当前引擎文档就直接复用，不重复编码/传输大块 base64。 */
+  if (REGISTERED_FONT_KEYS.has(key)) return;
   await callEngine(
     'registerFont',
-    {family: family.trim(), weight: weight || 400, base64: encodeBase64(bytes)},
+    {family: cleanFamily, weight: weight || 400, base64: encodeBase64(bytes)},
     60000,
   );
+  REGISTERED_FONT_KEYS.add(key);
+  while (REGISTERED_FONT_KEYS.size > REGISTERED_FONT_LIMIT) {
+    const first = REGISTERED_FONT_KEYS.values().next().value;
+    if (first === undefined) break;
+    REGISTERED_FONT_KEYS.delete(first);
+  }
 }
 
 export type PackageEntry = {
@@ -1157,7 +1245,7 @@ export function editorDesignFromPackage(
       strokeWidth: (Number(style.strokeWidth ?? 0) || 0) * geomScale,
       strokeColor: typeof style.strokeColor === 'string' ? style.strokeColor : undefined,
       fontWeight: Number(style.fontWeight ?? 0) || undefined,
-      letterSpacing: (Number(style.letterSpacing ?? 0) || 0) * geomScale || undefined,
+      letterSpacing: Number.isFinite(Number(style.letterSpacing)) ? Math.max(-0.35, Math.min(0.25, Number(style.letterSpacing))) : undefined,
       shadowBlur: (Number(style.shadowBlur ?? 0) || 0) * geomScale || undefined,
       shadowColor: typeof style.shadowColor === 'string' ? style.shadowColor : undefined,
       shadowAlpha: Number(style.shadowAlpha ?? 0) || undefined,
@@ -1455,7 +1543,7 @@ export function editorDesignFromPackage(
       strokeWidth: (Number(style.strokeWidth ?? 0) || 0) * geomScale,
       strokeColor: typeof style.strokeColor === 'string' ? style.strokeColor : undefined,
       fontWeight: Number(style.fontWeight ?? 0) || undefined,
-      letterSpacing: (Number(style.letterSpacing ?? 0) || 0) * geomScale || undefined,
+      letterSpacing: Number.isFinite(Number(style.letterSpacing)) ? Math.max(-0.35, Math.min(0.25, Number(style.letterSpacing))) : undefined,
       shadowBlur: (Number(style.shadowBlur ?? 0) || 0) * geomScale || undefined,
       shadowColor: typeof style.shadowColor === 'string' ? style.shadowColor : undefined,
       shadowAlpha: Number(style.shadowAlpha ?? 0) || undefined,

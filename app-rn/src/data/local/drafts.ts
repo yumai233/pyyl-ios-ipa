@@ -49,6 +49,8 @@ const DRAFT_FILE_MAX_CHARS = 16_000_000;
  * 列表页收到就重读一次索引。不再依赖「页面是否刚好重新聚焦」这种偶然条件。
  */
 const draftListeners = new Set<(id: string) => void>();
+/** FX-2758：草稿改名广播（InstallScreen 改名后，底下的编辑器就地同步内存里的 design.name，避免返回后被旧名覆盖）。 */
+const draftNameListeners = new Set<(id: string, name: string) => void>();
 
 export function subscribeDrafts(listener: (id: string) => void): () => void {
   draftListeners.add(listener);
@@ -57,10 +59,27 @@ export function subscribeDrafts(listener: (id: string) => void): () => void {
   };
 }
 
+export function subscribeDraftName(listener: (id: string, name: string) => void): () => void {
+  draftNameListeners.add(listener);
+  return () => {
+    draftNameListeners.delete(listener);
+  };
+}
+
 function notifyDrafts(id: string): void {
   for (const listener of [...draftListeners]) {
     try {
       listener(id);
+    } catch {
+      /* 单个订阅者失败不影响保存结果 */
+    }
+  }
+}
+
+function notifyDraftName(id: string, name: string): void {
+  for (const listener of [...draftNameListeners]) {
+    try {
+      listener(id, name);
     } catch {
       /* 单个订阅者失败不影响保存结果 */
     }
@@ -403,9 +422,14 @@ export async function deleteDraft(id: string): Promise<Draft[]> {
 
 export async function renameDraft(id: string, name: string): Promise<Draft[]> {
   await migrateLegacy();
+  const clean = String(name || '').trim();
+  if (!id || !clean) return [];
   const draft = await getDraft(id);
   if (draft) {
-    await saveDraft({...draft, name, updatedAt: new Date().toISOString(), design: {...draft.design, name}});
+    const prevDesignName = String((draft.design as unknown as {name?: string} | undefined)?.name || '').trim();
+    if (draft.name === clean && prevDesignName === clean) return [];
+    await saveDraft({...draft, name: clean, updatedAt: new Date().toISOString(), design: {...draft.design, name: clean}});
+    notifyDraftName(id, clean);
   }
   return [];
 }

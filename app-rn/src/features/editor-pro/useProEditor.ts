@@ -276,6 +276,24 @@ export function useProEditor(options: Options = {}) {
     [bump],
   );
 
+  /* FX-2758：安装页改名落回草稿后，就地同步当前工程名（保留撤销栈，不重置 host）；
+     否则返回完整编辑器再保存会拿旧 project.name 把草稿名覆盖回去。 */
+  const syncProjectName = useCallback(
+    (raw: string) => {
+      const clean = String(raw || '').trim();
+      const p = hostRef.current?.project as any;
+      if (!clean || !p) return false;
+      const designName = String(p.design?.name || '').trim();
+      if (p.name === clean && designName === clean) return false;
+      p.name = clean;
+      if (p.design && typeof p.design === 'object') p.design.name = clean;
+      else p.design = {...(p.design || {}), name: clean};
+      bump();
+      return true;
+    },
+    [bump],
+  );
+
   /* 打开已有草稿：先 DB 草稿（简单模式格式），再完整模式工程（带原始包条目）。 */
   useEffect(() => {
     if (!options.designId) return;
@@ -1606,6 +1624,7 @@ export function useProEditor(options: Options = {}) {
 
   return {
     draftId,
+    syncProjectName,
     project,
     host,
     scene,
