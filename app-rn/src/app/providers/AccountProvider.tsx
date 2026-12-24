@@ -16,6 +16,7 @@ export type WebsiteUser = {
   regNo?: number | null;
   uid?: number | null;
   avatarUrl?: string;
+  bio?: string;
   authorReview?: {status: string; note: string} | null;
 };
 
@@ -53,11 +54,16 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
     const u = body.user as Record<string, unknown>;
     const profile = body.profile as Record<string, unknown> | null;
     const rawAvatar = profile ? String((profile as Record<string, unknown>).avatarUrl ?? '') : '';
-    const avatarUrl = rawAvatar
+    const fullAvatar = rawAvatar
       ? /^https?:\/\//i.test(rawAvatar) || rawAvatar.startsWith('data:')
         ? rawAvatar
         : `https://pyyl.club${rawAvatar.startsWith('/') ? '' : '/'}${rawAvatar}`
       : '';
+    /* 头像地址带 v=秒级时间，同一秒内换头像 v 不变会被 Image 缓存吃掉；
+       这里统一加一次 _t，保证 refresh 后立刻显示新头像。 */
+    const avatarUrl = fullAvatar && /\/api\/public\/author-avatar/.test(fullAvatar)
+      ? `${fullAvatar}${fullAvatar.includes('?') ? '&' : '?'}_t=${Date.now()}`
+      : fullAvatar;
     return {
       handle: String(u.handle ?? ''),
       displayName: String(u.displayName ?? u.handle ?? ''),
@@ -67,6 +73,7 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
       regNo: typeof u.regNo === 'number' ? u.regNo : null,
       uid: profile && typeof profile.uid === 'number' ? profile.uid : null,
       avatarUrl,
+      bio: profile ? String((profile as Record<string, unknown>).bio ?? '') : '',
       authorReview: body.authorReview
         ? {
             status: String((body.authorReview as Record<string, unknown>).status ?? ''),

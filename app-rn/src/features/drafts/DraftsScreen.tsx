@@ -28,8 +28,13 @@ import {draftIdForPublishedWork, unlinkPublishedWork} from '../../data/local/pub
 import {openDraftInEditor} from '../editor/openAsEditor';
 import {ResubmitDraftSheet, type ResubmitTarget} from './ResubmitDraftSheet';
 import type {RootStackParamList} from '../../app/navigation/types';
+import {animateNativeLayout, ensureNativeLayoutAnimation} from '../../ui/platform/nativeLayoutAnimation';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
+
+/* 2026-12-25：删草稿 / 停用后不再「突然消失」，走系统原生 LayoutAnimation 自然收起。 */
+ensureNativeLayoutAnimation();
+const animateDraftList = animateNativeLayout;
 
 type Work = {
   key: string;
@@ -98,8 +103,8 @@ export function DraftsScreen() {
   const [submitting, setSubmitting] = useState(false);
   const [resubmitTarget, setResubmitTarget] = useState<ResubmitTarget | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError('');
     const res = await accountCall('GET', '/api/account/works').catch(() => null);
     setLoading(false);
@@ -173,7 +178,15 @@ export function DraftsScreen() {
         if (work.sourceKind === 'binwork' && action === 'delete') {
           void unlinkPublishedWork(work.appKey || work.key).catch(() => {});
         }
-        await load();
+        if (action === 'delete') {
+          /* 先让本地列表走原生退场动画（卡片收起 + 淡出），再静默对账，不能先切回整页 loading 让列表瞬间消失。 */
+          animateDraftList();
+          setWorks(prev => prev.filter(w => w.key !== work.key));
+          void load(true);
+        } else {
+          animateDraftList();
+          await load(true);
+        }
       } catch (e) {
         toast.show(e instanceof Error ? e.message : confirmText || '没有成功，稍后再试。', 'err');
       } finally {

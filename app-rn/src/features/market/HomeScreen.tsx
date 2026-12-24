@@ -16,7 +16,7 @@ import Animated, {
   withSpring,
   withTiming,
 } from 'react-native-reanimated';
-import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
+import Svg, {Circle, Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useIsFocused} from '@react-navigation/native';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
@@ -930,14 +930,47 @@ function BannerCarousel({
                   </View>
                 ) : (
                   <View style={[styles.bannerTextCard, {height: cardHeight}]}>
-                    <Text variant="secondary" weight="700" numberOfLines={2}>
-                      {banner.title || '公告'}
-                    </Text>
-                    {banner.text || banner.notice ? (
-                      <Text variant="caption" color="muted" numberOfLines={4} style={styles.bannerNotice}>
-                        {banner.text || banner.notice}
-                      </Text>
-                    ) : null}
+                    {/* 2026-12-25：纯文字 Banner 也做成品牌主视觉——渐变底 + 光斑 + 按字数自适应大标题；
+                        哪怕只写两个字（如「测试」），也能撑满卡片、居中大字，不再是一行小字。 */}
+                    <Svg style={StyleSheet.absoluteFill} width="100%" height="100%">
+                      <Defs>
+                        <LinearGradient id={`bannerTextBg${slot}`} x1="0" y1="0" x2="1" y2="1">
+                          <Stop offset="0" stopColor="#FF9A4D" />
+                          <Stop offset="0.55" stopColor="#F26B2A" />
+                          <Stop offset="1" stopColor="#D9481A" />
+                        </LinearGradient>
+                      </Defs>
+                      <Rect width="100%" height="100%" fill={`url(#bannerTextBg${slot})`} />
+                      <Circle cx="88%" cy="10%" r={cardHeight * 0.62} fill="#FFFFFF" fillOpacity={0.12} />
+                      <Circle cx="72%" cy="105%" r={cardHeight * 0.46} fill="#FFFFFF" fillOpacity={0.08} />
+                    </Svg>
+                    <View style={styles.bannerTextInner}>
+                      <View style={styles.bannerTextKicker}>
+                        <View style={styles.bannerTextKickerDot} />
+                        <Text variant="label" weight="700" color="onAccent" style={styles.bannerTextKickerLabel}>
+                          跑有引力 · 公告
+                        </Text>
+                      </View>
+                      {(() => {
+                        const title = String(banner.title || '公告').trim() || '公告';
+                        const len = [...title].length;
+                        const titleSize = len <= 4 ? 42 : len <= 8 ? 31 : len <= 14 ? 24 : 20;
+                        return (
+                          <Text
+                            weight="800"
+                            color="onAccent"
+                            numberOfLines={2}
+                            style={[styles.bannerTextTitle, {fontSize: titleSize, lineHeight: Math.round(titleSize * 1.2)}]}>
+                            {title}
+                          </Text>
+                        );
+                      })()}
+                      {banner.text || banner.notice ? (
+                        <Text variant="caption" color="onAccent" numberOfLines={2} style={styles.bannerNotice}>
+                          {banner.text || banner.notice}
+                        </Text>
+                      ) : null}
+                    </View>
                   </View>
                 )}
               </Pressable>
@@ -1097,13 +1130,30 @@ const styles = StyleSheet.create({
   bannerCaption: {position: 'absolute', left: 0, right: 0, bottom: 0, padding: space.m},
   bannerTextCard: {
     borderRadius: radius.lg,
-    backgroundColor: colors.panel2,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    padding: space.l,
-    justifyContent: 'center',
+    overflow: 'hidden',
+    backgroundColor: '#E85A1B',
   },
-  bannerNotice: {marginTop: space.xs},
+  bannerTextInner: {
+    flex: 1,
+    justifyContent: 'center',
+    paddingHorizontal: space.l,
+    paddingVertical: space.m,
+  },
+  bannerTextKicker: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.18)',
+    marginBottom: 8,
+  },
+  bannerTextKickerDot: {width: 5, height: 5, borderRadius: 3, backgroundColor: '#FFFFFF'},
+  bannerTextKickerLabel: {fontSize: 10, letterSpacing: 0.5},
+  bannerTextTitle: {letterSpacing: 0.3, textShadowColor: 'rgba(120,35,0,0.22)', textShadowRadius: 8, textShadowOffset: {width: 0, height: 1}},
+  bannerNotice: {marginTop: 6, opacity: 0.92},
   dots: {flexDirection: 'row', justifyContent: 'center', paddingTop: space.s, gap: 6},
   dot: {width: 6, height: 6, borderRadius: 3, backgroundColor: colors.line2},
   dotOn: {backgroundColor: colors.accent, width: 16},

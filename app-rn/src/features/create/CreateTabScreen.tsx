@@ -49,7 +49,7 @@ import {isFullDesign, openDraftInEditor} from '../editor/openAsEditor';
 import {mark} from '../../app/breadcrumb';
 import {materializeDesignAssets} from '../../data/local/materialize';
 import {useAccount} from '../../app/providers/AccountProvider';
-import {readShowFullEditor} from '../../data/local/uiPrefs';
+import {readShowFullEditor, readShowMaterialImport} from '../../data/local/uiPrefs';
 import {entriesFromSourceFiles, dataUrlBytes} from '../../data/remote/officialEntries';
 import {bleSession} from '../../ble/session';
 import {PUBLISH_MODELS} from '../../domain/publishModels';
@@ -254,6 +254,7 @@ export function CreateTabScreen({
   const account = useAccount();
   /* FX-2711：完整编辑器默认隐藏，只有开发者模式里手动打开后才在创作中心显示入口。 */
   const [showFullEditor, setShowFullEditor] = useState(false);
+  const [showMaterialImport, setShowMaterialImport] = useState(false);
   const [drafts, setDrafts] = useState<DraftMeta[]>([]);
   const [query, setQuery] = useState('');
   const [sort, setSort] = useState<'recent' | 'name'>('recent');
@@ -370,6 +371,9 @@ export function CreateTabScreen({
       let alive = true;
       void readShowFullEditor().then(v => {
         if (alive) setShowFullEditor(v);
+      });
+      void readShowMaterialImport().then(v => {
+        if (alive) setShowMaterialImport(v);
       });
       /* FX-2676：浮层自己会在 visible 变 true 时刷新一次，这里不再重复读索引/对账。 */
       if (embedded) return () => { alive = false; };
@@ -1634,23 +1638,25 @@ export function CreateTabScreen({
           </View>
         </Pressable>
 
-        <Pressable
-          onPress={() => setImportPickOpen(true)}
-          scaleTo={0.985}
-          style={styles.importBanner}
-          accessibilityLabel="从素材导入">
-          <View style={styles.importIcon}>
-            <Icon name="download" size={20} color="accent" />
-          </View>
-          <View style={styles.importMeta}>
-            <Text variant="secondary" weight="700">
-              导入素材
-            </Text>
-            <Text variant="label" color="muted2" style={styles.startSub}>
-              官方模板 / 官方表盘 / 外部链接 / 外部草稿 / 外部 ZIP
-            </Text>
-          </View>
-        </Pressable>
+        {showMaterialImport ? (
+          <Pressable
+            onPress={() => setImportPickOpen(true)}
+            scaleTo={0.985}
+            style={styles.importBanner}
+            accessibilityLabel="从素材导入">
+            <View style={styles.importIcon}>
+              <Icon name="download" size={20} color="accent" />
+            </View>
+            <View style={styles.importMeta}>
+              <Text variant="secondary" weight="700">
+                导入素材
+              </Text>
+              <Text variant="label" color="muted2" style={styles.startSub}>
+                官方模板 / 官方表盘 / 外部链接 / 外部草稿 / 外部 ZIP
+              </Text>
+            </View>
+          </Pressable>
+        ) : null}
 
         <View style={styles.filterRow}>
           <TextInput
@@ -1763,7 +1769,7 @@ export function CreateTabScreen({
 
       {/* 先问「从哪里开始」，再去编辑器 —— 不再先进工具再弹框。
           官方模板 / 官方表盘是素材来源，不是第三套编辑器；挑完统一问「用哪个编辑器打开？」。 */}
-      <Sheet visible={importPickOpen} onClose={() => setImportPickOpen(false)} heightRatio={0.62}>
+      <Sheet visible={importPickOpen && showMaterialImport} onClose={() => setImportPickOpen(false)} heightRatio={0.62}>
         {importPickOpen ? (
           <>
         <View style={styles.sheetBody}>

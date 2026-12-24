@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Pressable as RNPressable, RefreshControl, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
+import {Keyboard, Pressable as RNPressable, RefreshControl, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {colors, radius, shadow, space} from '../../design/tokens';
@@ -142,6 +142,9 @@ export function EngageScreen() {
   const [writeTitle, setWriteTitle] = useState('');
   const [writeBody, setWriteBody] = useState('');
   const [sending, setSending] = useState(false);
+  /* 2026-12-25：成功提示要等提交卡片自然落下去之后再由全局 Toast 显示，
+     否则 Toast 在原生 Modal 下方被面板压住，用户看不到“提交成功”。 */
+  const pendingSuccessRef = useRef('');
   const [myVotes, setMyVotes] = useState<Record<string, string>>({});
   const [device, setDevice] = useState(WATCH_TARGETS[0]?.label || 'PACE 4');
 
@@ -553,7 +556,18 @@ export function EngageScreen() {
         </Pressable>
       ) : null}
 
-      <Sheet visible={writeVisible} onClose={() => setWriteVisible(false)} heightRatio={0.6}>
+      <Sheet
+        visible={writeVisible}
+        onClose={() => {
+          Keyboard.dismiss();
+          setWriteVisible(false);
+        }}
+        onClosed={() => {
+          const okText = pendingSuccessRef.current;
+          pendingSuccessRef.current = '';
+          if (okText) toast.show(okText, 'ok');
+        }}
+        heightRatio={0.6}>
         <View style={styles.writeBody}>
           <Text variant="headline" weight="700">
             {action?.sheetTitle || actionText}
@@ -622,7 +636,8 @@ export function EngageScreen() {
                   if ((res.status !== 200 && res.status !== 201) || res.body?.ok === false) {
                     throw new Error(String(res.body?.message || res.error || '提交失败'));
                   }
-                  toast.show(tab === 'wishes' ? '已提交，审核后公示' : '已提交，感谢反馈', 'ok');
+                  pendingSuccessRef.current = tab === 'wishes' ? '已提交，审核后公示' : '已提交，感谢反馈';
+                  Keyboard.dismiss();
                   setWriteTitle('');
                   setWriteBody('');
                   setWriteVisible(false);

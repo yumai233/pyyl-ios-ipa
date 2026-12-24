@@ -8,6 +8,20 @@ export const SHOW_FULL_EDITOR_KEY = 'settings:showFullEditor';
 export const ENABLE_REMIX_KEY = 'settings:enableRemix';
 /* 2026-12-25 站长：早期版本 App 内表盘安装按钮默认灰色并引导去网页安装；开发者模式打开此开关后恢复 App 内安装。 */
 export const ALLOW_APP_INSTALL_KEY = 'settings:allowAppInstall';
+/* 2026-12-25：创作页「导入素材」默认隐藏，必须开发者模式里手动开启才显示。 */
+export const SHOW_MATERIAL_IMPORT_KEY = 'settings:showMaterialImport';
+
+export async function readShowMaterialImport(): Promise<boolean> {
+  try {
+    return (await kv.get<boolean>(SHOW_MATERIAL_IMPORT_KEY)) === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function writeShowMaterialImport(next: boolean): Promise<void> {
+  await kv.set(SHOW_MATERIAL_IMPORT_KEY, next === true);
+}
 
 export async function readAllowAppInstall(): Promise<boolean> {
   try {

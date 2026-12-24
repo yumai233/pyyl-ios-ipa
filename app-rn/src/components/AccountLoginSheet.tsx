@@ -8,7 +8,7 @@
  * 视觉：居中卡片（不是底部抽屉），顶部一行「标题 + 叉」，提示语放在卡片**中间**（输入框上方），
  * 下面才是账号/密码与登录按钮 —— 整体竖直对齐。
  */
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   KeyboardAvoidingView,
   Modal,
@@ -49,11 +49,39 @@ export function AccountLoginSheet({
   const [password, setPassword] = useState('');
   const [logging, setLogging] = useState(false);
   const [error, setError] = useState('');
+  /* 2026-12-25：先关闭登录 Modal、等原生退场后再跳转，避免「注册账号 / 忘记密码」点了没反应
+     （iOS 在 Modal 退场动画期间 push 全屏页会被吞掉，用户要拉下通知栏才看到注册页）。 */
+  const pendingNavRef = useRef<'Register' | 'Forgot' | null>(null);
+  const navTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushPendingNav = () => {
+    if (navTimerRef.current) {
+      clearTimeout(navTimerRef.current);
+      navTimerRef.current = null;
+    }
+    const target = pendingNavRef.current;
+    pendingNavRef.current = null;
+    if (target) nav.navigate(target);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (navTimerRef.current) clearTimeout(navTimerRef.current);
+    };
+  }, []);
 
   const close = () => {
     setPassword('');
     setError('');
     onClose();
+  };
+
+  const goAfterClose = (target: 'Register' | 'Forgot') => {
+    pendingNavRef.current = target;
+    close();
+    if (navTimerRef.current) clearTimeout(navTimerRef.current);
+    /* iOS 的 fade Modal 退场约 300ms；Android 没有 onDismiss 兜底，统一定时。 */
+    navTimerRef.current = setTimeout(flushPendingNav, Platform.OS === 'ios' ? 360 : 260);
   };
 
   const submit = () => {
@@ -72,7 +100,7 @@ export function AccountLoginSheet({
   };
 
   return (
-    <Modal transparent visible={visible} animationType="fade" onRequestClose={close}>
+    <Modal transparent visible={visible} animationType="fade" onRequestClose={close} onDismiss={flushPendingNav}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         style={styles.stage}>
@@ -132,20 +160,14 @@ export function AccountLoginSheet({
           />
           <View style={styles.links}>
             <Pressable
-              onPress={() => {
-                close();
-                nav.navigate('Register');
-              }}
+              onPress={() => goAfterClose('Register')}
               scaleTo={0.98}>
               <Text variant="caption" color="accent">
                 注册账号
               </Text>
             </Pressable>
             <Pressable
-              onPress={() => {
-                close();
-                nav.navigate('Forgot');
-              }}
+              onPress={() => goAfterClose('Forgot')}
               scaleTo={0.98}>
               <Text variant="caption" color="muted">
                 忘记密码

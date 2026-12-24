@@ -22,6 +22,7 @@ import {TabIconBounce} from '../../ui/TabIconBounce';
 import {AuthorScreen} from '../../features/author/AuthorScreen';
 import {EditorProScreen} from '../../features/editor-pro/EditorProScreen';
 import {LoginPromptHost} from '../LoginPromptHost';
+import {AppAnnouncementHost} from '../../components/AppAnnouncementHost';
 import {WizardScreen} from '../../features/editor/WizardScreen';
 import {DeviceScreen} from '../../features/device/DeviceScreen';
 import {InstallScreen} from '../../features/install/InstallScreen';
@@ -365,8 +366,8 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       <Stack.Screen name="Collections" component={CollectionsScreen} />
       <Stack.Screen name="CollectionDetail" component={CollectionDetailScreen} />
       <Stack.Screen name="GroupDetail" component={GroupDetailScreen} />
-      <Stack.Screen name="Register" component={RegisterScreen} />
-      <Stack.Screen name="Forgot" component={ForgotScreen} />
+      <Stack.Screen name="Register" component={RegisterScreen} options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}} />
+      <Stack.Screen name="Forgot" component={ForgotScreen} options={{presentation: 'fullScreenModal', animation: 'slide_from_bottom'}} />
       <Stack.Screen name="Settings" component={SettingsScreenWithVersion} />
       <Stack.Screen name="Thanks" component={ThanksScreen} />
       <Stack.Screen name="Diagnostics" component={DiagnosticsScreen} />
@@ -376,6 +377,8 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       {/* FX-2237an：登录卡片必须挂在 NavigationContainer **里面**（它自己要用 useNavigation 去注册/找回密码）。
           以前挂在 App 根部，iOS 上一弹就崩「Couldn't find a navigation object」。 */}
       <LoginPromptHost />
+      {/* 2026-12-25：云端公告弹窗宿主（每 15 秒轮询 + 回前台拉取，强制弹窗与已读回执）。 */}
+      <AppAnnouncementHost />
       {/* 上次卡死/闪退记录不再在启动时弹横幅，只在设置页确有记录时显示一张卡片。 */}
       </View>
     </ErrorBoundary>

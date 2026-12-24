@@ -22,7 +22,7 @@ import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../.
 import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
 import {enforceCacheLimit, getCacheLimitMb} from '../../data/local/cachePolicy';
 import {photoDataUrl} from '../editor/panels/photoData';
-import {readShowFullEditor, writeShowFullEditor, readEnableRemix, writeEnableRemix, readAllowAppInstall, writeAllowAppInstall} from '../../data/local/uiPrefs';
+import {readShowFullEditor, writeShowFullEditor, readEnableRemix, writeEnableRemix, readAllowAppInstall, writeAllowAppInstall, readShowMaterialImport, writeShowMaterialImport} from '../../data/local/uiPrefs';
 import {getRecorderState, setRecordModeEnabled, subscribeRecorder} from '../../app/recorder/recorder';
 import {useSyncExternalStore} from 'react';
 import {getStartupCrash, primeCrashNotice, type CrashEntry} from '../../app/crashLog';
@@ -50,6 +50,7 @@ export function SettingsScreen({version}: {version: string}) {
   const [showFullEditor, setShowFullEditor] = useState(false);
   const [enableRemix, setEnableRemix] = useState(false);
   const [allowAppInstall, setAllowAppInstall] = useState(false);
+  const [showMaterialImport, setShowMaterialImport] = useState(false);
   const recorderState = useSyncExternalStore(subscribeRecorder, getRecorderState, getRecorderState);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
   const [guide, setGuide] = useState(false);
@@ -61,6 +62,7 @@ export function SettingsScreen({version}: {version: string}) {
     void readShowFullEditor().then(setShowFullEditor);
     void readEnableRemix().then(setEnableRemix);
     void readAllowAppInstall().then(setAllowAppInstall);
+    void readShowMaterialImport().then(setShowMaterialImport);
     void primeCrashNotice().then(() => setCrash(getStartupCrash()));
   }, []);
 
@@ -87,6 +89,15 @@ export function SettingsScreen({version}: {version: string}) {
       setAllowAppInstall(next);
       void writeAllowAppInstall(next).catch(() => {});
       toast.show(next ? '已开启 App 内安装表盘' : '已关闭 App 内安装，表盘详情将引导前往网页安装', 'ok');
+    },
+    [toast],
+  );
+
+  const toggleMaterialImport = useCallback(
+    (next: boolean) => {
+      setShowMaterialImport(next);
+      void writeShowMaterialImport(next).catch(() => {});
+      toast.show(next ? '已显示创作页「导入素材」' : '已隐藏创作页「导入素材」', 'ok');
     },
     [toast],
   );
@@ -251,6 +262,23 @@ export function SettingsScreen({version}: {version: string}) {
                 trackColor={{false: colors.line, true: colors.accent}}
                 thumbColor="#FFFFFF"
                 accessibilityLabel="启用改编功能"
+              />
+            </View>
+            <View style={styles.devRowItem}>
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
+                  显示「导入素材」
+                </Text>
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
+                  默认关闭：创作页不显示「导入素材」入口；打开后才显示，供内部测试外部模板 / 官方表盘 / 外部草稿导入
+                </Text>
+              </View>
+              <Switch
+                value={showMaterialImport}
+                onValueChange={toggleMaterialImport}
+                trackColor={{false: colors.line, true: colors.accent}}
+                thumbColor="#FFFFFF"
+                accessibilityLabel="显示导入素材"
               />
             </View>
             <View style={styles.devRowItem}>
