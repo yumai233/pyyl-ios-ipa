@@ -84,23 +84,25 @@ export async function retryOutboxItem(item: OutboxItem): Promise<{ok: boolean; m
       const result = await compileFullProject(
         {name: stored.name, entries: stored.entries, design: stored.design, manifest: stored.manifest},
         targetId,
+        undefined,
+        {includeArchive: true},
       );
-      zip = result.packageZip;
+      zip = result.archiveZip;
       coverDataUrl = coverDataUrlOf((stored.design as Record<string, any>)?.coverUri);
     } else {
       const draft = await getDraft(draftId);
       if (!draft?.design) throw new Error('草稿已经不在本机，请重新打开并发布。');
-      const result = await compileSimpleDesign({...draft.design, targetId}, targetId);
-      zip = result.packageZip;
+      const result = await compileSimpleDesign({...draft.design, targetId}, targetId, undefined, {includeArchive: true});
+      zip = result.archiveZip;
       coverDataUrl = coverDataUrlOf((draft.design as Record<string, any>)?.coverUri);
     }
-    if (!zip?.length) throw new Error('这次重编没有生成设计包');
+    if (!zip?.length) throw new Error('这次重编没有生成 COROS 成品归档');
     const out = await publishPackage({
       name: String(payload?.name || item.label || '我的表盘'),
       authorName: String(payload?.author || ''),
       description: String(payload?.description || ''),
       targetId,
-      zip,
+      archiveZip: zip,
       coverDataUrl,
       ...(String(payload?.workKey || '').trim() ? {workKey: String(payload?.workKey || '').trim()} : null),
     });

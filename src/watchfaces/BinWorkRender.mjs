@@ -19,7 +19,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { binTargets, compileZipToBin, planTargets } from "./BinCompiler.mjs";
-import { buildTargetZip } from "./TargetZipBuilder.mjs";
+import { convertWatchfaceArchive } from "./clink/convertWatchfaceArchive.mjs";
 import { listZipEntries, readZipEntryBytes, writeZipDeflate } from "../backup/ZipReader.mjs";
 
 const MAX_UPSCALE = 1.25;
@@ -119,25 +119,24 @@ export function planModels({ packBytes, project = null }) {
     return byLayout ? byLayout.model : "";
   })();
 
+  const hasMaster = layouts.includes("watchface_800x800");
   const models = targets.map((t) => {
     const has = layouts.includes(layoutOf(t));
-    const side = Number((/^(\d+)/.exec(String(t.resolution || "")) || [])[1]) || 0;
-    const ratio = sourceSide && side ? side / sourceSide : 0;
-    const mode = has ? "direct" : sourceSide > 0 && ratio > 0 && ratio <= MAX_UPSCALE ? "convert" : "unsupported";
     return {
       targetId: t.model,
       label: t.label,
       resolution: t.resolution,
       magic: t.magic,
-      mode,
-      upsample: mode === "convert" && ratio > 1 ? Number(ratio.toFixed(3)) : 0,
+      /* R4：已有目标目录直接编译；缺目标只走 C-LINK 归档转换（必须有 800 母版）。 */
+      mode: has ? "direct" : (hasMaster ? "convert" : "unsupported"),
+      upsample: 0,
     };
   });
 
   return {
-    ok: Boolean(sourceRes),
-    code: sourceRes ? "" : "SOURCE_RESOLUTION_MISSING",
-    message: sourceRes ? "" : `包里的目录认不出分辨率：${layouts.join("、") || "（无）"}`,
+    ok: Boolean(sourceRes || hasMaster),
+    code: (sourceRes || hasMaster) ? "" : "SOURCE_RESOLUTION_MISSING",
+    message: (sourceRes || hasMaster) ? "" : `包里的目录认不出分辨率：${layouts.join("、") || "（无）"}`,
     layouts,
     sourceLayout,
     sourceResolution: sourceRes,
@@ -177,12 +176,9 @@ export function compilePack({ packBytes, project = null, requested = [] }) {
       let zipForTarget = packBytes;
       const converted = target.mode === "convert";
       if (converted) {
-        zipForTarget = buildTargetZip({
-          zipBytes: packBytes,
-          sourceResolution: planned.sourceResolution,
-          targetResolution: target.resolution,
-          maxUpscale: MAX_UPSCALE,
-        }).bytes;
+        /* R4：跨机型只走 C-LINK 0.2.0-clink.12 的归档转换（convertWatchfaceEntries）。 */
+        const conv = convertWatchfaceArchive(packBytes, target.targetId);
+        zipForTarget = Buffer.from(conv.starter);
       }
       const out = compileZipToBin({ zipBytes: zipForTarget, targetModel: target.targetId });
       bins.push({ targetId: target.targetId, label: target.label, bytes: out.bin });
@@ -224,19 +220,14 @@ export function buildDistribution({ packBytes, project = null, planned: preplann
     if (roots.has(root)) continue;
     let conv = null;
     try {
-      conv = buildTargetZip({
-        zipBytes: packBytes,
-        sourceResolution: planned.sourceResolution,
-        targetResolution: m.resolution,
-        maxUpscale: MAX_UPSCALE,
-      });
+      conv = { starter: convertWatchfaceArchive(packBytes, m.targetId).starter };
     } catch (e) {
       failed.push({ targetId: m.targetId, resolution: m.resolution, message: String(e?.message || e) });
       continue;
     }
-    for (const e of listEntries(conv.bytes)) {
+    for (const e of listEntries(conv.starter)) {
       if (!e.name.startsWith(`${root}/`)) continue;
-      files.set(e.name, readZipEntryBytes(conv.bytes, e.name));
+      files.set(e.name, readZipEntryBytes(conv.starter, e.name));
     }
     roots.add(root);
     added.push(root);
@@ -270,37 +261,12 @@ const distJobs = new Map();
 export async function ensureDistribution({ binWorks, key } = {}) {
   const k = String(key || "").trim();
   if (!k) return { ok: false, code: "KEY_REQUIRED", message: "缺少作品 key。" };
-  const running = distJobs.get(k);
-  if (running) return running;
-  const job = (async () => {
-    const rec = binWorks.raw(k);
-    if (!rec || rec.listed !== true) return { ok: false, code: "BIN_WORK_NOT_FOUND", message: "没有这款 BIN 表盘。" };
-
-    if (rec.distribution?.file) {
-      const cached = await fs.readFile(path.join(binWorks.workDir(k), rec.distribution.file)).catch(() => null);
-      if (cached) return { ok: true, bytes: cached, distribution: rec.distribution };
-    }
-    if (!rec.source?.file) {
-      return { ok: false, code: "SOURCE_MISSING", message: "这款没有留档源 ZIP，生成不了分发包。" };
-    }
-    const src = await fs.readFile(path.join(binWorks.workDir(k), rec.source.file)).catch(() => null);
-    if (!src) return { ok: false, code: "SOURCE_UNREADABLE", message: "源 ZIP 读不出来（文件可能已被删除）。" };
-
-    let entries = null;
-    try { entries = listEntries(src); }
-    catch { return { ok: false, code: "SOURCE_UNREADABLE", message: "源 ZIP 已损坏，读不出目录。" }; }
-    const names = new Set(entries.map((e) => e.name));
-    const pack = readPack(src, names);
-    if (!pack.ok) return pack;
-
-    const built = buildDistribution({ packBytes: pack.packBytes, project: pack.project });
-    if (!built.ok) return built;
-    const put = await binWorks.putDistribution(k, built.bytes, { roots: built.roots, entries: built.entries });
-    if (!put.ok) return put;
-    return { ok: true, bytes: built.bytes, distribution: put.distribution };
-  })().finally(() => distJobs.delete(k));
-  distJobs.set(k, job);
-  return job;
+  const read = await binWorks.readArchive(k, { onlyListed: true });
+  if (!read.ok) {
+    return { ...read, code: read.code === "ARCHIVE_NOT_FOUND" ? "BIN_WORK_NOT_FOUND" : read.code };
+  }
+  /* R4：市场分发包就是同一份 COROS 成品归档 ZIP，不再从源稿另造。 */
+  return { ok: true, bytes: read.bytes, distribution: read.archive };
 }
 
 /* 同一机型并发只渲染一次：key/target -> Promise */
@@ -353,47 +319,26 @@ export async function ensureTargetBin({ binWorks, key, targetId } = {}) {
   const running = inFlight.get(jobKey);
   if (running) return running;
   const job = (async () => {
-    const cached = await binWorks.artifact(key, targetId);
-    if (cached.ok) return cached;
-    if (cached.code === "BIN_WORK_NOT_FOUND") return cached;
-
+    const read = await binWorks.readArchive(key, { onlyListed: true });
+    if (!read.ok) {
+      return { ...read, code: read.code === "ARCHIVE_NOT_FOUND" ? "BIN_WORK_NOT_FOUND" : read.code };
+    }
     const rec = binWorks.raw(key);
     if (!rec || rec.listed !== true) return { ok: false, code: "BIN_WORK_NOT_FOUND", message: "没有这款 BIN 表盘。" };
-    if (!rec.source?.file) return cached;
-
     const target = binWorks.targetOf(rec.key, targetId);
-    if (!target) return { ok: false, code: "BIN_TARGET_NOT_AVAILABLE", message: "没有这个机型的登记信息。" };
-
-    let bytes = null;
-    let srcPath = "";
-    try {
-      srcPath = path.join(binWorks.workDir(rec.key), rec.source.file);
-      bytes = await fs.readFile(srcPath);
-    }
-    catch { return { ok: false, code: "SOURCE_UNREADABLE", message: "源 ZIP 读不出来（文件可能已被删除）。" }; }
-    let srcStat = null;
-    try { srcStat = await fs.stat(srcPath); } catch { srcStat = null; }
-    const memKey = srcStat ? `${jobKey}::${srcStat.mtimeMs}:${srcStat.size}` : "";
-    if (memKey) {
-      const hit = memCacheGet(memKey);
-      if (hit) return { ok: true, bytes: hit.bytes, target: hit.target, work: rec };
-    }
-    if (bytes.length > MAX_SOURCE_BYTES) return { ok: false, code: "SOURCE_TOO_LARGE", message: "源 ZIP 超过 80MB。" };
-
-    let entries = null;
-    try { entries = listEntries(bytes); }
-    catch { return { ok: false, code: "SOURCE_UNREADABLE", message: "源 ZIP 已损坏，读不出目录。" }; }
-    const names = new Set(entries.map((e) => e.name));
-    const pack = readPack(bytes, names);
-    if (!pack.ok) return pack;
+    if (!target) return { ok: false, code: "BIN_TARGET_NOT_AVAILABLE", message: "没有这个机型的支持信息。" };
+    const bytes = Buffer.from(read.bytes);
+    const archiveSha = String(read.archive?.sha256 || "");
+    const memKey = `${jobKey}::${archiveSha}`;
+    const hit = memCacheGet(memKey);
+    if (hit) return { ok: true, bytes: hit.bytes, target: hit.target, work: rec };
 
     let compiled = null;
-    try { compiled = compilePack({ packBytes: pack.packBytes, project: pack.project, requested: [target.targetId] }); }
+    try { compiled = compilePack({ packBytes: bytes, requested: [target.targetId] }); }
     catch (e) { return { ok: false, code: e?.code || "COMPILE_FAILED", message: String(e?.message || e) }; }
     if (!compiled.ok) return compiled;
 
     const bin = compiled.bins[0];
-    /* ZIP-only：BIN 是缓存，不落盘；源 ZIP 是唯一真源（FX-2683 起在内存限额缓存，源文件变即失效）。 */
     const sha256 = crypto.createHash("sha256").update(bin.bytes).digest("hex");
     const result = {
       ok: true,
@@ -401,13 +346,13 @@ export async function ensureTargetBin({ binWorks, key, targetId } = {}) {
       target: {
         targetId: bin.targetId,
         label: bin.label,
-        magic: target.magic,
+        magic: bin.magic || '000A',
         sha256,
         bytes: bin.bytes.length,
       },
       work: rec,
     };
-    if (memKey) memCachePut(memKey, { bytes: result.bytes, target: result.target });
+    memCachePut(memKey, { bytes: result.bytes, target: result.target });
     return result;
   })().finally(() => inFlight.delete(jobKey));
   inFlight.set(jobKey, job);

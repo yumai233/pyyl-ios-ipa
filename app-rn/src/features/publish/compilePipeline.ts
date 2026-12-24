@@ -943,6 +943,8 @@ export async function compileSimpleDesign(
         extraFontSources,
         customBatteryFrames: customBatteryFramesOfDesign(design),
         ...(hybridAssets.length ? {extraAssets: hybridAssets} : null),
+        /* R3：hybrid 编译缺这行会丢掉成品 archiveZip（导出 ZIP/发布前拿不到可交付包）。 */
+        includeArchive: options?.includeArchive === true,
       });
     }
   }

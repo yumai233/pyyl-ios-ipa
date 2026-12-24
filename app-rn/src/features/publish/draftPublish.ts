@@ -31,7 +31,8 @@ export type DraftPublishPrepared = {
   draft: Draft;
   workKey: string;
   targetId: string;
-  zip: Uint8Array;
+  /** R4：当前修订的 COROS 成品归档 ZIP（市场唯一投稿附件）。 */
+  archiveZip: Uint8Array;
   coverDataUrl?: string;
 };
 
@@ -183,7 +184,7 @@ async function compileLoadedDraft(
   return {targetId, result};
 }
 
-/** 本地编译这份草稿，生成与编辑器发布相同的设计源包 ZIP 和封面。 */
+/** 本地编译这份草稿，生成与编辑器发布相同的 COROS 成品归档 ZIP 和封面。 */
 export async function prepareDraftForPublish(
   draftId: string,
   onProgress?: (label: string) => void,
@@ -191,10 +192,15 @@ export async function prepareDraftForPublish(
   const draft = await getDraftForOutput(draftId);
   const rightsError = draftPublishRightsError(draft.design);
   if (rightsError) throw new Error(rightsError);
-  const {targetId, result} = await compileLoadedDraft(draft, onProgress);
-  const zip = result.packageZip;
+  const {targetId, result} = await compileLoadedDraft(draft, onProgress, {includeArchive: true});
+  /* 编辑后旧编译结果必须失效：编译期间草稿被保存过就拒绝这份产物，让用户重来。 */
+  const latest = await getDraftForOutput(draftId).catch(() => null);
+  if (latest && latest.updatedAt && draft.updatedAt && latest.updatedAt !== draft.updatedAt) {
+    throw new Error('草稿在编译期间被修改，请重新点上传以使用最新修订。');
+  }
+  const archiveZip = result.archiveZip;
   const previewPng = result.previewPng;
-  if (!zip?.length) throw new Error('这次编译没有生成设计包，请打开草稿检查后再试。');
+  if (!archiveZip?.length) throw new Error('这次编译没有生成成品归档 ZIP，请打开草稿检查后再试。');
   const coverDataUrl = await coverDataUrlFromDraft(draft, previewPng);
   let workKey = '';
   try {
@@ -202,7 +208,7 @@ export async function prepareDraftForPublish(
   } catch {
     /* 关联关系读不到时按首次投稿处理 */
   }
-  return {draft, workKey, targetId, zip, coverDataUrl};
+  return {draft, workKey, targetId, archiveZip, coverDataUrl};
 }
 
 /**
@@ -235,7 +241,7 @@ export async function publishPreparedDraft(
     authorName,
     description,
     targetId: prepared.targetId,
-    zip: prepared.zip,
+    archiveZip: prepared.archiveZip,
     ...(prepared.coverDataUrl ? {coverDataUrl: prepared.coverDataUrl} : null),
     ...(workKey ? {workKey} : null),
   });

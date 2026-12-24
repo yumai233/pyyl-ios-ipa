@@ -5,6 +5,8 @@
 export type EngineKind =
   | 'compile'
   | 'compilePackage'
+  | 'compileWatchfaceArchive'
+  | 'importWatchfaceArchive'
   | 'compileCover'
   | 'parsePackage'
   | 'readPackageEntries'
@@ -121,6 +123,8 @@ function nextId(): string {
 const FN: Record<EngineKind, string> = {
   compile: '__pyylCompile',
   compilePackage: '__pyylCompilePackage',
+  compileWatchfaceArchive: '__pyylCompileWatchfaceArchive',
+  importWatchfaceArchive: '__pyylImportWatchfaceArchive',
   compileCover: '__pyylCompileCover',
   parsePackage: '__pyylParsePackage',
   readPackageEntries: '__pyylReadPackageEntries',

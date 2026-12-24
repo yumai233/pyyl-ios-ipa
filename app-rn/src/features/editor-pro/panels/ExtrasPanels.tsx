@@ -155,8 +155,8 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
   const initialModel = PUBLISH_MODELS.find(item => item.targetId === editor.targetId) ?? DEFAULT_PUBLISH_MODEL;
   const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
   const [bins, setBins] = useState<{targetId: string; bytes: Uint8Array; magic: string; sha256: string}[]>([]);
-  /* FX-2303：发布的是设计源包 ZIP（本轮编译同一次生成）；BIN 只用于安装。 */
-  const [packageZip, setPackageZip] = useState<Uint8Array | null>(null);
+  /* R4：发布附件是当前修订的 COROS 成品归档 ZIP；BIN 只用于安装。 */
+  const [archiveZip, setArchiveZip] = useState<Uint8Array | null>(null);
   const [shareUrl, setShareUrl] = useState('');
   const [shareOpen, setShareOpen] = useState(false);
   const [capturedCover, setCapturedCover] = useState('');
@@ -234,6 +234,7 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
         {
           extraOfficialFont: officialId && officialFrames?.length ? {id: officialId, frames: officialFrames} : undefined,
           publishMeta: (editor.project.design as Record<string, any>).publishMeta ?? null,
+          includeArchive: true,
         },
       );
       if (!alive()) return null;
@@ -242,7 +243,7 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
       if (fontFailures.length) setMessage(`字体提示：${fontFailures.join('；')}（会回退内置字体）`);
       endDownloadProgress();
       setBins(compiled);
-      setPackageZip(result.packageZip ?? null);
+      setArchiveZip(result.archiveZip ?? null);
       setCompiledModel(model);
       editor.setBin({bytes: compiled[0].bytes, sha256: compiled[0].sha256, magic: compiled[0].magic, model: compiled[0].targetId});
       /* FX-2237r：编译成功就落一份「我的表盘」（本机草稿 + 工程），但**不上云**。 */
@@ -268,13 +269,13 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
     setMessage('');
     try {
       if (rights.ok === false) throw new Error(String((rights as {message?: string}).message || '改编或导入的表盘只能自己用，不能投稿到社区。'));
-      if (!bins.length || !packageZip?.length) throw new Error('先编译设计包');
+      if (!bins.length || !archiveZip?.length) throw new Error('先编译成品归档');
       const result = await publishPackage({
         name: meta.name || editor.project.name,
         authorName: meta.author,
         description: meta.description,
         targetId: model.targetId,
-        zip: packageZip,
+        archiveZip,
         coverDataUrl: meta.coverDataUrl,
         ...(String(resubmitWorkKey || '').trim() ? {workKey: String(resubmitWorkKey || '').trim()} : null),
       });
@@ -288,7 +289,7 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
       const message = String((error as Error).message ?? error);
       setMessage(`发布失败：${message}`);
       /* 2026-12-15：断网/服务器抖动时入待上传队列；打开「离线内容」会自动重试。 */
-      if (packageZip?.length) {
+      if (archiveZip?.length) {
         await editor.save().catch(() => {});
         await enqueuePublishFailure({
           draftId: String((editor as any).draftId || (editor.project as any)?.design?.id || ''),

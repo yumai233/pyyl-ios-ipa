@@ -27,7 +27,10 @@ import {
 } from '../../web/components/ble-protocol.js';
 
 export const EMPTY_SLOT = 0xffffffff;
-export const PACKAGE_META_VERSION = 'r16-v1';
+export const PACKAGE_META_VERSION = 'r4-archive-v1';
+/** R4（INK-031247）：本机安装缓存只认「COROS 成品归档 → BIN」这一条链；旧设计源包缓存一律不命中。 */
+export const INSTALL_CACHE_FORMAT = 'coros-archive-v1';
+export const WATCHFACE_COMPILER_VERSION = 'clink-0.2.0-clink.12-r4';
 export const IMPORT_DRAFT_META_KEY = 'install:draft:import-meta';
 export const PACKAGE_META_PREFIX = 'package:meta:';
 export const LEGACY_PACKAGE_TARGET_PREFIX = 'package:target:';
@@ -219,15 +222,18 @@ export function isImportMetaCurrent(meta, sourceKey, existingFingerprint) {
 }
 
 /** 缓存包元数据（编译产物/目标机型/摘要/字节数/版本）——所有写 package 的入口共用同一形状。 */
-export function buildPackageMeta({id, key, targetId, bytes, sha256, sourceSha256 = '', savedAt}) {
+export function buildPackageMeta({id, key, targetId, bytes, sha256, sourceSha256 = '', savedAt, archiveSha256 = '', compilerVersion = WATCHFACE_COMPILER_VERSION}) {
   return {
     version: PACKAGE_META_VERSION,
+    format: INSTALL_CACHE_FORMAT,
     id: String(id || ''),
     key: String(key || ''),
     targetId: String(targetId || ''),
     sha256: String(sha256 || ''),
     byteLength: bytes?.length ?? 0,
     sourceSha256: String(sourceSha256 || ''),
+    archiveSha256: String(archiveSha256 || sourceSha256 || ''),
+    compilerVersion: String(compilerVersion || ''),
     savedAt: savedAt || new Date().toISOString(),
   };
 }
@@ -237,8 +243,26 @@ export function buildPackageMeta({id, key, targetId, bytes, sha256, sourceSha256
  * meta 缺省（旧缓存）时仍用旧 package:target 值做目标校验；摘要校验只在 meta 存在时做。
  */
 export function verifyCacheHandoff({meta, legacyTarget = '', currentTargetId, bytes, sha256}) {
-  const target = String(currentTargetId || '');
   const digest = String(sha256 || '');
+  /* R4（INK-031247）：本机缓存必须是「COROS 成品归档 → BIN」新格式。
+     旧设计源包缓存（无 format / r16-v1 / 缺成品 SHA 或编译器版本）一律拒绝，绝不静默命中。 */
+  if (!meta || String(meta.format || '') !== INSTALL_CACHE_FORMAT) {
+    return {
+      ok: false,
+      code: 'BLE_CACHE_LEGACY_PACKAGE',
+      message: '本机缓存来自旧设计源包流程，已不再使用；请返回作品页重新准备安装包。',
+      digest,
+    };
+  }
+  if (!String(meta.archiveSha256 || '').trim() || !String(meta.compilerVersion || '').trim()) {
+    return {
+      ok: false,
+      code: 'BLE_CACHE_LEGACY_PACKAGE',
+      message: '本机安装缓存缺少成品归档指纹或编译器版本，请重新准备安装包。',
+      digest,
+    };
+  }
+  const target = String(currentTargetId || '');
   const byteLength = bytes?.length ?? -1;
   const metaTarget = String(meta?.targetId || legacyTarget || '');
   if (target && metaTarget && metaTarget !== target) {
@@ -267,7 +291,9 @@ export function classifyInstallError(error) {
   const kindOf = (kind, trackStep, retryable = true) => ({kind, code, message, retryable, trackStep});
   if (code === 'BLE_CANCELLED' || error?.name === 'AbortError') return kindOf('cancelled', 'send_cancelled');
   if (code === 'BLE_MODEL_UNSUPPORTED' || code === 'BLE_BIN_WRONG_MODEL') return kindOf('mismatch', 'send_mismatch', false);
-  if (code === 'BLE_CACHE_STALE_TARGET' || code === 'BLE_CACHE_DIGEST_MISMATCH') return kindOf('stale_cache', 'send_stale_cache');
+  if (code === 'BLE_CACHE_STALE_TARGET' || code === 'BLE_CACHE_DIGEST_MISMATCH' || code === 'BLE_CACHE_LEGACY_PACKAGE') {
+    return kindOf('stale_cache', 'send_stale_cache');
+  }
   if (code === 'BLE_NOT_CONNECTED' || code === 'BLE_DISCONNECTED') return kindOf('disconnected', 'send_disconnected');
   if (code === 'BLE_ACK_TIMEOUT' || code === 'BLE_SLOTS_FAILED' || code === 'BLE_WRITE_TIMEOUT' || /TIMEOUT$/.test(code)) {
     return kindOf('timeout', 'send_timeout');

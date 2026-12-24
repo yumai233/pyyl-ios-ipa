@@ -1,6 +1,5 @@
-import type {Design, DesignModel, DesignPackageInfo, DesignStats, MarketGroup} from '../../domain/types';
+import type {Design, DesignModel, DesignStats, MarketGroup} from '../../domain/types';
 import type {ListParams, MarketRepository} from '../../domain/repository';
-import {downloadBytesWithProgress} from '../local/downloadBytes';
 
 export const API_BASE = 'https://pyyl.club';
 
@@ -116,44 +115,7 @@ export function normalizeDesign(raw: unknown): Design | null {
   if (downloads !== undefined) stats.downloads = downloads;
   if (installs !== undefined) stats.installs = installs;
 
-  /* FX-2303：公开目录的「一作品多包」元数据（C-LINK 同形）。 */
-  const packagesRaw = pick(raw, ['packages']);
-  let packages: DesignPackageInfo[] | undefined;
-  if (Array.isArray(packagesRaw)) {
-    packages = packagesRaw.flatMap((p): DesignPackageInfo[] => {
-      if (!isObject(p)) return [];
-      const id = str(pick(p, ['id', 'packageId', 'package_id']));
-      if (!id) return [];
-      const pModelsRaw = pick(p, ['models']);
-      const pModels = Array.isArray(pModelsRaw)
-        ? pModelsRaw.flatMap(mm => {
-            if (typeof mm === 'string') return [{targetId: mm}];
-            if (!isObject(mm)) return [];
-            const targetId = str(pick(mm, ['targetId', 'model', 'modelCode']));
-            if (!targetId) return [];
-            return [{
-              targetId,
-              label: str(pick(mm, ['label', 'modelLabel', 'name'])),
-              modelCode: str(pick(mm, ['modelCode'])),
-              firmwareType: str(pick(mm, ['firmwareType'])),
-              resolution: str(pick(mm, ['resolution'])),
-            }];
-          })
-        : undefined;
-      return [{
-        id,
-        name: str(pick(p, ['name'])),
-        format: str(pick(p, ['format'])),
-        bytes: num(pick(p, ['bytes'])),
-        sha256: str(pick(p, ['sha256'])),
-        sourceResolution: str(pick(p, ['sourceResolution'])),
-        models: pModels?.length ? pModels : undefined,
-        createdAt: str(pick(p, ['createdAt'])),
-      }];
-    });
-    if (!packages.length) packages = undefined;
-  }
-
+  /* R4（INK-031247）：市场只下发标准 COROS 成品归档 ZIP，旧设计包字段一律不再映射。 */
   const modelsRaw = pick(raw, ['models', 'targets']);
   let models: DesignModel[] | undefined;
   if (Array.isArray(modelsRaw)) {
@@ -182,28 +144,6 @@ export function normalizeDesign(raw: unknown): Design | null {
     models = models.filter(m => (seen.has(m.targetId) ? false : (seen.add(m.targetId), true)));
     if (!models.length) models = undefined;
   }
-  /* 只有 packages 声明了机型时，也从包里推导 models（否则 App 详情拿不到机型列表）。 */
-  if ((!models || !models.length) && packages?.length) {
-    const derived: DesignModel[] = [];
-    const seen = new Set<string>();
-    for (const p of packages) {
-      for (const m of p.models || []) {
-        const id = String(m.targetId || '').toLowerCase();
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        const res = resolutionOf(m.resolution);
-        derived.push({
-          id,
-          targetId: id,
-          label: m.label || m.firmwareType || id,
-          width: res?.width ?? 466,
-          height: res?.height ?? 466,
-          installable: true,
-        });
-      }
-    }
-    if (derived.length) models = derived;
-  }
 
   const cover = str(pick(raw, ['coverUrl', 'cover', 'cover_url']));
   const coverUrl = cover && cover.startsWith('/') ? `${API_BASE}${cover}` : cover;
@@ -226,7 +166,6 @@ export function normalizeDesign(raw: unknown): Design | null {
         ];
       })
     : undefined;
-  const packageBytes = num(pick(raw, ['packageBytes', 'package_bytes']));
   const binTargetsRaw = pick(raw, ['binTargets', 'targetIds']);
   const binTargets = Array.isArray(binTargetsRaw) ? binTargetsRaw.map(x => String(x)).filter(Boolean) : undefined;
   const rawMode = str(pick(raw, ['installMode', 'install_mode']));
@@ -278,13 +217,13 @@ export function normalizeDesign(raw: unknown): Design | null {
     updatedAt: str(pick(raw, ['updatedAt', 'updated_at'])),
     listedAt: str(pick(raw, ['listedAt', 'listed_at'])),
     numId,
-    hasPackage: packageBytes !== undefined ? packageBytes > 0 : bool(pick(raw, ['hasPackage'])),
-    packageBytes,
-    packageSha256: str(pick(raw, ['packageSha256', 'sha256'])),
+    hasPackage: false,
+    packageBytes: undefined,
+    packageSha256: str(pick(raw, ['archiveSha256', 'packageSha256', 'sha256'])),
     installMode,
     legacyArch,
-    packages,
-    hasPackages: bool(pick(raw, ['hasPackages'])) ?? Boolean(packages?.length),
+    packages: undefined,
+    hasPackages: false,
   };
 }
 
@@ -457,15 +396,5 @@ export class RemoteMarketRepository implements MarketRepository {
   async getGroups(): Promise<MarketGroup[]> {
     await this.loadAll();
     return this.groupsCache?.items ?? [];
-  }
-
-  /** 服务器设计包：/api/public/design-package?key=…（ZIP，本机按机型重编）。 */
-  async getPackage(designId: string): Promise<ArrayBuffer | null> {
-    const out = await downloadBytesWithProgress(
-      `${API_BASE}/api/public/design-package?key=${encodeURIComponent(designId)}`,
-      {label: '正在下载表盘…'},
-    );
-    if (!out.ok || !out.bytes) return null;
-    return out.bytes.buffer.slice(out.bytes.byteOffset, out.bytes.byteOffset + out.bytes.byteLength) as ArrayBuffer;
   }
 }

@@ -35,9 +35,18 @@ export function componentBelongsToDragLayer(component, layerId) {
   return String(component?.id || '') === id;
 }
 
+function componentIsForeground(component) {
+  if (!component || component.type !== 'image') return false;
+  return String(component?.binding?.layer || '') === 'foreground' || component?.style?.foreground === true;
+}
+
 function isBackgroundImageComponent(component) {
   if (!component || component.type !== 'image') return false;
-  return String(component?.binding?.layer || '') === 'background' || component?.style?.foreground === true;
+  /* R3：`style.foreground=true` 是前景标记，不是背景；旧代码把 foreground 也归进背景 rank=-1，
+     拖动合成时前景图被压到动态层下面，松手又弹回，造成遮挡顺序跳变。
+     与引擎 DesignRender.orderComponentsForPaint 一致：只有 binding.layer==='background' 才是背景。 */
+  if (componentIsForeground(component)) return false;
+  return String(component?.binding?.layer || '') === 'background';
 }
 
 /** 与引擎 `orderComponentsForPaint` 完全一致排序：背景图最先，其次 z，其次数组顺序。 */
@@ -181,8 +190,9 @@ export function designWithLayerPart(design, layerId, part, options = {}) {
 export function hasVisibleComponentsAbove(design, layerId) {
   const span = selectedPaintSpan(design, layerId);
   const components = Array.isArray(design?.components) ? design.components : [];
-  if (!span || span.max >= components.length - 1) return false;
+  if (!span) return false;
   const ordered = orderDragComponents(components);
+  if (span.max >= ordered.length - 1) return false;
   return ordered.slice(span.max + 1).some((item) => item.component?.visible !== false);
 }
 

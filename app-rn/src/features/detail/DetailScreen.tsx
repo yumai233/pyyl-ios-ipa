@@ -59,7 +59,7 @@ import {
 } from '../../../../src/watchfaces/editor/InstallHandoff.mjs';
 import {readLibrary, realPackageName} from '../../data/local/library';
 import {getDraft} from '../../data/local/drafts';
-import {ensureInstallPackage} from '../install/installPackage';
+import {ensureInstallPackage, hasCurrentInstallPackage} from '../install/installPackage';
 import {createProgressEmitter} from '../install/progress';
 import {bleSession} from '../../ble/session';
 import {auth} from '../../ble/auth';
@@ -315,18 +315,13 @@ export function DetailScreen() {
         });
       };
       /* 已下载过安装包：直接进安装屏发送；没下载过：先在详情页按钮里把读条跑完再进去。
-         第 16 轮：缓存命中还必须核对机型 —— 换了手表/选择了别的目标机型时，旧缓存
-         （package:meta / 旧 package:target）与当前目标不一致就不能复用，必须按当前机型重新准备。 */
-      let has = downloaded;
-      if (!has) has = await files.hasPackage(design.id).catch(() => false);
-      if (has) {
-        const meta = await kv.get<Record<string, any>>(`${PACKAGE_META_PREFIX}${design.id}`).catch(() => null);
-        const legacyTarget = await kv.get<string>(`${LEGACY_PACKAGE_TARGET_PREFIX}${design.id}`).catch(() => '');
-        const cachedTarget = String(meta?.targetId || legacyTarget || '');
-        if (cachedTarget && cachedTarget !== targetId) {
-          has = false;
-        }
-      }
+         第 16 轮 + R4：缓存命中必须按「新成品归档格式 + 当前目标机型 + 成品 SHA」核对；
+         旧设计源包缓存/别的目标机型缓存都不复用，必须重新准备安装包。 */
+      const has = await hasCurrentInstallPackage({
+        designId: design.id,
+        targetId,
+        archiveSha256: design.packageSha256,
+      });
       if (has) {
         if (mountedRef.current) setDownloaded(true);
         openInstall();
@@ -516,19 +511,29 @@ export function DetailScreen() {
         const local = await loadLocalDesign(id);
         if (local) {
           setDesign(local);
-          setDownloaded(await files.hasPackage(id).catch(() => true));
+          setDownloaded(await hasCurrentInstallPackage({
+            designId: id,
+            targetId: bleSession.connected?.target?.id || 'pace-4',
+          }).catch(() => false));
         } else {
           setError('没有找到这款表盘');
         }
       } else {
         setDesign(found);
-        setDownloaded(await files.hasPackage(found.id));
+        setDownloaded(await hasCurrentInstallPackage({
+          designId: found.id,
+          targetId: bleSession.connected?.target?.id || 'pace-4',
+          archiveSha256: found.packageSha256,
+        }));
       }
     } catch (e) {
       const local = await loadLocalDesign(id);
       if (local) {
         setDesign(local);
-        setDownloaded(await files.hasPackage(id).catch(() => true));
+        setDownloaded(await hasCurrentInstallPackage({
+            designId: id,
+            targetId: bleSession.connected?.target?.id || 'pace-4',
+          }).catch(() => false));
       } else {
         setError(e instanceof Error ? e.message : '请求失败');
       }

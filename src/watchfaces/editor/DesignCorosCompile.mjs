@@ -615,7 +615,7 @@ function resolveComponentFont(component, role, fallbackType, style, screen, font
        在设计包根目录随包带来时，同分辨率直接写源目录；以前只查 assets/fonts 的压暗副本，
        结果息屏从镂空字变成了亮屏实心字的暗色副本。 */
     const aodSrcDir = String(style?.aodFont?.sourceDir || "").trim();
-    if (aodSrcDir && CURRENT_SOURCE_SCREEN > 0 && Number(screen) === CURRENT_SOURCE_SCREEN && packageHasSourceDir(aodSrcDir)) {
+    if (aodSrcDir && Number(CURRENT_SOURCE_SCREEN) === Number(screen) && packageHasSourceDir(aodSrcDir)) {
       return { value: aodSrcDir.replace(/\//g, "\\").replace(/\\+$/, ""), folderId: "" };
     }
     const aodId = stripAodSuffix(String(style?.aodFontId || "").trim());
@@ -844,15 +844,36 @@ export function buildCorosConfig({
     return hit ? hit[1].trim() : null;
   };
   const sourceExistingFileValue = (key) => {
-    if (!importSrc || srcScreen !== s) return "";
+    if (!importSrc) return "";
     const value = sourceTextValue(key);
     if (!value) return "";
     const rel = value.replace(/\\/g, "/").replace(/^\.?\//, "");
+    if (!rel) return "";
+    if (srcScreen === s) {
+      if (templateFonts?.available instanceof Set) {
+        const full = `watchface_${s}x${s}/${rel}`;
+        if (!templateFonts.available.has(full) && ![...templateFonts.available].some((name) => name.startsWith(`${full}/`))) {
+          /* 设计源包根目录随包的源素材（recovered/group-*）会被 compile 复制/缩放到目标布局，
+             同屏同样可用；不再因为底包模板没列它就把源冒号/源字库判丢。 */
+          if (!packageHasSourceFile(rel) && !packageHasSourceDir(rel)
+            && ![...CURRENT_PACKAGE_EXTRA_FILES].some((name) => name.startsWith(`${rel}/`))) return "";
+        }
+      }
+      return value;
+    }
+    /* R2：跨分辨率也保留源素材（240→390 冒号/图标/语言字库）——
+       只要设计包根目录带着这份文件/目录，copy 循环会按目标比例重采样并放进目标布局。 */
+    if (packageHasSourceFile(rel) || packageHasSourceDir(rel)
+      || [...CURRENT_PACKAGE_EXTRA_FILES].some((name) => name.startsWith(`${rel}/`))) return value;
     if (templateFonts?.available instanceof Set) {
       const full = `watchface_${s}x${s}/${rel}`;
-      if (!templateFonts.available.has(full) && ![...templateFonts.available].some((name) => name.startsWith(`${full}/`))) return "";
+      if (templateFonts.available.has(full) || [...templateFonts.available].some((name) => name.startsWith(`${full}/`))) return value;
+      /* 底包是源分辨率归档（240→390）时，源布局里的元素会被 copy 阶段按比例搬到目标布局。 */
+      const sourceFull = srcScreen > 0 ? `watchface_${srcScreen}x${srcScreen}/${rel}` : "";
+      if (sourceFull && (templateFonts.available.has(sourceFull)
+        || [...templateFonts.available].some((name) => name.startsWith(`${sourceFull}/`)))) return value;
     }
-    return value;
+    return "";
   };
   /** 把母版坐标的盒子换成"相对控件原点"的（没有原点就是原样）。 */
   const controlBox = (box) => (!origin800.x && !origin800.y
@@ -1149,8 +1170,9 @@ export function buildCorosConfig({
       /* FX-1520q：源包若是 selectable 控件槽家族，键名要带 control_ 前缀（没有 _font_color）。 */
       const prefix = `${family === "control" ? "control_" : ""}${lang === "english" ? "english" : lang}`;
       const fontValue = typeof fontFor === "function" ? fontFor(lang) : fontFor;
-      /* FX-1191：标签字模扩过边 ⇒ 锚定侧把 rect 补回去，字形墨迹落点不变。 */
-      const pad = padForFontValue(fontValue, fontPad);
+      /* INK-031247 R2：所有动态字模都是固定边界精灵（格内裁切效果），不再扩格，
+       因此 rect / `_pos` 一律不做旧 `fontPad` 补偿。 */
+      const pad = 0;
       /* FX-1520u：源包逐语言各写一份 rect / 颜色 ⇒ 有就照抄（以前所有语言共用主语言那一份）。 */
       /* FX-1520x：plain 与 control 两族各有自己的逐语言 rect/颜色，按本组件族取。 */
       const rectTable = family === "control" && langStyle?.langRectsControl && typeof langStyle.langRectsControl === "object"
@@ -1201,8 +1223,12 @@ export function buildCorosConfig({
       }
       /* FX-2627：导入源包同屏的 AOD 日期语言字库（例如 416 AOD 用 recovered/group-28..36）
          源 config 已有且文件在包里时保留源目录，不用亮屏字库目录覆盖。 */
-      const finalFontValue = aod && importSrc && srcScreen === s && srcFontVal
-        ? (sourceExistingFileValue(fontKey) || fontValue)
+      const sourceFontKeep = importSrc && srcFontVal ? sourceExistingFileValue(fontKey) : "";
+      /* R2：源语言字库目录（recovered/group-*）存在时，亮屏/AOD、同屏/跨屏都保留；
+         只有用户明确换了生成字库（studio\f_* / studio\zipfont_*）才让新字库接管。 */
+      const generatedCustomFont = /^studio\\(?:f_|zipfont_)/i.test(String(fontValue || ""));
+      const finalFontValue = sourceFontKeep && (aod || !generatedCustomFont)
+        ? sourceFontKeep
         : fontValue;
       emit(`${prefix}_date_${corosPart}_font`, finalFontValue);
       /* FX-1520s：control 家族的**日期**确实有 `_font_color` 字段（fields.mjs 1244/1276/1308…），
@@ -1276,17 +1302,15 @@ export function buildCorosConfig({
     const align = alignOf(style);
     const px = screen / 800;
     const boxPx = boxPxOf(box, px);
-    /* FX-1191：时间字模可以**扩边**（描边/阴影/发光要空间）——
-       每个数字槽都有自己的 `_pos`，所以把每个槽的坐标各减一个扩边量，
-       可见墨迹的落点就与不扩边时**逐像素一致**，字距也不会被撑开。
-       CorosLink 因为把所有数字当固定精灵（扩边=改字距）才只能裁切；这里不必。 */
-    const effectPad = padForFontValue(font.value, fontPad);
+    /* INK-031247 R2：时间字模与所有动态字模一样是固定边界精灵 —— 描边/阴影/发光
+       已经由 GlyphEngine 在帧内裁切（`watchfaceLayerRequiresFixedSpriteBounds`），
+       不再扩格、不再把每个槽位坐标减 effectPad。槽宽 = 字模 PNG 宽。 */
+    const effectPad = 0;
     /* FX-1177：**CorosLink 的口径**（buildSeparateTimeOverrides :4766-4778）——
        槽宽 = 字模 PNG 宽（不再按盒宽夹紧），整块在盒内居中，y 也居中。
-       旧实现把格宽夹到 box/slots，盒子一窄就挤压字距，与表上对不上。
-       扩边量不计入槽宽：槽宽永远是**墨迹格子**的宽。 */
-    const cellW = metric && metric.w > 0 ? Math.max(1, metric.w - effectPad * 2) : Math.max(1, boxPx.w / slots);
-    const cellH = metric && metric.h > 0 ? Math.max(1, metric.h - effectPad * 2) : Math.max(1, boxPx.h);
+       旧实现把格宽夹到 box/slots，盒子一窄就挤压字距，与表上对不上。 */
+    const cellW = metric && metric.w > 0 ? Math.max(1, metric.w) : Math.max(1, boxPx.w / slots);
+    const cellH = metric && metric.h > 0 ? Math.max(1, metric.h) : Math.max(1, boxPx.h);
     /* FX-1690（站长 2026-11-27：「用户网页上制作，安装出来完全不一样；时间布局全不一」）：
        时分合一那一层必须**给冒号留一条 gutter** —— 与预览 `colonGutter()` 同一算式
        （`max(2, round(格高 × 0.16))`）。固件把 `colon_icon` 夹在「时·低位右缘」与
@@ -1361,9 +1385,11 @@ export function buildCorosConfig({
        没有源键才不凭空补空键（CorosLink 只改被编辑的键）。 */
     const colonKeep = sourceExistingFileValue("colon_icon");
     const colonAllowed = !importSrc || sourceHasKey("colon_icon");
+    /* R2：源包有真实冒号素材时，无论 hideColon 与否都保留源图（跨屏也保留，
+       copy 循环负责按目标分辨率缩放），不再被模板/空值覆盖。 */
+    if (part === "hourMinute" && colonKeep) emit("colon_icon", colonKeep);
     if (part === "hourMinute" && b.hideColon === true) {
-      if (colonKeep) emit("colon_icon", colonKeep);
-      else if (colonAllowed) emit("colon_icon", "");
+      if (!colonKeep && colonAllowed) emit("colon_icon", "");
     }
     /* FX-1339：时分拆成两层时，固件冒号也关掉；独立冒号层会烘进背景。 */
     if ((part === "hours" || part === "minutes") && b.hideColon === true) {
@@ -1384,7 +1410,9 @@ export function buildCorosConfig({
     /* FX-1967（站长 2026-12-04）：时间层十位/个位在源包里常是**两套字库**。
        目标屏与源包同分辨率时，直接写回源目录（`recovered\group-26/27`），不再重烘
        成 `studio\f_c_time_*` —— 字形与源包逐字节一致；不同分辨率才退回重烘。 */
-    const sourceSlotDirs = !aod && importSrc && Number(importSrc.screen) === Number(screen)
+    /* R2：AOD 也有自己的十位/个位源字库（ImportCorosPackage 的 addAod 已按 AODconfig 记进
+       override.style.slotFontDirs）；不再限定亮屏，否则息屏低位会退回高位那套 3 帧目录。 */
+    const sourceSlotDirs = importSrc && Number(importSrc.screen) === Number(screen)
       && style?.slotFontDirs && typeof style.slotFontDirs === "object"
       ? style.slotFontDirs
       : null;
@@ -1396,8 +1424,8 @@ export function buildCorosConfig({
       /* FX-1191：槽位 = 墨迹格子的左上角；扩过边的帧再往左上挪回扩边量。 */
       const x = hasExplicit
         ? posFloor(Math.round(Number(explicit.x) * px + index * trackingPx))
-        : posFloor(Math.round(startX + index * (cellW + trackingPx) + shifted - effectPad));
-      const y = hasExplicit ? posFloor(Math.round(Number(explicit.y) * px)) : posFloor(Math.round(startY - effectPad));
+        : posFloor(Math.round(startX + index * (cellW + trackingPx) + shifted));
+      const y = hasExplicit ? posFloor(Math.round(Number(explicit.y) * px)) : posFloor(Math.round(startY));
       emit(`${key}_pos`, `{${x},${y}}`);
       /* FX-1967：同分辨率 + 源包有这套字库 ⇒ 原目录直出（同一层 high/low 可以各写各的）。
          不同分辨率则引用浏览器按槽位烘出来的 `<fontId>__high|__low`（两套源字模不会串）。 */
@@ -1476,7 +1504,8 @@ export function buildCorosConfig({
       /* FX-2622：语言字模目录（recovered/group-17…）随设计包根目录带来时，同分辨率直接写源目录；
          否则会因为没有 assets/fonts 帧而掉回内置 df_week。 */
       const langSrcDir = String(entry?.sourceDir || "").trim();
-      if (langSrcDir && CURRENT_SOURCE_SCREEN > 0 && Number(s) === CURRENT_SOURCE_SCREEN && packageHasSourceDir(langSrcDir)) {
+      if (langSrcDir && packageHasSourceDir(langSrcDir)) {
+        /* 同屏直接引用；跨屏时 copy 循环会把设计包根目录的源语言字库按目标分辨率重采样到目标布局。 */
         return langSrcDir.replace(/\//g, "\\").replace(/\\+$/, "");
       }
       const id = String(entry?.id || "").trim();
@@ -3027,11 +3056,12 @@ export function preserveAodSourceKeySet(generatedText, sourceText, { allowExtra 
   return `${out.map((item) => `[${item.key}]=${item.value}`).join("\n")}\n`;
 }
 
-export function mergeUnmodeledSourceKeys(text, sourceConfig, { screen = 0, aod = false, warnings = [], hasAsset = null, hasAssetDir = null } = {}) {
+export function mergeUnmodeledSourceKeys(text, sourceConfig, { screen = 0, aod = false, warnings = [], hasAsset = null, hasAssetDir = null, dropKeys = [] } = {}) {
   const src = sourceConfig && typeof sourceConfig === "object" ? sourceConfig : null;
   if (!src) return String(text || "");
   const raw = aod ? String(src.aodText || "") : String(src.text || "");
   const keys = new Set(Array.isArray(src.unmodeled) ? src.unmodeled.map(String) : []);
+  const dropped = new Set(Array.isArray(dropKeys) ? dropKeys.map(String) : []);
   if (!raw || !keys.size) return String(text || "");
   const existing = new Set(parseConfigLines(text).map((item) => item.key));
   const sourceScreen = Number(src.screen) || 0;
@@ -3055,7 +3085,7 @@ export function mergeUnmodeledSourceKeys(text, sourceConfig, { screen = 0, aod =
      而编译固定写 `rect_control1_pos={0,0}` ⇒ 透传前先把原点加回去。 */
   const controlOrigin = src.controlOrigin && typeof src.controlOrigin === "object" ? src.controlOrigin : null;
   for (const item of parseConfigLines(raw)) {
-    if (!keys.has(item.key) || existing.has(item.key)) continue;
+    if (!keys.has(item.key) || existing.has(item.key) || dropped.has(item.key)) continue;
     if (!item.value || item.value.startsWith("#")) continue;
     if (staleArcCut && /^arc_cut_icon(?:_pos)?$/.test(item.key)) continue;
     let value = item.value;
@@ -3291,12 +3321,21 @@ export function animationEntriesForLayout(design, layout, screen) {
  */
 export function controlColonFallback(design, screen, templateFonts) {
   if (templateFonts?.colonIcon) return null;
-  /* FX-2622：源包本来就有值冒号图标（且设计包根目录带着它）时保留源图，
-     不再生成默认的两个圆点覆盖掉设计稿的真实样式。 */
-  if (design?.importMeta?.sourceConfig && Number(design.importMeta.sourceConfig.screen) === Number(screen)) {
-    const m = /^\s*\[control_colon_icon\]\s*=\s*(.+?)\s*$/m.exec(String(design.importMeta.sourceConfig.text || ""));
-    const raw = m ? String(m[1] || "").trim() : "";
-    if (raw && packageHasSourceFile(raw)) return null;
+  /* FX-2622 / R2：源包本来就有值冒号图标（设计包根目录带着它）时保留源图，
+     不再生成默认的两个圆点覆盖掉设计稿的真实样式。跨分辨率同样成立：
+     随包源图会在 copy 循环里按目标比例重采样，config 保持源相对路径。 */
+  if (design?.importMeta?.sourceConfig) {
+    /* R3：源 config 显式写了 `[control_colon_icon]=`（空值）表示源表盘本就没有冒号图标
+       （常见：冒号已烘进 background.png，或该控件槽本来不显示冒号）——不能自绘一个补上。
+       源包有非空值也保留源图（R2 行为）；只有键完全不存在才允许模板/默认冒号兜底。 */
+    const m = /^\s*\[control_colon_icon\]\s*=(.*)$/m.exec(String(design.importMeta.sourceConfig.text || ""));
+    if (m) {
+      const raw = String(m[1] || "").trim();
+      if (!raw) return null;
+      const rel = raw.replace(/\\/g, "/").replace(/^\.?\//, "");
+      if (rel && (packageHasSourceFile(rel) || packageHasSourceDir(rel)
+        || [...CURRENT_PACKAGE_EXTRA_FILES].some((name) => name.startsWith(`${rel}/`)))) return null;
+    }
   }
   const slot = (design?.components || []).find((component) => {
     if (!component || component.type !== "number") return false;
@@ -4894,11 +4933,11 @@ function compileDesignPackageToCorosBody(input = {}) {
       keepTemplateKeys: keepSourceThmbTemplate ? ["watchface_thmb_icon"] : [],
       keepBlankTemplateElements: Boolean(input.baseZipBytes && design?.importMeta?.sourceConfig && Number(design.importMeta.sourceConfig.screen) === screen),
     }),
-    sourceConfig, { ...mergeOpts, screen },
+    sourceConfig, { ...mergeOpts, screen, dropKeys: assetDropKeys },
   ), sourceConfig?.text || ""), sourceConfig?.text || "", { layoutName: layout, baseNames: baseNameSet, fonts: parsed.fonts }), { layoutName: layout, baseNames: baseNameSet, fonts: parsed.fonts });
   const cfg800Text = verbatimTarget800 || mergeUnmodeledSourceKeys(
     mergeTemplateConfig(readBaseConfigText(input.baseZipBytes, "watchface_800x800"), cfg800.text, mergeAssetOptions),
-    sourceConfig, { ...mergeOpts, screen: 800 },
+    sourceConfig, { ...mergeOpts, screen: 800, dropKeys: assetDropKeys },
   );
   const cfgAodTargetText = verbatimAodTarget || (cfgAodTarget
     ? sanitizeDanglingFontRefs(preserveAodSourceKeySet(
@@ -4907,7 +4946,7 @@ function compileDesignPackageToCorosBody(input = {}) {
           ...mergeAssetOptions,
           keepBlankTemplateElements: Boolean(input.baseZipBytes && design?.importMeta?.sourceConfig && Number(design.importMeta.sourceConfig.screen) === screen),
         }),
-        sourceConfig, { ...mergeOpts, screen, aod: true },
+        sourceConfig, { ...mergeOpts, screen, aod: true, dropKeys: assetDropKeys },
       ),
       readBaseConfigText(input.baseZipBytes, layout, "AODconfig.txt"),
       /* FX-1724：导入稿的 `modeOverrides.aod` 代表「源包本来就有一套息屏」，
@@ -5055,8 +5094,71 @@ function compileDesignPackageToCorosBody(input = {}) {
           if (scaled) data = scaled;
         } catch { /* 单张缩放失败就按原图落盘（几何已缩放，只是像素偏大/偏小） */ }
       }
+      /* 跨屏时 800 布局也要按 800/源屏缩放；同屏保持原数据（历史行为不变）。 */
+      let data800 = data;
+      if (artScale > 0 && passthroughNames.has(name)) {
+        try {
+          const scaled800 = scalePngBy(Buffer.from(e.data), 800 / sourceScreen);
+          if (scaled800) data800 = scaled800;
+        } catch { /* 单张缩放失败就按原图落盘 */ }
+      }
       if (inTarget) byName.set(`${layout}/${name}`, { name: `${layout}/${name}`, data });
-      if (in800) byName.set(`watchface_800x800/${name}`, { name: `watchface_800x800/${name}`, data });
+      if (in800) byName.set(`watchface_800x800/${name}`, { name: `watchface_800x800/${name}`, data: data800 });
+    }
+    /* R2：跨分辨率（240→390）源包布局里被源 config 引用的真实素材 ——
+       源冒号 colon_icon / control_colon_icon / sunriseset_colon_icon、星期/月份语言字库目录、
+       状态图标等 —— 按目标比例重采样并写进目标布局 + 800 布局，config 保留源相对路径。
+       这些目录在旧链里只按同屏复制，跨屏会悬空/被模板/自绘圆点覆盖。 */
+    const sourceScreenDir = sourceScreen > 0 ? `watchface_${sourceScreen}x${sourceScreen}` : "";
+    if (sourceScreenDir && sourceScreenDir !== layout && input.baseZipBytes) {
+      const sourceEntries = readZipEntries(Buffer.from(input.baseZipBytes))
+        .filter((entry) => !entry.name.endsWith("/") && String(entry.name).startsWith(`${sourceScreenDir}/`));
+      const sourceNameSet = new Set(sourceEntries.map((entry) => String(entry.name)));
+      const wantedRels = new Set();
+      const addWanted = (rawValue) => {
+        const raw = String(rawValue || "").trim();
+        if (!raw || raw.startsWith("0x") || raw.startsWith("{") || /^[#\d.\-]+$/.test(raw)) return;
+        const rel = raw.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/^\/+/, "");
+        if (!rel || rel.includes("..")) return;
+        if (sourceNameSet.has(`${sourceScreenDir}/${rel}`)
+          || sourceEntries.some((entry) => String(entry.name).startsWith(`${sourceScreenDir}/${rel}/`))) {
+          wantedRels.add(rel);
+        }
+      };
+      const srcMeta = design?.importMeta?.sourceConfig || {};
+      for (const text of [srcMeta.text, srcMeta.aodText]) {
+        for (const line of String(text || "").split(/\r?\n/)) {
+          const match = line.match(/^\s*\[([^\]]+)\]\s*=\s*(.*)$/);
+          if (match) addWanted(match[2]);
+        }
+      }
+      if (wantedRels.size) {
+        const targetFactor = screen / sourceScreen;
+        const previewFactor = 800 / sourceScreen;
+        const reserved = new Set(["config.txt", "AODconfig.txt", "thmb.png", "background.png", "AODbg.png", "Fg.png", "watchface_customize.png"]);
+        const matchesWanted = (rel) => [...wantedRels].some((wanted) => rel === wanted || rel.startsWith(`${wanted}/`));
+        for (const entry of sourceEntries) {
+          const rel = String(entry.name).slice(sourceScreenDir.length + 1);
+          if (reserved.has(rel) || !/\.png$/i.test(rel) || !matchesWanted(rel)) continue;
+          const sourceData = Buffer.from(entry.data);
+          let targetData = sourceData;
+          let previewData = sourceData;
+          try {
+            const scaledTarget = scalePngBy(sourceData, targetFactor);
+            if (scaledTarget) targetData = scaledTarget;
+          } catch { /* 缩放失败按原图 */ }
+          try {
+            const scaledPreview = scalePngBy(sourceData, previewFactor);
+            if (scaledPreview) previewData = scaledPreview;
+          } catch { /* 缩放失败按原图 */ }
+          if (!byName.has(`${layout}/${rel}`)) {
+            byName.set(`${layout}/${rel}`, { name: `${layout}/${rel}`, data: targetData });
+          }
+          if (!byName.has(`watchface_800x800/${rel}`)) {
+            byName.set(`watchface_800x800/${rel}`, { name: `watchface_800x800/${rel}`, data: previewData });
+          }
+        }
+      }
     }
   } catch { /* 解不开设计包时主链会更早失败，这里不重复报 */ }
   /* FX-2626 / FX-2627：直出稿与「有源模板底包的编辑稿」不生成源包没有、也没被 config 引用的

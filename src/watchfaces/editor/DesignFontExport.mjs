@@ -22,11 +22,25 @@ import { WATCH_LANGUAGE_NAMES, WATCH_MONTH_LABELS, WATCH_WEEKDAY_LABELS, watchfa
 import { DEFAULT_DATE_LANGUAGE } from "./DateLanguageDefaults.mjs";
 import { drawBatteryLevel } from "./DesignRenderIcons.mjs";
 import { clampIconScale } from "./IconSlot.mjs";
-import { cellSizeFromInk, digitInkBox, drawInkCentered, labelInkBox } from "./GlyphGeometry.mjs";
-import { DEFAULT_FONT_FAMILY, normalizeItalicAngle, shearOffsets } from "./DesignRenderText.mjs";
-import { effectPadding, hasEffects } from "./DesignRenderEffects.mjs";
+import { DEFAULT_FONT_FAMILY } from "./DesignRenderText.mjs";
+import {
+  hasEffects,
+  toReferenceEffectStack,
+  toReferenceStrokeStack,
+} from "./DesignRenderEffects.mjs";
+import {
+  GLYPH_ENGINE_SOURCE,
+  decorateGlyphCanvas,
+  fixedMetricDigitCanvasForStyle,
+  labelSpriteCanvasSizeForStyle,
+  renderDigitSpriteCanvas,
+  renderLabelSpriteCanvas,
+  resolveWatchfaceComponentTypography,
+} from "./GlyphEngine.mjs";
 /* FX-1273：字库渲染也要认三类层（投影成组件，幂等）。 */
 import { withProjectedLayers } from "./DesignLayerModel.mjs";
+
+export { GLYPH_ENGINE_SOURCE };
 
 export const DIGIT_GLYPHS = "0123456789";
 
@@ -230,80 +244,79 @@ export function hardenSmallGlyphAlpha(canvas, { cutoff = 128 } = {}) {
 }
 
 /**
- * 把一组文字渲染成 PNG 帧（**CorosLink 的格子规则**）。
- * 格宽/格高 = ceil(整组墨迹 / 0.96) + 2；每个字按自己的墨迹盒在格内居中。
- * 旧算法用「推进宽 + 4 / 字号×1.25 / 左对齐基线」—— 与固件贴图不是一套几何，
- * 这就是「编辑器里一个样、表上另一个样」的根因（见 GlyphGeometry.mjs 头注）。
+ * INK-031247 R2：字模渲染统一走 `GlyphEngine.mjs`（CorosLink 0.2.0-clink.12 移植）。
+ *
+ * - 数字：`fixedMetricDigitCanvas` —— 目标字号墨迹定下限，母版格 × nativeScale 取整；
+ * - 星期/月份：`sharedLabelFontSize` 把每种语言的整组标签按 `width×0.96 / height×0.96`
+ *   适配到同一格；不再自己按单字墨迹算格；
+ * - 效果：`renderWatchfaceCanvasDecorations`（描边 → 外阴影 → 实体 → 内阴影）。
+ *   所有动态字模层都是固定边界层（`watchfaceLayerRequiresFixedSpriteBounds`），
+ *   `includePadding` 恒为 false —— 不扩格、不改坐标、不再缩字形迁就旧 pad。
+ * - `italicAngle` 是产品独有扩展：仅非 0 时才额外留斜切边距（见 GlyphEngine）。
  */
-function renderFrameSet(texts, { family, weight = 700, fontStyle = "normal", italicAngle = 0, fontSize, color, letterSpacing = 0, effects = null, effectScale = 1, pad = 0, verticalShearPad = false, fitToCell = false }) {
-  const size = Math.max(8, Math.round(Number(fontSize) || 40));
-  const measure = document.createElement("canvas").getContext("2d");
-  if (!measure) throw new Error("这个浏览器拿不到 2D 画布，无法导出字体。");
-  const face = { fontFamily: family, fontWeight: weight, fontStyle, italicAngle, fontSize: size };
-  const numeric = texts.every((text) => /^\d$/.test(String(text)));
-  /* FX-1671：格子宽按**未斜切**的墨迹算；斜切只加对称内边距（shearPad），
-     由调用方把 `pad` 报给编译，时间槽的 `_pos` 减回去 ⇒ 字距不被撑开。 */
-  const familyInk = numeric ? digitInkBox(measure, face, { expandItalic: false }) : labelInkBox(measure, face, texts, { expandItalic: false });
-  const base = cellSizeFromInk(familyInk);
-  const shear = shearOffsets(italicAngle, familyInk.ascent, familyInk.descent);
-  const shearPad = Math.ceil(Math.max(0, shear.left, shear.right));
-  /* FX-1999：步数 / 心率 / 电量 / 日期 / 控件槽的数字**不能扩边**（固件按帧宽排字，
-     一扩字距就散），但以前「不扩边」= 直接把效果裁掉：描边/发光一厚，整个格子被
-     填满，表上看到的是黑块/蓝块甚至什么都没有（站长真机：日期/心率/控件槽不显示）。
-     现在对这类数字**按格子缩放字形**：帧宽一格都不变（字距不变），把字形缩小到
-     「墨迹 + 效果」正好塞进原格子 —— 效果完整、填充不被盖掉。时间仍走扩边 + `_pos`
-     补偿，日期星期/月份标签仍走扩边 + rect 补偿。 */
-  const requestedPad = Math.max(0, Math.round(Number(pad) || 0));
-  let effectPad = requestedPad;
-  let drawFace = face;
-  let drawInk = familyInk;
-  let drawEffectScale = effectScale;
-  if (fitToCell && requestedPad > 0) {
-    /* 缩到「原格子 / (原格子 + 2×效果扩边)」；高度也一起夹，避免上下被裁。 */
-    const shrink = Math.min(1,
-      base.width / (base.width + requestedPad * 2),
-      base.height / (base.height + requestedPad * 2));
-    if (shrink < 0.995) {
-      const smallSize = Math.max(8, Math.round(size * shrink));
-      drawFace = { ...face, fontSize: smallSize };
-      drawInk = numeric
-        ? digitInkBox(measure, drawFace, { expandItalic: false })
-        : labelInkBox(measure, drawFace, texts, { expandItalic: false });
-      /* 效果按同一个比例缩，才能在原格子里放得下。 */
-      drawEffectScale = effectScale * shrink;
-      effectPad = 0;
-    }
+function renderFrameSet(texts, { family, style, kind = "digits", fontSize, nativeScale = 1, color, labels = null }) {
+  const resolvedTypography = resolveWatchfaceComponentTypography({}, style);
+  const masterSize = Math.max(8, Math.round(Number(fontSize) || 40));
+  const k = Number(nativeScale) > 0 ? Number(nativeScale) : 1;
+  const caption = kind === "ampm";
+  const effectiveSize = caption ? Math.max(8, Math.round(masterSize * 0.5)) : masterSize;
+  let cell;
+  if (kind === "labels" || caption) {
+    const group = Array.isArray(labels) && labels.length ? labels : texts;
+    cell = labelSpriteCanvasSizeForStyle(group, style, effectiveSize, family, {}, k);
+  } else {
+    cell = fixedMetricDigitCanvasForStyle(style, effectiveSize, family, {}, k);
   }
-  const padX = effectPad + shearPad;
-  /* 时间槽的 `pad` 是一个数（编译同时从宽/高里减）；其余数字没有这层补偿，
-     高度只留效果内边距，避免把图标槽撑大。 */
-  const padY = verticalShearPad ? padX : effectPad;
-  const cell = { width: base.width + padX * 2, height: base.height + padY * 2 };
-  const spacing = numeric ? 0 : size * Math.max(-0.35, Math.min(0.25, Number(letterSpacing) || 0));
+  if (!cell) throw new Error("这个浏览器拿不到 2D 画布，无法导出字体。");
+  const width = Math.max(1, Math.round(Number(cell.width) || 1));
+  const height = Math.max(1, Math.round(Number(cell.height) || 1));
+  const strokes = caption ? [] : toReferenceStrokeStack(style);
+  const effects = caption ? [] : toReferenceEffectStack(style);
+  const syntheticItalicAngle = Number(style?.italicAngle) || 0;
+  const exactSize = kind === "labels"
+    ? effectiveSize * k
+    : (Number(cell.fontSize) > 0 ? Number(cell.fontSize) : effectiveSize * k);
   const frames = [];
-  texts.forEach((text, index) => {
-    const canvas = document.createElement("canvas");
-    canvas.width = cell.width;
-    canvas.height = cell.height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("这个浏览器拿不到 2D 画布，无法导出字体。");
-    ctx.clearRect(0, 0, cell.width, cell.height);
-    drawInkCentered(ctx, text, cell, drawFace, hexColor(color), {
-      letterSpacing: spacing,
-      familyInk: drawInk,
-      effects,
-      effectScale: drawEffectScale,
-    });
-    /* FX-2003：步数 / 心率 / 控件槽这类小数字收硬边（带描边/发光的保留柔边）。 */
-    if (numeric && !(effects && hasEffects(effects)) && drawFace.fontSize <= 32) {
-      hardenSmallGlyphAlpha(canvas, { cutoff: Number(drawFace.fontWeight) >= 600 ? 128 : 96 });
+  for (let index = 0; index < texts.length; index += 1) {
+    const text = String(texts[index]);
+    const sprite = kind === "labels" || caption
+      ? renderLabelSpriteCanvas(
+        text,
+        width,
+        height,
+        family,
+        hexColor(color),
+        resolvedTypography,
+        caption ? texts : (labels || texts),
+        exactSize,
+        { syntheticItalicAngle, skipDataUrl: Boolean(strokes.length || effects.length) }
+      )
+      : renderDigitSpriteCanvas(
+        text,
+        width,
+        height,
+        family,
+        hexColor(color),
+        resolvedTypography,
+        exactSize,
+        { syntheticItalicAngle, skipDataUrl: Boolean(strokes.length || effects.length) }
+      );
+    let canvas = sprite.canvas;
+    let dataUrl = typeof sprite.dataUrl === "string" ? sprite.dataUrl : "";
+    if (strokes.length || effects.length) {
+      canvas = decorateGlyphCanvas(canvas, strokes, effects, k, false).canvas;
+      dataUrl = "";
     }
+    if (!dataUrl) dataUrl = canvas.toDataURL("image/png");
+    /* 同步渲染循环里 GC 不会跑：逐帧释放画布 backing store，避免画布总数把后面的帧挤到软件光栅化（±1 舍入差）。 */
+    try { if (canvas && canvas !== sprite.canvas) { canvas.width = 1; canvas.height = 1; } } catch {}
+    try { if (sprite.canvas) { sprite.canvas.width = 1; sprite.canvas.height = 1; } } catch {}
     frames.push({
       name: `${String(index).padStart(2, "0")}.png`,
-      dataUrl: canvas.toDataURL("image/png"),
+      dataUrl,
     });
-  });
-  return { frames, shearPad };
+  }
+  return { frames, cell: { width, height }, shearPad: 0, pad: 0 };
 }
 
 /**
@@ -422,7 +435,9 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
     const defaults = DESIGN_TYPE_DEFAULTS[component.type] || { style: {} };
     const style = { ...(defaults.style || {}), ...(component.style || {}) };
     const binding = { ...(defaults.binding || {}), ...(component.binding || {}) };
-    const fontSize = (Number(style.fontSize) || 40) * k;
+    /* 字号口径：`style.fontSize` 永远是 800 母版 px；目标屏缩放由 GlyphEngine
+       的 `nativeScale` 负责（母版格 × nativeScale 取整），不再预乘 k 后重新量墨迹。 */
+    const fontSize = Number(style.fontSize) || 40;
     const language = String(component?.binding?.language || DEFAULT_DATE_LANGUAGE);
     /* FX-1192：官方字体是**现成 PNG**，不再走浏览器栅格化。
        帧由 `ensureOfficialFonts()` 先按目标分辨率归一化好，这里只负责把它们
@@ -503,20 +518,7 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
       if (seen.has(id)) return;
       seen.add(id);
       try {
-        const renderSize = kind === "ampm" ? Math.max(8, fontSize * 0.5) : fontSize;
-        const effectScale = renderSize / (Number(style.fontSize) || 40);
-        /* FX-1191 / FX-2000：扩边策略 ——
-           · 时间数字：每个槽位有独立 `_pos` ⇒ 可以扩边并在编译期把坐标减回去；
-           · 星期/月份标签：一张图贴在一个 rect 里 ⇒ 扩边 + rect 锚点补偿；
-           · 其它数字（步数/心率/电量/日期/控件槽）：固件按帧宽排槽 ⇒ **不扩边**，
-             改为把字形按效果扩边量缩进原格子（`fitToCell`），效果完整、字距不变；
-           · AM/PM：固件图标对，不画效果。 */
-        const effectPad = hasEffects(style) ? Math.ceil(effectPadding(style) * effectScale) : 0;
-        /* FX-1999：数字也要把扩边量传进去 —— 时间用它扩边 + `_pos` 补偿；
-           其余数字用它**把字形缩进原格子**（fitToCell），否则效果会被裁成实心块。 */
-        const pad = kind === "ampm" ? 0 : effectPad;
         let frames;
-        let shearPad = 0;
         if (kind === "battery") {
           /* FX-2675：自定义电量 12 帧（单图自动生成 / 12 张序列帧）已由调用方按目标屏归一化好，
              这里直接铺成 12 帧，与网页端「导入 12 帧 / 固定图标」同一条编译通道。 */
@@ -540,38 +542,27 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
             });
           }
         } else {
-          const fontAngle = normalizeItalicAngle(style.italicAngle);
+          const labels = kind === "week" || kind === "month"
+            ? localeLabels(kind, labelLanguage, String(style.labelStyle || "upper"))
+            : null;
           const rendered = renderFrameSet(
-            /* FX-1176：AM/PM 是固件原生图标对（00=AM / 01=PM），
-               用**半个字号**画，和背景里原来那行小字的视觉大小一致。 */
+            /* FX-1176：AM/PM 是固件原生图标对（00=AM / 01=PM），用半个字号画。 */
             kind === "ampm" ? ["AM", "PM"]
-              : kind === "digits" ? [...DIGIT_GLYPHS] : localeLabels(kind, labelLanguage, String(style.labelStyle || "upper")),
+              : kind === "digits" ? [...DIGIT_GLYPHS] : labels,
             {
               family,
-              weight: style.fontWeight,
-              fontStyle: fontAngle !== 0 ? "normal" : style.fontStyle,
-              italicAngle: fontAngle,
-              fontSize: renderSize,
+              style,
+              kind: kind === "ampm" ? "ampm" : kind === "digits" ? "digits" : "labels",
+              fontSize,
+              nativeScale: k,
               color: style.color,
-              letterSpacing: style.letterSpacing,
-              effects: kind === "ampm" ? null : style,
-              effectScale,
-              pad,
-              verticalShearPad: kind === "digits" && component.type === "time",
-              /* FX-1999：非时间数字不扩边，改为把字形缩进原格子（效果不再被裁成实心块）。 */
-              fitToCell: kind === "digits" && component.type !== "time",
+              labels,
             });
           frames = rendered.frames;
-          shearPad = rendered.shearPad;
         }
-        /* FX-1671：时间 / 星期月份把斜切内边距一并报给编译（`_pos`/rect 反向补偿），
-           其它数字按帧宽排字，不报 pad（帧宽就是它的推进宽）。 */
-        const padOut = kind === "battery" || kind === "ampm"
-          ? 0
-          : kind === "digits"
-            ? (component.type === "time" ? pad + shearPad : 0)
-            : pad + shearPad;
-        fonts.push({ id, frames, pad: padOut });
+        /* R2：所有动态字模都是固定边界层，格子已经包含最终字形与效果（在格内裁切），
+           不再上报 pad，编译端也不得再对 rect / `_pos` 做任何补偿。 */
+        fonts.push({ id, frames, pad: 0 });
       } catch (error) {
         warnings.push(`${component.id}: 字库 ${id} 渲染失败：${error?.message || error}`);
       }

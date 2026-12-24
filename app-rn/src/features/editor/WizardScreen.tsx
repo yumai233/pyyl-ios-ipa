@@ -140,6 +140,7 @@ import {
   editorRenderScreenOf,
   isPureMovePatch,
   layerStateSignature,
+  hashText,
   paintedFrameKeyOf,
   resourceDigestOf,
   resolveDrawPlan,
@@ -453,6 +454,21 @@ export function WizardScreen() {
      也不会让重新进入时还残留「正在编译」。 */
   const installRunRef = useRef(0);
   const busyRef = useRef(false);
+  /* R3：异步字体应用的竞态锁/代次 —— 同图层旧字体下载完成时不得覆盖后来选的新字体。 */
+  const fontApplyBusyRef = useRef(false);
+  const fontApplySeqRef = useRef<Map<string, number>>(new Map());
+  const nextFontApplySeq = (layerId: string) => {
+    const next = (fontApplySeqRef.current.get(layerId) || 0) + 1;
+    fontApplySeqRef.current.set(layerId, next);
+    return next;
+  };
+  const compiledRevisionOf = (value: EditorDesign): string => {
+    try {
+      return `${String((value as any).updatedAt || '')}:${resourceDigestOf(value)}:${hashText(JSON.stringify(value))}`;
+    } catch {
+      return `${String((value as any).updatedAt || '')}:${resourceDigestOf(value)}`;
+    }
+  };
 
   const [design, setDesign] = useState<EditorDesign | null>(null);
   const [, setIconPaintTick] = useState(0);
@@ -589,7 +605,16 @@ export function WizardScreen() {
   const [busyStage, setBusyStage] = useState('');
   const [installed, setInstalled] = useState(false);
   const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
-  const [compiledBin, setCompiledBin] = useState<{bytes: Uint8Array; targetId: string; magic: string; sha256: string; packageZip?: Uint8Array} | null>(null);
+  const [compiledBin, setCompiledBin] = useState<{
+    bytes: Uint8Array;
+    targetId: string;
+    magic: string;
+    sha256: string;
+    /** R3/R4：当前修订的 COROS 成品归档 ZIP，只保留给安装/发布入口；设计源包仅供本地编辑。 */
+    archiveZip?: Uint8Array;
+    /** R3：本次编译对应的设计修订；设计再改后旧编译结果为过期，禁止复用。 */
+    revision?: string;
+  } | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [publishedUrl, setPublishedUrl] = useState('');
   const [shareOpen, setShareOpen] = useState(false);
@@ -2081,10 +2106,12 @@ export function WizardScreen() {
   });
 
   /* ---------------- 编译 / 导出 / 安装 / 发布 ---------------- */
-  const compileCurrent = async (model?: PublishModel | null): Promise<{bytes: Uint8Array; sha256: string; magic: string; packageZip?: Uint8Array}> => {
+  const compileCurrent = async (model?: PublishModel | null): Promise<{bytes: Uint8Array; sha256: string; magic: string; archiveZip?: Uint8Array; revision?: string}> => {
     if (!design) throw new Error('没有设计稿');
     const runId = installRunRef.current;
     const targetId = model?.targetId || design.targetId;
+    /* R3：先冻结本次编译对应的设计修订；正式发布动作前用它确认没有复用编辑前的旧包。 */
+    const revision = compiledRevisionOf(design);
     /* FX-2698：安装准备走统一的连续进度（普通界面只显示「安装中」，阶段名只留在内部埋点）。 */
     beginInstallProgress('prepare');
     setBusyStage('正在准备设计稿…');
@@ -2114,6 +2141,9 @@ export function WizardScreen() {
         if (stage) setBusyStage(stage);
         /* 阶段名只作内部日志；进度按真实阶段里程碑加权推进，不把技术文案显示给用户。 */
         advanceInstallProgress('compile', compileStageRatio(stage || '', numeric));
+      }, {
+        /* R3：编译时保留真实成品归档 ZIP；不能只留设计包或丢弃 archiveZip。 */
+        includeArchive: true,
       });
       if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
       advanceInstallProgress('save', 0);
@@ -2137,9 +2167,16 @@ export function WizardScreen() {
       if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
       advanceInstallProgress('save', 1);
       setCompilePercent(null);
-      setCompiledBin({bytes: result.bytes, targetId, magic: result.magic, sha256: result.sha256, packageZip: result.packageZip});
+      setCompiledBin({
+        bytes: result.bytes,
+        targetId,
+        magic: result.magic,
+        sha256: result.sha256,
+        archiveZip: result.archiveZip,
+        revision,
+      });
       if (model) setCompiledModel(model);
-      return result;
+      return {...result, revision};
     } catch (error) {
       if (runId === installRunRef.current) {
         hideDownloadProgress();
@@ -2169,6 +2206,7 @@ export function WizardScreen() {
       toast.show('先在画布上点一个文字元素，再上传字体', 'err');
       return;
     }
+    const uploadSeq = nextFontApplySeq(uploadTargetId);
     try {
       const [picked] = await pick({
         /* Android 的文档选择器对 UTI 不敏感；加 *.* 保证一定能打开，再按扩展名校验。
@@ -2223,8 +2261,11 @@ export function WizardScreen() {
       if (!liveLayers.some(layer => String(layer.id) === uploadTargetId)) {
         throw new Error('原目标元素已不存在，字体未应用');
       }
+      /* 原生字体加载也是异步的；回来时若该层已经换成别的字体，这次结果作废。 */
+      if (fontApplySeqRef.current.get(uploadTargetId) !== uploadSeq) return;
       /* 原生字体只服务 RN Text（字体库列表预览）；引擎画布/编译走同一份已存字节。 */
       const previewOk = await loadNativeFont(family, saved.filePath);
+      if (fontApplySeqRef.current.get(uploadTargetId) !== uploadSeq) return;
       patchLayer(
         uploadTarget,
         {
@@ -2274,7 +2315,9 @@ export function WizardScreen() {
       );
       return;
     }
+    const officialSeq = nextFontApplySeq(target);
     const frames = await readOfficialFontFrames(item.id);
+    if (fontApplySeqRef.current.get(target) !== officialSeq) return;
     if (!frames.ok) {
       toast.show(frames.message, 'err');
       return;
@@ -2334,6 +2377,8 @@ export function WizardScreen() {
       fontFile: undefined,
       fontId: item.id,
     } as any;
+    /* 官方字模帧读取是异步的：落地时作废该层仍在等待的旧开源/上传字体结果。 */
+    for (const tid of fontTargets) nextFontApplySeq(tid);
     for (const tid of fontTargets) patchLayer(tid, officialPatch, scope, true);
     toast.show(`已应用官方字模：${item.name || frames.name || ''}`, 'ok');
   };
@@ -2384,7 +2429,9 @@ export function WizardScreen() {
       toast.show('先在画布上点一个文字元素，再选字体', 'err');
       return;
     }
-    if (fontApplying) return;
+    if (fontApplying || fontApplyBusyRef.current) return;
+    fontApplyBusyRef.current = true;
+    const applySeq = nextFontApplySeq(targetId);
     setFontApplying(entry.id);
     setFontProgress(current => ({...current, [entry.id]: 0}));
     try {
@@ -2413,6 +2460,8 @@ export function WizardScreen() {
       if (!liveLayers.some(layer => String(layer.id) === targetId)) {
         throw new Error('原目标元素已不存在，字体未应用');
       }
+      /* R3：字体异步下载期间如果目标层又换了别的字体，这次旧结果必须丢弃，不能覆盖新字体。 */
+      if (fontApplySeqRef.current.get(targetId) !== applySeq) return;
       patchLayer(
         target,
         {fontFamily: entry.family, fontFile: entry.file, fontSource: 'open', officialFont: undefined, fontId: undefined},
@@ -2424,6 +2473,7 @@ export function WizardScreen() {
     } catch (e) {
       toast.show(e instanceof Error ? `字体加载失败：${e.message}` : '字体加载失败', 'err');
     } finally {
+      if (fontApplyBusyRef.current) fontApplyBusyRef.current = false;
       setFontApplying('');
       setFontProgress(current => {
         const next = {...current};
@@ -2583,18 +2633,21 @@ export function WizardScreen() {
     }
     setPublishing(true);
     try {
-      /* FX-2303：与完整编辑器统一走「设计源包直传」——本地编译时已生成 R01 设计包 ZIP，
-         上传的是它（服务器存源包、按机型映射、待审上架），不再上传成品 BIN。
-         旧 publish-bin 仅留给未升级的旧 APK。 */
+      /* R4：市场唯一附件 = 当前修订的 COROS 成品归档 ZIP（archiveZip）。
+         不上传设计源包/packageZip；成品归档也必须属于当前设计修订。 */
       if (!compiledBin) throw new Error('先点「确认，为…编译」');
-      if (!compiledBin.packageZip?.length) throw new Error('这次编译没有生成设计包，请重新编译一次再上传');
+      /* R3：防止编辑后复用旧修订 —— 编译结果必须属于当前这份设计稿。 */
+      if (compiledBin.revision && compiledBin.revision !== compiledRevisionOf(design)) {
+        throw new Error('表盘已修改，请重新编译后再上传');
+      }
+      if (!compiledBin.archiveZip?.length) throw new Error('这次编译没有生成 COROS 成品归档，请重新编译一次再上传');
       const coverDataUrl = await captureCover();
       const out = await publishPackage({
         name,
         authorName: meta.author,
         description: meta.description,
         targetId: compiledBin.targetId,
-        zip: compiledBin.packageZip,
+        archiveZip: compiledBin.archiveZip,
         coverDataUrl: coverDataUrl ? `data:image/png;base64,${coverDataUrl}` : undefined,
         ...(resubmitWorkKey ? {workKey: resubmitWorkKey} : null),
       });
@@ -2606,7 +2659,7 @@ export function WizardScreen() {
       const message = e instanceof Error ? e.message : '上传失败';
       toast.show(`上传失败：${message}`, 'err');
       /* 2026-12-15：断网/服务器抖动时入待上传队列，打开「离线内容」会自动重试。 */
-      if (compiledBin?.packageZip?.length) {
+      if (compiledBin?.archiveZip?.length) {
         await persistDraft(false).catch(() => {});
         await enqueuePublishFailure({
           draftId: String(design.id || ''),

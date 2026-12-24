@@ -20,12 +20,22 @@
    ============================================================ */
 
 import { hexToRgba, isHexColor } from "./DesignRenderColor.mjs";
-import { faceFromStyle, fontString, layoutText, drawLayout, shearOffsets, TEXT_ALIGNS } from "./DesignRenderText.mjs";
+import { faceFromStyle, fontString, layoutText, drawLayout, shearOffsets, TEXT_ALIGNS, DEFAULT_FONT_FAMILY } from "./DesignRenderText.mjs";
 /* FX-1177：格子几何的唯一真源（与导出的 PNG 帧同一份算法）。 */
 import { applyFace, cellSizeFromInk, digitInkBox, fillTextSheared, inkCenteredOrigin, labelInkBox } from "./GlyphGeometry.mjs";
+import {
+  decorateGlyphCanvas,
+  fixedMetricDigitCanvasForStyle,
+  hasGlyphCanvas,
+  labelSpriteCanvasSizeForStyle,
+  measureDigitInkMetrics,
+  renderDigitSpriteCanvas,
+  renderLabelSpriteCanvas,
+  resolveWatchfaceComponentTypography,
+} from "./GlyphEngine.mjs";
 import { watchfaceDateLabels } from "./WatchfaceLanguages.mjs";
 import { DEFAULT_DATE_LANGUAGE } from "./DateLanguageDefaults.mjs";
-import { effectPadding, hasEffects } from "./DesignRenderEffects.mjs";
+import { effectPadding, hasEffects, toReferenceEffectStack, toReferenceStrokeStack } from "./DesignRenderEffects.mjs";
 import { DESIGN_TYPE_DEFAULTS, DESIGN_SHAPE_KINDS, DESIGN_IMAGE_FITS, DESIGN_PROGRESS_KINDS, DESIGN_CHART_PAGES, DESIGN_CHART_SOURCES } from "./DesignComponentDefaults.mjs";
 import { DEFAULT_TEXT_STYLE } from "./DesignDefaults.mjs";
 import { normalizeCropRect, normalizeSkew, normalizeTint } from "./SpriteTransform.mjs";
@@ -291,74 +301,130 @@ export function batteryFrameIndexOf(percent, charging = false) {
   return raw >= 100 ? 11 : 1 + Math.floor(raw / 10);
 }
 
-function firmwareCellLayout(ctx, info, slots, { expandItalic = true } = {}) {  const style = { ...DEFAULT_TEXT_STYLE, ...(info.style || {}) };
+function requestedFamilyOf(style) {
+  return String(style?.fontFamily || "").trim() || DEFAULT_FONT_FAMILY;
+}
+
+function engineTypographyOf(style, face) {
+  const resolved = resolveWatchfaceComponentTypography({}, style);
+  return face?.italicAngle
+    ? { ...resolved, fontStyle: "normal" }
+    : resolved;
+}
+
+function firmwareCellLayout(ctx, info, slots, { expandItalic = true } = {}) {
+  const style = { ...DEFAULT_TEXT_STYLE, ...(info.style || {}) };
   const face = faceFromStyle(style);
   if (!face.fontSize) return null;
   const scale = Number(info.scale) > 0 ? Number(info.scale) : 1;
-  const canvasFace = { ...face, fontSize: face.fontSize * scale };
-  const ink = digitInkBox(ctx, canvasFace, { expandItalic });
-  const cell = cellSizeFromInk(ink);
   const count = Math.max(1, Number(slots) || 1);
-  /* FX-1312：冒号要占一条 gutter（见 colonGutter 注释），否则会压在数字接缝上。 */
   const colonAt = Number.isFinite(Number(info.colonAt)) ? Number(info.colonAt) : -1;
-  const gutter = colonAt >= 0 ? colonGutter(cell.height) : 0;
-  /* FX-1998：字距是**字体级**参数（母版 px = 字号 × -0.35..0.25），
-     时间/数字也按它把槽位拉开或收紧；与编译 `DesignCorosCompile.addTime` 同一算式。 */
-  const tracking = Math.max(-0.35, Math.min(0.25, Number(style.letterSpacing) || 0)) * canvasFace.fontSize;
-  const totalW = cell.width * count + tracking * (count - 1) + gutter;
   const align = style.align === "left" ? "left" : style.align === "right" ? "right" : "center";
+  const tracking = Math.max(-0.35, Math.min(0.25, Number(style.letterSpacing) || 0)) * face.fontSize * scale;
+  let canvasFace = { ...face, fontSize: face.fontSize * scale };
+  let ink;
+  let cell;
+  let glyphFontSize = canvasFace.fontSize;
+  if (hasGlyphCanvas()) {
+    /* R2：与导出字库同一条权威格子 —— 母版格 × nativeScale 取整，不低于目标墨迹。 */
+    cell = fixedMetricDigitCanvasForStyle(style, face.fontSize, requestedFamilyOf(style), {}, scale);
+    const metrics = measureDigitInkMetrics(requestedFamilyOf(style), face.fontSize * scale, engineTypographyOf(style, face));
+    ink = metrics || { width: 0, height: 0, ascent: 0, descent: 0 };
+    glyphFontSize = Number(cell.fontSize) > 0 ? Number(cell.fontSize) : canvasFace.fontSize;
+  } else {
+    /* 仅 Node 假 ctx 单测路径（没有 document / 真 canvas）；浏览器与 App 永远走上面的权威实现。 */
+    const legacyInk = digitInkBox(ctx, canvasFace, { expandItalic });
+    cell = cellSizeFromInk(legacyInk);
+    ink = legacyInk;
+  }
+  /* FX-1312：冒号要占一条 gutter（见 colonGutter 注释），否则会压在数字接缝上。 */
+  const gutter = colonAt >= 0 ? colonGutter(cell.height) : 0;
+  const totalW = cell.width * count + tracking * (count - 1) + gutter;
   const startX = align === "left" ? Math.round(info.boxPx.x)
     : align === "right" ? Math.round(info.boxPx.x + info.boxPx.w - totalW)
       : Math.round(info.boxPx.x + (info.boxPx.w - totalW) / 2);
-  /* 固件把 PNG 贴在整数坐标上（parsePos 也是整数）⇒ 预览也取整，
-     否则 0.5px 的差会被放大成"差一点"。
-     FX-1520n：纵向锚点跟 config 的 rect 标记走（`top` / `vcenter` / `bottom`），
-     否则导入的 `left|top` 矩形在画布上整体下移几像素。 */
+  /* 固件把 PNG 贴在整数坐标上（parsePos 也是整数）⇒ 预览也取整。
+     FX-1520n：纵向锚点跟 config 的 rect 标记走（`top` / `vcenter` / `bottom`）。 */
   const startY = Math.round(alignVStartY(info, cell.height));
   const baseline = startY + (cell.height - ink.ascent - ink.descent) / 2 + ink.ascent;
-  return { face: canvasFace, ink, cellW: cell.width, cellH: cell.height, totalW, startX, startY, baseline, scale, gutter, colonAt, tracking, slotX: (i) => slotXAt(i, startX, cell.width, colonAt, gutter, tracking) };
+  return {
+    face: { ...canvasFace, fontSize: glyphFontSize },
+    ink,
+    cellW: cell.width,
+    cellH: cell.height,
+    totalW,
+    startX,
+    startY,
+    baseline,
+    scale,
+    gutter,
+    colonAt,
+    tracking,
+    slotX: (i) => slotXAt(i, startX, cell.width, colonAt, gutter, tracking),
+  };
 }
 
 /**
- * FX-1177：星期/月份标签在表上是一张**整组共用格子**的 PNG
- * （CorosLink `dateSizeForFontSize`：ceil(整组墨迹/0.96)+2），再按 rect 的对齐贴上去。
- * 预览必须同格子、同落点，否则「编辑器里 MON 的位置」和表上不是一处。
+ * FX-1177 / R2：星期/月份标签在表上是一张**整组共用格子**的 PNG，预览直接复用
+ * 同一权威引擎（`sharedLabelFontSize` + `renderLabelSpriteCanvas` + 固定边界效果），
+ * 再按 rect 的对齐贴上去——落点与导出帧逐像素同源。
  */
 function paintDateLabels(ctx, info, text, kind, language) {
   const style = { ...DEFAULT_TEXT_STYLE, ...(info.style || {}) };
   const face = faceFromStyle(style);
   if (!face.fontSize) return paintTextComponent(ctx, info, text);
   const scale = Number(info.scale) > 0 ? Number(info.scale) : 1;
-  const canvasFace = { ...face, fontSize: face.fontSize * scale };
   const labels = watchfaceDateLabels(kind, String(style.labelStyle || "upper"), String(language || DEFAULT_DATE_LANGUAGE));
-  const ink = labelInkBox(ctx, canvasFace, labels.length ? labels : [text], { expandItalic: false });
-  const base = cellSizeFromInk(ink);
-  /* FX-1190：描边/阴影/发光要扩边，否则标签帧会裁掉效果。
-     FX-1191：对齐按**未扩边的格子**算，再把整帧左上移一个 pad ——
-     这样左/右对齐时字形墨迹的落点和不扩边时一模一样（与编译链的 rect 补偿同一算式）。
-     FX-1671：斜切也用同一条「内边距」通道，帧变宽但墨迹中心不动。 */
-  const effectPad = hasEffects(style) ? Math.ceil(effectPadding(style) * scale) : 0;
-  const shear = shearOffsets(canvasFace.italicAngle, ink.ascent, ink.descent);
-  const shearPad = Math.ceil(Math.max(0, shear.left, shear.right));
-  const pad = effectPad + shearPad;
-  const cell = { width: base.width + pad * 2, height: base.height + pad * 2 };
+  const family = requestedFamilyOf(style);
+  const group = labels.length ? labels : [text];
+  if (!hasGlyphCanvas()) {
+    const canvasFace = { ...face, fontSize: face.fontSize * scale };
+    const legacyInk = labelInkBox(ctx, canvasFace, group, { expandItalic: false });
+    const legacyBase = cellSizeFromInk(legacyInk);
+    const alignLegacy = style.align === "left" ? "left" : style.align === "right" ? "right" : "center";
+    const xPlain = alignLegacy === "left" ? info.boxPx.x
+      : alignLegacy === "right" ? info.boxPx.x + info.boxPx.w - legacyBase.width
+        : info.boxPx.x + (info.boxPx.w - legacyBase.width) / 2;
+    const x = Math.round(xPlain);
+    const y = Math.round(alignVStartY(info, legacyBase.height));
+    const color = colorOf(style, "color", info.warnings) || "#FFFFFF";
+    ctx.save();
+    applyFace(ctx, canvasFace, { letterSpacing: canvasFace.fontSize * Math.max(-0.35, Math.min(0.25, Number(style.letterSpacing) || 0)) });
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = color;
+    const origin = inkCenteredOrigin(ctx, text, legacyBase, legacyInk, canvasFace.italicAngle);
+    fillTextSheared(ctx, text, x + origin.x, y + origin.y, canvasFace, { color, style, scale });
+    ctx.restore();
+    return { paint: { x, y, w: legacyBase.width, h: legacyBase.height }, baseline: y + origin.y, capHeight: legacyInk.ascent };
+  }
+  const cell = labelSpriteCanvasSizeForStyle(group, style, face.fontSize, family, {}, scale);
+  if (!cell) return paintTextComponent(ctx, info, text);
   const align = style.align === "left" ? "left" : style.align === "right" ? "right" : "center";
-  const xPlain = align === "left" ? info.boxPx.x
-    : align === "right" ? info.boxPx.x + info.boxPx.w - base.width
-      : info.boxPx.x + (info.boxPx.w - base.width) / 2;
-  const x = Math.round(xPlain - pad);
-  const y = Math.round(alignVStartY(info, cell.height) - pad);
+  const x = Math.round(align === "left" ? info.boxPx.x
+    : align === "right" ? info.boxPx.x + info.boxPx.w - cell.width
+      : info.boxPx.x + (info.boxPx.w - cell.width) / 2);
+  const y = Math.round(alignVStartY(info, cell.height));
   const color = colorOf(style, "color", info.warnings) || "#FFFFFF";
-  const spacing = canvasFace.fontSize * Math.max(-0.35, Math.min(0.25, Number(style.letterSpacing) || 0));
-  ctx.save();
-  applyFace(ctx, canvasFace, { letterSpacing: spacing });
-  ctx.textAlign = "left";
-  ctx.textBaseline = "alphabetic";
-  ctx.fillStyle = color;
-  const origin = inkCenteredOrigin(ctx, text, cell, ink, canvasFace.italicAngle);
-  fillTextSheared(ctx, text, x + origin.x, y + origin.y, canvasFace, { color, style, scale });
-  ctx.restore();
-  return { paint: { x, y, w: cell.width, h: cell.height }, baseline: y + origin.y, capHeight: ink.ascent };
+  const typography = resolveWatchfaceComponentTypography({}, style);
+  const sprite = renderLabelSpriteCanvas(
+    text,
+    cell.width,
+    cell.height,
+    family,
+    color,
+    typography,
+    group,
+    face.fontSize * scale,
+    { syntheticItalicAngle: Number(style.italicAngle) || 0 }
+  );
+  const strokes = toReferenceStrokeStack(style);
+  const effects = toReferenceEffectStack(style);
+  const canvas = strokes.length || effects.length
+    ? decorateGlyphCanvas(sprite.canvas, strokes, effects, scale, false).canvas
+    : sprite.canvas;
+  ctx.drawImage(canvas, x, y);
+  return { paint: { x, y, w: cell.width, h: cell.height }, baseline: y + (sprite.ink?.ascent || 0), capHeight: sprite.ink?.ascent || cell.height };
 }
 
 /* ------------------------------------------------------------------
@@ -735,19 +801,30 @@ function tintedImage(image, color, strength, createCanvas) {
   } catch { return null; }
 }
 
+function withMetricIconPaintBox(result, info) {
+  const box = info.metricIconPaintBox;
+  if (!box || !result || !result.paint) return result;
+  const p = result.paint;
+  const x = Math.min(p.x, box.x);
+  const y = Math.min(p.y, box.y);
+  const r = Math.max(p.x + p.w, box.x + box.w);
+  const b = Math.max(p.y + p.h, box.y + box.h);
+  return { ...result, paint: { x, y, w: r - x, h: b - y } };
+}
+
 function paintFirmwareDigits(ctx, info, text, { slots = [...String(text)].length, colonAt = -1, suffix = "", suffixAt = "box", effectsExpand = false } = {}) {
   /* FX-1192：官方字体优先 —— 它也是现成 PNG，几何与模板字模同一套。 */
   const official = paintOfficialDigits(ctx, info, text, { slots, colonAt, suffix, suffixAt });
-  if (official) return official;
+  if (official) return withMetricIconPaintBox(official, info);
   if (officialRefOf(info)) {
     /* 选了官方字体但这次没取到帧：退回源模板，并留一条明确的码（不冒充系统字体）。 */
     warnOfficialUnavailable(info);
     const fallback = paintTemplateDigits(ctx, info, text, { slots, colonAt, suffix, suffixAt });
-    if (fallback) return fallback;
+    if (fallback) return withMetricIconPaintBox(fallback, info);
   }
   if (templateSourceOf(info) === "template") {
     const painted = paintTemplateDigits(ctx, info, text, { slots, colonAt, suffix, suffixAt });
-    if (painted) return painted;
+    if (painted) return withMetricIconPaintBox(painted, info);
   }  if (!String(text)) {
     return { paint: { x: info.boxPx.x, y: info.boxPx.y, w: 0, h: 0 }, skipped: "没有数字" };
   }
@@ -770,7 +847,7 @@ function paintFirmwareDigits(ctx, info, text, { slots = [...String(text)].length
       info.warnings.push(`${framed.code}: ${info.component?.id || ""} ${framed.message}`);
       return { paint: { x: info.boxPx.x, y: info.boxPx.y, w: 0, h: 0 }, skipped: "缺字模帧（BLOCKED）" };
     }
-    return { paint: { x: framed.slots[0]?.x ?? info.boxPx.x, y: framed.slots[0]?.y ?? info.boxPx.y, w: framed.width, h: framed.height } };
+    return withMetricIconPaintBox({ paint: { x: framed.slots[0]?.x ?? info.boxPx.x, y: framed.slots[0]?.y ?? info.boxPx.y, w: framed.width, h: framed.height } }, info);
   }
   const layout = firmwareCellLayout(ctx, { ...info, colonAt }, slots, { expandItalic: !effectsExpand });
   if (!layout) return paintTextComponent(ctx, info, text);
@@ -781,46 +858,71 @@ function paintFirmwareDigits(ctx, info, text, { slots = [...String(text)].length
     info.warnings.push(`FONT_UNAVAILABLE: 这台设备上没有字体族 "${layout.face.fontFamilyRequested || layout.face.fontFamily}"，预览用的是浏览器替补字体 ⇒ 画面与真机可能不一致（字体快照属 R15）`);
   }
   const color = colorOf(style, "color", info.warnings) || "#FFFFFF";
+  const useEffects = hasEffects(style);
   const chars = [...String(text)];
   const cell = { width: layout.cellW, height: layout.cellH };
-  /* FX-1191：数字也能带描边/阴影/发光（导出字模时烘进 PNG）。
-     · 时间（每个槽位独立 `_pos`）：字模扩边、坐标补偿 ⇒ 效果完整，预览也不裁切；
-     · 步数/心率/电量/日期数字：固件按帧宽排字，字模不扩边 ⇒ 按格子裁切，
-       预览同样裁切（否则又是「预览有、表上没有」）。 */
-  const useEffects = hasEffects(style);
-  ctx.save();
-  applyFace(ctx, layout.face);
-  ctx.textAlign = "left";
-  ctx.textBaseline = "alphabetic";
-  ctx.fillStyle = color;
-  for (let i = 0; i < chars.length && i < slots; i += 1) {
-    if (!/[0-9]/.test(chars[i])) continue;
-    /* 每个字按自己的墨迹盒在格内居中（CorosLink renderDigitSprite 的 fillText 坐标）。
-       FX-1671：时间槽用未斜切的槽宽 + 斜切后的墨迹居中；导出帧多出的内边距由编译减掉。 */
-    const origin = inkCenteredOrigin(ctx, chars[i], cell, layout.ink, layout.face.italicAngle);
-    const x = layout.slotX(i) + origin.x;
-    const y = layout.startY + origin.y;
-    if (!useEffects && !layout.face.italicAngle) { ctx.fillText(chars[i], x, y); continue; }
-    ctx.save();
-    if (!effectsExpand) {
-      ctx.beginPath();
-      ctx.rect(layout.slotX(i), layout.startY, Math.max(1, layout.cellW + layout.tracking), layout.cellH);
-      ctx.clip();
+  const useEngineSprites = hasGlyphCanvas();
+  if (useEngineSprites) {
+    /* R2：预览直接画权威引擎生成的同一张字模帧（含固定边界效果），
+       与导出 PNG / 固件贴图逐像素同源；不再用 fillText 另算一套落点。 */
+    const family = requestedFamilyOf(style);
+    const typography = engineTypographyOf(style, faceFromStyle(style));
+    const strokes = toReferenceStrokeStack(style);
+    const effects = toReferenceEffectStack(style);
+    for (let i = 0; i < chars.length && i < slots; i += 1) {
+      if (!/[0-9]/.test(chars[i])) continue;
+      const sprite = renderDigitSpriteCanvas(
+        chars[i],
+        cell.width,
+        cell.height,
+        family,
+        color,
+        resolveWatchfaceComponentTypography({}, style),
+        layout.face.fontSize,
+        { syntheticItalicAngle: Number(style.italicAngle) || 0 }
+      );
+      const canvas = strokes.length || effects.length
+        ? decorateGlyphCanvas(sprite.canvas, strokes, effects, layout.scale, false).canvas
+        : sprite.canvas;
+      ctx.drawImage(canvas, layout.slotX(i), layout.startY);
     }
-    fillTextSheared(ctx, chars[i], x, y, layout.face, {
-      color, style: useEffects ? style : null, scale: layout.scale,
-      /* FX-1270：渐变描边横跨整串数字，而不是每个字各自一段。 */
-      paintBox: { x: layout.startX, y: layout.startY, w: layout.cellW * slots, h: layout.cellH },
-    });
+  } else {
+    /* 仅 Node 假 ctx 单测路径（没有 document / 真 canvas）。 */
+    ctx.save();
+    applyFace(ctx, layout.face);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = color;
+    for (let i = 0; i < chars.length && i < slots; i += 1) {
+      if (!/[0-9]/.test(chars[i])) continue;
+      const origin = inkCenteredOrigin(ctx, chars[i], cell, layout.ink, layout.face.italicAngle);
+      const x = layout.slotX(i) + origin.x;
+      const y = layout.startY + origin.y;
+      if (!useEffects && !layout.face.italicAngle) { ctx.fillText(chars[i], x, y); continue; }
+      ctx.save();
+      if (!effectsExpand) {
+        ctx.beginPath();
+        ctx.rect(layout.slotX(i), layout.startY, Math.max(1, layout.cellW + layout.tracking), layout.cellH);
+        ctx.clip();
+      }
+      fillTextSheared(ctx, chars[i], x, y, layout.face, {
+        color, style: useEffects ? style : null, scale: layout.scale,
+        paintBox: { x: layout.startX, y: layout.startY, w: layout.cellW * slots, h: layout.cellH },
+      });
+      ctx.restore();
+    }
     ctx.restore();
   }
   if (colonAt >= 0) {
     /* 冒号在格内垂直居中（与烘背景的 drawDesignExtras 同一落点）—— 横向上落在 gutter 正中。 */
+    ctx.save();
+    applyFace(ctx, layout.face);
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
     fillTextSheared(ctx, ":", layout.startX + colonAt * layout.cellW + layout.gutter / 2, layout.startY + layout.cellH / 2, layout.face, { color });
+    ctx.restore();
   }
-  ctx.restore();
   if (suffix) {
     const suffixFace = { ...layout.face, fontSize: Math.max(6, layout.face.fontSize * 0.5) };
     /* FX-1176：AM/PM 是固件图标，位置 = 数字块右缘 + 4px（与 DesignCorosCompile.addTime
@@ -838,11 +940,11 @@ function paintFirmwareDigits(ctx, info, text, { slots = [...String(text)].length
   }
   const shear = shearOffsets(layout.face.italicAngle, layout.ink.ascent, layout.ink.descent);
   const ex = effectsExpand ? Math.ceil(Math.max(0, shear.left, shear.right)) : 0;
-  return {
+  return withMetricIconPaintBox({
     paint: { x: layout.startX - ex, y: layout.startY, w: Math.max(layout.cellW, layout.totalW) + ex * 2, h: layout.cellH },
     baseline: layout.baseline,
     capHeight: layout.ink.ascent,
-  };
+  }, info);
 }
 
 /* ---------------------------------------------------------------- 分派表 ------------------------------------------------ */
@@ -861,7 +963,11 @@ function textInfoAfterMetricIcon(info) {
   /* FX-1383：让位宽度固定为「默认图标槽」——数字与图标的位置/大小各自独立，
      拖图标不会把数字一起拖走（默认 scale=1、无偏移 ⇒ 两者仍不会叠）。 */
   const slot = metricIconSlot(info.boxPx);
-  return { ...info, boxPx: textBoxAfterIcon(info.boxPx, slot, { scale: info.scale }) };
+  return {
+    ...info,
+    boxPx: textBoxAfterIcon(info.boxPx, slot, { scale: info.scale }),
+    metricIconPaintBox: { x: slot.x, y: slot.y, w: slot.size, h: slot.size },
+  };
 }
 
 function paintIcon(ctx, info) {
@@ -988,7 +1094,7 @@ function paintIcon(ctx, info) {
     drawAssetIcon(ctx, templateImage, iconSlotBox(), { fit: true });
     return;
   }
-  drawMetricIcon(ctx, kind, info.boxPx, color, info.scale, {
+  const metricOptions = {
     variant: slotStyle?.iconStyle,
     glyph: slotStyle?.iconGlyph,
     iconScale: slotStyle?.iconScale,
@@ -996,7 +1102,29 @@ function paintIcon(ctx, info) {
     dy: (Number(slotStyle?.iconOffsetY) || 0) * info.scale,
     gradient: slotStyle?.iconGradient,
     fillBox: iconOnly,
-  });
+  };
+  /* R2：矢量图标经透明离屏画布再 drawImage 落到主画布。
+     直接在主 ctx 上 fill(path) 时，GPU 光栅器对「不透明底 / 透明切片底」的抗锯齿结果不同，
+     会让拖动切片合成（底图+切片+上层）与完整帧出现边缘像素差；先画到同一张透明离屏再贴，
+     两种底得到逐像素一致的图标像素。没有画布工厂的 Node 假 ctx 测试仍走直接绘制。 */
+  if (typeof info.createCanvas !== "function") {
+    drawMetricIcon(ctx, kind, info.boxPx, color, info.scale, metricOptions);
+    return;
+  }
+  const pad = Math.max(2, Math.ceil(Math.abs(metricOptions.dx) + Math.abs(metricOptions.dy) + 4));
+  const offX = Math.floor(info.boxPx.x - pad);
+  const offY = Math.floor(info.boxPx.y - pad);
+  const offW = Math.max(1, Math.ceil(info.boxPx.w + pad * 2));
+  const offH = Math.max(1, Math.ceil(info.boxPx.h + pad * 2));
+  const off = info.createCanvas(offW, offH);
+  const offCtx = off && typeof off.getContext === "function" ? off.getContext("2d", { willReadFrequently: true }) : null;
+  if (!offCtx) {
+    drawMetricIcon(ctx, kind, info.boxPx, color, info.scale, metricOptions);
+    return;
+  }
+  offCtx.translate(-offX, -offY);
+  drawMetricIcon(offCtx, kind, info.boxPx, color, info.scale, metricOptions);
+  ctx.drawImage(off, offX, offY);
 }
 
 /** FX-1970：源包图表页（太阳页）—— 按源坐标画曲线 / SUNRISE 图标 / 06:24。
@@ -1729,32 +1857,75 @@ export const RENDER_PAINTERS = {
     const radiusPx = Math.min(rect.w, rect.h) * (roundPct / 50) * 0.5;
     const borderWidth = Math.max(0, scaled(style.imageStroke, 0, info.scale ?? 1));
     const borderColor = String(style.imageStrokeColor || "#FFFFFF");
-    const imagePath = () => {
-      ctx.beginPath();
-      if (radiusPx > 0) roundedRectPath(ctx, rect.x, rect.y, rect.w, rect.h, radiusPx);
-      else ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    /* R2：带透明通道的图片先画到同坐标的透明离屏画布，再 1:1 贴回主画布。
+       直接在主 ctx 把缩放后的半透明图贴到「不透明底（完整帧）」与「透明底（切片/上层）」时，
+       浏览器的图像缩放/合成路径会在抗锯齿边缘给出不同 alpha（实测 4/255），
+       拖动切片「底图 + 切片 + 上层」就和松手后的完整帧差几级像素；先落透明离屏可消除这种底依赖。 */
+    const renderImage = (target) => {
+      const imagePathOn = (c) => {
+        c.beginPath();
+        if (radiusPx > 0) roundedRectPath(c, rect.x, rect.y, rect.w, rect.h, radiusPx);
+        else c.rect(rect.x, rect.y, rect.w, rect.h);
+      };
+      target.save();
+      target.imageSmoothingQuality = "high";
+      if (flipX || flipY || skewX || skewY) {
+        target.translate(cx, cy);
+        if (skewX || skewY) target.transform(1, Math.tan((skewY * Math.PI) / 180), Math.tan((skewX * Math.PI) / 180), 1, 0, 0);
+        target.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+        target.translate(-cx, -cy);
+      }
+      if (radiusPx > 0) {
+        imagePathOn(target);
+        target.clip();
+      }
+      if (crop) target.drawImage(drawable, crop.x, crop.y, crop.w, crop.h, rect.x, rect.y, rect.w, rect.h);
+      else target.drawImage(drawable, rect.x, rect.y, rect.w, rect.h);
+      if (borderWidth > 0) {
+        imagePathOn(target);
+        target.strokeStyle = borderColor;
+        target.lineWidth = borderWidth;
+        target.stroke();
+      }
+      target.restore();
     };
-    ctx.save();
-    ctx.imageSmoothingQuality = "high";
+    if (typeof info.createCanvas !== "function") {
+      renderImage(ctx);
+      return { paint: { ...rect } };
+    }
+    /* 变形后的四角范围 + 描边/抗锯齿留量，保证离屏不裁掉任何可见像素。 */
+    const tx = Math.tan((skewX * Math.PI) / 180);
+    const ty = Math.tan((skewY * Math.PI) / 180);
+    const sx = flipX ? -1 : 1;
+    const sy = flipY ? -1 : 1;
+    let minX = rect.x, maxX = rect.x + rect.w, minY = rect.y, maxY = rect.y + rect.h;
     if (flipX || flipY || skewX || skewY) {
-      ctx.translate(cx, cy);
-      if (skewX || skewY) ctx.transform(1, Math.tan((skewY * Math.PI) / 180), Math.tan((skewX * Math.PI) / 180), 1, 0, 0);
-      ctx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
-      ctx.translate(-cx, -cy);
+      minX = Infinity; maxX = -Infinity; minY = Infinity; maxY = -Infinity;
+      for (const [px, py] of [[rect.x, rect.y], [rect.x + rect.w, rect.y], [rect.x, rect.y + rect.h], [rect.x + rect.w, rect.y + rect.h]]) {
+        const lx = (px - cx) * sx;
+        const ly = (py - cy) * sy;
+        const wx = cx + lx + tx * ly;
+        const wy = cy + ty * lx + ly;
+        if (wx < minX) minX = wx;
+        if (wx > maxX) maxX = wx;
+        if (wy < minY) minY = wy;
+        if (wy > maxY) maxY = wy;
+      }
     }
-    if (radiusPx > 0) {
-      imagePath();
-      ctx.clip();
+    const pad = Math.max(2, Math.ceil(borderWidth / 2 + 2));
+    const offX = Math.floor(minX - pad);
+    const offY = Math.floor(minY - pad);
+    const offW = Math.max(1, Math.ceil(maxX - minX + pad * 2));
+    const offH = Math.max(1, Math.ceil(maxY - minY + pad * 2));
+    const off = info.createCanvas(offW, offH);
+    const offCtx = off && typeof off.getContext === "function" ? off.getContext("2d", { willReadFrequently: true }) : null;
+    if (!offCtx) {
+      renderImage(ctx);
+      return { paint: { ...rect } };
     }
-    if (crop) ctx.drawImage(drawable, crop.x, crop.y, crop.w, crop.h, rect.x, rect.y, rect.w, rect.h);
-    else ctx.drawImage(drawable, rect.x, rect.y, rect.w, rect.h);
-    if (borderWidth > 0) {
-      imagePath();
-      ctx.strokeStyle = borderColor;
-      ctx.lineWidth = borderWidth;
-      ctx.stroke();
-    }
-    ctx.restore();
+    offCtx.translate(-offX, -offY);
+    renderImage(offCtx);
+    ctx.drawImage(off, offX, offY);
     return { paint: { ...rect } };
   },
 

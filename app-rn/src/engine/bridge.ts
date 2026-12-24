@@ -13,6 +13,7 @@ import {sha256Hex} from './sha256';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {callEngine, getEngineEpoch, isEngineReady} from './host/client';
 import {componentOfLayer} from '../editor-core/designFromEditor.mjs';
+import {hashText, resourceDigestOf} from '../editor-core/CanvasFramePlan.mjs';
 import {applyNestedOfficialFontSizesToPreview, officialFontFrameHeight} from '../editor-core/officialFontSizing.mjs';
 import {SOURCE_EDIT_MODEL_VERSION, makeSourceRef, uiSourceId} from '../editor-core/SourceEditModel.mjs';
 import {WATCH_TARGETS} from '../domain/fixtures';
@@ -311,6 +312,80 @@ export async function compilePackage(
   };
 }
 
+/**
+ * R4（INK-031247）：市场安装唯一入口 —— COROS 成品归档 ZIP → BIN。
+ * 目标目录已在归档里时直接走同源 prepareWatchfaceArchive + compileWatchface；
+ * 缺目标目录时由引擎走 C-LINK 归档转换（convertWatchfaceArchive），不解析设计源包、不生成字模。
+ */
+export async function compileWatchfaceArchive(
+  archiveBytes: Uint8Array,
+  targetId: string,
+  onProgress?: CompileProgress,
+): Promise<PackageCompileResult & {converted: boolean}> {
+  if (!archiveBytes.length) throw new Error('成品归档为空');
+  targetId = normalizeTargetId(targetId);
+  const model = engineModelFor(targetId);
+  if (!WATCH_TARGETS.some(t => t.id === targetId)) throw new Error(`未知机型：${targetId}`);
+  onProgress?.(null, '发送成品归档到本地引擎');
+  const res = await callEngine('compileWatchfaceArchive', {
+    targetId: model,
+    model,
+    archiveBase64: encodeBase64(archiveBytes),
+  }, 120000);
+  if (res.ok === false) throw new Error(String(res.message || '成品归档编译失败'));
+  const base64 = String(res.base64 ?? '');
+  if (!base64) throw new Error('引擎没有返回字节');
+  const bytes = decodeBase64(base64);
+  const magic = assertWatchfaceBin(bytes, String(res.magic ?? '') || undefined);
+  onProgress?.(1, '完成');
+  return {
+    bytes,
+    sha256: sha256Hex(bytes),
+    warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : [],
+    skipped: [],
+    format: 'bin',
+    model,
+    magic,
+    archiveBytes: Number(res.archiveBytes) || archiveBytes.length,
+    converted: res.converted === true,
+  };
+}
+
+export type ImportedWatchfaceArchive = {
+  design: Record<string, any>;
+  background: {dataUrl?: string} | null;
+  aodBackground: {dataUrl?: string} | null;
+  fonts: any[];
+  sourceFiles: any[];
+  meta: Record<string, any>;
+  assets: Record<string, any>;
+  warnings: string[];
+};
+
+/** R4（INK-031247）：市场改编入口 —— 成品归档 ZIP 按官方归档导入逻辑恢复可编辑设计稿。 */
+export async function importWatchfaceArchive(
+  archiveBytes: Uint8Array,
+  name: string,
+): Promise<ImportedWatchfaceArchive> {
+  if (!archiveBytes.length) throw new Error('成品归档为空');
+  const res = await callEngine('importWatchfaceArchive', {
+    archiveBase64: encodeBase64(archiveBytes),
+    watchfaceName: name || '',
+  }, 120000);
+  if (res.ok === false) throw new Error(String(res.message || '归档解析失败'));
+  if (!res.design || typeof res.design !== 'object') throw new Error('归档里没有可恢复的设计数据');
+  return {
+    design: res.design as Record<string, any>,
+    background: (res.background as {dataUrl?: string} | null) ?? null,
+    aodBackground: (res.aodBackground as {dataUrl?: string} | null) ?? null,
+    fonts: Array.isArray(res.fonts) ? res.fonts : [],
+    sourceFiles: Array.isArray(res.sourceFiles) ? res.sourceFiles : [],
+    meta: (res.meta && typeof res.meta === 'object') ? res.meta as Record<string, any> : {},
+    assets: (res.assets && typeof res.assets === 'object') ? res.assets as Record<string, any> : {},
+    warnings: Array.isArray(res.warnings) ? res.warnings.map(String) : [],
+  };
+}
+
 /** 作品封面（PNG/JPEG 字节）→ 烘焙成背景 → 真 BIN。没有设计包时的真实可装路径。 */
 export async function compileCover(
   coverBytes: Uint8Array,
@@ -545,9 +620,10 @@ function previewFontPlanKey(
     }
     return [
       String(comp?.id || ''),
-      s.fontSize, s.color, previewFontMeta(s.officialFont), slotFonts, aodFont, langFonts,
+      s.fontSize, s.color, s.fontWeight, s.letterSpacing, s.fontFamily, s.fontId, s.fontFile, s.fontSource,
+      previewFontMeta(s.officialFont), slotFonts, aodFont, langFonts,
       s.strokeWidth, s.strokeColor, s.shadowBlur, s.shadowAlpha, s.shadowColor, s.shadowOffsetX, s.shadowOffsetY,
-      s.glow, s.glowAlpha, s.glowColor, s.italicAngle, s.skewX,
+      s.glow, s.glowAlpha, s.glowColor, s.italicAngle, s.skewX, s.skewY, s.gradient,
     ];
   });
   const fontSig = Object.entries(fonts).map(([key, entry]) => {
@@ -565,7 +641,17 @@ function previewFontPlanKey(
       }),
     ];
   });
-  return JSON.stringify([screen, sourceScreen, styles, fontSig]);
+  /* R3：缓存键必须包含亮/息屏模式、资源版本与全部影响字模像素的样式字段。
+     以前漏了 mode/fontWeight/letterSpacing/fontFamily/fontId/resourceVersion：
+     切到息屏或改字重/字距后可能命中旧缓存，出现「旧帧盖住新设置」。 */
+  let resourceVersion = '';
+  try {
+    resourceVersion = `${resourceDigestOf(design, {mode: String((payload as any).mode || 'bright')})}:${hashText(JSON.stringify(design?.importMeta?.sourceConfig || {}))}`;
+  } catch {
+    resourceVersion = String(design?.updatedAt || '');
+  }
+  const mode = String((payload as any).mode || 'bright');
+  return JSON.stringify([screen, sourceScreen, mode, resourceVersion, styles, fontSig]);
 }
 
 /**

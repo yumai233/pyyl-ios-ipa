@@ -15,6 +15,14 @@
    尺寸单位 = **母版 px**，调用方乘 `scale`。
    ============================================================ */
 
+import {
+  GLYPH_ENGINE_SOURCE,
+  watchfaceEffectPadding,
+  watchfaceStrokePadding,
+} from "./GlyphEngine.mjs";
+
+export { GLYPH_ENGINE_SOURCE };
+
 export const EFFECT_DEFAULTS = Object.freeze({
   strokeWidth: 0,
   strokeColor: "#000000",
@@ -136,21 +144,84 @@ export function hasEffects(style) {
   return normalizeStrokeStack(style).length > 0 || normalizeShadowStack(style).length > 0;
 }
 
-/** 效果会画到文字墨迹之外多少（母版 px）—— 导出帧/标签要扩这么多边，否则会被裁掉。 */
+/* ============================================================
+   INK-031247 R2：产品设计字段 → 上游 watchfaceEditorStrokes/Effects 入参
+   产品用 offsetX/offsetY，上游用 distance/angle；产品 opacity 0–100，上游 0–1。
+   数组存在时原样保留 disabled/inner/inside，不再把内阴影/内侧描边丢掉。
+   ============================================================ */
+export function toReferenceStrokeStack(style = {}) {
+  const list = Array.isArray(style?.strokes) ? style.strokes : [];
+  if (list.length) {
+    return list.map((item, index) => {
+      const paint = item?.paint && typeof item.paint === "object" ? item.paint : {};
+      return {
+        id: String(item?.id || `stroke-${index}`),
+        enabled: item?.enabled !== false,
+        paint: paint.kind === "linear" || paint.kind === "linear-gradient"
+          ? {
+            kind: "linear-gradient",
+            from: hex6(paint.from) || "#51e0b5",
+            to: hex6(paint.to) || "#000000",
+            angle: Number.isFinite(Number(paint.angle)) ? Number(paint.angle) : 90,
+          }
+          : { kind: "solid", color: hex6(paint.color) || "#51e0b5" },
+        opacity: Math.max(0, Math.min(1, Number(item?.opacity ?? 1))),
+        position: item?.position === "inside" || item?.position === "center" ? item.position : "outside",
+        weight: Math.max(1, Math.min(64, Number(item?.weight) || 1)),
+      };
+    });
+  }
+  return normalizeStrokeStack(style).map((item) => ({
+    ...item,
+    paint: item.paint.kind === "linear"
+      ? { kind: "linear-gradient", from: item.paint.from, to: item.paint.to, angle: item.paint.angle }
+      : { kind: "solid", color: item.paint.color },
+  }));
+}
+
+export function toReferenceEffectStack(style = {}) {
+  const list = Array.isArray(style?.effects) ? style.effects : [];
+  if (list.length) {
+    return list.map((item, index) => {
+      const offsetX = Number(item?.offsetX) || 0;
+      const offsetY = Number(item?.offsetY) || 0;
+      const distance = Number.isFinite(Number(item?.distance))
+        ? Number(item.distance)
+        : Math.hypot(offsetX, offsetY);
+      const angle = Number.isFinite(Number(item?.angle))
+        ? Number(item.angle)
+        : (offsetX || offsetY ? (Math.atan2(offsetY, offsetX) * 180) / Math.PI : 45);
+      return {
+        id: String(item?.id || `fx${index}`),
+        kind: item?.type === "inner" || item?.kind === "inner-shadow" ? "inner-shadow" : "outer-shadow",
+        enabled: item?.enabled !== false,
+        color: hex6(item?.color) || "#000000",
+        opacity: Math.max(0, Math.min(1, Number(item?.opacity ?? 35) / 100)),
+        blur: Math.max(0, Math.min(64, Number(item?.blur) || 0)),
+        spread: Math.max(-32, Math.min(64, Number(item?.spread) || 0)),
+        distance: Math.max(0, Math.min(128, distance)),
+        angle,
+      };
+    });
+  }
+  return normalizeEffectStack(style).map((item) => ({
+    ...item,
+    kind: "outer-shadow",
+    color: item.color,
+    opacity: Math.max(0, Math.min(1, Number(item.opacity) / 100)),
+    distance: Math.hypot(Number(item.offsetX) || 0, Number(item.offsetY) || 0),
+    angle: item.offsetX || item.offsetY
+      ? (Math.atan2(Number(item.offsetY) || 0, Number(item.offsetX) || 0) * 180) / Math.PI
+      : 45,
+    spread: 0,
+  }));
+}
+
+/** 效果会画到文字墨迹之外多少（母版 px；上游四边 padding 的最大值）。 */
 export function effectPadding(style) {
-  const strokes = normalizeStrokeStack(style);
-  const effects = normalizeEffectStack(style);
-  /* outside 描边用双倍线宽再让填充盖住内侧 ⇒ 外侧正好是 weight。 */
-  let stroke = 0;
-  for (const item of strokes) {
-    stroke = Math.max(stroke, item.position === "outside" ? item.weight : item.weight / 2);
-  }
-  let blur = 0;
-  for (const item of effects) {
-    if (item.opacity <= 0) continue;
-    blur = Math.max(blur, item.blur * 1.2 + Math.max(Math.abs(item.offsetX), Math.abs(item.offsetY)));
-  }
-  return Math.ceil(Math.max(stroke, blur) + 1);
+  const strokes = watchfaceStrokePadding(toReferenceStrokeStack(style), 1);
+  const effects = watchfaceEffectPadding(toReferenceEffectStack(style), 1);
+  return Math.max(strokes.left, strokes.top, strokes.right, strokes.bottom, effects.left, effects.top, effects.right, effects.bottom);
 }
 
 /* 渐变描边的坐标系：整段文字的外框（没有就按当前这段字形量）。 */

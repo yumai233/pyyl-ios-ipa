@@ -508,32 +508,50 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   };
   const METRIC_UNIT = { weather_temp: "°", weather_temp_min: "°", weather_temp_max: "°" };
   const firstKey = (candidates) => candidates.find((k) => cfg[k] !== undefined) || null;
-  const metricRect = (prefixes) => {
+  /* R3：官方 config 大量写 `[control_xxx]=` 空占位键；空字符串也是「键存在」，
+     以前用 `!== undefined` 选键会拿到空 control 键从而遮蔽真实旧键（电量图标/百分比、下方步数）。
+     需要「有值才算数」的场景统一走 nonEmptyKey。 */
+  const nonEmptyKey = (object, candidates) => candidates.find((k) => object[k] !== undefined && String(object[k] ?? "").trim() !== "") || null;
+  const definedKey = (object, candidates) => candidates.find((k) => object[k] !== undefined) || null;
+  const pickValuedKey = (object, candidates) => nonEmptyKey(object, candidates) || definedKey(object, candidates);
+  /** 单个前缀家族的矩形（control_* 与旧键各自独立判定，互不遮蔽）。 */
+  const metricRectForPrefix = (p) => {
     /* FX-1520q：`control_*` 家族的量是相对 `rect_control1_pos` 的偏移 ⇒ 逐个加回原点。 */
-    for (const p of prefixes) {
-      const key = `${p}_rect`;
-      const single = shiftRect(parseRect(cfg[key]), originFor(key, mainOrigin));
-      if (single) return single;
-    }
+    const key = `${p}_rect`;
+    const single = shiftRect(parseRect(cfg[key]), originFor(key, mainOrigin));
+    if (single) return single;
     /* 旧键的运动/日出日落把「时」与「分」拆成两个 rect —— 取它们的外接矩形。 */
-    for (const p of prefixes) {
-      const hk = `${p}_hour_rect`, mk = `${p}_minute_rect`;
-      const h = shiftRect(parseRect(cfg[hk]), originFor(hk, mainOrigin));
-      const m = shiftRect(parseRect(cfg[mk]), originFor(mk, mainOrigin));
-      if (h || m) {
-        const a = h || m, b = m || h;
-        const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
-        return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
-      }
+    const hk = `${p}_hour_rect`, mk = `${p}_minute_rect`;
+    const h = shiftRect(parseRect(cfg[hk]), originFor(hk, mainOrigin));
+    const m = shiftRect(parseRect(cfg[mk]), originFor(mk, mainOrigin));
+    if (h || m) {
+      const a = h || m, b = m || h;
+      const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+      return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
     }
+    const posKey = `${p}_pos`;
+    const pos = shiftPair(parsePair(cfg[posKey]), originFor(posKey, mainOrigin));
+    if (pos) return { x: pos.x, y: pos.y, w: 160, h: 56 };
+    return null;
+  };
+  const metricRect = (prefixes) => {
     for (const p of prefixes) {
-      const key = `${p}_pos`;
-      const pos = shiftPair(parsePair(cfg[key]), originFor(key, mainOrigin));
-      if (pos) return { x: pos.x, y: pos.y, w: 160, h: 56 };
+      const rect = metricRectForPrefix(p);
+      if (rect) return rect;
     }
     return null;
   };
-  const metricFontKey = (prefixes) => firstKey(prefixes.map((p) => `${p}_font`));
+  const metricRectKey = (prefixes) => {
+    for (const p of prefixes) {
+      if (parseRect(cfg[`${p}_rect`])) return `${p}_rect`;
+      if (parseRect(cfg[`${p}_hour_rect`]) || parseRect(cfg[`${p}_minute_rect`])) return `${p}_hour_rect`;
+      if (parsePair(cfg[`${p}_pos`])) return `${p}_pos`;
+    }
+    return null;
+  };
+  const metricFontKey = (prefixes) => nonEmptyKey(cfg, prefixes.map((p) => `${p}_font`)) || firstKey(prefixes.map((p) => `${p}_font`));
+  const rectEquivalent = (a, b) => Boolean(a && b)
+    && a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
   /* FX-1520s：「按一下手表就切换一个数据」的那一格 = 一个 **控件槽组件**，
      不是一个指标一个层。CorosLink 里它是 `selectable`（`watchfaceMetricKinds.tsx:9`），
      我们编辑器也早就有这个组件（`metric: "complication"` + `binding.controlMetrics`），
@@ -547,12 +565,14 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   };
   const controlSlotDefs = [];
   for (const [controlPrefix, plainPrefix, metric, label] of METRICS) {
-    const prefixes = [controlPrefix, plainPrefix];
-    const rect = metricRect(prefixes);
-    const rectKey = firstKey(prefixes.map((p) => `${p}_rect`));
+    const controlRect = metricRectForPrefix(controlPrefix);
+    const plainRect = metricRectForPrefix(plainPrefix);
+    const rect = controlRect || plainRect;
+    const rectKey = metricRectKey(controlRect ? [controlPrefix, plainPrefix] : [plainPrefix, controlPrefix]);
     if (!rect) { if (rectKey) unknown.push(`${rectKey}（解析不了）`); continue; }
+    const prefixes = controlRect ? [controlPrefix, plainPrefix] : [plainPrefix, controlPrefix];
     const fontKey = metricFontKey(prefixes);
-    const colorKey = firstKey(prefixes.map((p) => `${p}_font_color`));
+    const colorKey = nonEmptyKey(cfg, prefixes.map((p) => `${p}_font_color`)) || firstKey(prefixes.map((p) => `${p}_font_color`));
     /* FX-1520q：源包把「时/分」拆成两段 rect（日出/日落/运动）时，把两段都带回来 ——
        我们按盒宽等分会差 1–6px，而且源里常常是 left|top。 */
     const partRectOf = (p, suffix) => {
@@ -575,17 +595,17 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
     const hasPartRects = Object.keys(partRects).length > 0;
     const f = fontFor(fontKey ? cfg[fontKey] : null, "digits", `${label}字模`);
     /* FX-1520q：这一层在源包里用的是 selectable 控件槽（`control_*` 家族）吗？
-       记住 ⇒ 编译按同一家族写回（否则「按一下切换数据」的那一格在表上会消失）。 */
-    const keyFamily = [controlPrefix].some((p) => cfg[`${p}_rect`] !== undefined
-      || cfg[`${p}_hour_rect`] !== undefined
-      || cfg[`${p}_minute_rect`] !== undefined
-      || cfg[`${p}_pos`] !== undefined) ? "control" : "";
-    /* FX-1520s：control 家族 = 控件槽成员 ⇒ 收进槽，不单独建层（后面合成一个组件）。 */
-    if (keyFamily === "control" && CONTROL_SLOT_ID[metric]) {
+       记住 ⇒ 编译按同一家族写回（否则「按一下切换数据」的那一格在表上会消失）。
+       R3：必须按「非空且可解析」的 control 家族 rect 判定，不能被空 control 占位键误标。 */
+    const keyFamily = controlRect ? "control" : "";
+    /* FX-1520s：control 家族 = 控件槽成员 ⇒ 收进槽（后面合成一个组件）。
+       R3：同一份 config 里若同时存在独立的旧固定键（如 control_step_* 顶部槽 + step_* 下方步数），
+       旧固定层必须继续单独建模，不能被控件槽吞掉。 */
+    if (controlRect && CONTROL_SLOT_ID[metric]) {
       /* FX-1520z：每项自己的图标（源包原值）—— 有就照抄，别用我们生成的替代。 */
       const slotIcon = (() => {
-        const posKey = firstKey([`${controlPrefix}_icon_pos`, `${plainPrefix}_icon_pos`]);
-        const fileKey = firstKey([`${controlPrefix}_icon`, `${plainPrefix}_icon`]);
+        const posKey = nonEmptyKey(cfg, [`${controlPrefix}_icon_pos`, `${plainPrefix}_icon_pos`]) || definedKey(cfg, [`${controlPrefix}_icon_pos`, `${plainPrefix}_icon_pos`]);
+        const fileKey = nonEmptyKey(cfg, [`${controlPrefix}_icon`, `${plainPrefix}_icon`]) || definedKey(cfg, [`${controlPrefix}_icon`, `${plainPrefix}_icon`]);
         const file = fileKey ? String(cfg[fileKey] || "").trim() : "";
         const pos = posKey ? shiftPair(parsePair(cfg[posKey]), originFor(posKey, mainOrigin)) : null;
         if (!file && !pos) return null;
@@ -607,25 +627,28 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
         return Object.keys(out).length ? out : null;
       })();
       const aodRect = (() => {
-        const aodKey = firstKey([`${controlPrefix}_rect`, `${controlPrefix}_hour_rect`]);
-        if (aodKey && aodCfg[aodKey] !== undefined) return shiftRect(parseRect(aodCfg[aodKey]), originFor(aodKey, aodOrigin));
-        const aodPosKey = `${controlPrefix}_pos`;
-        if (aodCfg[aodPosKey] !== undefined) {
+        const aodRectKey = nonEmptyKey(aodCfg, [`${controlPrefix}_rect`, `${controlPrefix}_hour_rect`]);
+        if (aodRectKey) return shiftRect(parseRect(aodCfg[aodRectKey]), originFor(aodRectKey, aodOrigin));
+        const aodPosKey = nonEmptyKey(aodCfg, [`${controlPrefix}_pos`]);
+        if (aodPosKey) {
           const pos = shiftPair(parsePair(aodCfg[aodPosKey]), originFor(aodPosKey, aodOrigin));
           if (pos) return { ...rect, x: pos.x, y: pos.y };
         }
         return null;
       })();
+      const slotColorKey = nonEmptyKey(cfg, [`${controlPrefix}_font_color`, `${plainPrefix}_font_color`])
+        || firstKey([`${controlPrefix}_font_color`, `${plainPrefix}_font_color`]);
       controlSlotDefs.push({
         id: CONTROL_SLOT_ID[metric],
         metric,
         label,
         /* 息屏颜色键（control 家族确实有 *_font_color：真实归档 182/300 份）。 */
-        aodColorKey: firstKey([`${controlPrefix}_font_color`, `${plainPrefix}_font_color`]),
+        aodColorKey: nonEmptyKey(aodCfg, [`${controlPrefix}_font_color`, `${plainPrefix}_font_color`])
+          || firstKey([`${controlPrefix}_font_color`, `${plainPrefix}_font_color`]),
         /* FX-1520x：每个指标自己的颜色（源包逐项写 control_<stem>_font_color）。 */
-        color: colorOf(firstKey([`${controlPrefix}_font_color`, `${plainPrefix}_font_color`]) ? cfg[firstKey([`${controlPrefix}_font_color`, `${plainPrefix}_font_color`])] : "") || "",
+        color: colorOf(slotColorKey ? cfg[slotColorKey] : "") || "",
         /* 源包把这一项颜色写成空值 ⇒ 编译也别硬填白色。 */
-        colorUnset: (() => { const k = firstKey([`${controlPrefix}_font_color`, `${plainPrefix}_font_color`]); return Boolean(k) && String(cfg[k] || "").trim() === ""; })(),
+        colorUnset: Boolean(slotColorKey) && String(cfg[slotColorKey] || "").trim() === "",
         rect,
         align: rect.flags ? alignStyleOf(rect.flags) : {},
         fontSize: fontSizeOf(f) || null,
@@ -637,12 +660,46 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
         // 保留一份 font 引用（同一槽里共用一套字模）
         fontRef: f || null,
       });
+      /* R3：控件槽之外若还有源包真实旧固定读数（矩形或字模与槽不同），单独建层。 */
+      const sameRectAndFont = Boolean(plainRect)
+        && rectEquivalent(plainRect, controlRect)
+        && String(cfg[`${plainPrefix}_font`] ?? "").trim() === String(cfg[`${controlPrefix}_font`] ?? "").trim();
+      if (!plainRect || sameRectAndFont) continue;
+      const fixedFontKey = nonEmptyKey(cfg, [`${plainPrefix}_font`]) || firstKey([`${plainPrefix}_font`]);
+      const fixedColorKey = nonEmptyKey(cfg, [`${plainPrefix}_font_color`]) || firstKey([`${plainPrefix}_font_color`]);
+      const fixedFont = fontFor(fixedFontKey ? cfg[fixedFontKey] : null, "digits", `${label}字模`);
+      const fixedPartRects = {};
+      for (const suffix of ["hour", "minute"]) {
+        const part = partRectOf(plainPrefix, suffix);
+        if (part) fixedPartRects[suffix] = part;
+      }
+      const fixedHasParts = Object.keys(fixedPartRects).length > 0;
+      const fixedComp = push("number", {
+        name: label,
+        box: plainRect,
+        binding: {
+          metric,
+          showUnit: Boolean(METRIC_UNIT[metric]),
+          ...(METRIC_UNIT[metric] ? { unit: METRIC_UNIT[metric] } : {}),
+          showIcon: false,
+          ...(Number.isFinite(Number(METRIC_SAMPLE[metric])) ? { sampleValue: Number(METRIC_SAMPLE[metric]) } : {}),
+        },
+        style: {
+          color: colorOf(fixedColorKey ? cfg[fixedColorKey] : "") || "#ffffff",
+          ...(fixedColorKey && String(cfg[fixedColorKey] || "").trim() === "" ? { colorUnset: true } : {}),
+          ...(fontSizeOf(fixedFont) ? { fontSize: fontSizeOf(fixedFont) } : {}),
+          ...(plainRect.flags ? alignStyleOf(plainRect.flags) : {}),
+          ...(fixedHasParts ? { partRects: fixedPartRects } : {}),
+        },
+      });
+      if (fixedFont) fixedComp.style = { ...fixedComp.style, officialFont: { id: fixedFont.id, kind: fixedFont.kind, name: fixedFont.name, source: "zip-import", mask: fixedFont.mask === true, sourceDir: fixedFont.sourceDir }, fontSource: "custom", fontId: `f_${fixedComp.id}` };
+      used.push(fixedComp.id);
       continue;
     }
     /* FX-1520u：天气各指标的**图标位置**（weather_humidity_icon_pos 等）是独立键、而且
        通常浮在文字上方；以前编译把它按文字盒左上角写回 ⇒ 表上图标位置不对。 */
     const iconPosKey = `${metric}_icon_pos`;
-    const iconPos = cfg[iconPosKey] !== undefined ? shiftPair(parsePair(cfg[iconPosKey]), originFor(iconPosKey, mainOrigin)) : null;
+    const iconPos = nonEmptyKey(cfg, [iconPosKey]) ? shiftPair(parsePair(cfg[iconPosKey]), originFor(iconPosKey, mainOrigin)) : null;
     const comp = push("number", {
       name: label,
       box: rect,
@@ -674,12 +731,12 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   let legacyHeartPrefix = "";
   if (!components.some((c) => c && c.type === "heartRate")) {
     const prefix = ["heartreate_level", "heartrate_level"]
-      .find((p) => cfg[`${p}_rect`] !== undefined || cfg[`${p}_font`] !== undefined) || "";
+      .find((p) => nonEmptyKey(cfg, [`${p}_rect`]) || nonEmptyKey(cfg, [`${p}_font`])) || "";
     if (prefix) {
       const rect = metricRect([prefix]);
       if (rect) {
-        const fontKey = firstKey([`${prefix}_font`]);
-        const colorKey = firstKey([`${prefix}_font_color`]);
+        const fontKey = nonEmptyKey(cfg, [`${prefix}_font`]) || firstKey([`${prefix}_font`]);
+        const colorKey = nonEmptyKey(cfg, [`${prefix}_font_color`]) || firstKey([`${prefix}_font_color`]);
         const f = fontFor(fontKey ? cfg[fontKey] : null, "digits", "心率字模");
         const comp = push("heartRate", {
           name: "心率",
@@ -892,9 +949,10 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
      固件把它贴在数字右侧；编辑器画布也要画同一张，否则「预览 72、表上 72%」。 */
   let batteryPercentArt = null;
   {
-    /* FX-1520q：电量也有 selectable 控件槽家族（control_battery_icon_dir / _pos）。 */
-    const batteryIconDirKey = cfg.control_battery_icon_dir !== undefined ? "control_battery_icon_dir" : "battery_icon_dir";
-    const batteryIconPosKey = cfg.control_battery_icon_pos !== undefined ? "control_battery_icon_pos" : "battery_icon_pos";
+    /* FX-1520q：电量也有 selectable 控件槽家族（control_battery_icon_dir / _pos）。
+       R3：源包同时留下空 control_* 占位键与有值的旧 battery_* 键；空值不算数。 */
+    const batteryIconDirKey = pickValuedKey(cfg, ["control_battery_icon_dir", "battery_icon_dir"]);
+    const batteryIconPosKey = pickValuedKey(cfg, ["control_battery_icon_pos", "battery_icon_pos"]);
     const dir = toPath(cfg[batteryIconDirKey]);
     const prefix = dir ? `${masterDir}/${dir}/` : "";
     const files = prefix
@@ -912,8 +970,9 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
             showPercent: false, percent: 82, showIcon: true,
             states: Math.min(12, files.length),
             frameAssets: files.slice(0, 12).map((_, i) => `frame_${i}`),
-            /* FX-1520q/s：源包的电量在控件槽家族里（control_battery_*）⇒ 按同一家族写回。 */
-            ...(/^control_/.test(batteryIconDirKey) || /^control_/.test(batteryIconPosKey) ? { keyFamily: "control" } : {}),
+            /* FX-1520q/s：源包的电量在控件槽家族里（control_battery_*) ⇒ 按同一家族写回。
+               R3：只有实际选中的键属于 control_*（非空）才算 control 家族。 */
+            ...(/^control_/.test(batteryIconDirKey || "") && /^control_/.test(batteryIconPosKey || "") ? { keyFamily: "control" } : {}),
           },
           /* 帧高写进 fontSize（**源机型 px**，随后由 scaleDesignCoords 统一换算到 800）：
              缩放只按它算（FX-1500 的 scale 口径），发布/预览同一套像素。 */
@@ -930,11 +989,10 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
         }
         batteryIconComponent = comp;
         used.push(comp.id);
-        /* V2-11：只有真的建成电量层才消费非 control_* 电量图标键；缺图/缺帧时保留透传。
-           control_battery_icon_* 与 FX-2627 的源键保留路径兼容：仍留给未编辑透传（同值不冲突）。 */
-        if (!/^control_/.test(batteryIconDirKey) && !/^control_/.test(batteryIconPosKey)) {
-          batteryConsumed.push(batteryIconDirKey, batteryIconPosKey);
-        }
+        /* V2-11：只有真的建成电量层才消费电量图标键；缺图/缺帧时保留透传。
+           R3：若实际使用的是旧 battery_* 键（control_* 只是空占位），一并消费旧键。 */
+        if (batteryIconDirKey) batteryConsumed.push(batteryIconDirKey);
+        if (batteryIconPosKey) batteryConsumed.push(batteryIconPosKey);
         if (cfg.battery_icon_color !== undefined) batteryConsumed.push("battery_icon_color");
         if (files.length !== 12) {
           const missingFrames = Math.max(0, 12 - files.length);
@@ -958,7 +1016,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
 
   /* 电量百分比数字（只有没有图标帧时才单独成层；两者同时存在时图标优先，数字记为未导入） */
   {
-    const batteryRectKey = cfg.control_battery_level_rect !== undefined ? "control_battery_level_rect" : "battery_level_rect";
+    const batteryRectKey = pickValuedKey(cfg, ["control_battery_level_rect", "battery_level_rect"]);
     const rect = shiftRect(parseRect(cfg[batteryRectKey]), originFor(batteryRectKey, mainOrigin));
     /* FX-1520t：源包**同时**有图标和百分比时，两个都要 —— 以前只留图标，百分比整层丢。
        ⇒ 图标那层补上 showPercent + 百分比盒（图标位置已经记在 style.iconAt）。 */
@@ -970,18 +1028,17 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
         showPercent: true,
         ...(batteryIconComponent.style?.iconAt ? {} : {}),
       };
+      const levelColorKey = nonEmptyKey(cfg, ["control_battery_level_font_color", "battery_level_font_color"])
+        || definedKey(cfg, ["control_battery_level_font_color", "battery_level_font_color"]);
+      const levelColorRaw = levelColorKey ? cfg[levelColorKey] : undefined;
       batteryIconComponent.style = {
         ...batteryIconComponent.style,
         ...(rect.flags ? alignStyleOf(rect.flags) : {}),
-        ...(colorOf(cfg.control_battery_level_font_color || cfg.battery_level_font_color)
-          ? { color: colorOf(cfg.control_battery_level_font_color || cfg.battery_level_font_color) }
-          : {}),
+        ...(colorOf(levelColorRaw) ? { color: colorOf(levelColorRaw) } : {}),
         /* FX-1520y：源包把颜色写成空值 ⇒ 编译别补白色（图标+百分比这条路径以前漏了）。 */
-        ...((cfg.control_battery_level_font_color !== undefined || cfg.battery_level_font_color !== undefined)
-          && String(cfg.control_battery_level_font_color || cfg.battery_level_font_color || "").trim() === ""
-          ? { colorUnset: true } : {}),
+        ...(levelColorKey !== null && String(levelColorRaw ?? "").trim() === "" ? { colorUnset: true } : {}),
       };
-      const levelFontKey = cfg.control_battery_level_font !== undefined ? "control_battery_level_font" : "battery_level_font";
+      const levelFontKey = pickValuedKey(cfg, ["control_battery_level_font", "battery_level_font"]);
       const levelFont = fontFor(cfg[levelFontKey], "digits", "电量字模");
       if (levelFont) {
         if (fontSizeOf(levelFont)) batteryIconComponent.style.fontSize = fontSizeOf(levelFont);
@@ -995,31 +1052,36 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
           fontId: `f_${batteryIconComponent.id}`,
         };
       }
-      unknown.push(`${batteryRectKey}（源包图标+百分比同时存在：百分比已挂到电量层，图标位置照抄 style.iconAt）`);
+      /* R3：已真正建模三组键（旧 rect/font/color）→ 标记消费，避免再被原样透传覆盖。 */
+      batteryConsumed.push(...[batteryRectKey, levelFontKey, levelColorKey].filter(Boolean));
     }
     if (rect && !batteryIconComponent) {
-      const batteryFontKey = cfg.control_battery_level_font !== undefined ? "control_battery_level_font" : "battery_level_font";
+      const batteryFontKey = pickValuedKey(cfg, ["control_battery_level_font", "battery_level_font"]);
       const f = fontFor(cfg[batteryFontKey], "digits", "电量字模");
+      const levelColorKey = nonEmptyKey(cfg, ["control_battery_level_font_color", "battery_level_font_color"])
+        || definedKey(cfg, ["control_battery_level_font_color", "battery_level_font_color"]);
+      const levelColorRaw = levelColorKey ? cfg[levelColorKey] : undefined;
       const comp = push("battery", {
         name: "电量", box: rect,
-        binding: { showPercent: true, percent: 82, showIcon: false, ...(/^control_/.test(batteryRectKey) ? { keyFamily: "control" } : {}) },
+        binding: { showPercent: true, percent: 82, showIcon: false, ...(/^control_/.test(batteryRectKey || "") ? { keyFamily: "control" } : {}) },
         style: {
-          color: colorOf(cfg.control_battery_level_font_color || cfg.battery_level_font_color) || "#ffffff",
-          ...((cfg.control_battery_level_font_color !== undefined || cfg.battery_level_font_color !== undefined)
-            && String(cfg.control_battery_level_font_color || cfg.battery_level_font_color || "").trim() === "" ? { colorUnset: true } : {}),
+          color: colorOf(levelColorRaw) || "#ffffff",
+          ...(levelColorKey !== null && String(levelColorRaw ?? "").trim() === "" ? { colorUnset: true } : {}),
           ...(fontSizeOf(f) ? { fontSize: fontSizeOf(f) } : {}),
           ...(rect.flags ? alignStyleOf(rect.flags) : {}),
         },
       });
       if (f) comp.style = { ...comp.style, officialFont: { id: f.id, kind: f.kind, name: f.name, source: "zip-import", mask: f.mask === true, sourceDir: f.sourceDir }, fontSource: "custom", fontId: `f_${comp.id}` };
       used.push(comp.id);
+      batteryConsumed.push(...[batteryRectKey, batteryFontKey, levelColorKey].filter(Boolean));
     } else if (rect && batteryIconComponent) {
-      unknown.push("battery_level_rect（与 battery_icon_dir 同时存在：已按图标导入，百分比数字这一层未导入）");
-    } else if (cfg.battery_level_rect) unknown.push("battery_level_rect（解析不了）");
+      /* 图标 + 百分比已合在同一层（R3：不再是「未导入」，也不记成 unknown 占位）。 */
+    } else if (batteryRectKey && String(cfg[batteryRectKey] ?? "").trim()) {
+      unknown.push(`${batteryRectKey}（解析不了）`);
+    }
 
     /* FX-1967：百分比符号原图（`battery_level_percent_icon` / control 家族同名键）。 */
-    const pctKey = cfg.control_battery_level_percent_icon !== undefined
-      ? "control_battery_level_percent_icon" : "battery_level_percent_icon";
+    const pctKey = pickValuedKey(cfg, ["control_battery_level_percent_icon", "battery_level_percent_icon"]);
     const pctPath = toPath(cfg[pctKey]);
     if (pctPath) {
       const entry = byName.get(`${masterDir}/${pctPath}`);
@@ -1545,7 +1607,7 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   }
 
   const aodComponents = [];
-  const addAod = (component, { posKey = null, rectKey = null, colorKey = null, fontKey = null, label = "", slotKeys = null, splitPrefix = "" } = {}) => {
+  const addAod = (component, { posKey = null, rectKey = null, colorKey = null, fontKey = null, label = "", slotKeys = null, slotFontKeys = null, splitPrefix = "" } = {}) => {
     if (!component) return;
     let changed = false;
     const override = { id: component.id, box: { ...component.box }, visible: true, opacity: 1 };
@@ -1574,6 +1636,31 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
     /* FX-1520r：AOD 用的是**自己那套字模**（通常是压暗副本，文件夹都不同）。
        只抄字号会让息屏用亮屏字模 ⇒ 息屏看起来"完全不一样"。 */
     const f = fontKey ? fontFor(aodCfg[fontKey], "digits", `${label || component.name}息屏字模`) : null;
+    /* R2：AOD 的时/分也是十位、个位两套源字库（AODconfig 的 time_*_high/low_font）。
+       以前只记 high 那套 aodFont，低位被复用成同一目录（NN RUNNING CLUB 实测 group-08 丢失、
+       低位 3–9 缺帧）；这里把 AOD 自己的一对槽位字库按源目录记进 override.style，
+       编译同分辨率时高/低槽各写回自己的目录；跨分辨率 / 重烘仍可用 AOD 的 slotFonts。 */
+    const aodSlotDirs = {};
+    const aodSlotFonts = {};
+    if (slotFontKeys) {
+      for (const level of ["high", "low"]) {
+        const key = slotFontKeys[level];
+        const raw = key ? String(aodCfg[key] || "").trim() : "";
+        if (!raw) continue;
+        const sf = fontFor(raw, "digits", `${label || component.name}息屏字模（${level === "high" ? "十位" : "个位"}）`);
+        if (!sf) continue;
+        aodSlotDirs[level] = raw;
+        aodSlotFonts[level] = { id: sf.id, kind: sf.kind, name: sf.name, sourceDir: sf.sourceDir, mask: sf.mask === true };
+      }
+      if (Object.keys(aodSlotDirs).length) {
+        override.style = {
+          ...(override.style || {}),
+          slotFontDirs: aodSlotDirs,
+          slotFonts: aodSlotFonts,
+        };
+        changed = true;
+      }
+    }
     const fh = fontSizeOf(f);
     if (fh) { override.style = { ...(override.style || {}), fontSize: fh }; changed = true; }
     /* FX-1520w：息屏用的是源包**自己那套压暗字模**（实测同形、亮度 251→59）。
@@ -1629,31 +1716,63 @@ export function importCorosPackage({ entries, watchfaceName = "", firmwareType =
   addAod(components.find((c) => c.type === "time" && c.binding.part === "hours"), {
     posKey: "time_hour_high_pos", fontKey: "time_hour_high_font", colorKey: "time_hour_high_font_color", label: "小时",
     slotKeys: { high: "time_hour_high_pos", low: "time_hour_low_pos" },
+    slotFontKeys: { high: "time_hour_high_font", low: "time_hour_low_font" },
   });
   addAod(components.find((c) => c.type === "time" && c.binding.part === "minutes"), {
     posKey: "time_minute_high_pos", fontKey: "time_minute_high_font", colorKey: "time_minute_high_font_color", label: "分钟",
     slotKeys: { high: "time_minute_high_pos", low: "time_minute_low_pos" },
+    slotFontKeys: { high: "time_minute_high_font", low: "time_minute_low_font" },
   });
   addAod(components.find((c) => c.type === "time" && c.binding.part === "seconds"), {
     posKey: "time_second_high_pos", fontKey: firstKey(["time_second_high_font", "time_second_low_font", "time_second_font"]), colorKey: firstKey(["time_second_high_font_color", "time_second_low_font_color", "time_second_font_color"]), label: "秒",
     slotKeys: { high: "time_second_high_pos", low: "time_second_low_pos" },
+    slotFontKeys: { high: "time_second_high_font", low: "time_second_low_font" },
   });
   for (const [controlPrefix, plainPrefix, metric, label] of METRICS) {
-    const prefixes = [controlPrefix, plainPrefix];
-    addAod(components.find((c) => c.type === "number" && c.binding.metric === metric), {
-      rectKey: firstKey(prefixes.map((p) => `${p}_rect`)),
-      posKey: firstKey(prefixes.map((p) => `${p}_pos`)),
-      fontKey: firstKey(prefixes.map((p) => `${p}_font`)),
-      colorKey: firstKey(prefixes.map((p) => `${p}_font_color`)),
+    const target = components.find((c) => c.type === "number" && c.binding.metric === metric);
+    if (!target) continue;
+    /* R3：同一个 metric 可能同时有「控件槽副本」与「固定旧层」；AOD 矩形必须按该组件
+       自己的家族取（固定步数层不能拿 control_step_rect 的顶部坐标）。 */
+    const useControlFirst = target.binding?.keyFamily === "control";
+    const prefixes = useControlFirst ? [controlPrefix, plainPrefix] : [plainPrefix, controlPrefix];
+    const pickAod = (suffix) => pickValuedKey(aodCfg, prefixes.map((p) => `${p}_${suffix}`))
+      || definedKey(aodCfg, prefixes.map((p) => `${p}_${suffix}`))
+      || `${prefixes[0]}_${suffix}`;
+    addAod(target, {
+      rectKey: pickAod("rect"),
+      posKey: pickAod("pos"),
+      fontKey: pickAod("font"),
+      colorKey: pickAod("font_color"),
       label,
       /* FX-1520x：日出/日落/运动在 AOD 里也是"时/分两段 rect"，按 metric 所属前缀去取。 */
       splitPrefix: (metric === "sunrise" || metric === "sunset" || metric === "exercise")
-        ? (aodCfg[`${controlPrefix}_hour_rect`] !== undefined ? [controlPrefix] : [plainPrefix])
+        ? (aodCfg[`${prefixes[0]}_hour_rect`] !== undefined ? [prefixes[0]] : [prefixes[1]])
         : "",
     });
   }
+  /* R3：旧拼写心率的 AOD 独立布局（AODconfig 的 heartreate_level_*）以前漏映射 ⇒
+     息屏心率回退亮屏坐标/亮屏字模。 */
+  if (legacyHeartPrefix) {
+    const heartComp = components.find((c) => c.type === "heartRate");
+    if (heartComp) {
+      const hRect = pickValuedKey(aodCfg, [`${legacyHeartPrefix}_rect`]);
+      const hFont = pickValuedKey(aodCfg, [`${legacyHeartPrefix}_font`]);
+      const hColor = pickValuedKey(aodCfg, [`${legacyHeartPrefix}_font_color`]);
+      if (hRect || hFont || hColor) {
+        addAod(heartComp, {
+          rectKey: hRect || `${legacyHeartPrefix}_rect`,
+          fontKey: hFont || `${legacyHeartPrefix}_font`,
+          colorKey: hColor || `${legacyHeartPrefix}_font_color`,
+          label: "心率",
+        });
+      }
+    }
+  }
   addAod(components.find((c) => c.type === "battery"), {
-    rectKey: "battery_level_rect", fontKey: "battery_level_font", colorKey: "battery_level_font_color", label: "电量",
+    rectKey: pickValuedKey(aodCfg, ["battery_level_rect", "control_battery_level_rect"]) || "battery_level_rect",
+    fontKey: pickValuedKey(aodCfg, ["battery_level_font", "control_battery_level_font"]) || "battery_level_font",
+    colorKey: pickValuedKey(aodCfg, ["battery_level_font_color", "control_battery_level_font_color"]) || "battery_level_font_color",
+    label: "电量",
   });
   for (const { comp, base, part } of dateParts) {
     const plain = `${base}_${part}`;

@@ -21,13 +21,14 @@ import {saveSourceSnapshot, sourceSnapshotEntryFileUri} from '../../data/local/s
 import {setPendingProProject} from '../../data/local/pendingProProject';
 import {setPendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
 import {materializeDesignAssets} from '../../data/local/materialize';
-import {fetchPublicDesignPackage} from '../../data/local/designPackageSource';
-import {encodeBase64} from '../../data/local/base64';
-import {editorDesignFromPackage, parseDesignPackage} from '../../engine/bridge';
+import {fetchWatchfaceArchive} from '../../data/local/watchfaceArchiveSource';
+import {encodeBase64, decodeBase64} from '../../data/local/base64';
+import {editorDesignFromPackage, importWatchfaceArchive} from '../../engine/bridge';
 import {sha256Hex} from '../../engine/sha256';
 import {createProject} from '../../editor-core';
 import {decodeUtf8} from '../../editor-core/bytes.mjs';
 import {cloneAsRemix} from '../../../../src/watchfaces/editor/RemixModel.mjs';
+import {targetById} from '../../ble/models';
 import {mark} from '../../app/breadcrumb';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -91,6 +92,53 @@ function readJsonEntry(map: Map<string, Uint8Array>, name: string): Record<strin
   }
 }
 
+function dataUrlToBytes(dataUrl: string): Uint8Array {
+  const s = String(dataUrl || '');
+  const comma = s.indexOf(',');
+  if (comma < 0) return new Uint8Array(0);
+  try {
+    return decodeBase64(s.slice(comma + 1));
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+/** R4（INK-031247）：把官方归档导入结果（sourceFiles + sourceConfig + AOD背景）整理成源包快照条目。 */
+function entriesFromImportedArchive(imported: {
+  design: Record<string, any>;
+  sourceFiles: any[];
+  aodBackground?: {dataUrl?: string} | null;
+}, dir: string): {path: string; data: Uint8Array}[] {
+  const entries: {path: string; data: Uint8Array}[] = [];
+  const seen = new Set<string>();
+  const add = (p: string, data: Uint8Array | undefined) => {
+    const path = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!path || !data?.length || seen.has(path)) return;
+    seen.add(path);
+    entries.push({path, data});
+  };
+  for (const file of Array.isArray(imported.sourceFiles) ? imported.sourceFiles : []) {
+    const rel = String(file?.name || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!rel) continue;
+    const bytes = dataUrlToBytes(String(file?.dataUrl || ''));
+    add(rel.startsWith(`${dir}/`) ? rel : `${dir}/${rel}`, bytes);
+  }
+  const cfg = imported.design?.importMeta?.sourceConfig || {};
+  const enc = new TextEncoder();
+  if (cfg.text) add(`${dir}/config.txt`, enc.encode(String(cfg.text)));
+  if (cfg.aodText) add(`${dir}/AODconfig.txt`, enc.encode(String(cfg.aodText)));
+  const aodBgDataUrl = String(imported.aodBackground?.dataUrl || '');
+  if (aodBgDataUrl) {
+    const bgBytes = dataUrlToBytes(aodBgDataUrl);
+    add('assets/images/aod_bg_import.png', bgBytes);
+    add(`${dir}/AODbg.png`, bgBytes);
+    const ref = /\[background_icon\]\s*=\s*([^\r\n]+)/.exec(String(cfg.aodText || ''));
+    const rel = ref ? String(ref[1]).trim().replace(/\\/g, '/').replace(/^\/+/, '') : '';
+    if (rel && !rel.startsWith('AODbg.png')) add(`${dir}/${rel}`, bgBytes);
+  }
+  return entries;
+}
+
 /**
  * 下载公开作品的设计源包并生成改编稿 + 初始草稿（进创作中心）。
  * 对应 Link：下载原表盘 → cloneAsRemix（不改源）→ 保存为改编稿。
@@ -108,12 +156,15 @@ export async function prepareMarketDesignRemix(
   onProgress?.(0, '正在下载表盘…');
   /* FX-2683：走共享取包入口 —— 与「安装」合并同一份在途下载 + 60 秒短缓存，
      不再两边各发一个请求。 */
-  const downloadOnce = () => fetchPublicDesignPackage(sourceKey, ratio => {
-    if (ratio == null) return;
-    onProgress?.(ratio * 0.78, '正在下载表盘…');
-  }, design.packageSha256);
-  /* FX-2661：网络抖动/超时自动重试一次（只对 status 0 或 5xx，4xx 原样报错），
-     不让一次短暂断流就让「改编」白点、草稿没进创作中心。 */
+/* R4（INK-031247）：改编下载的就是市场唯一成品归档 ZIP（与安装共用同一在途请求/缓存/入口）；
+     按官方归档导入逻辑恢复可编辑设计稿，不再读取 design.json/manifest.json 设计源包。 */
+  const downloadOnce = () => fetchWatchfaceArchive(sourceKey, {
+    expectedSha256: design.packageSha256,
+    onProgress: ratio => {
+      if (ratio == null) return;
+      onProgress?.(ratio * 0.78, '正在下载表盘…');
+    },
+  });
   let pkg = await downloadOnce();
   if (!pkg.ok && (pkg.status === 0 || pkg.status >= 500)) {
     await new Promise(resolve => setTimeout(resolve, 500));
@@ -123,38 +174,86 @@ export async function prepareMarketDesignRemix(
   if (!pkg.ok || !pkg.bytes?.length) {
     throw new Error(
       pkg.status === 404
-        ? '这款表盘暂时没有可改编的设计源包（可能还没上架，或来自旧的成品包投稿）'
+        ? '这款表盘暂时没有可改编的成品归档（可能还没上架，或来自旧的源稿投稿）'
         : `下载表盘失败（${pkg.error || pkg.status || '网络错误'}）`,
     );
   }
 
   onProgress?.(0.8, '正在解析表盘…');
-  /* 05 轮：可靠解压（STORE/DEFLATE + CRC + 路径/重复/上限校验）走引擎 parseDesignPackage；
-     不再用只认 STORE 的 readZipStored 并在异常时吞成空数组，也不只挑图片条目。 */
-  const parsed = await parseDesignPackage(pkg.bytes);
-  if (parsed.kind === 'bin') throw new Error('这是表盘 BIN，不能作为设计源包改编');
-  if (parsed.kind === 'archive') throw new Error('这是官方表盘原包（info.json + watchface_*），请用「官方表盘」入口');
-  if (!parsed.editable || (parsed.kind !== 'design' && parsed.kind !== 'layers')) {
-    throw new Error(`不支持的源包类型：${parsed.kind || 'unknown'}`);
+  const imported = await importWatchfaceArchive(pkg.bytes, String(design.name || '表盘'));
+  const rawImported = imported.design;
+  if (!Array.isArray(rawImported.components)) {
+    throw new Error('下载到的成品归档里没有可恢复的设计数据');
   }
-  const files = (parsed.entries || []).map((entry: any) => ({name: entry.path || entry.name, data: entry.data}));
-  const map = new Map(files.map(file => [file.name, file.data]));
-  const manifest: Record<string, any> = parsed.manifest && typeof parsed.manifest === 'object' ? parsed.manifest : {};
-  const rawDesign: Record<string, any> = parsed.design && typeof parsed.design === 'object' ? parsed.design : {};
-  if (!Object.keys(manifest).length && !Object.keys(rawDesign).length) {
-    throw new Error('下载到的设计源包缺少 manifest.json/design.json');
-  }
-  if (!Array.isArray(rawDesign.components) && !Array.isArray(rawDesign.layers)) {
-    throw new Error('下载到的设计源包里没有可编辑的设计数据');
-  }
+  const targetSize = targetById(resolvedTarget)?.width || 390;
+  const sourceDir = String(rawImported.importMeta?.sourceDir || imported.meta?.sourceDir || `watchface_${targetSize}x${targetSize}`);
+  /* 与官方归档导入同口径：补字体 sourceDir（语言/槽位字模按目录恢复），AOD 未提到的组件补隐藏覆盖。 */
+  const designWithFonts = (() => {
+    const dirs = new Map<string, string>(
+      (Array.isArray(imported.fonts) ? imported.fonts : [])
+        .map((f: any) => [String(f?.id || ''), String(f?.sourceDir || '')] as [string, string])
+        .filter(([fid, dir]) => Boolean(fid && dir)),
+    );
+    if (!dirs.size) return rawImported;
+    const out = JSON.parse(JSON.stringify(rawImported)) as Record<string, any>;
+    const fill = (entry: any) => {
+      if (!entry || typeof entry !== 'object') return;
+      const dir = dirs.get(String(entry.id || ''));
+      if (dir && !entry.sourceDir) entry.sourceDir = dir;
+    };
+    const visit = (c: any) => {
+      const st = c?.style;
+      if (!st || typeof st !== 'object') return;
+      fill(st.officialFont);
+      fill(st.aodFont);
+      if (st.slotFonts && typeof st.slotFonts === 'object') Object.values(st.slotFonts).forEach(fill);
+      if (st.langFonts && typeof st.langFonts === 'object') {
+        for (const byLang of Object.values(st.langFonts)) {
+          if (!byLang || typeof byLang !== 'object') continue;
+          if ((byLang as any).id) fill(byLang);
+          else Object.values(byLang as Record<string, any>).forEach(fill);
+        }
+      }
+    };
+    (out.components || []).forEach(visit);
+    (out.modeOverrides?.aod?.components || []).forEach(visit);
+    if (Array.isArray(out.modeOverrides?.aod?.components) && Array.isArray(out.components)) {
+      const covered = new Set(out.modeOverrides.aod.components.map((c: any) => c?.id).filter(Boolean));
+      for (const comp of out.components) {
+        if (!comp?.id || covered.has(comp.id)) continue;
+        covered.add(comp.id);
+        out.modeOverrides.aod.components.push({id: comp.id, visible: false, opacity: 0, box: {...(comp.box || {})}});
+      }
+    }
+    return out;
+  })();
+  const bgDataUrl = String(imported.background?.dataUrl || '');
+  const withBackground: Record<string, any> = bgDataUrl
+    ? {...designWithFonts, targetId: resolvedTarget, background: {...(designWithFonts.background ?? {}), dataUri: bgDataUrl}}
+    : {...designWithFonts, targetId: resolvedTarget};
+  const aodBgDataUrl = String(imported.aodBackground?.dataUrl || '');
+  const withAod: Record<string, any> = (() => {
+    const aodBg = withBackground?.modeOverrides?.aod?.background;
+    if (aodBgDataUrl || !aodBg || !aodBg.imageId) return withBackground;
+    return {
+      ...withBackground,
+      modeOverrides: {
+        ...(withBackground.modeOverrides ?? {}),
+        aod: {
+          ...(withBackground.modeOverrides?.aod ?? {}),
+          background: {...aodBg, imageId: null},
+        },
+      },
+    };
+  })();
+  const rawDesign: Record<string, any> = withAod;
+  const manifest: Record<string, any> = {name: String(design.name || rawDesign.name || '表盘'), id: ''};
 
   onProgress?.(0.86, '正在生成改编稿…');
-  const sourceName = String(manifest.name || rawDesign.name || design.name || '表盘').trim() || '表盘';
-  const remixName = `${String(design.name || sourceName).trim() || sourceName} 改编版`.slice(0, 80);
+  const sourceName = String(design.name || rawDesign.name || '表盘').trim() || '表盘';
+  const remixName = `${sourceName} 改编版`.slice(0, 80);
   const id = `remix-${Date.now().toString(36)}`;
   const now = new Date().toISOString();
-  /* 血缘里的 sourceSha 用这次真正下载到的源包字节算（公开目录里的 packageSha256 与 ZIP 一致；
-     以实际字节为准，避免目录元数据过期导致血缘对不上）。 */
   const sourceSha = sha256Hex(pkg.bytes);
   const cloned = (cloneAsRemix as unknown as (
     source: {manifest: Record<string, any>; design: Record<string, any>},
@@ -178,15 +277,9 @@ export async function prepareMarketDesignRemix(
     id,
     name: remixName,
   };
-  /* 05 轮：保留源包全部条目（含非图片、manifest/design、预览），不按扩展名挑一部分。 */
-  const entries = (parsed.entries || []).map((entry: any) => ({
-    path: String(entry.path || entry.name).replace(/^\/+/, ''),
-    data: entry.data,
-    ...(entry.method !== undefined ? {method: entry.method} : null),
-    ...(entry.crc32 !== undefined ? {crc32: entry.crc32} : null),
-  }));
+  const entries = entriesFromImportedArchive({design: rawDesign, sourceFiles: imported.sourceFiles, aodBackground: imported.aodBackground}, sourceDir);
 
-  const coverUri = await persistRemixCover(id, String(design.coverUrl || ''), map.get('preview.png'));
+  const coverUri = await persistRemixCover(id, String(design.coverUrl || ''), undefined);
   if (coverUri) remixDesign.coverUri = coverUri;
   const prepared: MarketRemixPrepared = {
     id,
@@ -207,7 +300,7 @@ export async function prepareMarketDesignRemix(
      再编码一遍写进完整工程（pyyl-projects）—— 完整编辑器打开时会用内存工程，冷启动
      回退时用 draft + 这份快照重建工程，效果相同但进入编辑器前不再卡一大段。 */
   await saveSourceSnapshot(prepared.id, {
-    kind: parsed.kind,
+    kind: 'coros-archive',
     manifest: remixManifest,
     design: remixDesign,
     entries: prepared.entries,
