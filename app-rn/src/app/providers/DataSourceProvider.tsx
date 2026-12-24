@@ -1,4 +1,5 @@
 import React, {createContext, useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
+import {AppState} from 'react-native';
 import type {Design} from '../../domain/types';
 import type {DataSourceKind, MarketRepository} from '../../domain/repository';
 import {RemoteMarketRepository, API_BASE} from '../../data/remote/RemoteMarketRepository';
@@ -13,6 +14,7 @@ type Ctx = {
   booting: boolean;
   lastSyncAt: number | null;
   refreshSource: () => Promise<void>;
+  noteOnline: () => void;
   firstPage: Design[];
   setFirstPage: (items: Design[]) => void;
 };
@@ -108,6 +110,22 @@ export function DataSourceProvider({children}: {children: React.ReactNode}) {
     await boot();
   }, [boot, remote]);
 
+  /* 启动探测两次都失败（冷启动网络/DNS 慢）时 offline 会保持到下次 boot；
+     任何一次真实网络请求成功、或 App 回到前台重新探测成功，都应立即解除离线态。 */
+  const noteOnline = useCallback(() => {
+    if (mounted.current) setOffline(false);
+  }, []);
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', state => {
+      if (state !== 'active') return;
+      void probeOnline().then(online => {
+        if (mounted.current && online) setOffline(false);
+      });
+    });
+    return () => sub.remove();
+  }, []);
+
   const value = useMemo<Ctx>(
     () => ({
       repo: remote,
@@ -117,10 +135,11 @@ export function DataSourceProvider({children}: {children: React.ReactNode}) {
       booting,
       lastSyncAt,
       refreshSource,
+      noteOnline,
       firstPage,
       setFirstPage,
     }),
-    [remote, kind, offline, booting, lastSyncAt, refreshSource, firstPage],
+    [remote, kind, offline, booting, lastSyncAt, refreshSource, noteOnline, firstPage],
   );
 
   return <DataSourceContext.Provider value={value}>{children}</DataSourceContext.Provider>;

@@ -89,8 +89,13 @@ function pngDimensions(data) {
  */
 export function convertWatchfaceEntries(input, carrier, target, configTextEdits = {}, 
 /** False leaves an AMOLED destination with no AOD when the source has none, instead of a copy of Current. */
-generateAod = true) {
-    return convertEntries(input, carrier, target, configTextEdits, false, undefined, generateAod);
+generateAod = true, 
+/**
+ * Source tree used as the conversion master. 0 keeps the original 800px rule;
+ * migrated works pass 466 because their 800 tree is not a complete master.
+ */
+preferredSourceScreen = 0) {
+    return convertEntries(input, carrier, target, configTextEdits, false, undefined, generateAod, preferredSourceScreen);
 }
 /** Final composed recovery export, not a replacement for the editor baseline. */
 export function prepareRecoveredWatchfaceExport(input, carrier, target, 
@@ -160,7 +165,7 @@ export function localConversionCarrier(target) {
 }
 function convertEntries(input, carrier, target, configTextEdits, recoveredExport, masterBackground, 
 // A finished export (recoveredExport) is never reviewed, so it never invents an AOD.
-generateAod = !recoveredExport) {
+generateAod = !recoveredExport, preferredSourceScreen = 0) {
     const source = new Map();
     for (const entry of input) {
         const name = normalizeConversionPath(entry.name);
@@ -197,15 +202,24 @@ generateAod = !recoveredExport) {
     })) {
         throw new Error("This archive contains compiled device data. Open its editable source project before converting.");
     }
-    const resolutions = [...source.keys()].flatMap(name => {
+    let resolutions = [...source.keys()].flatMap(name => {
         const match = name.match(/^watchface_(\d+)x\1\/config\.txt$/);
         return match ? [Number(match[1])] : [];
     }).sort((a, b) => b - a);
-    if (!resolutions.includes(800) && !recoveredExport)
+    /* 2026-12-25 本地迁移表盘：显式指定的源目录是完整母版，忽略残缺的 800 目录。 */
+    const preferredMaster = preferredSourceScreen > 0 && resolutions.includes(preferredSourceScreen) ? preferredSourceScreen : 0;
+    if (preferredMaster && preferredMaster !== 800) {
+        for (const name of [...source.keys()]) {
+            if (name.startsWith("watchface_800x800/"))
+                source.delete(name);
+        }
+        resolutions = resolutions.filter(size => size !== 800);
+    }
+    if (!resolutions.includes(800) && !preferredMaster && !recoveredExport)
         throw new Error("This source has no 800px master layout. Conversion cannot preserve its authoring coordinates.");
     // Scale final recovery output directly from its native layout. The 416px
     // tree must not make a lossy round trip through an upscaled 800px master.
-    const masterSize = resolutions.includes(800) ? 800 : resolutions[0];
+    const masterSize = preferredMaster || (resolutions.includes(800) ? 800 : resolutions[0]);
     if (!masterSize)
         throw new Error("The recovered face has no editable layout to export.");
     const dir = (size) => `watchface_${size}x${size}`;

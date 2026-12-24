@@ -154,6 +154,8 @@ export function publishViaStarter({
 
   const templateId = String(srcTemplateId || starter.info?.o_template_id || "").trim();
   const compiled = compile({
+    /* 2026-12-25 P0：Starter 发布产物用于上传高驰，保留 10MB 上传硬上限。 */
+    enforceCorosUploadLimit: true,
     zipBytes: designZipBytes,
     srcTemplateId: templateId,
     baseZipBytes: starterBytes,

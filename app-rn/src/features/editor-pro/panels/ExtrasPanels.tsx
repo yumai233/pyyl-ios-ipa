@@ -21,14 +21,12 @@ import {SIMULATION_SCENES} from '../../../../../src/watchfaces/editor/EditorSimu
 import {AOD_LIVE_VALUE_LIMIT, aodLiveValueCount} from '../../../../../src/watchfaces/editor/AodLimits.mjs';
 import {publishRightsOf} from '../../../../../src/watchfaces/editor/PublishRights.mjs';
 import {aodDiffers} from '../../../../../src/watchfaces/editor/DesignModes.mjs';
-import {files} from '../../../data/local/files';
-import {rememberPackage} from '../../../data/local/library';
-import {enforceCacheLimit} from '../../../data/local/cachePolicy';
+import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
 import {enqueuePublishFailure} from '../../../data/local/outboxRunner';
 import {linkPublishedDraft} from '../../../data/local/publishedLinks';
 import {beginDownloadProgress, endDownloadProgress, hideDownloadProgress, updateDownloadProgress} from '../../../data/local/downloadProgress';
 import {kv} from '../../../data/local/kv';
-import {AUTOMATION_DOMAINS, IMPLEMENTED_OPS, exportEntries, type EditorProject} from '../../../editor-core';
+import {saveCompiledPackage} from '../../install/installPackageStore';
 import {publishPackage} from '../../../data/remote/binPublish';
 import {prepareDesignFonts} from '../../../data/local/fonts';
 import {API_BASE} from '../../../data/remote/RemoteMarketRepository';
@@ -37,6 +35,7 @@ import RNFS from 'react-native-fs';
 import {encodeBase64} from '../../../data/local/base64';
 import {bleSession} from '../../../ble/session';
 import {openLoginPrompt} from '../../../app/loginPrompt';
+import {blockMarketUpload} from '../../../app/marketUploadGate';
 import type {ProEditor} from '../useProEditor';
 import {ConfigPanel} from './ConfigPanel';
 import {PUBLISH_MODELS, DEFAULT_PUBLISH_MODEL, type PublishModel} from '../../../domain/publishModels';
@@ -154,7 +153,7 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
   /* FX-2667：默认机型跟表盘自己的目标走（Link 口径），不跟连接状态/最高分辨率走。 */
   const initialModel = PUBLISH_MODELS.find(item => item.targetId === editor.targetId) ?? DEFAULT_PUBLISH_MODEL;
   const [compiledModel, setCompiledModel] = useState<PublishModel | null>(null);
-  const [bins, setBins] = useState<{targetId: string; bytes: Uint8Array; magic: string; sha256: string}[]>([]);
+  const [bins, setBins] = useState<{targetId: string; bytes: Uint8Array; magic: string; sha256: string; archiveZip?: Uint8Array | null}[]>([]);
   /* R4：发布附件是当前修订的 COROS 成品归档 ZIP；BIN 只用于安装。 */
   const [archiveZip, setArchiveZip] = useState<Uint8Array | null>(null);
   const [shareUrl, setShareUrl] = useState('');
@@ -215,7 +214,7 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
       if (!alive()) return null;
       const officialFrames = (editor as unknown as {officialFontFrames?: {dataUrl: string; w: number; h: number}[]}).officialFontFrames;
       const officialId = (editor as unknown as {officialFontId?: string}).officialFontId;
-      const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string}[] = [];
+      const compiled: {targetId: string; bytes: Uint8Array; magic: string; sha256: string; archiveZip?: Uint8Array | null}[] = [];
       beginDownloadProgress('正在编译表盘…', null);
       /* 2026-12-15（站长：导入官方表盘/模板后表上布局全是乱的）：
          统一走 compileFullProject —— 与网页 getPublishPayload 同口径：
@@ -238,7 +237,7 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
         },
       );
       if (!alive()) return null;
-      compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256});
+      compiled.push({targetId, bytes: result.bytes, magic: result.magic, sha256: result.sha256, archiveZip: result.archiveZip ?? null});
       if (result.warnings?.length) setMessage(`编译提示：${result.warnings.slice(0, 2).join('；')}`);
       if (fontFailures.length) setMessage(`字体提示：${fontFailures.join('；')}（会回退内置字体）`);
       endDownloadProgress();
@@ -265,6 +264,7 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
   };
 
   const publish = async (model: PublishModel, meta: {name: string; description: string; author: string; coverDataUrl?: string}) => {
+    if (blockMarketUpload()) return;
     setBusy('publish');
     setMessage('');
     try {
@@ -306,7 +306,7 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
     }
   };
 
-  const installWithBin = async (bin: {targetId: string; bytes: Uint8Array}) => {
+  const installWithBin = async (bin: {targetId: string; bytes: Uint8Array; archiveZip?: Uint8Array | null}) => {
     const runId = ++runRef.current;
     const alive = () => runId === runRef.current && mountedRef.current;
     setBusy('install');
@@ -319,22 +319,19 @@ export function InstallPublishPanel({editor, onClose, resubmitWorkKey}: {editor:
       const designId = String((editor as any).draftId || (editor.project as any)?.design?.id || (editor.project as any)?.id || `pro-${Date.now()}`);
       const coverUrl = await ensureCover();
       if (!alive()) return;
-      await files.savePackage(designId, bin.bytes);
-      await kv.set(`package:meta:${designId}`, {
-        version: 'r16-v1',
-        id: designId,
+      /* 2026-12-25：与市场/普通编辑器共用唯一写入入口；认真实成品归档 SHA，旧手写 r16-v1 已删除。 */
+      if (!bin.archiveZip?.length) throw new Error('本次编译没有生成成品归档，请重新编译后再安装');
+      await saveCompiledPackage({
+        designId,
         key: designId,
+        name: editor.project?.name,
+        coverUrl,
         targetId: bin.targetId,
-        sha256: sha256Hex(bin.bytes),
-        byteLength: bin.bytes.length,
-        sourceSha256: '',
-        savedAt: new Date().toISOString(),
+        bytes: bin.bytes,
+        archiveZip: bin.archiveZip,
+        binSha256: sha256Hex(bin.bytes),
+        remember: true,
       });
-      try { await kv.set(`package:target:${designId}`, bin.targetId); } catch { /* 目标机型缓存失败不拦安装 */ }
-      if (!alive()) return;
-      /* 2026-12-14：记下名字（离线中心会显示，而不是一串 id）。 */
-      await rememberPackage({id: designId, name: editor.project?.name, targetId: bin.targetId, coverUrl}).catch(() => {});
-      void enforceCacheLimit(undefined, {keepId: designId}).catch(() => {});
       if (!alive()) return;
       /* FX-2237ck：先关掉整屏发布页，再去装机页（否则 Modal 会盖在装机页上面）。 */
       onClose?.();

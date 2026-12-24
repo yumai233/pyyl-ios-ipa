@@ -23,7 +23,6 @@ import {CardSkeleton} from '../../ui/CardSkeleton';
 import {CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
 import {EmptyState} from '../../ui/EmptyState';
 import {ErrorState} from '../../ui/ErrorState';
-import {OfflineBanner} from '../../ui/OfflineBanner';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
@@ -253,9 +252,6 @@ export function MarketScreen() {
             ) : null}
           </View>
         </View>
-      </View>
-      <View style={[styles.offlineFloat, {top: insets.top + headerH}]}>
-        <OfflineBanner visible={offline} />
       </View>
     </View>
   );

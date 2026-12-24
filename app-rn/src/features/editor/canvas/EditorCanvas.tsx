@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {AppState, Image, Pressable as RNPressable, StyleSheet, View} from 'react-native';
+import {AppState, Image, StyleSheet, View} from 'react-native';
 import {DecodedImage} from './StableImage';
 import Animated, {
   runOnJS,
@@ -270,7 +270,75 @@ export function EditorCanvas({
     return {opacity: gate ? 1 : 0};
   });
 
+  /* 2026-12-25 紧急修复：画布点击只允许一个裁决入口。
+     过去背景 RNPressable 与元素 Gesture.Tap 相互竞争 —— 同一次触摸先由元素选中、几十毫秒后
+     背景 Pressable 又补一个 onPress(null)，真实操作记录里 17 次选中全部在 116~240ms 后被清空。
+     现在删除背景 Pressable 与每个图层各自的 Tap，统一由根部一个 Tap 按真实命中框裁决：
+       · 点中可见元素 → 选中该元素（不取消）；
+       · 点中已选元素的缩放把手区域 → 不改选中；
+       · 只有点空白 → 取消选择；
+       · 子层 Pan 一旦激活（移动超过阈值）会自动取消父 Tap，同一次触摸不会既拖动又误点选。 */
+  const tapStateRef = useRef({layers, hitRects, layerZ, selectedId, handles, onlyLayerId, size});
+  tapStateRef.current = {layers, hitRects, layerZ, selectedId, handles, onlyLayerId, size};
+  const handleCanvasTap = useCallback((px: number, py: number) => {
+    if (readOnlyRef.current) return;
+    try {
+      const st = tapStateRef.current;
+      const ordered = (st.layers || [])
+        .filter((l: any) => l && (!st.onlyLayerId || l.id === st.onlyLayerId))
+        .filter((l: any) => l.visible !== false)
+        /* 底图/背景图片不参与点选（与 CanvasGeometry.resolveCanvasHitTarget 的命中口径一致）。 */
+        .filter((l: any) => l.kind !== 'bgImage' && l.imageLayer !== 'background')
+        .map((l: any) => ({layer: l, id: String(l.id || ''), z: st.layerZ[String(l.id || '')] ?? 20}))
+        .sort((a: any, b: any) => (a.z !== b.z ? a.z - b.z : 0));
+      for (let i = ordered.length - 1; i >= 0; i -= 1) {
+        const id = ordered[i].id;
+        /* 严格只用真实命中框 hitRects（与图层透明热区同一份几何）；没有命中框就不参与点选，
+           不用设计盒估算或扩大热区兜底。 */
+        const r = st.hitRects[id];
+        if (!r || r.width <= 0 || r.height <= 0) continue;
+        if (px >= r.left && px <= r.left + r.width && py >= r.top && py <= r.top + r.height) {
+          stableSelect(id);
+          return;
+        }
+      }
+      /* 已选元素的四角把手是 44×44 触摸区；点在把手上（即使没移动）不能当空白取消选中。 */
+      if (st.selectedId && st.handles) {
+        const sel = st.layers.find((l: any) => l && l.id === st.selectedId);
+        const sr = st.hitRects[String(st.selectedId)];
+        if (sel && !sel.locked && sr) {
+          const corners = [
+            [sr.left, sr.top],
+            [sr.left + sr.width, sr.top],
+            [sr.left, sr.top + sr.height],
+            [sr.left + sr.width, sr.top + sr.height],
+          ];
+          for (const [cx, cy] of corners) {
+            if (Math.hypot(px - cx, py - cy) <= 26) return;
+          }
+        }
+      }
+      stableSelect(null);
+    } catch {
+      /* 点击裁决失败不破坏当前选中 */
+    }
+  }, [stableSelect]);
+  const canvasTap = useMemo(() => Gesture.Tap()
+    .maxDuration(600)
+    .maxDistance(8)
+    .onEnd((e, success) => {
+      try {
+        if (!success) return;
+        runOnJS(handleCanvasTap)(e.x, e.y);
+      } catch (err) {
+        runOnJS(reportGestureError)({
+          gesture: 'canvas-tap', phase: 'end', layerId: '', sessionId: 0, scope, message: String(err),
+        });
+      }
+    }), [handleCanvasTap, scope]);
+
   return (
+    <GestureDetector gesture={canvasTap}>
     <View style={{width: size, height: size}}>
       <View
         style={[
@@ -279,12 +347,6 @@ export function EditorCanvas({
           {borderRadius: size / 2},
           transparentBase && styles.baseTransparent,
         ]}
-      />
-      {/* 空白处取消选择必须用原生 Pressable：带按压缩放的 Pressable 会让整个画布莫名缩一下。 */}
-      <RNPressable
-        onPress={() => stableSelect(null)}
-        accessibilityLabel="取消选择"
-        style={[StyleSheet.absoluteFillObject, styles.deselect]}
       />
       <View pointerEvents={readOnly ? 'none' : 'box-none'} style={StyleSheet.absoluteFillObject}>
       {layers
@@ -348,6 +410,7 @@ export function EditorCanvas({
         onDecoded={stableDragOverDecoded}
       />
     </View>
+    </GestureDetector>
   );
 }
 
@@ -1720,42 +1783,14 @@ function DraggableLayer({
         }
       });
 
-    const tap = withSlop(Gesture.Tap()
-      .maxDuration(600)
-      .maxDistance(8)
-      .onEnd((_e, success) => {
-        try {
-          if (readOnlySV.value || !success || gestureOwner.value !== 0) return;
-          phase.value = INTERACTION_PHASE.SELECTED;
-          runOnJS(onSelect)(layerId);
-        } catch (err) {
-          runOnJS(reportGestureError)({
-            gesture: 'tap', phase: 'end', layerId, sessionId: 0, scope, message: String(err),
-          });
-        }
-      }));
-
-    const lockedTap = withSlop(Gesture.Tap()
-      .maxDuration(600)
-      .maxDistance(8)
-      .onEnd((_e, success) => {
-        try {
-          if (readOnlySV.value || !success) return;
-          phase.value = INTERACTION_PHASE.SELECTED;
-          runOnJS(onSelect)(layerId);
-        } catch (err) {
-          runOnJS(reportGestureError)({
-            gesture: 'locked-tap', phase: 'end', layerId, sessionId: 0, scope, message: String(err),
-          });
-        }
-      }));
-
+    /* 2026-12-25：选中统一由画布根部 Tap 命中裁决（见 handleCanvasTap）；图层只保留拖动/双指/旋转手势，
+       不再各自挂 Tap 与背景竞争。锁定图层由根部 Tap 命中后同样可选中。 */
     return {
-      gesture: layer.locked ? lockedTap : Gesture.Simultaneous(Gesture.Race(pan, tap), pinch, rotate),
-      gTL: layer.locked ? null : resize(-1, -1),
-      gTR: layer.locked ? null : resize(1, -1),
-      gBL: layer.locked ? null : resize(-1, 1),
-      gBR: layer.locked ? null : resize(1, 1),
+      gesture: layerLocked ? null : Gesture.Simultaneous(pan, pinch, rotate),
+      gTL: layerLocked ? null : resize(-1, -1),
+      gTR: layerLocked ? null : resize(1, -1),
+      gBL: layerLocked ? null : resize(-1, 1),
+      gBR: layerLocked ? null : resize(1, 1),
     };
   }, [
     layerId, layerLocked, layer.fontSize, size, fixedBoxLayer, boxLayer, uniformResize,
@@ -1931,14 +1966,19 @@ function DraggableLayer({
         pointerEvents: 'none' as const,
       };
   const showSelection = Boolean(selected && geometryReady);
+  const layerHitView = (
+    <View
+      collapsable={false}
+      style={[styles.layer, hitStyle]}
+      accessibilityLabel={`canvas-layer:${layerId}:${contentProvider}:${geometryToken}`} />
+  );
   return (
     <>
-      <GestureDetector gesture={gesture}>
-        <View
-          collapsable={false}
-          style={[styles.layer, hitStyle]}
-          accessibilityLabel={`canvas-layer:${layerId}:${contentProvider}:${geometryToken}`} />
-      </GestureDetector>
+      {gesture ? (
+        <GestureDetector gesture={gesture}>
+          {layerHitView}
+        </GestureDetector>
+      ) : layerHitView}
       {showSprite ? (
         /* 临时切片画面独立于命中容器：只由同一份 x/y/liveShift/liveK/scale/rotation 矩阵驱动，
            松手后保留到新高清整帧真正上屏，命中容器位置全程不因选中/切片到达改变。 */

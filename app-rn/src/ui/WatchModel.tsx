@@ -10,7 +10,6 @@ import React, {useEffect, useState} from 'react';
 import {Image, StyleSheet, View, type ImageSourcePropType, type StyleProp, type ViewStyle} from 'react-native';
 import {colors} from '../design/tokens';
 import {DEVICE_MODEL_VISIBLE, baseDeviceModelCode, modelArtForCode, normalizeDeviceModelCode, resolveDeviceModelCode, type DeviceModelLookup} from '../assets/deviceModels';
-import {useDeviceModelVariant} from '../assets/deviceModelSelection';
 import {WatchIcon} from './WatchIcon';
 
 const ART_CANVAS = 2040;
@@ -53,8 +52,8 @@ export function WatchModel({
 
   const resolvedCode = resolveDeviceModelCode({modelCode, modelNumber, deviceName, targetHardware});
   const family = baseDeviceModelCode(resolvedCode);
-  const selectedVariant = useDeviceModelVariant(family);
-  const art = modelArtForCode(resolvedCode, variant || selectedVariant || null);
+  /* 2026-12-24 站长：模型固定用智能检测结果，不再读取本机旧的手动配色选择。 */
+  const art = modelArtForCode(resolvedCode, null);
   if (!art) {
     return (
       <View

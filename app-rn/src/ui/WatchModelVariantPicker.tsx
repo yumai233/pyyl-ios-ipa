@@ -18,7 +18,11 @@ import {
 } from '../assets/deviceModels';
 import {setSelectedDeviceModelVariant, useDeviceModelVariant} from '../assets/deviceModelSelection';
 
+const VARIANT_SWITCH_ENABLED = false;
+
 export function WatchModelVariantPicker(lookup: DeviceModelLookup) {
+  /* 2026-12-24 站长：机模固定用智能检测结果，暂时关闭手动切换外观配色（组件保留备用）。 */
+  if (!VARIANT_SWITCH_ENABLED) return null;
   const code = resolveDeviceModelCode(lookup);
   const family = baseDeviceModelCode(code);
   const variants = modelVariantsForCode(family);

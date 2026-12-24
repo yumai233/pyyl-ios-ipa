@@ -18,6 +18,7 @@ import {loadStoredProject} from './proProject';
 import {enqueueOutbox, readOutbox, removeOutboxItem, updateOutbox} from './outbox';
 import {linkPublishedDraft} from './publishedLinks';
 import type {OutboxItem} from '../../domain/types';
+import {MARKET_UPLOAD_BLOCKED_MESSAGE} from '../../app/marketUploadGate';
 
 export type PublishFailurePayload = {
   draftId: string;
@@ -69,6 +70,11 @@ export async function enqueuePublishFailure(payload: PublishFailurePayload, reas
 export async function retryOutboxItem(item: OutboxItem): Promise<{ok: boolean; message: string}> {
   if (item.kind !== 'publish') {
     return {ok: false, message: '安装记录需要在设备页重新连接手表后安装，不能后台重试。'};
+  }
+  /* 2026-12-24：早期版本禁止市场投稿，待上传队列也不得在后台偷偷上传。 */
+  const MARKET_UPLOAD_ENABLED = false;
+  if (!MARKET_UPLOAD_ENABLED) {
+    return {ok: false, message: MARKET_UPLOAD_BLOCKED_MESSAGE};
   }
   const payload = item.payload as Partial<PublishFailurePayload> | undefined;
   const draftId = String(payload?.draftId || '');

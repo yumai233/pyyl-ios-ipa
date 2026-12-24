@@ -222,6 +222,7 @@ export function normalizeDesign(raw: unknown): Design | null {
     packageSha256: str(pick(raw, ['archiveSha256', 'packageSha256', 'sha256'])),
     installMode,
     legacyArch,
+    migratedFromLocal: bool(pick(raw, ['migratedFromLocal', 'migrated_from_local'])) === true,
     packages: undefined,
     hasPackages: false,
   };

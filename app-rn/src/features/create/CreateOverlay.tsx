@@ -94,7 +94,8 @@ export function CreateOverlay({visible, onClose}: {visible: boolean; onClose: ()
 }
 
 const styles = StyleSheet.create({
-  root: {...StyleSheet.absoluteFillObject, zIndex: 60, elevation: 60},
+  /* 只用 zIndex 分层；Android 上给整屏浮层加高 elevation 会在部分机型投出透明矩形阴影。 */
+  root: {...StyleSheet.absoluteFillObject, zIndex: 60},
   bg: {...StyleSheet.absoluteFillObject, backgroundColor: colors.bg},
   content: {...StyleSheet.absoluteFillObject, backgroundColor: colors.bg},
 });

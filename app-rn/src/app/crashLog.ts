@@ -229,3 +229,25 @@ export async function markAppStart(): Promise<void> {
     /* 忽略 */
   }
 }
+
+/**
+ * 启动时静默读取「上一次运行留下的卡死/闪退记录」并更新本次启动时间。
+ * 只在设置页按需展示，不在启动时弹横幅；内存里保留一份供设置页读取。
+ */
+let startupCrash: CrashEntry | null = null;
+let startupCrashPrimed = false;
+
+export async function primeCrashNotice(): Promise<void> {
+  if (startupCrashPrimed) return;
+  startupCrashPrimed = true;
+  try {
+    startupCrash = await readLastCrashSinceStart();
+  } catch {
+    startupCrash = null;
+  }
+  await markAppStart();
+}
+
+export function getStartupCrash(): CrashEntry | null {
+  return startupCrash;
+}

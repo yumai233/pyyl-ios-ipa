@@ -14,6 +14,7 @@ import {Button} from '../../ui/Button';
 import {HeaderPill} from '../../ui/HeaderPill';
 import {PageHeader} from '../../ui/PageHeader';
 import {openFollowTarget, DEFAULT_FOLLOW_CONFIG} from '../../app/follow-links';
+import {blockMarketUpload} from '../../app/marketUploadGate';
 import {Icon} from '../../ui/Icon';
 import {Sheet} from '../../ui/Sheet';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
@@ -1227,6 +1228,7 @@ export function CreateTabScreen({
 
   /** 点「上传到市场」：先按 PublishRights 判权属，再要求登录，最后打开上传表单。 */
   const beginDraftUpload = async (meta: DraftMeta) => {
+    if (blockMarketUpload()) return;
     try {
       const draft = await getDraft(meta.id);
       if (!draft?.design) {
@@ -1307,6 +1309,7 @@ export function CreateTabScreen({
   };
 
   const submitDraftUpload = async () => {
+    if (blockMarketUpload()) return;
     const job = uploadFor;
     if (!job || uploadingRef.current) return;
     const name = uploadName.trim();
@@ -1644,7 +1647,7 @@ export function CreateTabScreen({
               导入素材
             </Text>
             <Text variant="label" color="muted2" style={styles.startSub}>
-              官方模板 / 官方表盘 / 外部链接 / 外部草稿
+              官方模板 / 官方表盘 / 外部链接 / 外部草稿 / 外部 ZIP
             </Text>
           </View>
         </Pressable>
@@ -2306,7 +2309,6 @@ const styles = StyleSheet.create({
   openingOverlay: {
     ...StyleSheet.absoluteFillObject,
     zIndex: 200,
-    elevation: 200,
     backgroundColor: colors.bg,
     alignItems: 'center',
     justifyContent: 'center',

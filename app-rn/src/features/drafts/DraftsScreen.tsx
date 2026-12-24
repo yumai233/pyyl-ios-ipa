@@ -19,8 +19,10 @@ import {useToast} from '../../ui/Toast';
 import {accountCall} from '../../web/account/client';
 import {API_BASE} from '../../data/remote/RemoteMarketRepository';
 import contract from '../../shared/ui-contract';
+import {blockMarketUpload} from '../../app/marketUploadGate';
 import {bleSession} from '../../ble/session';
 import {ensureInstallPackage} from '../install/installPackage';
+import {registerInstallReprepare} from '../install/installReprepare';
 import {getDraft} from '../../data/local/drafts';
 import {draftIdForPublishedWork, unlinkPublishedWork} from '../../data/local/publishedLinks';
 import {openDraftInEditor} from '../editor/openAsEditor';
@@ -204,6 +206,7 @@ export function DraftsScreen() {
   };
 
   const openSubmit = (work: Work) => {
+    if (blockMarketUpload()) return;
     setTitle(work.name || '');
     setDescription(String(work.publish?.description || ''));
     setSubmitFor(work);
@@ -211,6 +214,7 @@ export function DraftsScreen() {
 
   /* FX-2688：App 投稿改稿重提 —— 优先打开本机关联草稿；没有关联就弹出草稿选择表。 */
   const resubmit = useCallback(async (work: Work) => {
+    if (blockMarketUpload()) return;
     const workKey = String(work.appKey || work.key || '').trim();
     if (!workKey) return;
     const linkedId = await draftIdForPublishedWork(workKey).catch(() => '');
@@ -235,6 +239,14 @@ export function DraftsScreen() {
     setBusyKey(work.key);
     toast.show('正在准备草稿表盘…', 'normal');
     try {
+      registerInstallReprepare({
+        designId: work.key,
+        key: work.key,
+        name: work.name || '我的表盘',
+        coverUrl: absolute(work.coverUrl),
+        targetId,
+        owner: true,
+      });
       await ensureInstallPackage({
         designId: work.key,
         key: work.key,
@@ -250,6 +262,7 @@ export function DraftsScreen() {
         coverUrl: absolute(work.coverUrl),
         allowRename: true,
         autoStart: true,
+        owner: true,
       });
     } catch (e) {
       toast.show(e instanceof Error ? e.message : '草稿表盘准备失败，请重试', 'err');

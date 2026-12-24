@@ -28,6 +28,15 @@ const CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const DISK_CACHE_MAX_FILES = 8;
 
 const inflight = new Map<string, DownloadJob>();
+async function deleteDiskCache(key: string, owner: boolean): Promise<void> {
+  try {
+    const base = diskCacheBase(key, owner);
+    const fs = diskFs();
+    if (base && fs?.exists && (await fs.exists(`${base}.zip`))) await fs.unlink?.(`${base}.zip`)?.catch?.(() => {});
+  } catch {
+    /* 清缓存失败不影响重新下载 */
+  }
+}
 const cache = new Map<string, {bytes: Uint8Array; at: number; sha: string}>();
 let cacheBytes = 0;
 let diskCacheDirReady = false;
@@ -64,7 +73,10 @@ async function readDiskCache(key: string, owner: boolean, expectedSha?: string):
     const bytes = decodeBase64(b64);
     if (!bytes?.length) return null;
     const sha = sha256Hex(bytes);
-    if (expectedSha && sha !== expectedSha.toLowerCase()) return null;
+    if (expectedSha && sha !== expectedSha.toLowerCase()) {
+      await fs.unlink?.(`${base}.zip`).catch?.(() => {});
+      return null;
+    }
     /* 旧设计源包缓存即使文件名相同也绝不复用：归档必须带 info.json + 目标/800 目录。 */
     if (!hasCorosArchiveSignature(bytes)) return null;
     return bytes;
@@ -205,7 +217,9 @@ export function fetchWatchfaceArchive(
     return Promise.resolve({ok: true, status: 200, bytes: cached});
   }
 
-  let job = inflight.get(ck);
+  /* 在途表按「作品 + 期望 SHA」区分：同一个 key 的不同版本/作者/公开请求不会互相串结果。 */
+  const jobKey = `${ck}|${expectedSha}`;
+  let job = inflight.get(jobKey);
   if (!job) {
     const listeners = new Set<ProgressListener>();
     const broadcast = (ratio: number | null) => {
@@ -249,17 +263,49 @@ export function fetchWatchfaceArchive(
       );
       if (!result.ok || !result.bytes?.length) return result;
       if (!hasCorosArchiveSignature(result.bytes)) {
-        return {ok: false, status: 422, bytes: null, error: '下载到的不是标准 COROS 成品归档'};
+        return {
+          ok: false,
+          status: 422,
+          bytes: null,
+          error: '下载到的不是标准 COROS 成品归档',
+          code: 'ARCHIVE_NOT_ZIP',
+          detail: `status=${result.status};contentType=${result.contentType || '-'};url=${result.url || archiveEndpoint(k, owner)}`,
+        };
+      }
+      const actualSha = sha256Hex(result.bytes);
+      if (expectedSha && actualSha !== expectedSha) {
+        cacheDelete(ck);
+        await deleteDiskCache(k, owner);
+        return {
+          ok: false,
+          status: 409,
+          bytes: null,
+          error: '作品成品归档已更新，请返回详情页刷新后重试',
+          code: 'ARCHIVE_CHECKSUM_MISMATCH',
+          detail: `expected=${expectedSha};actual=${actualSha};url=${result.url || archiveEndpoint(k, owner)}`,
+        };
+      }
+      if (result.serverSha256 && result.serverSha256 !== actualSha) {
+        cacheDelete(ck);
+        await deleteDiskCache(k, owner);
+        return {
+          ok: false,
+          status: 409,
+          bytes: null,
+          error: '下载到的成品归档与服务端校验值不一致，请重试',
+          code: 'ARCHIVE_CHECKSUM_MISMATCH',
+          detail: `server=${result.serverSha256};actual=${actualSha};url=${result.url || archiveEndpoint(k, owner)}`,
+        };
       }
       cachePut(ck, result.bytes);
       if (canUseDisk) void writeDiskCache(k, owner, result.bytes);
-      return result;
+      return {...result, bytes: result.bytes};
     })()
       .finally(() => {
-        inflight.delete(ck);
+        inflight.delete(jobKey);
       });
     job = {promise, listeners};
-    inflight.set(ck, job);
+    inflight.set(jobKey, job);
   }
 
   if (onProgress) job.listeners.add(onProgress);
@@ -268,7 +314,7 @@ export function fetchWatchfaceArchive(
     .then(result => {
       if (result.ok && result.bytes?.length && expectedSha && sha256Hex(result.bytes) !== expectedSha) {
         cacheDelete(ck);
-        return {ok: false, status: 409, bytes: null, error: '作品成品归档已更新，请返回详情页刷新后重试'};
+        return {ok: false, status: 409, bytes: null, error: '作品成品归档已更新，请返回详情页刷新后重试', code: 'ARCHIVE_CHECKSUM_MISMATCH'};
       }
       return result;
     })

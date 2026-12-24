@@ -222,7 +222,7 @@ export function isImportMetaCurrent(meta, sourceKey, existingFingerprint) {
 }
 
 /** 缓存包元数据（编译产物/目标机型/摘要/字节数/版本）——所有写 package 的入口共用同一形状。 */
-export function buildPackageMeta({id, key, targetId, bytes, sha256, sourceSha256 = '', savedAt, archiveSha256 = '', compilerVersion = WATCHFACE_COMPILER_VERSION}) {
+export function buildPackageMeta({id, key, targetId, bytes, sha256, sourceSha256 = '', savedAt, archiveSha256 = '', compilerVersion = WATCHFACE_COMPILER_VERSION, preferSourceScreen = 0}) {
   return {
     version: PACKAGE_META_VERSION,
     format: INSTALL_CACHE_FORMAT,
@@ -234,6 +234,7 @@ export function buildPackageMeta({id, key, targetId, bytes, sha256, sourceSha256
     sourceSha256: String(sourceSha256 || ''),
     archiveSha256: String(archiveSha256 || sourceSha256 || ''),
     compilerVersion: String(compilerVersion || ''),
+    preferSourceScreen: Math.max(0, Math.floor(Number(preferSourceScreen) || 0)),
     savedAt: savedAt || new Date().toISOString(),
   };
 }
@@ -250,7 +251,7 @@ export function verifyCacheHandoff({meta, legacyTarget = '', currentTargetId, by
     return {
       ok: false,
       code: 'BLE_CACHE_LEGACY_PACKAGE',
-      message: '本机缓存来自旧设计源包流程，已不再使用；请返回作品页重新准备安装包。',
+      message: '本机安装包已过期，请重新准备安装包后再试。',
       digest,
     };
   }
@@ -258,7 +259,7 @@ export function verifyCacheHandoff({meta, legacyTarget = '', currentTargetId, by
     return {
       ok: false,
       code: 'BLE_CACHE_LEGACY_PACKAGE',
-      message: '本机安装缓存缺少成品归档指纹或编译器版本，请重新准备安装包。',
+      message: '本机安装包已过期，请重新准备安装包后再试。',
       digest,
     };
   }

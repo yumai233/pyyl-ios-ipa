@@ -32,8 +32,6 @@ import {CardSkeleton} from '../../ui/CardSkeleton';
 import {CARD_CHROME, CARD_GEOMETRY, gridCardWidth} from '../../ui/cardGeometry';
 import {EmptyState} from '../../ui/EmptyState';
 import {SegmentedControl} from '../../ui/SegmentedControl';
-import {ErrorState} from '../../ui/ErrorState';
-import {OfflineBanner} from '../../ui/OfflineBanner';
 import {DynamicBrand} from '../../ui/DynamicBrand';
 import {TopBarBackdrop} from '../../ui/TopBarBackdrop';
 import {Text} from '../../ui/Text';
@@ -123,7 +121,7 @@ export function HomeScreen() {
   const insets = useSafeAreaInsets();
   const nav = useNavigation<Nav>();
   const toast = useToast();
-  const {repo, offline, firstPage, setFirstPage, refreshSource} = useDataSource();
+  const {repo, firstPage, setFirstPage, refreshSource} = useDataSource();
   const site = useSiteConfig();
   const {favorites, isFavorite, toggle} = useFavorites();
   const account = useAccount();
@@ -199,14 +197,10 @@ export function HomeScreen() {
   const [bannerDialog, setBannerDialog] = useState<BannerDialogModel | null>(null);
 
   const firstPageRef = useRef(firstPage);
-  const offlineRef = useRef(offline);
   const itemsRef = useRef<Design[]>([]);
   useEffect(() => {
     firstPageRef.current = firstPage;
   }, [firstPage]);
-  useEffect(() => {
-    offlineRef.current = offline;
-  }, [offline]);
   useEffect(() => {
     itemsRef.current = items;
   }, [items]);
@@ -252,11 +246,11 @@ export function HomeScreen() {
             .filter(a => a.name)
             .sort((a, b) => b.works - a.works),
         );
-      } catch (e) {
-        /* 2026-12-23（站长）：离线就正常显示离线引导，不再把上次同步的缓存卡片
-           （点不开的旧内容）硬顶出来；只有在线请求失败时才保留已有列表。 */
-        if (!offlineRef.current && firstPageRef.current.length) setItems(firstPageRef.current);
-        else setError(e instanceof Error ? e.message : '请求失败');
+      } catch {
+        /* 2026-12-24 站长：不要切到离线空态或顶部离线横条，
+           断网 / 请求失败统一只显示「服务器暂时有点忙」；已有列表时保留上次内容。 */
+        if (firstPageRef.current.length) setItems(firstPageRef.current);
+        else setError('服务器暂时有点忙');
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -268,21 +262,14 @@ export function HomeScreen() {
   const lastFocusLoad = useRef(0);
   useFocusEffect(
     useCallback(() => {
-      /* 离线时不发请求、不显示骨架：直接进入离线引导态；恢复联网后由依赖变化重新加载。 */
-      if (offline) {
-        lastFocusLoad.current = 0;
-        setSlowLoad(false);
-        setLoading(false);
-        setRefreshing(false);
-        return;
-      }
+      /* 无论系统是否报告离线，都直接尝试请求；失败统一落到「服务器暂时有点忙」。 */
       /* 从详情返回不该整页重载：60 秒内且有数据就跳过；
          真正需要刷新（下拉、上架后回来）走 RefreshControl / 手动。
          FX-2172：不再 clearCache —— 清掉目录会让「详情页找设计」重新拉 500 条。 */
       if (itemsRef.current.length && Date.now() - lastFocusLoad.current < 60_000) return;
       lastFocusLoad.current = Date.now();
       void load();
-    }, [repo, load, offline]),
+    }, [repo, load]),
   );
 
   useEffect(() => {
@@ -433,7 +420,7 @@ export function HomeScreen() {
     <Animated.View style={styles.root}>
       <View style={[styles.fill, styles.fillZ0]}>
         <FlatList
-          data={offline ? [] : gridItems}
+          data={gridItems}
           numColumns={2}
           keyExtractor={d => d.id}
           extraData={favorites}
@@ -470,26 +457,7 @@ export function HomeScreen() {
 
         {tab === 'ranking' ? <SegmentedControl items={RANK_SEGMENTS} value={rankBy} onChange={setRankBy} /> : null}
 
-        {offline ? (
-          <View style={styles.slowWrap}>
-            <View style={styles.slowIcon}>
-              <Icon name="offline" size={26} color="accent" />
-            </View>
-            <Text variant="headline" weight="700" align="center">
-              当前处于离线状态
-            </Text>
-            <Text variant="secondary" color="muted" align="center" style={styles.slowText}>
-              联网后再刷新表盘内容；现在也可以先去创作或设备页看看。
-            </Text>
-            <LoadHelpActions
-              onCreate={() => nav.navigate('Tabs', {screen: 'Create'})}
-              onDevice={() => nav.navigate('Tabs', {screen: 'Device'})}
-              onRetry={() => {
-                void Promise.resolve(refreshSource()).then(() => load(true));
-              }}
-            />
-          </View>
-        ) : loading ? (
+        {loading ? (
           slowLoad ? (
             <View style={styles.slowWrap}>
               <View style={styles.slowIcon}>
@@ -523,8 +491,16 @@ export function HomeScreen() {
           </View>
           )
         ) : error ? (
-          <View style={styles.errorWrap}>
-            <ErrorState reason={`请求失败：${error}`} onRetry={() => void load(true)} />
+          <View style={styles.slowWrap}>
+            <View style={styles.slowIcon}>
+              <Icon name="info" size={26} color="accent" />
+            </View>
+            <Text variant="headline" weight="700" align="center">
+              服务器暂时有点忙
+            </Text>
+            <Text variant="secondary" color="muted" align="center" style={styles.slowText}>
+              当前使用人数较多或服务器暂时有问题，内容没能加载出来。可以先到创作或设备页看看，稍后再回来刷新。
+            </Text>
             <LoadHelpActions
               onCreate={() => nav.navigate('Tabs', {screen: 'Create'})}
               onDevice={() => nav.navigate('Tabs', {screen: 'Device'})}
@@ -678,7 +654,6 @@ export function HomeScreen() {
           onEndReached={hasMoreGrid ? loadMoreGrid : undefined}
           onEndReachedThreshold={0.5}
           ListFooterComponent={
-            offline ? null : (
             <View style={styles.loadMoreWrap}>
               {hasMoreGrid ? (
                 <Pressable
@@ -695,7 +670,6 @@ export function HomeScreen() {
                 </Text>
               ) : null}
             </View>
-            )
           }
           refreshControl={
             <RefreshControl
@@ -720,9 +694,6 @@ export function HomeScreen() {
           accessibilityLabel="搜索表盘">
           <Icon name="search" size={20} color="text" />
         </Pressable>
-      </View>
-      <View style={[styles.offlineFloat, {top: insets.top + 52}]}>
-        <OfflineBanner visible={offline} text="离线 · 内容暂时无法加载" />
       </View>
       <AnnouncementDialog
         visible={Boolean(bannerDialog)}

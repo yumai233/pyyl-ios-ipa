@@ -12,10 +12,8 @@ import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import type {RootStackParamList} from '../../app/navigation/types';
 import {CardSkeleton} from '../../ui/CardSkeleton';
 import {gridCardWidth} from '../../ui/cardGeometry';
-import {OfflineBanner} from '../../ui/OfflineBanner';
 import {LoadHelpActions} from '../../ui/LoadHelpActions';
 import {EmptyState} from '../../ui/EmptyState';
-import {ErrorState} from '../../ui/ErrorState';
 import {Button} from '../../ui/Button';
 import {Sheet} from '../../ui/Sheet';
 import {DynamicBrand} from '../../ui/DynamicBrand';
@@ -25,11 +23,16 @@ import {openLoginPrompt} from '../../app/loginPrompt';
 import {accountCall} from '../../web/account/client';
 import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
-import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {WATCH_TARGETS} from '../../domain/fixtures';
 import {communityPublishAction} from '../../../../src/shared/CommunityPublish.mjs';
 
 const API = 'https://pyyl.club';
+/* 2026-12-25 站长：App 社区从头来 —— 清空网页端旧数据，只展示此后在后台审核通过的新条目。 */
+const APP_COMMUNITY_EPOCH = '2026-12-24T20:21:00.000Z';
+function isAfterAppEpoch(it: any): boolean {
+  const t = Date.parse(String(it?.createdAt ?? ''));
+  return Number.isFinite(t) && t >= Date.parse(APP_COMMUNITY_EPOCH);
+}
 type Tab = 'wishes' | 'bugs' | 'suggestions';
 type Filter = 'latest' | 'want' | 'unwant';
 
@@ -117,7 +120,6 @@ export function EngageScreen() {
   const insets = useSafeAreaInsets();
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const {width: windowWidth} = useWindowDimensions();
-  const {offline} = useDataSource();
   const site = useSiteConfig();
   const account = useAccount();
   const toast = useToast();
@@ -170,7 +172,8 @@ export function EngageScreen() {
         return;
       }
       /* 只把已公开的条目放进列表（与网页端同一个公开口径）。 */
-      setList((Array.isArray(body?.items) ? body.items : []).filter((it: any) => isPublicCommunityItem(tab, it)));
+      const pub = (Array.isArray(body?.items) ? body.items : []).filter((it: any) => isPublicCommunityItem(tab, it));
+      setList(pub.filter(isAfterAppEpoch));
     };
     apply(results[0], 'wishes', list => setWishes(list.map(toEntry)));
     apply(results[1], 'bugs', list => setBugs(list.map(toEntry)));
@@ -327,10 +330,6 @@ export function EngageScreen() {
         })}
         </View>
       </View>
-      {/* FX-2711：社区断网/加载失败的提示与表盘页保持同一套（同位置、同组件、同原因文案）。 */}
-      <View style={[styles.offlineFloat, {top: barHeight}]}>
-        <OfflineBanner visible={offline} />
-      </View>
 
       <ScrollView
         ref={scrollRef}
@@ -363,8 +362,16 @@ export function EngageScreen() {
             </View>
           </View>
         ) : error ? (
-          <View style={styles.errorWrap}>
-            <ErrorState reason={`请求失败：${error}`} onRetry={() => void load()} />
+          <View style={styles.slowWrap}>
+            <View style={styles.slowIcon}>
+              <Icon name="info" size={26} color="accent" />
+            </View>
+            <Text variant="headline" weight="700" align="center">
+              服务器暂时有点忙
+            </Text>
+            <Text variant="secondary" color="muted" align="center" style={styles.slowText}>
+              当前使用人数较多或服务器暂时有问题，内容没能加载出来。可以先到创作或设备页看看，稍后再回来刷新。
+            </Text>
             <LoadHelpActions
               onCreate={() => nav.navigate('Tabs', {screen: 'Create'})}
               onDevice={() => nav.navigate('Tabs', {screen: 'Device'})}
@@ -678,10 +685,19 @@ function VoteButton({
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  offlineFloat: {position: 'absolute', left: 0, right: 0, zIndex: 4},
+  slowWrap: {paddingHorizontal: space.screenPadding, paddingTop: 72, alignItems: 'center'},
+  slowIcon: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: space.l,
+  },
+  slowText: {marginTop: space.s, lineHeight: 21, maxWidth: 300},
   loadingGrid: {paddingHorizontal: space.screenPadding, paddingTop: space.l},
   skeletonRow: {flexDirection: 'row', gap: 8, marginBottom: 8},
-  errorWrap: {alignItems: 'center', paddingBottom: space.xl},
   topbar: {
     height: 52,
     flexDirection: 'row',

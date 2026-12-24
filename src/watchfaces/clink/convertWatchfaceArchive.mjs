@@ -44,7 +44,8 @@ function entriesOf(bytes, label) {
  *
  * @param {Buffer|Uint8Array} sourceBytes 源归档（最终表盘 ZIP）
  * @param {string|object} targetModelOrTarget 机型 model（如 'pace-4-pro'）或目标对象
- * @param {{ configTextEdits?: Record<string,string>, generateAod?: boolean }} [options]
+ * @param {{ configTextEdits?: Record<string,string>, generateAod?: boolean, preferSourceScreen?: number }} [options]
+ *   preferSourceScreen>0：把指定分辨率目录当母版（2026-12-25，本地迁移表盘 800 目录残缺时传 466）。
  * @returns {{ starter: Buffer, sourceTemplateId: string, appliedRawConfigEditCount: number,
  *             generatedAod: boolean, aodDesignScale: number, entryCount: number }}
  */
@@ -56,8 +57,11 @@ export function convertWatchfaceArchive(sourceBytes, targetModelOrTarget, option
   if (!target || !target.model) throw new Error("TARGET_UNKNOWN");
 
   const sourceEntries = entriesOf(source, "watch-face archive");
-  // convert.ts:86-88：没有 800 母版不能转换。
-  if (!sourceEntries.some((entry) => entry.name === "watchface_800x800/config.txt")) {
+  const preferSourceScreen = Math.max(0, Math.floor(Number(options.preferSourceScreen) || 0));
+  const preferredConfig = preferSourceScreen > 0 ? `watchface_${preferSourceScreen}x${preferSourceScreen}/config.txt` : "";
+  const hasPreferred = Boolean(preferredConfig) && sourceEntries.some((entry) => entry.name === preferredConfig);
+  // convert.ts:86-88：没有 800 母版不能转换；例外：显式指定了已存在的替代母版目录（如迁移表盘的 466）。
+  if (!hasPreferred && !sourceEntries.some((entry) => entry.name === "watchface_800x800/config.txt")) {
     throw new Error("This face has no 800 px master, so it can't be converted yet.");
   }
   // convert.ts:89-90：设计稿里的原样配置替换先过校验（保持键序/路径口径与参考一致）。
@@ -67,7 +71,7 @@ export function convertWatchfaceArchive(sourceBytes, targetModelOrTarget, option
   // convert.ts:116-136：未带模板目录（未登录/离线）时走本地载体（模板 ID 0）。
   const carrier = localConversionCarrier(target);
   // convert.ts:92：与参考同参调用转换核心。
-  const converted = convertWatchfaceEntries(sourceEntries, carrier, target, edits, options.generateAod !== false);
+  const converted = convertWatchfaceEntries(sourceEntries, carrier, target, edits, options.generateAod !== false, hasPreferred ? preferSourceScreen : 0);
   // convert.ts:93-94：转换结果按归档清单校验。
   validateArchiveInventory(
     converted.entries.map((entry) => ({ path: entry.name, size: entry.data.length })),

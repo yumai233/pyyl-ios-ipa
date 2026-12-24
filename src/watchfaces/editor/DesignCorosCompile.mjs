@@ -4028,6 +4028,11 @@ export function compileDesignPackageToCoros(input = {}) {
   }
 }
 function compileDesignPackageToCorosBody(input = {}) {
+  /* 2026-12-25 P0：高驰 10MB 上限只约束「上传到高驰」入口（FX-1835 实测高驰服务器上传接口）。
+     本地 ZIP→BIN / 蓝牙安装 / 本机草稿导出不再被这个上传限制误拦；需要上传的调用方显式传
+     enforceCorosUploadLimit: true。 */
+  const COROS_UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024;
+  const enforceCorosUploadLimit = input.enforceCorosUploadLimit === true;
   const parsed = readDesignPackage(input.zipBytes);
   if (!parsed.ok) return parsed;
   CURRENT_PACKAGE_EXTRA_DIRS = parsed.extraDirs instanceof Set ? parsed.extraDirs : new Set();
@@ -4166,11 +4171,11 @@ function compileDesignPackageToCorosBody(input = {}) {
     let bytes;
     try { bytes = writeZipDeflate(outputEntries, { level: 9 }); }
     catch (e) { return fail("COMPILE_ZIP_FAILED", `可安装包 ZIP 生成失败：${e?.message || e}`); }
-    if (bytes.length > 10 * 1024 * 1024) {
+    if (enforceCorosUploadLimit && bytes.length > COROS_UPLOAD_LIMIT_BYTES) {
       const mb = (bytes.length / 1024 / 1024).toFixed(2);
       return fail("PUBLISH_PACKAGE_TOO_LARGE",
         `生成的可安装包 ${mb}MB，超过高驰 10MB 上限：把壁纸 / 封面换小一点（或压缩后再上传），再发一次。`,
-        { bytes: bytes.length, limit: 10 * 1024 * 1024 });
+        { bytes: bytes.length, limit: COROS_UPLOAD_LIMIT_BYTES });
     }
     let metadata;
     try { metadata = extractMetadata(bytes); }
@@ -4275,11 +4280,11 @@ function compileDesignPackageToCorosBody(input = {}) {
         return fail("EXECUTION_FAILED", String(e?.message || e));
       }
       const bytes = Buffer.from(archived);
-      if (bytes.length > 10 * 1024 * 1024) {
+      if (enforceCorosUploadLimit && bytes.length > COROS_UPLOAD_LIMIT_BYTES) {
         const mb = (bytes.length / 1024 / 1024).toFixed(2);
         return fail("PUBLISH_PACKAGE_TOO_LARGE",
           `生成的可安装包 ${mb}MB，超过高驰 10MB 上限：把壁纸 / 封面换小一点（或压缩后再上传），再发一次。`,
-          { bytes: bytes.length, limit: 10 * 1024 * 1024 });
+          { bytes: bytes.length, limit: COROS_UPLOAD_LIMIT_BYTES });
       }
       let metadata;
       try { metadata = extractMetadata(bytes); }
@@ -4382,11 +4387,11 @@ function compileDesignPackageToCorosBody(input = {}) {
         return fail("EXECUTION_FAILED", String(e?.message || e));
       }
       const bytes = Buffer.from(archived);
-      if (bytes.length > 10 * 1024 * 1024) {
+      if (enforceCorosUploadLimit && bytes.length > COROS_UPLOAD_LIMIT_BYTES) {
         const mb = (bytes.length / 1024 / 1024).toFixed(2);
         return fail("PUBLISH_PACKAGE_TOO_LARGE",
           `生成的可安装包 ${mb}MB，超过高驰 10MB 上限：把壁纸 / 封面换小一点（或压缩后再上传），再发一次。`,
-          { bytes: bytes.length, limit: 10 * 1024 * 1024 });
+          { bytes: bytes.length, limit: COROS_UPLOAD_LIMIT_BYTES });
       }
       let metadata;
       try { metadata = extractMetadata(bytes); }
@@ -5395,14 +5400,14 @@ function compileDesignPackageToCorosBody(input = {}) {
   let bytes;
   try { bytes = writeZipDeflate(outputEntries, { level: 9 }); }
   catch (e) { return fail("COMPILE_ZIP_FAILED", `可安装包 ZIP 生成失败：${e?.message || e}`); }
-  /* FX-1835（站长 2026-12-03：「E1116 这次没发出去」）：高驰对上传包有**硬上限 10MB**
-     （CorosLink 实测：10,485,760 字节能过，多 1 字节就回 9021「The file size exceeds limit」）。
-     以前我们照发，用户只能看到一句短码；现在**上传前**就量一次，超了直接说清有多大、怎么办。 */
-  if (bytes.length > 10 * 1024 * 1024) {
+  /* FX-1835（站长 2026-12-03）实测：高驰上传接口硬上限 10MB（10,485,760B 过，多 1B 回 9021）。
+     2026-12-25 P0：这项检查只在 enforceCorosUploadLimit=true 的上传入口执行；本地编译/安装/导出
+     不受此限制，但仍保留下面真实的元数据与安装性审计。 */
+  if (enforceCorosUploadLimit && bytes.length > COROS_UPLOAD_LIMIT_BYTES) {
     const mb = (bytes.length / 1024 / 1024).toFixed(2);
     return fail("PUBLISH_PACKAGE_TOO_LARGE",
       `生成的可安装包 ${mb}MB，超过高驰 10MB 上限：把壁纸 / 封面换小一点（或压缩后再上传），再发一次。`,
-      { bytes: bytes.length, limit: 10 * 1024 * 1024 });
+      { bytes: bytes.length, limit: COROS_UPLOAD_LIMIT_BYTES });
   }
   let metadata;
   try { metadata = extractMetadata(bytes); }
@@ -5461,6 +5466,12 @@ function compileDesignPackageToCorosBody(input = {}) {
     entries: outputEntries.map((e) => ({ name: e.name, bytes: e.data.length, crc32: crc32of(e.data) })),
     warnings,
     audit: { ok: audit.ok, warnings: audit.warnings || [], problems: audit.problems || [] },
+    sizePolicy: {
+      corosUploadLimitEnforced: enforceCorosUploadLimit,
+      corosUploadLimitBytes: COROS_UPLOAD_LIMIT_BYTES,
+      packageBytes: bytes.length,
+      exceedsCorosUploadLimit: bytes.length > COROS_UPLOAD_LIMIT_BYTES,
+    },
     metadata: {
       sourceTemplateId: metadata.sourceTemplateId,
       diyVersion: metadata.diyVersion,

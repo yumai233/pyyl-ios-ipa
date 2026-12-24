@@ -22,7 +22,6 @@ import {TabIconBounce} from '../../ui/TabIconBounce';
 import {AuthorScreen} from '../../features/author/AuthorScreen';
 import {EditorProScreen} from '../../features/editor-pro/EditorProScreen';
 import {LoginPromptHost} from '../LoginPromptHost';
-import {CrashNotice} from '../CrashNotice';
 import {WizardScreen} from '../../features/editor/WizardScreen';
 import {DeviceScreen} from '../../features/device/DeviceScreen';
 import {InstallScreen} from '../../features/install/InstallScreen';
@@ -230,7 +229,7 @@ function SettingsScreenWithVersion() {
 const TabShell = React.memo(function TabShell({initialTab}: {initialTab?: keyof TabParamList}) {
   return (
       <Tab.Navigator
-        initialRouteName={initialTab}
+        initialRouteName={initialTab ?? 'Create'}
         screenOptions={{
           headerShown: false,
           /* FX-2191：启动时一次性挂好，第一次点开不再现挂重页面。
@@ -377,8 +376,7 @@ export function RootNavigator({appVersion, initialTab}: {appVersion: string; ini
       {/* FX-2237an：登录卡片必须挂在 NavigationContainer **里面**（它自己要用 useNavigation 去注册/找回密码）。
           以前挂在 App 根部，iOS 上一弹就崩「Couldn't find a navigation object」。 */}
       <LoginPromptHost />
-      {/* FX-2237au：上次闪退的话，进来就把日志摆出来（只读本机）。 */}
-      <CrashNotice />
+      {/* 上次卡死/闪退记录不再在启动时弹横幅，只在设置页确有记录时显示一张卡片。 */}
       </View>
     </ErrorBoundary>
   );

@@ -321,16 +321,19 @@ export async function compileWatchfaceArchive(
   archiveBytes: Uint8Array,
   targetId: string,
   onProgress?: CompileProgress,
+  options?: {preferSourceScreen?: number},
 ): Promise<PackageCompileResult & {converted: boolean}> {
   if (!archiveBytes.length) throw new Error('成品归档为空');
   targetId = normalizeTargetId(targetId);
   const model = engineModelFor(targetId);
   if (!WATCH_TARGETS.some(t => t.id === targetId)) throw new Error(`未知机型：${targetId}`);
   onProgress?.(null, '发送成品归档到本地引擎');
+  const preferSourceScreen = Math.max(0, Math.floor(Number(options?.preferSourceScreen) || 0));
   const res = await callEngine('compileWatchfaceArchive', {
     targetId: model,
     model,
     archiveBase64: encodeBase64(archiveBytes),
+    ...(preferSourceScreen > 0 ? {preferSourceScreen} : {}),
   }, 120000);
   if (res.ok === false) throw new Error(String(res.message || '成品归档编译失败'));
   const base64 = String(res.base64 ?? '');

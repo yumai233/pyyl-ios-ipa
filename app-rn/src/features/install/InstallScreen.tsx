@@ -49,6 +49,7 @@ import {
   useInstallProgress,
 } from './installProgress';
 import {transportPhaseToInstall} from './installPhaseMap';
+import {hasInstallReprepare, registerInstallReprepare, tryInstallReprepare} from './installReprepare';
 import {InstallProgressBar} from './InstallProgressBar';
 import {InstallStalledHint} from './InstallStalledHint';
 import {useInstallStall} from './useInstallStall';
@@ -135,6 +136,23 @@ export function InstallScreen() {
   const installProgress = useInstallProgress();
   const pct = installProgress.percent;
   const [autoPending, setAutoPending] = useState(route.params?.autoStart === true);
+
+  /* 2026-12-25：安装屏自身也补登一次准备参数（进程重建/从通知直达时内存登记表已清空），
+     保证缓存失效时一定能按正确目标机型 + 迁移表盘 466 母版重准备，而不是直接报“已过期”。 */
+  useEffect(() => {
+    if (!designId || route.params?.resumePrepare === true || hasInstallReprepare(designId)) return;
+    registerInstallReprepare({
+      designId,
+      key: route.params?.key || designId,
+      name: initialName || String(route.params?.name || ''),
+      coverUrl: route.params?.coverUrl,
+      owner: route.params?.owner === true,
+      targetId: bleSession.connected?.target?.id || 'pace-4',
+      packageSha256: route.params?.archiveSha256,
+      archiveSha256: route.params?.archiveSha256,
+      preferSourceScreen: route.params?.preferSourceScreen,
+    });
+  }, [designId, initialName, route.params?.archiveSha256, route.params?.coverUrl, route.params?.key, route.params?.owner, route.params?.preferSourceScreen, route.params?.resumePrepare]);
   const [error, setError] = useState('');
   /* 第 16 轮：区分「传输已被手表确认」与「槽位清单已看到新 faceId」——都不是屏幕显示正确的证明。 */
   const [verification, setVerification] = useState('');
@@ -265,23 +283,52 @@ export function InstallScreen() {
       let lastPhase = '';
       track('send_start', {ok: true, message: `slot=${slot};target=${trackTarget}`});
       try {
-        const bin = await files.readPackage(designId);
-        if (!bin) throw new Error('安装包还没准备好，请返回作品页重新点「安装」');
+        let bin = await files.readPackage(designId);
         advanceInstallProgress('connect', 0.1);
+        if (!bin) throw new Error('安装包还没准备好，请返回作品页重新点「安装」');
         /* 第 16 轮：交给传输层之前核对「缓存包 → 当前手表目标 → 摘要」，旧缓存（别的机型）/损坏缓存
            在写任何 BLE 数据之前就拒绝；封装（HF 文件头/块头）由传输层按共享计划生成，与净载荷分开算摘要。 */
-        const digest = sha256Hex(bin);
-        const meta = await kv.get<Record<string, any>>(`${PACKAGE_META_PREFIX}${designId}`).catch(() => null);
-        const legacyTarget = await kv.get<string>(`${LEGACY_PACKAGE_TARGET_PREFIX}${designId}`).catch(() => '');
-        const handoff = verifyCacheHandoff({
+        let digest = sha256Hex(bin);
+        let meta = await kv.get<Record<string, any>>(`${PACKAGE_META_PREFIX}${designId}`).catch(() => null);
+        let legacyTarget = await kv.get<string>(`${LEGACY_PACKAGE_TARGET_PREFIX}${designId}`).catch(() => '');
+        let handoff = verifyCacheHandoff({
           meta,
           legacyTarget: legacyTarget || '',
           currentTargetId: trackTarget,
           bytes: bin,
           sha256: digest,
         });
+        /* 2026-12-25：市场/草稿安装缓存失效（机型变了/旧格式/内容更新）时自动重新准备一次并重新校验，
+           用户不用退出页面清缓存；只重试一次，第二次仍失败就停，避免无限重试。编辑器路径刚编译完，不走这里。 */
         if (!handoff.ok) {
-          const stale = new Error(handoff.message) as Error & {code?: string};
+          /* 只要登记过准备参数就自动重准备一次（包括编辑器 resumePrepare 路径：仍可能因手表换机型而缓存不匹配）；
+             重准备会按当前连接手表重新编译/转换分辨率，而不是把“不匹配”甩给用户。 */
+          const repaired = await tryInstallReprepare(designId, trackTarget);
+          if (repaired.ok) {
+            const fresh = await files.readPackage(designId);
+            if (fresh) {
+              bin = fresh;
+              digest = sha256Hex(bin);
+              meta = await kv.get<Record<string, any>>(`${PACKAGE_META_PREFIX}${designId}`).catch(() => null);
+              legacyTarget = await kv.get<string>(`${LEGACY_PACKAGE_TARGET_PREFIX}${designId}`).catch(() => '');
+              handoff = verifyCacheHandoff({
+                meta,
+                legacyTarget: legacyTarget || '',
+                currentTargetId: trackTarget,
+                bytes: bin,
+                sha256: digest,
+              });
+            }
+          } else if (repaired.error) {
+            throw repaired.error;
+          }
+        }
+        if (!handoff.ok) {
+          /* 正常情况下上面的自动重准备已生成匹配当前手表的包；若仍失败，按缓存校验结果给出可重试原因，
+             不再显示“安装包与当前手表不匹配或已过期”这类把用户挡死的文案。 */
+          const stale = new Error(
+            `安装包与当前手表（${trackTarget || '当前机型'}）不一致，正在重新准备；请点「重试安装」。`,
+          ) as Error & {code?: string};
           stale.code = handoff.code;
           throw stale;
         }
@@ -379,7 +426,7 @@ export function InstallScreen() {
         if (bleSession.connected) void loadSlots();
       }
     },
-    [allowRename, cleanName, coverUrl, designId, loadSlots, nameReady, persistDraftName, slots, stage, transport, watchKey],
+    [allowRename, cleanName, coverUrl, designId, loadSlots, nameReady, persistDraftName, route.params?.key, route.params?.owner, route.params?.resumePrepare, slots, stage, transport, watchKey],
   );
 
 

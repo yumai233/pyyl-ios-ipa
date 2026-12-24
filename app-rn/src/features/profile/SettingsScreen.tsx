@@ -1,6 +1,6 @@
 import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, BackHandler, Clipboard, Image, ScrollView, StyleSheet, Switch, View} from 'react-native';
+import {Alert, BackHandler, Clipboard, Image, ScrollView, Share, StyleSheet, Switch, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -22,9 +22,14 @@ import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../.
 import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
 import {enforceCacheLimit, getCacheLimitMb} from '../../data/local/cachePolicy';
 import {photoDataUrl} from '../editor/panels/photoData';
-import {readShowFullEditor, writeShowFullEditor} from '../../data/local/uiPrefs';
+import {readShowFullEditor, writeShowFullEditor, readEnableRemix, writeEnableRemix, readAllowAppInstall, writeAllowAppInstall} from '../../data/local/uiPrefs';
 import {getRecorderState, setRecordModeEnabled, subscribeRecorder} from '../../app/recorder/recorder';
 import {useSyncExternalStore} from 'react';
+import {getStartupCrash, primeCrashNotice, type CrashEntry} from '../../app/crashLog';
+import {WechatJumpTestScreen} from './WechatJumpTestScreen';
+
+const LICENSE_TEXT =
+  '引力表盘包含并改编自开源组件：CorosLink（C-LINK）表盘编译 / 渲染 / BIN-ZIP 解析逻辑，以及 React Native、Hermes 等依赖。相关版权与许可归各自作者所有；本项目自有代码、品牌与用户作品版权归各自权利人所有。用户作品保留作者归属与原始版权信息。';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
 
@@ -41,16 +46,22 @@ export function SettingsScreen({version}: {version: string}) {
   const [limit, setLimit] = useState(300);
   const [usage, setUsage] = useState({files: 0, bytes: 0});
   const [devOpen, setDevOpen] = useState(false);
+  const [wechatTestOpen, setWechatTestOpen] = useState(false);
   const [showFullEditor, setShowFullEditor] = useState(false);
+  const [enableRemix, setEnableRemix] = useState(false);
+  const [allowAppInstall, setAllowAppInstall] = useState(false);
   const recorderState = useSyncExternalStore(subscribeRecorder, getRecorderState, getRecorderState);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
   const [guide, setGuide] = useState(false);
-  const [showLicenses, setShowLicenses] = useState(false);
+  const [crash, setCrash] = useState<CrashEntry | null>(() => getStartupCrash());
 
   useEffect(() => {
     void getCacheLimitMb().then(setLimit);
     void files.storageUsage().then(setUsage);
     void readShowFullEditor().then(setShowFullEditor);
+    void readEnableRemix().then(setEnableRemix);
+    void readAllowAppInstall().then(setAllowAppInstall);
+    void primeCrashNotice().then(() => setCrash(getStartupCrash()));
   }, []);
 
   const toggleFullEditor = useCallback(
@@ -58,6 +69,24 @@ export function SettingsScreen({version}: {version: string}) {
       setShowFullEditor(next);
       void writeShowFullEditor(next).catch(() => {});
       toast.show(next ? '已开启完整编辑器入口' : '已隐藏完整编辑器入口', 'ok');
+    },
+    [toast],
+  );
+
+  const toggleRemix = useCallback(
+    (next: boolean) => {
+      setEnableRemix(next);
+      void writeEnableRemix(next).catch(() => {});
+      toast.show(next ? '已开启改编功能' : '已关闭改编功能', 'ok');
+    },
+    [toast],
+  );
+
+  const toggleAllowAppInstall = useCallback(
+    (next: boolean) => {
+      setAllowAppInstall(next);
+      void writeAllowAppInstall(next).catch(() => {});
+      toast.show(next ? '已开启 App 内安装表盘' : '已关闭 App 内安装，表盘详情将引导前往网页安装', 'ok');
     },
     [toast],
   );
@@ -82,6 +111,15 @@ export function SettingsScreen({version}: {version: string}) {
     });
     return () => sub.remove();
   }, [guide]);
+
+  useEffect(() => {
+    if (!wechatTestOpen) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setWechatTestOpen(false);
+      return true;
+    });
+    return () => sub.remove();
+  }, [wechatTestOpen]);
 
   /* 开发者模式：正式包也可用，长按「版本」这一行直接进入（普通用户不会误触）。 */
   const onVersionLongPress = useCallback(() => {
@@ -144,6 +182,9 @@ export function SettingsScreen({version}: {version: string}) {
   if (guide) {
     return <OnboardingScreen onDone={() => setGuide(false)} />;
   }
+  if (wechatTestOpen) {
+    return <WechatJumpTestScreen onBack={() => setWechatTestOpen(false)} />;
+  }
   if (devOpen) {
     const rowOptions: {id: FollowTargetId; label: string}[] = [
       {id: 'wechat', label: '打开微信'},
@@ -195,6 +236,40 @@ export function SettingsScreen({version}: {version: string}) {
                 accessibilityLabel="显示完整编辑器"
               />
             </View>
+            <View style={styles.devRowItem}>
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
+                  启用改编功能
+                </Text>
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
+                  默认关闭：关闭时详情页不显示「改编」入口；打开后才会出现
+                </Text>
+              </View>
+              <Switch
+                value={enableRemix}
+                onValueChange={toggleRemix}
+                trackColor={{false: colors.line, true: colors.accent}}
+                thumbColor="#FFFFFF"
+                accessibilityLabel="启用改编功能"
+              />
+            </View>
+            <View style={styles.devRowItem}>
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
+                  允许 App 内安装表盘
+                </Text>
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
+                  默认关闭：分享版本早期阶段，表盘详情安装按钮为灰色，点击会打开网页端安装；打开后恢复 App 内下载安装表盘
+                </Text>
+              </View>
+              <Switch
+                value={allowAppInstall}
+                onValueChange={toggleAllowAppInstall}
+                trackColor={{false: colors.line, true: colors.accent}}
+                thumbColor="#FFFFFF"
+                accessibilityLabel="允许 App 内安装表盘"
+              />
+            </View>
             <Pressable
               onPress={() => {
                 Alert.alert(
@@ -229,6 +304,23 @@ export function SettingsScreen({version}: {version: string}) {
                 </Text>
                 <Text variant="label" color="muted2" style={styles.devRowDesc}>
                   微信 / 公众号 / 抖音：检查能否打开以及降级原因
+                </Text>
+              </View>
+              <Icon name="chevronRight" size={18} color="muted2" />
+            </Pressable>
+
+            <Pressable
+              onPress={() => setWechatTestOpen(true)}
+              scaleTo={0.98}
+              style={styles.devRowItem}
+              accessibilityRole="button"
+              accessibilityLabel="微信公众号跳转测试">
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
+                  微信公众号跳转测试
+                </Text>
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
+                  逐个测试 OpenSDK / weixin://profile / 二维码链接 / profile_ext / 公众号文章 / 其他方案
                 </Text>
               </View>
               <Icon name="chevronRight" size={18} color="muted2" />
@@ -281,6 +373,38 @@ export function SettingsScreen({version}: {version: string}) {
       <PageHeader title="设置" onBack={() => nav.goBack()} />
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+        {crash ? (
+          <View style={styles.card}>
+            <Text variant="caption" weight="600" style={styles.cardTitle}>
+              {crash.kind === 'stall' ? '上次卡住了' : '上次闪退了'}
+            </Text>
+            <Text variant="secondary" weight="600" numberOfLines={3}>
+              {crash.message}
+            </Text>
+            <View style={styles.crashMetaRow}>
+              <Text variant="label" color="muted2" style={styles.crashMeta}>
+                {crash.kind === 'stall' ? '界面卡住记录' : '异常记录'}
+              </Text>
+              <Button
+                label="分享给站长"
+                variant="secondary"
+                size="small"
+                onPress={() => {
+                  const payload = [
+                    `类型：${crash.kind}`,
+                    `时间：${crash.at}`,
+                    crash.route ? `页面：${crash.route}` : '',
+                    `信息：${crash.message}`,
+                    crash.stack ? `堆栈：\n${crash.stack}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join('\n');
+                  void Share.share({title: '引力表盘运行记录', message: payload}).catch(() => {});
+                }}
+              />
+            </View>
+          </View>
+        ) : null}
         <View style={styles.card}>
           <Text variant="caption" weight="600" style={styles.cardTitle}>
             离线缓存上限
@@ -372,7 +496,7 @@ export function SettingsScreen({version}: {version: string}) {
           </View>
 
           <Pressable
-            onPress={() => setShowLicenses(v => !v)}
+            onPress={() => Alert.alert('第三方开源许可证', LICENSE_TEXT)}
             scaleTo={0.98}
             style={styles.linkRow}
             accessibilityRole="button"
@@ -380,15 +504,8 @@ export function SettingsScreen({version}: {version: string}) {
             <Text variant="caption" color="accent">
               第三方开源许可证
             </Text>
-            <Icon name={showLicenses ? 'chevronDown' : 'chevronRight'} size={16} color="muted2" />
+            <Icon name="chevronRight" size={16} color="muted2" />
           </Pressable>
-          {showLicenses ? (
-            <View style={styles.licenseBox}>
-              <Text variant="label" color="muted" style={styles.licenseText}>
-                引力表盘包含并改编自开源组件：CorosLink（C-LINK）表盘编译 / 渲染 / BIN-ZIP 解析逻辑，以及 React Native、Hermes 等依赖。相关版权与许可归各自作者所有；本项目自有代码、品牌与用户作品版权归各自权利人所有。用户作品保留作者归属与原始版权信息。
-              </Text>
-            </View>
-          ) : null}
         </View>
 
         <View style={styles.card}>
@@ -464,6 +581,8 @@ const styles = StyleSheet.create({
   sliderRow: {flexDirection: 'row', alignItems: 'center', marginBottom: space.s},
   limit: {width: 66, textAlign: 'right'},
   gap: {height: 12},
+  crashMetaRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: space.m, gap: space.s},
+  crashMeta: {flex: 1},
   row: {flexDirection: 'row', justifyContent: 'space-between', paddingVertical: space.s},
   note: {marginTop: space.s},
   fingerprint: {flex: 1, textAlign: 'right', marginLeft: space.m, lineHeight: 16},

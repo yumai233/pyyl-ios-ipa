@@ -3,10 +3,16 @@
  *
  * 蓝牙 0x2A24 / 广播名只报硬件代号，不带颜色；官方机模里同型号有多套颜色/外观变体。
  * 这里保存「基础代号 → 变体代号」，所有 WatchModel 读取同一份选择；选择持久化在本机 kv。
+ *
+ * 2026-12-24 站长：机模固定用智能检测结果，不再允许用户手动切换（检测不准也固定）。
+ * 暂时关闭本模块的读写：旧版本存过的本机选择也一律忽略，界面不再出现配色切换器。
  */
 import {useEffect, useSyncExternalStore} from 'react';
 import {kv} from '../data/local/kv';
 import {baseDeviceModelCode, normalizeDeviceModelCode} from '../assets/deviceModels';
+
+/** 手动切换机模开关：站长明确要求暂时关闭；以后要恢复时改回 true。 */
+const VARIANT_SWITCH_ENABLED = false;
 
 const KEY = 'device-model:variants';
 let state: Record<string, string> = {};
@@ -50,12 +56,14 @@ async function hydrate(): Promise<void> {
 }
 
 export function getSelectedDeviceModelVariant(familyCode: string | null | undefined): string {
+  if (!VARIANT_SWITCH_ENABLED) return '';
   void hydrate();
   const family = baseDeviceModelCode(familyCode);
   return family ? (state[family] || '') : '';
 }
 
 export function setSelectedDeviceModelVariant(familyCode: string | null | undefined, variantCode: string | null | undefined): void {
+  if (!VARIANT_SWITCH_ENABLED) return;
   const family = baseDeviceModelCode(familyCode);
   if (!family) return;
   const variant = normalizeDeviceModelCode(variantCode);
@@ -69,10 +77,10 @@ export function setSelectedDeviceModelVariant(familyCode: string | null | undefi
 
 export function useDeviceModelVariant(familyCode: string | null | undefined): string {
   const family = baseDeviceModelCode(familyCode);
-  useEffect(() => { void hydrate(); }, []);
+  useEffect(() => { if (VARIANT_SWITCH_ENABLED) void hydrate(); }, []);
   return useSyncExternalStore(
     subscribe,
-    () => (family ? (state[family] || '') : ''),
-    () => (family ? (state[family] || '') : ''),
+    () => (VARIANT_SWITCH_ENABLED && family ? (state[family] || '') : ''),
+    () => (VARIANT_SWITCH_ENABLED && family ? (state[family] || '') : ''),
   );
 }

@@ -38,6 +38,7 @@ import {tabForComponent} from './tabForComponent';
 import {mark} from '../../app/breadcrumb';
 import {EditorTabs, EditorAddBar, type EditorTabId} from './panels/EditorTabs';
 import {FeedbackSheet} from './panels/FeedbackSheet';
+import {EarlyTestModal} from '../../ui/EarlyTestModal';
 import {InstallPublishPanel, ImportPanel, AutomationPanel} from './panels/ExtrasPanels';
 import {AiPanel} from './panels/AiPanel';
 import {buildScene} from '../../editor-core';
@@ -111,6 +112,8 @@ export function EditorProScreen() {
   const [addQuery, setAddQuery] = useState('');
   /* 顶栏「反馈 Bug」。 */
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  /* 2026-12-24 站长：打开编辑器先强弹「早期测试版本」提示，必须点按钮关闭。 */
+  const [earlyTestOpen, setEarlyTestOpen] = useState(true);
   /* FX-2237at：多选（与网页端左侧「多选」同一件事）——点画布累加/取消，批量隐藏/锁定/删除。 */
   const [multiMode, setMultiMode] = useState(false);
   const [multiIds, setMultiIds] = useState<string[]>([]);
@@ -1609,6 +1612,8 @@ export function EditorProScreen() {
           </View>
         </View>
       </Modal>
+
+      <EarlyTestModal visible={earlyTestOpen} onClose={() => setEarlyTestOpen(false)} />
     </View>
   );
 }

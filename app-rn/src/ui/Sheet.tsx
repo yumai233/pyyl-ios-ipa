@@ -307,7 +307,9 @@ function SheetHost({
 
 const styles = StyleSheet.create({
   modalRoot: {flex: 1},
-  inlineHost: {...StyleSheet.absoluteFillObject, zIndex: 80, elevation: 24},
+  /* 2026-12-24 站长：贴屏内抽屉只用 zIndex 分层；不再加 elevation —— 部分 Android 机上
+     高度 elevation 会把整块覆盖层投成一块透明矩形阴影，很多页面都能看到。 */
+  inlineHost: {...StyleSheet.absoluteFillObject, zIndex: 80},
   root: {flex: 1, justifyContent: 'flex-end'},
   backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: colors.overlay},
   overlayHost: {...StyleSheet.absoluteFillObject, zIndex: 30},

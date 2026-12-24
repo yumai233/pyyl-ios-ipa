@@ -8,6 +8,10 @@
  */
 import {encodeBase64} from '../local/base64';
 import {accountCall, APP_DEVICE_NAME} from '../../web/account/client';
+import {MARKET_UPLOAD_BLOCKED_MESSAGE} from '../../app/marketUploadGate';
+
+/** 2026-12-24 站长：早期版本暂时关闭市场投稿；未来站长明确交代后再打开。 */
+const MARKET_UPLOAD_ENABLED = false;
 
 export type PublishPackageInput = {
   name: string;
@@ -40,6 +44,8 @@ export type PublishPackageResult = {
  * App 市场投稿：直接上传当前修订的成品归档 ZIP 字节（不再做上传前改写/设计源包上传）。
  */
 export async function publishPackage(input: PublishPackageInput): Promise<PublishPackageResult> {
+  /* 2026-12-24：早期版本关闭市场投稿入口（按钮保留但拦截，后台重试同样拦截）。 */
+  if (!MARKET_UPLOAD_ENABLED) throw new Error(MARKET_UPLOAD_BLOCKED_MESSAGE);
   if (input.signal?.aborted) {
     throw Object.assign(new Error('已取消上传'), {code: 'ABORTED', status: 0});
   }

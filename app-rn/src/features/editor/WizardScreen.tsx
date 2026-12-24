@@ -40,15 +40,14 @@ import {useToast} from '../../ui/Toast';
 import {Slider} from '../../ui/Slider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {openLoginPrompt} from '../../app/loginPrompt';
+import {blockMarketUpload} from '../../app/marketUploadGate';
 import {mark} from '../../app/breadcrumb';
 import {trackInstallStep} from '../../app/appStats';
 import {traceFunction} from '../../app/recorder/recorder';
 import {getDraft, takeDraftTooBig, saveDraft, subscribeDraftName} from '../../data/local/drafts';
 import {linkPublishedDraft} from '../../data/local/publishedLinks';
 import {takePendingSimpleDesign} from '../../data/local/pendingSimpleDesign';
-import {files} from '../../data/local/files';
-import {rememberPackage} from '../../data/local/library';
-import {enforceCacheLimit} from '../../data/local/cachePolicy';
+import {saveCompiledPackage} from '../install/installPackageStore';
 import {enqueuePublishFailure} from '../../data/local/outboxRunner';
 import {listFonts, loadFontBytes, loadNativeFont, prepareDesignFonts, previewFontFamily, notePreviewFontLoaded, saveUploadedFont, hasWebPreviewFont, type FontEntry} from '../../data/local/fonts';
 import {decodeBase64, encodeBase64} from '../../data/local/base64';
@@ -74,6 +73,7 @@ import {DEFAULT_PUBLISH_MODEL, PUBLISH_MODELS, type PublishModel} from '../../do
 import {ModelStep, ElementsStep} from './panels/BasicSteps';
 import {ensureSlotIconPaints} from '../../components/IconPickerSheet';
 import {FeedbackSheet} from '../editor-pro/panels/FeedbackSheet';
+import {EarlyTestModal} from '../../ui/EarlyTestModal';
 import {BackgroundStep} from './panels/BackgroundStep';
 import {StyleStep} from './panels/StyleStep';
 import {fixLayout} from './wizard/layoutIssues';
@@ -626,6 +626,8 @@ export function WizardScreen() {
   /* FX-2319（站长）：发布/安装整屏 Modal 会盖住根级 Toast —— 编译/安装报错必须显示在这个页面里。 */
   const [publishError, setPublishError] = useState('');
   const [feedbackOpen, setFeedbackOpen] = useState(false);
+  /* 2026-12-24 站长：打开编辑器先强弹「早期测试版本」提示，必须点按钮关闭。 */
+  const [earlyTestOpen, setEarlyTestOpen] = useState(true);
   /* FX-2237ac：测试页的模拟状态放到页面级 —— 圆形预览固定在顶部，下面的控件单独滚动。 */
   const [simAod, setSimAod] = useState(false);
   /* 2026-12-14（站长）：预览时间默认用手机当前时间（不是写死的 10:24）。 */
@@ -2148,22 +2150,20 @@ export function WizardScreen() {
       if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
       advanceInstallProgress('save', 0);
       setBusyStage('正在保存安装包…');
-      await files.savePackage(design.id, result.bytes);
-      advanceInstallProgress('save', 0.6);
-      await kv.set(`package:meta:${design.id}`, {
-        version: 'r16-v1',
-        id: design.id,
+      /* 2026-12-25：与市场/专业编辑器共用唯一写入入口；meta 必须带真实 format/archiveSha256/compilerVersion，
+         旧实现手写 r16-v1 导致安装页 verifyCacheHandoff 判为旧缓存并中断。 */
+      await saveCompiledPackage({
+        designId: design.id,
         key: design.id,
+        name: String((design as any).name || ''),
+        coverUrl: design.coverUri,
         targetId,
-        sha256: result.sha256 || '',
-        byteLength: result.bytes.length,
-        sourceSha256: '',
-        savedAt: new Date().toISOString(),
+        bytes: result.bytes,
+        archiveZip: result.archiveZip,
+        binSha256: result.sha256,
+        remember: true,
       });
-      await kv.set(`package:target:${design.id}`, targetId);
-      /* 2026-12-14：记下名字（离线中心会显示，而不是一串 id）。 */
-      await rememberPackage({id: design.id, name: String((design as any).name || ''), coverUrl: design.coverUri, targetId}).catch(() => {});
-      void enforceCacheLimit(undefined, {keepId: design.id}).catch(() => {});
+      advanceInstallProgress('save', 0.6);
       if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
       advanceInstallProgress('save', 1);
       setCompilePercent(null);
@@ -2506,7 +2506,13 @@ export function WizardScreen() {
     const startedAt = Date.now();
     track('wizard_install_start');
     try {
-      await compileCurrent(modelOverride ?? compiledModel);
+      /* 已连接手表时，一律按当前手表的机型重新编译（自动转换到对应分辨率），
+         不能被草稿里保存的旧机型选项带偏，否则安装页会因目标机型不一致而失败。 */
+      const connectedId = watchConn.connected?.target?.id || bleSession.connected?.target?.id || '';
+      const connectedModel = connectedId
+        ? (PUBLISH_MODELS.find(item => item.targetId === connectedId) || ({targetId: connectedId, label: connectedId} as PublishModel))
+        : null;
+      await compileCurrent(connectedModel ?? modelOverride ?? compiledModel);
       if (runId !== installRunRef.current) return;
       track('wizard_compile_ok', true, `ms=${Date.now() - startedAt}`);
       setBusyStage('正在准备发送…');
@@ -2588,8 +2594,9 @@ export function WizardScreen() {
     }
     const connectedTargetId = watchConn.connected?.target?.id || '';
     const savedOption = String(design.modelOptionId || '');
-    const model = PUBLISH_MODELS.find(item => item.label === savedOption)
-      ?? PUBLISH_MODELS.find(item => item.targetId === connectedTargetId)
+    const model = PUBLISH_MODELS.find(item => item.targetId === connectedTargetId)
+      ?? PUBLISH_MODELS.find(item => item.targetId === (bleSession.connected?.target?.id || ''))
+      ?? PUBLISH_MODELS.find(item => item.label === savedOption)
       ?? PUBLISH_MODELS.find(item => item.targetId === design.targetId)
       ?? DEFAULT_PUBLISH_MODEL;
     beginInstall(model);
@@ -2616,6 +2623,7 @@ export function WizardScreen() {
   };
 
   const publishAll = async (meta: {name: string; author: string; description: string}) => {
+    if (blockMarketUpload()) return;
     if (!design) return;
     if (!account.user) {
       openLoginPrompt('上传到社区需要登录引力号');
@@ -5239,6 +5247,7 @@ export function WizardScreen() {
         </View>
       ) : null}
 
+      <EarlyTestModal visible={earlyTestOpen} onClose={() => setEarlyTestOpen(false)} />
     </View>
   );
 }
@@ -5582,7 +5591,6 @@ const styles = StyleSheet.create({
     top: 0,
     bottom: 0,
     zIndex: 420,
-    elevation: 48,
     backgroundColor: 'rgba(0,0,0,0.62)',
     alignItems: 'center',
     justifyContent: 'center',
@@ -5605,7 +5613,7 @@ const styles = StyleSheet.create({
   installPrepActions: {flexDirection: 'row', gap: space.s, marginTop: space.l},
   installPrepBtn: {flex: 1},
   /* FX-2695 / FX-2698：全屏摆位模式（对齐网页端 .fe-app.is-focus / #feFocusPad）。 */
-  fsRoot: {position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, zIndex: 300, elevation: 40, backgroundColor: colors.bg, justifyContent: 'space-between'},
+  fsRoot: {position: 'absolute', left: 0, right: 0, top: 0, bottom: 0, zIndex: 300, backgroundColor: colors.bg, justifyContent: 'space-between'},
   fsStage: {flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 0},
   fsPad: {
     marginHorizontal: 12,

@@ -33,7 +33,6 @@ import {VerifiedBadge} from '../../ui/VerifiedBadge';
 import {Sheet} from '../../ui/Sheet';
 import {ErrorState} from '../../ui/ErrorState';
 import {RollingDigits} from '../../ui/RollingDigits';
-import {OfflineBanner} from '../../ui/OfflineBanner';
 import {useToast} from '../../ui/Toast';
 import {ShareSheet} from '../../components/ShareSheet';
 import {LegacyArchNotice} from '../../components/LegacyArchNotice';
@@ -47,7 +46,7 @@ import {useDataSource} from '../../app/providers/DataSourceProvider';
 import {useFavorites} from '../../app/providers/FavoritesProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {openLoginPrompt} from '../../app/loginPrompt';
-import {readShowFullEditor} from '../../data/local/uiPrefs';
+import {readShowFullEditor, readEnableRemix, readAllowAppInstall} from '../../data/local/uiPrefs';
 import {accountCall} from '../../web/account/client';
 import {API_BASE, fetchInstallCounts} from '../../data/remote/RemoteMarketRepository';
 import {mark} from '../../app/breadcrumb';
@@ -60,6 +59,7 @@ import {
 import {readLibrary, realPackageName} from '../../data/local/library';
 import {getDraft} from '../../data/local/drafts';
 import {ensureInstallPackage, hasCurrentInstallPackage} from '../install/installPackage';
+import {registerInstallReprepare} from '../install/installReprepare';
 import {createProgressEmitter} from '../install/progress';
 import {bleSession} from '../../ble/session';
 import {auth} from '../../ble/auth';
@@ -148,7 +148,7 @@ export function DetailScreen() {
   /* 封面尺寸只由宽度决定（详情页头图与骨架共用）。 */
   const coverSize = Math.min(240, Math.round(width * 0.6));
 
-  const {repo, offline, isExample} = useDataSource();
+  const {repo, offline, isExample, noteOnline} = useDataSource();
   const {isFavorite, toggle} = useFavorites();
   const account = useAccount();
   const toast = useToast();
@@ -209,6 +209,10 @@ export function DetailScreen() {
   const [remixStage, setRemixStage] = useState('');
   /* FX-2711：完整编辑器默认隐藏，只有开发者在设置里手动打开才直达完整编辑器；其余一律直接进简易编辑器。 */
   const [showFullEditor, setShowFullEditor] = useState(false);
+  /* 2026-12-25 P0：改编入口默认隐藏，开发者模式里打开「启用改编功能」后才出现。 */
+  const [enableRemix, setEnableRemix] = useState(false);
+  /* 2026-12-25：普通用户安装按钮变灰引导去网页；开发者模式打开「允许 App 内安装」后恢复直接安装。 */
+  const [allowAppInstall, setAllowAppInstall] = useState(false);
   /* FX-2323：详情页点安装先在按钮里跑完「下载 → 编译 → 保存」读条，再进入安装屏发送到手表。 */
   const [installBusy, setInstallBusy] = useState(false);
   const [installProgress, setInstallProgress] = useState<number | undefined>(undefined);
@@ -253,6 +257,7 @@ export function DetailScreen() {
      12-23 起不再弹「用哪个编辑器」：直接进入简易编辑器；只有开发者开启完整编辑器时直达完整编辑器。 */
   const startRemix = useCallback(async () => {
     if (!design || actionLockRef.current) return;
+    if (!enableRemix) return;
     actionLockRef.current = true;
     setRemixBusy(true);
     setRemixProgress(0);
@@ -296,7 +301,7 @@ export function DetailScreen() {
         setRemixStage('');
       }
     }
-  }, [design, nav, showFullEditor, toast]);
+  }, [design, enableRemix, nav, showFullEditor, toast]);
 
   const prepareAndOpenInstall = useCallback(async () => {
     if (!design || actionLockRef.current) return;
@@ -304,6 +309,18 @@ export function DetailScreen() {
     let emitter: ReturnType<typeof createProgressEmitter> | null = null;
     try {
       const targetId = bleSession.connected?.target?.id || 'pace-4';
+      const preferSourceScreen = design.migratedFromLocal === true ? 466 : 0;
+      /* 2026-12-25：无论缓存是否命中都登记重准备参数；否则缓存校验一旦在安装屏失效，
+         安装屏没有登记表就只能报“安装包与当前手表不匹配或已过期”。 */
+      registerInstallReprepare({
+        designId: design.id,
+        key: design.key || design.id,
+        name: design.name,
+        coverUrl: design.coverUrl,
+        targetId,
+        packageSha256: design.packageSha256,
+        preferSourceScreen,
+      });
       const openInstall = () => {
         nav.navigate('Install', {
           designId: design.id,
@@ -312,6 +329,8 @@ export function DetailScreen() {
           key: design.key || design.id,
           allowRename: false,
           autoStart: true,
+          archiveSha256: design.packageSha256,
+          preferSourceScreen,
         });
       };
       /* 已下载过安装包：直接进安装屏发送；没下载过：先在详情页按钮里把读条跑完再进去。
@@ -321,6 +340,7 @@ export function DetailScreen() {
         designId: design.id,
         targetId,
         archiveSha256: design.packageSha256,
+        preferSourceScreen,
       });
       if (has) {
         if (mountedRef.current) setDownloaded(true);
@@ -335,6 +355,16 @@ export function DetailScreen() {
       }, 64, {smooth: true});
       installEmitterRef.current = emitter;
       try {
+        registerInstallReprepare({
+          designId: design.id,
+          key: design.key || design.id,
+          name: design.name,
+          coverUrl: design.coverUrl,
+          targetId,
+          packageSha256: design.packageSha256,
+          archiveSha256: design.packageSha256,
+          preferSourceScreen,
+        });
         await ensureInstallPackage({
           designId: design.id,
           key: design.key || design.id,
@@ -342,6 +372,7 @@ export function DetailScreen() {
           coverUrl: design.coverUrl,
           targetId,
           packageSha256: design.packageSha256,
+          preferSourceScreen,
           onProgress: (ratio, label) => {
             if (!mountedRef.current) return;
             emitter?.push(ratio);
@@ -422,6 +453,12 @@ export function DetailScreen() {
       if (!auth.isLoggedIn()) void auth.restore().catch(() => false);
       void readShowFullEditor().then(v => {
         if (mountedRef.current) setShowFullEditor(v);
+      });
+      void readEnableRemix().then(v => {
+        if (mountedRef.current) setEnableRemix(v);
+      });
+      void readAllowAppInstall().then(v => {
+        if (mountedRef.current) setAllowAppInstall(v);
       });
       if (design?.id) {
         void files
@@ -519,11 +556,15 @@ export function DetailScreen() {
           setError('没有找到这款表盘');
         }
       } else {
+        /* 详情能从服务端拿到数据 = 网络已恢复；解除启动探测失败留下的离线锁，
+           否则安装按钮会一直停在灰色「需要联网下载一次」。 */
+        noteOnline?.();
         setDesign(found);
         setDownloaded(await hasCurrentInstallPackage({
           designId: found.id,
           targetId: bleSession.connected?.target?.id || 'pace-4',
           archiveSha256: found.packageSha256,
+          preferSourceScreen: found.migratedFromLocal === true ? 466 : 0,
         }));
       }
     } catch (e) {
@@ -540,7 +581,7 @@ export function DetailScreen() {
     } finally {
       setLoading(false);
     }
-  }, [loadLocalDesign, repo, route.params.designId]);
+  }, [loadLocalDesign, noteOnline, repo, route.params.designId]);
 
   useEffect(() => {
     void load();
@@ -562,8 +603,12 @@ export function DetailScreen() {
      zip / legacy-bin 都算已适配（ZIP 本机编译，legacy-bin 服务器按机型出 BIN）。 */
   const waitingForAdapter = design?.installMode === 'none';
 
-  const primaryLabel =
-    waitingForAdapter
+  /* 2026-12-25 站长：早期版本 App 内安装入口默认关闭（按钮灰色、点一下去网页端安装）；
+     仅开发者模式打开「允许 App 内安装」后，才恢复普通安装能力。 */
+  const webOnlyInstall = !allowAppInstall;
+  const primaryLabel = webOnlyInstall
+    ? '早期版本暂不提供安装，如需要安装请前往网页'
+    : waitingForAdapter
       ? '等待适配'
       : installState === 'no-package'
       ? '这款暂不支持直接安装'
@@ -576,9 +621,11 @@ export function DetailScreen() {
       : '下载并安装';
 
   const primaryDisabled =
-    waitingForAdapter ||
-    installState === 'no-package' ||
-    installState === 'offline';
+    webOnlyInstall
+      ? false
+      : waitingForAdapter ||
+        installState === 'no-package' ||
+        installState === 'offline';
   /* FX-2683：安装 / 改编共用一个忙碌态 —— 任意一个在跑时两颗按钮都禁用（对齐 Link busy）。 */
   const actionBusy = installBusy || remixBusy;
 
@@ -618,7 +665,6 @@ export function DetailScreen() {
   return (
       <View style={styles.overlay}>
         <View style={[styles.root]}>
-                <OfflineBanner visible={offline} />
         <ScrollView
           contentContainerStyle={{paddingBottom: 132 + insets.bottom}}
           showsVerticalScrollIndicator={false}>
@@ -801,7 +847,12 @@ export function DetailScreen() {
       <View style={[styles.bottomBar, {paddingBottom: insets.bottom + space.m}]}>
         <Button
           label={installBusy ? (installStage || '正在准备安装包…') : primaryLabel}
+          variant={webOnlyInstall ? 'secondary' : 'primary'}
           onPress={() => {
+            if (webOnlyInstall) {
+              openInBrowser();
+              return;
+            }
             if (waitingForAdapter || actionBusy) return;
             /* FX-2323（对齐 Link：先把安装包准备好，再发送到手表）：
                没下载过安装包时先在按钮里连续跑「下载 → 编译 → 保存」读条，准备好后才进入安装屏；
@@ -813,7 +864,11 @@ export function DetailScreen() {
           disabled={primaryDisabled || actionBusy}
           full
         />
-        {waitingForAdapter ? (
+        {webOnlyInstall ? (
+          <Text variant="label" color="muted2" align="center" style={styles.hint}>
+            点击上方按钮将在浏览器打开这款表盘的网页端进行安装
+          </Text>
+        ) : waitingForAdapter ? (
           <Text variant="label" color="warn" align="center" style={styles.hint}>
             后台还没有补上这款的安装包（ZIP/BIN）；补上后这里会显示「安装」。
           </Text>
@@ -830,17 +885,19 @@ export function DetailScreen() {
             装表需要登录一次高驰账号（登录密钥保存在本机，之后会自动恢复，不用重复登录）
           </Text>
         ) : null}
-        <Button
-          label="改编"
-          variant="secondary"
-          size="small"
-          loading={remixBusy}
-          progress={remixBusy && remixProgress !== undefined ? remixProgress : undefined}
-          disabled={actionBusy}
-          accessibilityHint={remixBusy ? remixStage : installBusy ? '安装包正在准备，完成后再改编' : undefined}
-          onPress={() => void startRemix()}
-          style={styles.secondary}
-        />
+        {enableRemix ? (
+          <Button
+            label="改编"
+            variant="secondary"
+            size="small"
+            loading={remixBusy}
+            progress={remixBusy && remixProgress !== undefined ? remixProgress : undefined}
+            disabled={actionBusy}
+            accessibilityHint={remixBusy ? remixStage : installBusy ? '安装包正在准备，完成后再改编' : undefined}
+            onPress={() => void startRemix()}
+            style={styles.secondary}
+          />
+        ) : null}
       </View>
 
       <ShareSheet

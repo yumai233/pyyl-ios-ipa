@@ -63,6 +63,8 @@ export type Design = {
   packageSha256?: string;
   /** 服务端安装口径：zip / legacy-bin / none。none ⇒ App 显示「等待适配」。 */
   installMode?: 'zip' | 'legacy-bin' | 'none';
+  /** 本地工作台时期迁到云端的表盘：800 目录残缺，转换时须以 466 目录为母版。 */
+  migratedFromLocal?: boolean;
   /** FX-2331：来自网页编辑器的老架构表盘 ⇒ 详情页显示老架构提示（联络站长抖音）。 */
   legacyArch?: boolean;
   /** 新后台的 BIN 表盘：按机型提供成品 BIN，不走设计包。 */

@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Alert, Image, Linking, ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
+import {Alert, Image, Linking, Modal, ScrollView, StyleSheet, View, useWindowDimensions} from 'react-native';
 import Animated, {cancelAnimation, useAnimatedStyle, useSharedValue, withRepeat, withTiming} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
@@ -17,7 +17,6 @@ import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {WatchIcon} from '../../ui/WatchIcon';
 import {WatchModel} from '../../ui/WatchModel';
-import {WatchModelVariantPicker} from '../../ui/WatchModelVariantPicker';
 import {Confetti} from '../onboarding/Confetti';
 import {bleSession} from '../../ble/session';
 import {useWatchConnection} from '../../ble/useWatchConnection';
@@ -40,8 +39,9 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const insets = useSafeAreaInsets();
   const site = useSiteConfig();
   const {width: windowWidth} = useWindowDimensions();
-  /* FX-2697：设备页顶部表盘机模放大（窄屏仍留在卡片内）。 */
-  const heroWatchSize = Math.max(240, Math.min(316, Math.round(windowWidth - 72)));
+  /* 2026-12-24 站长：设备页顶部机模卡片占太高（下方留一大片空白）—— 机模收紧到约半屏宽，
+     未连接时不再预留同样大的空框；机模固定用智能检测结果，不再提供外观配色切换。 */
+  const heroWatchSize = Math.max(150, Math.min(196, Math.round(windowWidth * 0.5)));
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const transport = bleSession.transport;
   const conn = useWatchConnection();
@@ -67,6 +67,8 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
   const [savedFaces, setSavedFaces] = useState<Record<number, SlotFace>>({});
 
   const hasWatch = Boolean(connectedName);
+  /* 2026-12-24：已连接用收紧后的机模尺寸；未连接只留一个小空态圆，不再占半屏空白。 */
+  const heroRingSize = hasWatch ? heroWatchSize : 132;
   /* FX-2697：槽位图标只做很轻的呼吸（不抢视野），不再在顶部放转圈/加载提示。 */
   const slotPulse = useSharedValue(0);
   const slotGhostLoading = hasWatch && slotsLoading && !slots;
@@ -339,7 +341,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           <Pressable onPress={() => setMenuOpen(true)} containerStyle={styles.cardMenuBtn} accessibilityLabel={menuOpen ? '关闭更多操作' : '更多操作'}>
             <Icon name={menuOpen ? 'close' : 'more'} size={18} color={colors.muted} />
           </Pressable>
-          <View style={[styles.watchRing, {width: heroWatchSize, height: heroWatchSize}]}>
+          <View style={[styles.watchRing, {width: heroRingSize, height: heroRingSize}]}>
             {hasWatch ? (
               <WatchModel
                 size={heroWatchSize}
@@ -411,13 +413,6 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               电量 {connected?.battery == null ? '未知' : `${connected.battery}%`}
               {slots ? ` · 已使用 ${slots.filter(id => id > 0 && (id >>> 0) !== 0xffffffff).length} / ${slots.length} 个槽位` : ''}
             </Text>
-          ) : null}
-          {hasWatch ? (
-            <WatchModelVariantPicker
-              modelNumber={connected?.info?.modelNumber}
-              deviceName={connected?.name || connectedName}
-              targetHardware={connected?.target?.hardware}
-            />
           ) : null}
         </View>
 
@@ -554,8 +549,9 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
         ) : null}
       </ScrollView>
 
-      {/* 菜单：与高驰账号卡「更多」同一套居中卡片 + MenuRow；贴屏内渲染，避免与连接面板的 Modal 互相卡死。 */}
-      {menuOpen ? (
+      {/* 菜单：与高驰账号卡「更多」同一套居中卡片 + MenuRow；走原生透明 Modal，
+          不再用页面内 elevation 覆盖层（部分 Android 机上会投出一块透明矩形阴影）。 */}
+      <Modal visible={menuOpen} transparent animationType="fade" statusBarTranslucent onRequestClose={() => setMenuOpen(false)}>
         <View style={styles.menuStage}>
           <Pressable containerStyle={StyleSheet.absoluteFill} onPress={() => setMenuOpen(false)} accessibilityLabel="关闭设备菜单" />
           <View style={styles.menuCard} accessibilityRole="menu">
@@ -596,7 +592,7 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
             <MenuRow label="取消" onPress={() => setMenuOpen(false)} />
           </View>
         </View>
-      ) : null}
+      </Modal>
 
       {/* FX-2171：扫描/连接只有这一张面板（与编辑器装机共用）。 */}
       <WatchConnectSheet
@@ -613,14 +609,16 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
 
       {/* 读槽位 / 槽位预览图需要高驰账号认证：没登录或固化凭据恢复失败时直接弹登录，
           登录成功后自动重读（凭据永久保存在本机，下次不用再登）。 */}
-      <CorosLoginModal
-        visible={corosLoginOpen}
-        onClose={() => setCorosLoginOpen(false)}
-        onBound={() => {
-          setCorosLoginOpen(false);
-          void loadSlots();
-        }}
-      />
+      {corosLoginOpen ? (
+        <CorosLoginModal
+          visible
+          onClose={() => setCorosLoginOpen(false)}
+          onBound={() => {
+            setCorosLoginOpen(false);
+            void loadSlots();
+          }}
+        />
+      ) : null}
 
     </View>
   );
@@ -667,7 +665,8 @@ const styles = StyleSheet.create({
     marginTop: space.s,
     backgroundColor: colors.surface,
     borderRadius: radius.xl,
-    padding: space.l,
+    paddingHorizontal: space.l,
+    paddingVertical: space.m,
     alignItems: 'center',
   },
   heroStatusBadge: {
@@ -698,13 +697,11 @@ const styles = StyleSheet.create({
   connErrorActions: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s, marginTop: space.m},
   watchRing: {alignItems: 'center', justifyContent: 'center', marginTop: space.xs},
   confettiWrap: {position: 'absolute', top: -20, left: 0, right: 0, alignItems: 'center', zIndex: 2},
-  batteryLabel: {marginTop: space.s, textAlign: 'center'},
+  batteryLabel: {marginTop: space.xs, textAlign: 'center'},
   cardMenuBtn: {position: 'absolute', top: 12, right: 12, width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', zIndex: 3},
   /* FX-2695：与 CorosAccountCard「更多」菜单同一套样式（居中卡片 + MenuRow）。 */
   menuStage: {
-    ...StyleSheet.absoluteFillObject,
-    zIndex: 90,
-    elevation: 24,
+    flex: 1,
     backgroundColor: colors.overlay,
     alignItems: 'center',
     justifyContent: 'center',
@@ -735,7 +732,7 @@ const styles = StyleSheet.create({
   },
   watchIconOn: {backgroundColor: colors.accentSoft},
   heroFaceName: {marginTop: 2, textAlign: 'center', maxWidth: '80%'},
-  watchName: {marginTop: space.m, textAlign: 'center'},
+  watchName: {marginTop: space.s, textAlign: 'center'},
   statusRow: {flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: space.xs},
   pairHint: {marginTop: space.s, paddingHorizontal: space.l},
   heroActions: {flexDirection: 'row', alignItems: 'center', gap: space.s, marginTop: space.l, alignSelf: 'stretch'},

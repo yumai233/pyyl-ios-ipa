@@ -12,7 +12,7 @@ export const OFFICIAL_HOSTS = ['pyyl.club', 'www.pyyl.club'];
 export const OFFICIAL_DOWNLOAD_URL = 'https://pyyl.club/download';
 export const OFFICIAL_API_BASE = 'https://pyyl.club';
 export const DEFAULT_PROMPT_TITLE = '需要更新';
-export const DEFAULT_PROMPT_BUTTON = '去官网下载最新版';
+export const DEFAULT_PROMPT_BUTTON = '前往微信公众号「跑有引力」更新';
 
 function cleanPromptText(value: unknown, max: number): string {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -38,16 +38,18 @@ export type PolicyShape = {
   ok?: boolean;
   mustUpdate: boolean;
   latest: OfficialLatest | null;
+  latestKnown?: {version: string; versionCode: number} | null;
   policy: {
     forceUpdate: boolean;
     minVersionCode: number;
     note: string;
     promptTitle?: string;
     promptButton?: string;
+    promptHint?: string;
     updatedAt?: string;
     disabled?: boolean;
   };
-  prompt?: {title: string; message: string; buttonLabel: string};
+  prompt?: {title: string; message: string; buttonLabel: string; hint?: string};
   updateUrl?: string;
   downloadUrl?: string;
   page?: string;
@@ -172,6 +174,7 @@ export function validateOfficialPolicy(raw: unknown, local: LocalIdentity = {}):
   const promptTitle = cleanPromptText(rawPrompt.title ?? p.promptTitle, 60) || DEFAULT_PROMPT_TITLE;
   const promptMessage = cleanPromptText(rawPrompt.message ?? p.note ?? r.message, 500);
   const promptButton = cleanPromptText(rawPrompt.buttonLabel ?? p.promptButton, 30) || DEFAULT_PROMPT_BUTTON;
+  const promptHint = cleanPromptText(rawPrompt.hint ?? p.promptHint, 200);
   const serverMessage = cleanPromptText(r.message, 500) || promptMessage;
   const policy: PolicyShape = {
     ok: true,
@@ -183,6 +186,7 @@ export function validateOfficialPolicy(raw: unknown, local: LocalIdentity = {}):
       note: cleanPromptText(p.note, 500),
       promptTitle: cleanPromptText(p.promptTitle, 60),
       promptButton: cleanPromptText(p.promptButton, 30),
+      promptHint: cleanPromptText(p.promptHint, 200),
       updatedAt: String(p.updatedAt || ''),
       disabled: p.disabled === true,
     },
@@ -190,6 +194,7 @@ export function validateOfficialPolicy(raw: unknown, local: LocalIdentity = {}):
       title: promptTitle,
       message: promptMessage,
       buttonLabel: promptButton,
+      hint: promptHint,
     },
     updateUrl: sanitizeUpdateUrl(r.updateUrl),
     downloadUrl: sanitizeUpdateUrl(r.downloadUrl),

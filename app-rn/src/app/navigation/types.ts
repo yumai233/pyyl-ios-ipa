@@ -29,6 +29,12 @@ export type RootStackParamList = {
     autoStart?: boolean;
     /** FX-2698：从简易编辑器准备阶段过来，发送时接着暂停的安装进度走（不归零）。 */
     resumePrepare?: boolean;
+    /** 作者本人安装 App 投稿草稿：安装页缓存过期自动重准备时走账号端点。 */
+    owner?: boolean;
+    /** 成品归档 SHA-256（安装缓存失效时安装屏自动重准备用）。 */
+    archiveSha256?: string;
+    /** 本地迁移表盘：转换时以 466 目录为母版（0/缺省 = 原逻辑）。 */
+    preferSourceScreen?: number;
   };
   Drafts: undefined;
   Favorites: undefined;
