@@ -18,6 +18,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify Xcode 26 / iOS 26 SDK (Liquid Glass)
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK=$SDK"
+          case "$SDK" in
+            26.*) echo "✓ iOS 26 SDK：系统控件（UITabBar 等）自动启用 Liquid Glass" ;;
+            *) echo "✗ 需要 Xcode 26 / iOS 26 SDK 才能让 App 使用 Liquid Glass（当前 $SDK）"; exit 1 ;;
+          esac
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -70,7 +81,19 @@ jobs:
           grep -q "PyylHaptics" build/app-strings.txt
           ls "$APP" > build/app-files.txt
           grep -qi "Assets.car" build/app-files.txt
-          echo "native modules, JS bundle and asset catalog verified"
+          python3 - <<'PY'
+import plistlib, sys
+info = plistlib.load(open("build/Build/Products/Release-iphoneos/PyylApp.app/Info.plist", "rb"))
+sdk = str(info.get("DTSDKName", ""))
+compat = info.get("UIDesignRequiresCompatibility")
+print("DTSDKName=%s UIDesignRequiresCompatibility=%r" % (sdk, compat))
+if not sdk.startswith("iphoneos26"):
+    sys.exit("IPA did not link against iOS 26 SDK; Liquid Glass is unavailable")
+if compat is True:
+    sys.exit("Info.plist opts out of the iOS 26 Liquid Glass design")
+print("Liquid Glass enabled (iOS 26 SDK, no compatibility opt-out)")
+PY
+          echo "native modules, JS bundle, asset catalog and Liquid Glass opt-in verified"
 
       - name: Archive unsigned Release dSYM (internal)
         working-directory: app-rn/ios

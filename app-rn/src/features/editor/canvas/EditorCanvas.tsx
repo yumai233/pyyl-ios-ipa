@@ -130,6 +130,8 @@ type Props = {
   settleActive?: boolean;
   /** FX-2658：对齐吸附（边缘/中心 + 同尺寸）；网格本身在画布外叠加层画。 */
   snap?: boolean;
+  /** 2026-12-26：安全区内缩百分比（对齐 CorosLink 默认 10%；拖动/缩放吸附与画布参考线共用）。 */
+  safeAreaInsetPercent?: number;
   /** FX-2762：亮/息屏或样式帧交接过渡期只读 —— 旧画面与新图层几何不一致，禁止误操作。 */
   readOnly?: boolean;
   onDragStart?: (id: string, meta?: GestureMeta) => void;
@@ -183,6 +185,7 @@ export function EditorCanvas({
   onSpriteDecoded,
   settleActive = false,
   snap = false,
+  safeAreaInsetPercent = 10,
   readOnly = false,
   onDragStart,
   onDragEnd,
@@ -258,8 +261,8 @@ export function EditorCanvas({
         h: Math.max(1, b.h * size),
       });
     }
-    return {size, boxes};
-  }, [layers, size, layerBounds]);
+    return {size, boxes, safeAreaInsetPercent};
+  }, [layers, size, layerBounds, safeAreaInsetPercent]);
   const snapInfoShared = useSharedValue(snapInfo);
   /* FX-2761：禁止 render 期间写 SharedValue（快动画布会反复重渲）；effect 同步最新吸附目标即可。 */
   useEffect(() => {
@@ -414,7 +417,7 @@ export function EditorCanvas({
   );
 }
 
-type SnapInfo = {size: number; boxes: Array<{id: string; cx: number; cy: number; w: number; h: number}>};
+type SnapInfo = {size: number; boxes: Array<{id: string; cx: number; cy: number; w: number; h: number}>; safeAreaInsetPercent?: number};
 type FrameMetrics = {cx: number; cy: number; w: number; h: number; deg: number};
 
 /** 手势异常统一在 JS 线程结构化记录（含 gesture/phase/layerId/sessionId/错误与可用调用栈），绝不静默吞掉。 */
@@ -1183,7 +1186,7 @@ function DraggableLayer({
               ky = Math.min(1 / Math.max(0.0001, startH.value), Math.max(0.05 / Math.max(0.0001, startH.value), (startBoxH.value + ty * sy) / Math.max(1, startBoxH.value)));
               if (snap) {
                 const sizeTh = Math.max(SNAP_ENTER_DP, 6);
-                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
+                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size, snapInfo.value.safeAreaInsetPercent ?? 10);
                 /* FX-2755：删除默认自动同尺寸吸附（只保留位置辅助线）；普通用户不需要一拖就跳成别层尺寸。 */
                 const sameW = 0;
                 const sameH = 0;
@@ -1253,7 +1256,7 @@ function DraggableLayer({
               let k = Math.min(maxK, Math.max(minK, rawK));
               if (snap) {
                 const sizeTh = Math.max(SNAP_ENTER_DP, 6);
-                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
+                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size, snapInfo.value.safeAreaInsetPercent ?? 10);
                 const rawW = visW * k;
                 const rawH = visH * k;
                 const sameW = 0;
@@ -1457,7 +1460,7 @@ function DraggableLayer({
           let vLine = -1;
           let hLine = -1;
           if (snap) {
-            const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size);
+            const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size, snapInfo.value.safeAreaInsetPercent ?? 10);
             /* 吸附用同一份可见几何：选框中心/边缘 = 设计中心 + 可见边界相对设计中心的偏移。 */
             const visCenterOffX = geomVX.value + geomVW.value / 2 - geomOX.value;
             const visCenterOffY = geomVY.value + geomVH.value / 2 - geomOY.value;

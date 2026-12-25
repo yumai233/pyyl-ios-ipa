@@ -10,6 +10,31 @@
  *   - 用户主动四角缩放仍保留同尺寸/边缘辅助（nearestSameSize），与普通平移隔离。
  */
 
+/**
+ * 2026-12-26：安全区几何直接复用 CorosLink 0.1.76（MIT）`watchfaceEditorSnapping.ts:197-213`
+ * 的 `watchfaceSafeAreaBounds`（默认 10% 内缩，公式逐行一致）。放在 SimpleHit 内部是因为多个
+ * 生产 Babel 手势回归把 SimpleHit 当无依赖模块单独 eval；`SafeArea.mjs` 再统一 re-export。
+ */
+export const DEFAULT_SAFE_AREA_INSET_PERCENT = 10;
+
+export function watchfaceSafeAreaBounds(width, height, insetPercent = DEFAULT_SAFE_AREA_INSET_PERCENT) {
+  'worklet';
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  const pct = Number.isFinite(Number(insetPercent)) ? Number(insetPercent) : DEFAULT_SAFE_AREA_INSET_PERCENT;
+  const diameter = Math.max(0, Math.min(w, h));
+  const inset = diameter * (Math.max(0, Math.min(25, pct)) / 100);
+  const radius = Math.max(0, diameter / 2 - inset);
+  const centerX = w / 2;
+  const centerY = h / 2;
+  return {
+    x0: centerX - radius,
+    y0: centerY - radius,
+    x1: centerX + radius,
+    y1: centerY + radius,
+  };
+}
+
 function clampEngine01(v, fallback) {
   const n = Number(v);
   return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : fallback;
@@ -186,11 +211,16 @@ export function transformPatchFromValues(scale, rotation) {
  * 位置吸附目标（画布 px）：画布边/中线 + 其它可见层真实盒子的左/中/右、上/中/下。
  * 排除自身与无效盒；同坐标的目标值等价，不会改变吸附结果。
  */
-export function snapTargetsFor(boxes, excludeId, size) {
+export function snapTargetsFor(boxes, excludeId, size, safeAreaInsetPercent = DEFAULT_SAFE_AREA_INSET_PERCENT) {
   'worklet';
   const safeSize = Number(size) || 0;
   const vLines = [safeSize / 2, 0, safeSize];
   const hLines = [safeSize / 2, 0, safeSize];
+  /* 2026-12-26：对齐 CorosLink `watchfaceSafeAreaBounds` 的 safe-area 吸附 —— 安全区左右边进竖线、
+     上下边进横线；nearestSnapWithHysteresis 会把图层左/右边（上/下边）分别贴到 x0/x1（y0/y1）。 */
+  const safeArea = watchfaceSafeAreaBounds(safeSize, safeSize, safeAreaInsetPercent);
+  vLines.push(safeArea.x0, safeArea.x1);
+  hLines.push(safeArea.y0, safeArea.y1);
   const widths = [];
   const heights = [];
   const list = Array.isArray(boxes) ? boxes : [];

@@ -15,6 +15,8 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import {Gesture, GestureDetector} from 'react-native-gesture-handler';
+import Svg, {Circle, Line} from 'react-native-svg';
+import {DEFAULT_SAFE_AREA_INSET_PERCENT, watchfaceSafeAreaBounds} from '../../editor-core/SafeArea.mjs';
 import {pick, keepLocalCopy, isErrorWithCode, errorCodes} from '@react-native-documents/picker';
 import RNFS from 'react-native-fs';
 import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
@@ -645,6 +647,9 @@ export function WizardScreen() {
   /* FX-2658：画布左上角「网格」、右上角「对齐」（吸附：边缘/中心/同尺寸）。 */
   const [gridOn, setGridOn] = useState(false);
   const [snapOn, setSnapOn] = useState(true);
+/* 2026-12-26：安全区辅助线默认显示（对齐 CorosLink 的 center + safe-area guides 配色与虚线）；
+   用户可在画布左上角关掉。安全区只作为设计参考，不改变表盘数据。 */
+const [safeAreaOn, setSafeAreaOn] = useState(true);
   /* FX-2309：底栏按网页简易编辑器同一节奏自动收起/出现（下滑收起、上滑或停下 240ms 出现）。 */
   const [footerHidden, setFooterHidden] = useState(false);
   const footerHiddenRef = useRef(false);
@@ -4399,7 +4404,10 @@ export function WizardScreen() {
     toast.show(fullscreenLayer.locked ? '已解锁' : '已锁定（全屏摆位与拖动都不会动它）', 'ok');
   };
 
-  const renderDialCanvas = (canvasSize: number, fullscreenMode = false) => (
+  const renderDialCanvas = (canvasSize: number, fullscreenMode = false) => {
+    const safeArea = watchfaceSafeAreaBounds(canvasSize, canvasSize, DEFAULT_SAFE_AREA_INSET_PERCENT);
+    const safeAreaRadius = Math.max(0, (safeArea.x1 - safeArea.x0) / 2);
+    return (
     <View style={{width: canvasSize, height: canvasSize}}>
       <GestureDetector gesture={photoGesture}>
         <View
@@ -4466,6 +4474,7 @@ export function WizardScreen() {
                 onDragOverDecoded={setDragOverDecodedUri}
                 settleActive={Boolean(settleDrag)}
                 snap={snapOn}
+                safeAreaInsetPercent={DEFAULT_SAFE_AREA_INSET_PERCENT}
                 onSpriteDecoded={setSpriteDecodedUri}
                 onDragStart={startDrag}
                 onDragEnd={endDrag}
@@ -4521,6 +4530,17 @@ export function WizardScreen() {
               </View>
             ) : null}
           </CanvasStage>
+          {/* 2026-12-26：安全区辅助线 —— 复用 CorosLink `watchfaceSafeAreaBounds`（默认 10% 内缩）
+              与相同的青绿虚线配色；只画在叠加层，不写设计稿、不进 BIN。 */}
+          {safeAreaOn && isEditingStep && !previewOverride ? (
+            <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
+              <Svg width={canvasSize} height={canvasSize}>
+                <Line x1={canvasSize / 2} y1={0} x2={canvasSize / 2} y2={canvasSize} stroke="rgba(81,224,181,0.58)" strokeWidth={1} strokeDasharray="5 5" />
+                <Line x1={0} y1={canvasSize / 2} x2={canvasSize} y2={canvasSize / 2} stroke="rgba(81,224,181,0.58)" strokeWidth={1} strokeDasharray="5 5" />
+                <Circle cx={canvasSize / 2} cy={canvasSize / 2} r={safeAreaRadius} stroke="rgba(81,224,181,0.68)" strokeWidth={1} strokeDasharray="7 5" fill="none" />
+              </Svg>
+            </View>
+          ) : null}
           {/* FX-2658：网格（只画在叠加层，不写设计稿；12 等分 + 中心线）。 */}
           {gridOn && isEditingStep && !previewOverride ? (
             <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
@@ -4547,7 +4567,8 @@ export function WizardScreen() {
         </View>
       ) : null}
     </View>
-  );
+    );
+  };
 
   return (
     <View style={styles.root}>
@@ -4630,6 +4651,15 @@ export function WizardScreen() {
                   style={[styles.stageToolPill, gridOn && styles.stageToolPillOn]}>
                   <Icon name="shape" size={14} color={gridOn ? 'accent' : 'muted'} />
                   <Text variant="label" weight="600" color={gridOn ? 'accent' : 'muted'}>网格</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="安全区"
+                  accessibilityState={{selected: safeAreaOn}}
+                  onPress={() => setSafeAreaOn(v => !v)}
+                  style={[styles.stageToolPill, safeAreaOn && styles.stageToolPillOn]}>
+                  <Icon name="shape" size={14} color={safeAreaOn ? 'accent' : 'muted'} />
+                  <Text variant="label" weight="600" color={safeAreaOn ? 'accent' : 'muted'}>安全区</Text>
                 </Pressable>
               </View>
             ) : null}
@@ -5534,7 +5564,7 @@ const styles = StyleSheet.create({
   stageRow: {position: 'relative', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', width: '100%'},
   /* FX-2695：网格 / 对齐固定在画布上方左右角；FX-2702：左下全屏/把手，右下撤销/重做/删除。 */
   stageCorner: {position: 'absolute', top: 6, zIndex: 12},
-  stageCornerLeft: {left: 6},
+  stageCornerLeft: {left: 6, flexDirection: 'column', gap: 4},
   stageCornerRight: {right: 6},
   stageCornerBottom: {
     position: 'absolute',

@@ -106,13 +106,11 @@ class BleSession {
       if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
       if (!auth.isLoggedIn()) throw new Error('COROS_LOGIN_REQUIRED');
       await authenticateWatch(tr, watchInfo.deviceName, () => {}, watchInfo.modelNumber);
-      /* 2026-12-26：对齐 CorosLink `setWatchClock`（corosNativeBleService.ts:728-758，注释明确
-         “as the phone app does on every connection”）：SystemBind 成功后 best-effort 用 0x8C 对时。
-         syncClock 只会对 C-Link 已核对机型且先从 0xA7 读到手表自己的 12/24 制式才写；读不到不发，
-         失败不抛错、不阻塞读槽位/装表。不能 await 在 authHandler 里（否则装表前多等一轮），
-         让它在独占队列里排在当前认证之后执行即可。此前 12-21 把自动对时删掉后，表快一年没校准过，
-         用户表盘会出现「星期差一天（表内年份还是旧年）」这类 RTC 日期问题。 */
-      void tr.syncClock().catch(() => {});
+      /* 2026-12-26（用户反馈：工具把 24h 手表改成了 12h，要求「本来什么时间制就保持什么」）：
+         不再在认证/装表后自动调用 syncClock。SYNC_TIME(0x8C) 的 payload[6] 会写 12/24 小时制标志，
+         只要对手表 0xA7 开关字解析有任何偏差就会改写用户的时间制；26.12.26 加入自动对时后出现此反馈，
+         因此这里彻底不写时钟/设置。连接、读槽位、装表、编辑器都不改手表时间制（与 C-Link 刻意不碰
+         watch settings 一致）；syncClock 只保留为显式入口，且仍严格先读 0xA7 bit13 才写。 */
     });
     /* 2026-12-15（对齐 Link：传输失败后 Link 会断开链路）：装表失败/被手表断开时，
        同步层也要立刻把连接状态清掉，避免界面还显示已连接、用户接着往半截包上重试。 */

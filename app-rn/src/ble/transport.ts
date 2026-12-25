@@ -907,8 +907,10 @@ export class BleTransport {
       throw new BleTransportError('BLE_ACK_BAD', `ready ACK 参数不合法（v2=${v2},v4=${v4},v6=${v6}）`);
     }
 
-    /* 与 Link `main.swift` 同一帧长：min(v4, 240) - 3（最多 18 帧/块）。 */
-    const payloadSize = Math.max(17, Math.min(MAX_FRAME_BYTES, v4) - 3);
+    /* 与 Link `main.swift:634` 完全同口径：min(v4, maximumWriteValueLength, 240) - 3。
+       以前漏掉最大写长度上限：MTU 协商不足 243 时仍按 240 切帧，写入偏大触发重试/超时 → 装表变慢甚至断链。 */
+    const wireLimit = Math.max(20, Math.min(MAX_FRAME_BYTES, this.maxWriteBytes || MAX_FRAME_BYTES));
+    const payloadSize = Math.max(17, Math.min(wireLimit, v4) - 3);
     const frameCount = Math.ceil(block.length / payloadSize);
     if (frameCount > 256) throw new BleTransportError('BLE_TOO_MANY_FRAMES', '块太大，帧数超过 256。');
     const frames: Uint8Array[] = [];
@@ -1017,6 +1019,9 @@ export class BleTransport {
     if (!this.device) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。');
     this.checkCancel(shouldCancel);
 
+    /* 2026-12-26（装表提速）：认证/槽位往返也走 HIGH 连接优先级；以前只在开始灌数据前申请，
+       Android 在认证+读槽位这几百毫秒里仍是默认连接间隔。失败不影响流程（ensureFastLink 内部吞错）。 */
+    await this.ensureFastLink();
     onStage('encode');
     onPhase('正在校验表盘文件…');
     /* 对齐 Link `requireInstallable`：先认机型，再核对 BIN 魔数/体积/CRC/布局头；
