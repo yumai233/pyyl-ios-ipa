@@ -382,6 +382,10 @@ function friendly(message: string): string {
   }
   if (code === '1028') return '这个账号还没有注册过高驰，请先在 COROS App 里注册。';
   if (code === '1115') return '账号在别处登录的会话冲突还在，请稍后再试一次（或先在 COROS App 里操作后重试）。';
+  if (/引擎初始化失败|登录模块未加载/.test(text)) {
+    const detail = text.replace(/^.*?(引擎初始化失败：|登录模块未加载：)/, "").trim();
+    return `登录模块还没准备好${detail ? `（${detail}）` : ""}，请再点一次「登录高驰」；仍不行就彻底关闭 App 重开。`;
+  }
   if (/Failed to fetch|Network request failed|网络/i.test(text)) return '网络不通，请检查手机网络';
   if (/HTTP\s*\d+/i.test(text)) return `COROS 服务返回 ${(text.match(/HTTP\s*\d+/i) ?? ['HTTP 错误'])[0]}`;
   if (/账号|密码|account|password/i.test(text)) return `账号或密码不对（${text}）`;

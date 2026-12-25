@@ -42,6 +42,21 @@ let seq = 0;
 let engineEpoch = 0;
 const pending = new Map<string, Pending>();
 const readyWaiters = new Set<() => void>();
+const readyRejecters = new Map<() => void, (e: Error) => void>();
+/* 2026-12-26：引擎页 ready 会汇报 bundle / hasAccount 是否真的就绪。
+   以前无论 ready 里 bundle=false 都当就绪，随后登录就被甩一句
+   「登录模块未加载：引擎脚本没有执行」；现在坏 ready 交给 EngineHost 自动重挂重试。 */
+let engineReloadHandler: (() => void) | null = null;
+let badReadyTries = 0;
+let lastEngineReadyError = '';
+
+export function setEngineReloadHandler(fn: (() => void) | null): void {
+  engineReloadHandler = fn;
+}
+
+export function getLastEngineReadyError(): string {
+  return lastEngineReadyError;
+}
 
 export function registerEngineInject(fn: ((js: string) => void) | null): void {
   inject = fn;
@@ -84,13 +99,18 @@ export function waitForEngineReady(timeoutMs = 8000): Promise<void> {
     const done = () => {
       clearTimeout(timer);
       readyWaiters.delete(done);
+      readyRejecters.delete(done);
       resolve();
     };
-    const timer = setTimeout(() => {
+    const fail = (e: Error) => {
+      clearTimeout(timer);
       readyWaiters.delete(done);
-      reject(new Error('引擎舱还在加载，请稍后再试'));
-    }, timeoutMs);
+      readyRejecters.delete(done);
+      reject(e);
+    };
+    const timer = setTimeout(() => fail(new Error('引擎舱还在加载，请稍后再试')), timeoutMs);
     readyWaiters.add(done);
+    readyRejecters.set(done, fail);
   });
 }
 
@@ -113,6 +133,9 @@ export function __resetEngineHostForTests(): void {
   seq = 0;
   engineEpoch = 0;
   engineChain = Promise.resolve();
+  engineReloadHandler = null;
+  badReadyTries = 0;
+  lastEngineReadyError = '';
 }
 
 function nextId(): string {
@@ -248,6 +271,30 @@ export function handleEngineMessage(raw: string): boolean {
     return false;
   }
   if (msg.type === 'ready') {
+    /* 2026-12-26：只有 bundle 与 Account 都真正就绪才算 ready。
+       以前只看 type=ready：engine 内联脚本一旦没执行/顶层抛错，ready 仍会来但 bundle=false，
+       callEngine 立刻放行，登录随后报「登录模块未加载」。坏 ready 自动重挂 WebView 重试，
+       等待中的登录/编译请求继续排队，用户无感。 */
+    const bundleOk = msg.bundle !== false;
+    const accountOk = msg.hasAccount !== false;
+    if (!bundleOk || !accountOk) {
+      const detail = String(msg.lastError || '').trim();
+      lastEngineReadyError = detail || (!bundleOk ? '引擎脚本没有正常执行' : '登录模块为空');
+      if (engineReloadHandler && badReadyTries < 3) {
+        badReadyTries += 1;
+        engineReloadHandler();
+        return true;
+      }
+      const err = new Error(`引擎初始化失败：${lastEngineReadyError}`);
+      const waiters = [...readyRejecters.values()];
+      readyWaiters.clear();
+      readyRejecters.clear();
+      for (const fail of waiters) fail(err);
+      failPending(err);
+      return true;
+    }
+    badReadyTries = 0;
+    lastEngineReadyError = '';
     /* 页面 ready 必须同时唤醒 waitForEngineReady 的等待者（以前只置 hostReady，
        若 onLoadEnd 早于 ready 消息，首次调用要白等 30 秒超时）。 */
     markEngineReady(true);

@@ -86,6 +86,10 @@ function Section({title, children}: {title: string; children: React.ReactNode}) 
   );
 }
 
+/** 2026-12-26：滑杆 onLive 合并节流（本地数值即时跟手，整张设计稿/预览最多每 180ms 重建一次）。
+ *  以前每个 tick 都改 design → 整个 WizardScreen 重渲 + 重算预览载荷/字模缓存，字号/字距/样式连续调整会把
+ *  JS 线程占满，松手后十几秒都点不动。父组件 value 回流时若没有待发节流值则同步本地值（撤销/重做/切层）。 */
+export const SLIDER_LIVE_THROTTLE_MS = 180;
 function RangeRow({
   label,
   value,
@@ -107,16 +111,73 @@ function RangeRow({
   onLive?: (v: number) => void;
   onCommit: (v: number) => void;
 }) {
+  const [local, setLocal] = useState(value);
+  const localRef = useRef(value);
+  const pendingRef = useRef<number | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSentRef = useRef(0);
+  const liveRef = useRef(onLive);
+  const commitRef = useRef(onCommit);
+  liveRef.current = onLive;
+  commitRef.current = onCommit;
+  const clearTimer = () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = null;
+  };
+  useEffect(() => {
+    /* 外部值变化（撤销/重做/切层/拖动提交）且没有待发送的滑杆值时回到受控值。 */
+    if (pendingRef.current === null && Math.abs(Number(value) - Number(localRef.current)) > 1e-9) {
+      localRef.current = value;
+      setLocal(value);
+    }
+  }, [value]);
+  useEffect(() => () => clearTimer(), []);
+  const flush = () => {
+    clearTimer();
+    const pending = pendingRef.current;
+    pendingRef.current = null;
+    if (pending === null) return;
+    lastSentRef.current = Date.now();
+    liveRef.current?.(pending);
+  };
+  const display = Number.isFinite(Number(local)) ? local : value;
   return (
     <View style={styles.rangeRow}>
       <Text variant="caption" style={styles.rangeLabel}>
         {label}
       </Text>
       <View style={styles.rangeSlider}>
-        <Slider value={value} min={min} max={max} step={step} onLive={onLive} onCommit={onCommit} accessibilityLabel={label} />
+        <Slider
+          value={display}
+          min={min}
+          max={max}
+          step={step}
+          onLive={v => {
+            const next = Number(v);
+            if (!Number.isFinite(next)) return;
+            localRef.current = next;
+            setLocal(next);
+            pendingRef.current = next;
+            const wait = SLIDER_LIVE_THROTTLE_MS - (Date.now() - lastSentRef.current);
+            if (wait <= 0) flush();
+            else if (!timerRef.current) timerRef.current = setTimeout(flush, wait);
+          }}
+          onCommit={v => {
+            const next = Number(v);
+            clearTimer();
+            pendingRef.current = null;
+            if (Number.isFinite(next)) {
+              localRef.current = next;
+              setLocal(next);
+            }
+            lastSentRef.current = Date.now();
+            commitRef.current(Number.isFinite(next) ? next : display);
+          }}
+          accessibilityLabel={label}
+        />
       </View>
       <Text variant="label" color="muted2" style={styles.rangeValue}>
-        {formatValue ? formatValue(value) : `${Number.isInteger(value) ? Math.round(value) : value.toFixed(2)}${unit}`}
+        {formatValue ? formatValue(display) : `${Number.isInteger(display) ? Math.round(display) : display.toFixed(2)}${unit}`}
       </Text>
     </View>
   );
@@ -715,7 +776,7 @@ export function StyleControls({
                 onCommit={v => onCommit({fontWeight: v})}
               />
             ) : null}
-            {['time', 'hours', 'minutes', 'seconds'].includes(String(layer.kind))
+            {['time', 'hours', 'minutes', 'seconds', 'date'].includes(String(layer.kind))
               || (layer.kind === 'text' && (layer.text || '').trim().length > 1) ? (
               <RangeRow
                 label="字距"

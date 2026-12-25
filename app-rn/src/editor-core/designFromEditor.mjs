@@ -713,7 +713,18 @@ export function designJsonFromEditor(design, options = {}) {
 
   const components = [];
   const imageIds = [];
-  dedupeSingletonLayers(design.layers).forEach((layer, index) => {
+  /* 2026-12-26：拆出来的控件槽独立图标层若 slotIcons 为空（旧稿/先建后选），回退同屏数据层的
+     slotIcons/slotPreview —— 否则整帧有图标、拖动透明切片里退回引擎默认实心图标（拖动时图标变大/变样）。 */
+  const slotIconSourceOf = (list, iconLayer) => {
+    if (!iconLayer || iconLayer.kind !== 'slot' || iconLayer.iconOnly !== true) return iconLayer;
+    if (iconLayer.slotIcons && Object.keys(iconLayer.slotIcons).length) return iconLayer;
+    const data = (Array.isArray(list) ? list : []).find(l => l && l.kind === 'slot' && l.iconOnly !== true
+      && l.visible !== false && l.slotIcons && Object.keys(l.slotIcons).length);
+    if (!data) return iconLayer;
+    return {...iconLayer, slotIcons: JSON.parse(JSON.stringify(data.slotIcons)), slotPreview: iconLayer.slotPreview || data.slotPreview};
+  };
+  dedupeSingletonLayers(design.layers).forEach((rawLayer, index) => {
+    const layer = slotIconSourceOf(design.layers, rawLayer);
     if (!layer || layer.visible === false) return;
     for (const built of componentsOfLayer(layer, index)) {
       if (!built) continue;

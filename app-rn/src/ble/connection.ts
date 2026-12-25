@@ -57,11 +57,20 @@ export function friendlyConnectError(error: unknown, deviceName = ''): string {
   if (/另一个高驰账号|绑定的是另一个|otherAccount/i.test(raw)) {
     return `${label}绑定了另一个高驰账号，没有通过高驰账号认证。请登录那只表绑定的账号；如果刚换过账号，先打开高驰 App 连一次这只表，再回来重试。`;
   }
-  if (/没有保存账号密钥|还没有保存|0000|无密钥|noKey/i.test(raw)) {
-    return `${label}里还没有保存高驰账号密钥，暂时无法通过认证。请先用高驰 App 连接一次这只表，再回来重新登录高驰账号并重试。`;
-  }
+  /* 2026-12-26：以前这里把诊断串里的「无密钥 / key 0000」当成失败原因，而 describeBindReply
+     无论真实原因是什么都会带这两个字样 ⇒ 所有认证拒绝都被误报成「手表里还没有保存账号密钥」。
+     现在只按真正的原因文案匹配（与 CorosLink 0.1.76 的 BIND_MESSAGES 一一对应）。 */
   if (/不一致|key\s*mismatch|密钥.*不同/i.test(raw)) {
     return `${label}里保存的账号密钥和当前登录账号不一致。请重新登录这只表绑定的高驰账号；如果仍不行，先用高驰 App 连接一次这只表再回来重试。`;
+  }
+  if (/拒绝了当前账号密钥|清除了它|signatureRejected/i.test(raw)) {
+    return `${label}拒绝了当前账号密钥并清除了它。请先用高驰 App 连接一次这只手表，再回来重新登录高驰账号并重试。`;
+  }
+  if (/超时或已失效|challengeExpired|nonceMismatch/i.test(raw)) {
+    return `没连上${label}：这次账号认证挑战已超时或失效。请把手表放在手机旁边，稍等两秒再重新连接。`;
+  }
+  if (/需要更新\s*COROS\s*账号密钥|reason\s+11\b|noKey/i.test(raw)) {
+    return `${label}还没有保存高驰账号密钥，或需要更新账号密钥。请先用高驰 App 连接一次这只表，再回来重新登录高驰账号并重试。`;
   }
   if (/拒绝认证|不接受|拒绝了这个账号|signature|rejected|过期|失效|需要更新/i.test(raw)) {
     return `${label}没有接受这次高驰账号认证：请先用高驰 App 连接一次这只表，确认登录的是绑定这只表的高驰账号，再回来重试。`;

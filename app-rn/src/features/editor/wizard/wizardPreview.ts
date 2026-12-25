@@ -864,8 +864,13 @@ export async function buildWizardPayload(
       if (url) assets[imageId] = [url];
       else warnings.push(`IMG_MISSING:${imageId}`);
     }
-    /* 控件槽官方图标（key 形如 sloticons:…，与 designFromEditor 的共享 slotIconKey 一致）。 */
-    const icons = (layer as {slotIcons?: Record<string, {image?: string}>}).slotIcons ?? {};
+    /* 控件槽官方图标（key 形如 sloticons:…，与 designFromEditor 的共享 slotIconKey 一致）。
+       2026-12-26：独立图标层 slotIcons 为空时沿用同屏数据层的图标（否则切片里退回默认实心图标）。 */
+    let icons = (layer as {slotIcons?: Record<string, {image?: string}>}).slotIcons ?? {};
+    if (!Object.keys(icons).length && (layer as any).kind === 'slot' && (layer as any).iconOnly === true) {
+      const sibling = assetLayers.find((l: any) => l && l.kind === 'slot' && l.iconOnly !== true && l.slotIcons && Object.keys(l.slotIcons).length);
+      if (sibling) icons = (sibling as any).slotIcons;
+    }
     for (const [metric, spec] of Object.entries(icons)) {
       if (!spec?.image) continue;
       const url = await toDataUrl(String(spec.image));

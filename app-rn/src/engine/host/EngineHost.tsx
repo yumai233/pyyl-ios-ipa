@@ -1,7 +1,7 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {StyleSheet, View} from 'react-native';
 import {WebView} from 'react-native-webview';
-import {handleEngineMessage, markEngineReady, registerEngineInject} from './client';
+import {handleEngineMessage, markEngineReady, registerEngineInject, setEngineReloadHandler} from './client';
 import {subscribeEngineHost} from './mount';
 
 /**
@@ -36,6 +36,16 @@ export function EngineHost() {
   }, []);
 
   useEffect(() => subscribeEngineHost(() => setOn(true)), []);
+
+  /* 2026-12-26：引擎页报 ready 但 bundle/Account 没就绪（脚本顶层异常/旧缓存等）时，
+     client 会调这里换 key 重挂 WebView 自动重试；等待中的登录/编译请求继续排队。 */
+  useEffect(() => {
+    setEngineReloadHandler(() => {
+      registerEngineInject(null);
+      setEpoch(v => v + 1);
+    });
+    return () => setEngineReloadHandler(null);
+  }, []);
 
   const onMessage = useCallback((event: {nativeEvent: {data: string}}) => {
     handleEngineMessage(event.nativeEvent.data);
