@@ -14,7 +14,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    # macos-26-intel：同样是 macOS 26 / Xcode 26 / iOS 26 SDK（Liquid Glass），
+    # GitHub 免费 arm64 macos-26 容量排队严重，intel 标签通常能立即拿到机器。
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
 
