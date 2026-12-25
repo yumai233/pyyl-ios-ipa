@@ -82,17 +82,17 @@ jobs:
           ls "$APP" > build/app-files.txt
           grep -qi "Assets.car" build/app-files.txt
           python3 - <<'PY'
-import plistlib, sys
-info = plistlib.load(open("build/Build/Products/Release-iphoneos/PyylApp.app/Info.plist", "rb"))
-sdk = str(info.get("DTSDKName", ""))
-compat = info.get("UIDesignRequiresCompatibility")
-print("DTSDKName=%s UIDesignRequiresCompatibility=%r" % (sdk, compat))
-if not sdk.startswith("iphoneos26"):
-    sys.exit("IPA did not link against iOS 26 SDK; Liquid Glass is unavailable")
-if compat is True:
-    sys.exit("Info.plist opts out of the iOS 26 Liquid Glass design")
-print("Liquid Glass enabled (iOS 26 SDK, no compatibility opt-out)")
-PY
+          import plistlib, sys
+          info = plistlib.load(open("build/Build/Products/Release-iphoneos/PyylApp.app/Info.plist", "rb"))
+          sdk = str(info.get("DTSDKName", ""))
+          compat = info.get("UIDesignRequiresCompatibility")
+          print("DTSDKName=%s UIDesignRequiresCompatibility=%r" % (sdk, compat))
+          if not sdk.startswith("iphoneos26"):
+              sys.exit("IPA did not link against iOS 26 SDK; Liquid Glass is unavailable")
+          if compat is True:
+              sys.exit("Info.plist opts out of the iOS 26 Liquid Glass design")
+          print("Liquid Glass enabled (iOS 26 SDK, no compatibility opt-out)")
+          PY
           echo "native modules, JS bundle, asset catalog and Liquid Glass opt-in verified"
 
       - name: Archive unsigned Release dSYM (internal)
