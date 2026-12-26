@@ -664,7 +664,7 @@ function previewFontPlanKey(
  * 这里把 raw officialFonts 先归一成目标屏像素帧（normalized:true, baseWidth=screen），
  * 引擎拿到后按原生格子 1:1 贴图 —— 与旧 studio 看归档 PNG 同一条路径。
  */
-async function normalizePreviewOfficialFonts(payload: RenderDesignPayload): Promise<RenderDesignPayload> {
+async function normalizePreviewOfficialFonts(payload: RenderDesignPayload, allowEngineNormalize = true): Promise<RenderDesignPayload> {
   const raw = payload.officialFonts;
   if (!raw || !Object.keys(raw).length) return payload;
   const pending = Object.keys(raw).some((key) => {
@@ -682,6 +682,14 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload): Prom
     /* FX-2762：命中刷新 LRU，不再原样返回后很快被清空。 */
     previewFontCacheTouch(cacheKey, cached);
     return {...payload, officialFonts: cached};
+  }
+  /* 2026-12-26：后台预热不走 normalizeFont（那是主预览/编译优先的前台调用）：
+     没命中字模缓存就直接放弃这次后台预热，交给主预览先归一化入缓存，避免抢主预览的引擎。 */
+  if (!allowEngineNormalize) {
+    const err = new Error('ENGINE_BG_NEEDS_FG') as Error & {code?: string; backgroundAborted?: boolean};
+    err.code = 'ENGINE_BG_NEEDS_FG';
+    err.backgroundAborted = true;
+    throw err;
   }
 
   const styles = new Map<string, any>();
@@ -767,7 +775,7 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload): Prom
   return {...payload, officialFonts: result};
 }
 
-export async function renderDesignPreview(payload: RenderDesignPayload): Promise<{
+export async function renderDesignPreview(payload: RenderDesignPayload, options?: {background?: boolean; backgroundKey?: string}): Promise<{
   dataUrl: string;
   warnings: string[];
   paintRects: Array<{componentId?: string; z?: number; paint?: {x: number; y: number; w: number; h: number} | null; skipped?: string | null}>;
@@ -776,8 +784,8 @@ export async function renderDesignPreview(payload: RenderDesignPayload): Promise
   alphaPixels: number;
   alphaBounds: {x: number; y: number; w: number; h: number} | null;
 }> {
-  const readyPayload = await normalizePreviewOfficialFonts(payload);
-  const res = await callEngine('renderDesign', readyPayload, 45000);
+  const readyPayload = await normalizePreviewOfficialFonts(payload, options?.background !== true);
+  const res = await callEngine('renderDesign', readyPayload, 45000, options);
   if (res.ok === false) throw new Error(String(res.message || '画布渲染失败'));
   const dataUrl = String(res.dataUrl || '');
   if (!dataUrl.startsWith('data:image/png;base64,')) throw new Error('画布没有生成 PNG');

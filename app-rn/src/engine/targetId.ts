@@ -43,6 +43,10 @@ const TARGET_ALIASES: Record<string, string> = {
   W335: 'pace-4',            // PACE 4（与 W336 同产品）
   W542: 'pace-3',            // APEX 4 42mm（240）
   B18: 'pace-3',             // PACE 2（240）
+  B20: 'apex-4',             // APEX 2 Pro（260，与 APEX 4 / NOMAD 同一编译组）
+  B21: 'pace-3',             // APEX 2（240）
+  W706: 'pace-4-pro',        // VERTIX 4（466 AMOLED，与 PACE 4 Pro 同一 664A BIN）
+  'VERTIX 4': 'pace-4-pro',
   PACE2: 'pace-3',
   PACEM1: 'pace-3',          // PACE M1（240）
   W522: 'pace-3',            // APEX 2（240）

@@ -63,6 +63,8 @@ export function EngineHost() {
           source={getLocalEngineSource()}
           /* FX-2236：隐藏引擎舱不参与滚动/回弹，走硬件层，少一层合成开销。 */
           scrollEnabled={false}
+          focusable={false}
+          importantForAccessibility="no"
           overScrollMode="never"
           androidLayerType="hardware"
           contentInsetAdjustmentBehavior="never"

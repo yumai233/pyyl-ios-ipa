@@ -15,6 +15,7 @@ import {componentOfLayer} from '../../../editor-core/designFromEditor.mjs';
 import {officialKindFor} from '../../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {getIconPaint} from '../../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {renderIconPng} from '../../../engine/bridge';
+import {pauseEngineBackground, resumeEngineBackground} from '../../../engine/host/client';
 import {decodeBase64, encodeBase64} from '../../../data/local/base64';
 import {DATE_LANGUAGE_OPTIONS, DEFAULT_DATE_LANGUAGE} from '../../../../../src/watchfaces/editor/DateLanguageDefaults.mjs';
 
@@ -222,9 +223,15 @@ function StableTextInput({
     setValue(initialText);
     return () => {
       clearTimer();
+      /* 2026-12-26：切层/离开编辑时若还处于输入态，必须恢复后台渲染，否则后续预热永远被暂停。 */
+      if (focusedRef.current) {
+        focusedRef.current = false;
+        resumeEngineBackground();
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layerId]);
+  useEffect(() => () => resumeEngineBackground(), []);
   /* 同一图层未聚焦时（撤销/重做/草稿恢复）同步外部文本；聚焦中一律不回写。 */
   useEffect(() => {
     if (focusedRef.current) return;
@@ -249,6 +256,8 @@ function StableTextInput({
   const commitOnBlur = () => {
     clearTimer();
     focusedRef.current = false;
+    /* 2026-12-26：输入法收起后恢复后台预热/预取（输入期间暂停，避免引擎 WebView 渲染抢焦点把键盘顶掉）。 */
+    resumeEngineBackground();
     const next = latestRef.current;
     /* 输入框与设计稿都已是终稿才跳过；只和 committedRef 比会在「AB→A 后失焦」时漏提交，
        让 live 预览的 AB 留在设计稿里。 */
@@ -263,6 +272,8 @@ function StableTextInput({
       value={value}
       onFocus={() => {
         focusedRef.current = true;
+        /* 2026-12-26：一聚焦就暂停后台渲染（并取消排队中的预热），避免打字时被后台大图渲染卡住/抢焦点。 */
+        pauseEngineBackground();
       }}
       onChangeText={text => {
         latestRef.current = text;

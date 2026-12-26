@@ -58,6 +58,7 @@ import {OfficialFontPicker} from '../../components/OfficialFontPicker';
 import {OpenFontPicker} from '../editor-pro/panels/OpenFontPicker';
 import {kv} from '../../data/local/kv';
 import {registerFont, renderDesignPreview, validationErrors, normalizeTargetId, editorDesignFromPackage} from '../../engine/bridge';
+import {promoteEngineBackground} from '../../engine/host/client';
 import {materializeDesignAssets} from '../../data/local/materialize';
 import {loadSourceSnapshot, sourceSnapshotEntryFileUri} from '../../data/local/sourceSnapshot';
 import {isFullDesign} from './openAsEditor';
@@ -2002,8 +2003,14 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
      ref 被 worklet 捕获后又在渲染里改 `.current`，在 iOS 上是会跨 JSI 抛错的那类写法。
      改成共享值（在 effect 里同步），worklet 只读共享值。 */
   const canvasSizeSV = useSharedValue(236);
-  /* FX-2695：第 5 步（息屏壁纸）若已有息屏元素，也把元素画出来并允许直接点选（点了跳第 7 步样式）。 */
-  const aodShowElements = step === 'aodBackground' && Boolean(design && effectiveAodLayers(design).some(l => l.visible !== false));
+  /* 2026-12-26（站长：息屏选完壁纸后不能拖动/缩放）：
+     根因是 follow 模式下亮屏有元素时 aodShowElements=true ⇒ EditorCanvas 盖在画布上接管了手势、
+     且 RN 照片拖动层被条件隐藏，只剩引擎静态帧。
+     现在第 5 步只要选了息屏壁纸就一律进入「壁纸编辑」：预览只画壁纸（引擎不烘焙 AOD 壁纸），
+     由 RN 照片层 + 外层手势负责拖动/双指缩放；没有壁纸（纯黑）时才显示息屏元素供点选进第 7 步。 */
+  const aodPhotoEditing = step === 'aodBackground' && Boolean(design?.aod?.backgroundImage);
+  const aodShowElements = step === 'aodBackground' && !aodPhotoEditing
+    && Boolean(design && effectiveAodLayers(design).some(l => l.visible !== false));
   const photoEnabled = (step === 'background' && Boolean(design?.backgroundImage))
     || (step === 'aodBackground' && Boolean(design?.aod?.backgroundImage));
   /* FX-2322/2658：与第 3 步矢量画布、引擎预览、打包同一倍率（用户新选照片 1.15，导入官方壁纸保持源倍率）。 */
@@ -3207,7 +3214,7 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
           controlPage: currentControlPage,
         });
         if (!built) return;
-        const out = await renderDesignPreview(built.payload);
+        const out = await renderDesignPreview(built.payload, {background: true, backgroundKey: 'other-mode-preload'});
         if (!out.dataUrl) return;
         const frame: PreviewFrameMeta = {
           key,
@@ -3500,11 +3507,16 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
     };
     /* FX-2760：底图与切片并行发起，返回顺序谁先谁后都按同一次快照合并；
        引擎侧仍按单槽串行执行，但结果组合不再假设固定到达顺序。 */
-    const baseTask = renderDesignPreview(basePayload).then(out => {
+    /* 2026-12-26：预热三件套（底图/切片/上层）一律走后台低优先级道；
+       只有用户真的开始拖动（purpose=active）才用前台，避免每次改样式后预热抢在主预览前面。 */
+    const dragRenderOpts = extra?.purpose === 'prewarm'
+      ? {background: true as const, backgroundKey: `drag:${id}`}
+      : undefined;
+    const baseTask = renderDesignPreview(basePayload, dragRenderOpts).then(out => {
       recordEditorMetric('drag_render_calls', 1);
       return out;
     });
-    const sliceTask = renderDesignPreview(slicePayload).then(out => {
+    const sliceTask = renderDesignPreview(slicePayload, dragRenderOpts).then(out => {
       recordEditorMetric('drag_render_calls', 1);
       return out;
     });
@@ -3523,7 +3535,7 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
         design: parts.over as Record<string, unknown>,
         passthrough: undefined,
       };
-      const overOut = await renderDesignPreview(overPayload);
+      const overOut = await renderDesignPreview(overPayload, dragRenderOpts);
       recordEditorMetric('drag_render_calls', 1);
       if (!isStillWanted()) return null;
       overUri = overOut.dataUrl || null;
@@ -3598,6 +3610,8 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
     if (existing && !existing.cancelled) {
       recordEditorMetric('drag_render_dedupe', 1);
       if (purpose === 'active') {
+        /* 2026-12-26：预热还在排队（尚未开始）时用户已起手拖动 ⇒ 把这批后台渲染提升为前台，拖动切片不被主预览挤掉。 */
+        if (existing.purpose === 'prewarm') promoteEngineBackground(`drag:${id}`);
         existing.purpose = 'active';
         if (!existing.generation || !dragGate.isCurrent(existing.generation, key)) {
           existing.generation = dragGate.begin(key);
@@ -3824,8 +3838,9 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
         return;
       }
       if (dragInflightRef.current?.id === id && dragInflightRef.current.key === key) return;
-      void startDragRender(id, snapshotDesign);
-    }, designChanged ? 60 : 0);
+      /* 选中后预热的默认用途改为 prewarm（后台道）：真正起手拖动时 startDrag 会把它晋升为前台 active。 */
+      void startDragRender(id, snapshotDesign, {purpose: 'prewarm'});
+    }, designChanged ? 600 : 0);
     return () => clearTimeout(timer);
   }, [editingLayer, dragging, settleDrag, dragBaseKey, design, dragScope, snapshotKeyOf, canUseBundleFor, startDragRender, findCachedDragBundle]);
 
@@ -3854,7 +3869,7 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
           await startDragRenderRef.current(candidateId, currentDesign, {purpose: 'prewarm'});
         }
       })();
-    }, 1100);
+    }, 1600);
     return () => {
       alive = false;
       clearTimeout(timer);
@@ -4179,7 +4194,7 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
               controlPage: pageId,
             });
             if (!alive || !built) continue;
-            const out = await renderDesignPreview(built.payload);
+            const out = await renderDesignPreview(built.payload, {background: true, backgroundKey: 'control-page-prefetch'});
             if (!alive || !out?.dataUrl) continue;
             const prefetchedFrame: PreviewFrameMeta = {
               key,
@@ -4198,7 +4213,7 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
           }
         }
       })();
-    }, 420);
+    }, 1500);
     return () => {
       alive = false;
       clearTimeout(timer);
@@ -4232,19 +4247,23 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
   /* FX-2622：停在第 7 步（息屏样式）时按第 8 步同一份默认时间/场景/画布预渲染；
      同时跨分钟自动刷新一次，避免进第 8 步时先显示旧的矢量兜底帧（闪一下 + 另一套字体）。 */
   useEffect(() => {
-    if (!design || step !== 'aodStyle') return;
+    if (step !== 'aodStyle') return;
     let alive = true;
     let initialTimer: ReturnType<typeof setTimeout> | null = null;
     let minuteTimer: ReturnType<typeof setTimeout> | null = null;
     const run = () => {
       if (!alive) return;
+      /* 2026-12-26：只读最新设计稿，且不再把 design 放进依赖 —— 以前每改一次息屏样式就额外排一张
+         第 8 步大图预渲染，和主预览抢引擎，第 7 步删除/改样式要等十几秒。 */
+      const dLatest = latest.current.design;
+      if (!dLatest) return;
       const pubCanvas = canvasSizeOfStep('publish', width);
       const pubScreen = editorRenderScreenOf(pubCanvas, PixelRatio.get());
       const d = new Date();
       const mins = d.getHours() * 60 + d.getMinutes();
       const scene = simulationValuesOf('', null);
       const key = previewKeyOf({
-        design,
+        design: dLatest,
         stepId: 'publish',
         stageAod: simAod,
         previewOverride: false,
@@ -4252,12 +4271,12 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
         renderScreen: pubScreen,
         previewMinutes: mins,
         sceneValues: scene,
-        revision: design.updatedAt ?? '',
-        resourceDigest: resourceDigestOf(design),
+        revision: dLatest.updatedAt ?? '',
+        resourceDigest: resourceDigestOf(dLatest),
         dayOffset: simDayOffset,
         controlPage: currentControlPage,
       });
-      void buildWizardPayload(design, pubScreen, {
+      void buildWizardPayload(dLatest, pubScreen, {
         excludeLayerId: null,
         dropBackground: false,
         aod: simAod,
@@ -4268,21 +4287,21 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
       })
         .then(async built => {
           if (!built || !alive) return;
-          const out = await renderDesignPreview(built.payload);
+          const out = await renderDesignPreview(built.payload, {background: true, backgroundKey: 'publish-prefetch'});
           if (!alive || !out?.dataUrl) return;
           publishPrefetchRef.current = {
             key,
             scopeKey: wizardScopeKeyOf({
-              designId: design.id,
+              designId: dLatest.id,
               mode: simAod ? 'aod' : 'bright',
               size: pubCanvas,
               /* FX-2762：发布预取帧的 scope 与舞台主预览一致。 */
               page: 'stage',
               controlPage: currentControlPage,
-              resourceDigest: resourceDigestOf(design),
+              resourceDigest: resourceDigestOf(dLatest),
             }),
             uri: out.dataUrl,
-            revision: design.updatedAt ?? '',
+            revision: dLatest.updatedAt ?? '',
             screen: pubScreen,
             paintRects: Array.isArray(out.paintRects) ? out.paintRects : [],
             master: out.master ?? null,
@@ -4295,14 +4314,14 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
       const delay = 60_000 - (Date.now() % 60_000) + 120;
       minuteTimer = setTimeout(() => { run(); scheduleNextMinute(); }, delay);
     };
-    /* FX-2666：息屏样式步骤改样式时别在 80ms 后再插一帧第 8 步预渲染抢 WebView（主预览单槽已满）。 */
-    initialTimer = setTimeout(() => { run(); scheduleNextMinute(); }, 480);
+    initialTimer = setTimeout(() => { run(); scheduleNextMinute(); }, 900);
     return () => {
       alive = false;
       if (initialTimer) clearTimeout(initialTimer);
       if (minuteTimer) clearTimeout(minuteTimer);
     };
-  }, [step, design, width, simAod]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, width, simAod]);
 
   /* 2026-12-15（站长）：「上下拖动编辑器会非常快地闪动，菜单内容少的更明显。」
      根因：滚动时改预览的 width/height + transform —— width/height 是布局属性，

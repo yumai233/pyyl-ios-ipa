@@ -132,7 +132,10 @@ export function __resetEngineHostForTests(): void {
   hostReady = false;
   seq = 0;
   engineEpoch = 0;
-  engineChain = Promise.resolve();
+  engineBusy = false;
+  engineBackgroundPaused = false;
+  engineForegroundQueue.length = 0;
+  engineBackgroundQueue.length = 0;
   engineReloadHandler = null;
   badReadyTries = 0;
   lastEngineReadyError = '';
@@ -213,25 +216,133 @@ export function injectEngineJson(
   );
 }
 
-/* 引擎调用串行队列：一次只发一个 payload（含大块分块注入），避免两次调用共用缓冲/互相压垮 WebView。 */
-let engineChain: Promise<unknown> = Promise.resolve();
-function serializedEngineCall<T>(work: () => Promise<T>): Promise<T> {
-  const run = engineChain.then(work, work);
-  engineChain = run.then(() => undefined, () => undefined);
-  return run;
+/* 引擎调用串行队列：一次只发一个 payload（含大块分块注入），避免两次调用共用缓冲/互相压垮 WebView。
+ * 2026-12-26（站长：第 4 步改字体/字距/任何样式都要等十几秒才反应，息屏删除也卡）：
+ * 根因是编辑器的拖动预热（最多 3 层 × 3 张）、控件槽其它页预取、息屏第 8 步预渲染都在**前台**队列里，
+ * 每次改样式就排进十几张渲染，主预览只能排在它们后面。
+ * 现在分两条道：
+ *   · 前台（主预览 / 编译 / 登录 / 字体注册…）：永远优先；有前台排队时，尚未开始的**后台**任务全部取消；
+ *   · 后台（预热、预取、预渲染）：只有在没有任何前台排队且引擎空闲时才启动；同 key 的旧后台任务被新任务顶掉；
+ *     键盘弹出（正在输入文字）时整体暂停，避免渲染把输入法焦点抢走或占满 WebView。 */
+type EngineJob = {
+  run: () => Promise<Record<string, unknown>>;
+  resolve: (value: Record<string, unknown>) => void;
+  reject: (error: Error) => void;
+  background: boolean;
+  backgroundKey: string;
+};
+let engineBusy = false;
+let engineBackgroundPaused = false;
+const engineForegroundQueue: EngineJob[] = [];
+const engineBackgroundQueue: EngineJob[] = [];
+
+function engineAbortError(code: string): Error {
+  const err = new Error(code) as Error & {code?: string; backgroundAborted?: boolean};
+  err.code = code;
+  err.backgroundAborted = true;
+  return err;
 }
 
-/** 发一个请求；timeoutMs 到了就 reject（编译 90KB 级 BIN 本机约 1~3 秒，留 60 秒）。 */
+function cancelQueuedBackground(code: string): void {
+  while (engineBackgroundQueue.length) {
+    const job = engineBackgroundQueue.shift() as EngineJob;
+    job.reject(engineAbortError(code));
+  }
+}
+
+function pumpEngineQueue(): void {
+  if (engineBusy) return;
+  let job = engineForegroundQueue.shift();
+  if (!job) {
+    if (engineBackgroundPaused) return;
+    job = engineBackgroundQueue.shift();
+  }
+  if (!job) return;
+  engineBusy = true;
+  void job.run().then(job.resolve, job.reject).finally(() => {
+    engineBusy = false;
+    pumpEngineQueue();
+  });
+}
+
+function enqueueEngine(
+  work: () => Promise<Record<string, unknown>>,
+  opts: {background?: boolean; backgroundKey?: string} | undefined,
+): Promise<Record<string, unknown>> {
+  const background = opts?.background === true;
+  return new Promise<Record<string, unknown>>((resolve, reject) => {
+    if (background) {
+      if (engineBackgroundPaused) {
+        reject(engineAbortError('ENGINE_BG_PAUSED'));
+        return;
+      }
+      const key = String(opts?.backgroundKey || '');
+      if (key) {
+        for (let i = engineBackgroundQueue.length - 1; i >= 0; i--) {
+          if (engineBackgroundQueue[i].backgroundKey === key) {
+            const [stale] = engineBackgroundQueue.splice(i, 1);
+            stale.reject(engineAbortError('ENGINE_BG_SUPERSEDED'));
+          }
+        }
+      }
+      engineBackgroundQueue.push({run: work, resolve, reject, background: true, backgroundKey: key});
+    } else {
+      /* 新前台任务到达：尚未开始的后台任务已无意义（旧设计稿/旧页），直接取消，只让当前正在跑的那一张收尾。 */
+      cancelQueuedBackground('ENGINE_BG_PREEMPTED');
+      engineForegroundQueue.push({run: work, resolve, reject, background: false, backgroundKey: ''});
+    }
+    pumpEngineQueue();
+  });
+}
+
+/** 键盘弹出/文字输入期间调用：暂停后台渲染并取消排队中的后台任务（正在跑的那一张会自然结束）。 */
+export function pauseEngineBackground(): void {
+  engineBackgroundPaused = true;
+  cancelQueuedBackground('ENGINE_BG_PAUSED');
+}
+
+/** 输入法收起后恢复后台渲染。 */
+export function resumeEngineBackground(): void {
+  engineBackgroundPaused = false;
+  pumpEngineQueue();
+}
+
+/** 用户真的开始拖动：把同一预热 key 还在排队、尚未开始的后台渲染提升为前台（已发出的那一张只能自然结束）。 */
+export function promoteEngineBackground(key: string): void {
+  if (!key) return;
+  let promoted = false;
+  for (let i = 0; i < engineBackgroundQueue.length;) {
+    const job = engineBackgroundQueue[i];
+    if (job.backgroundKey === key) {
+      engineBackgroundQueue.splice(i, 1);
+      job.background = false;
+      engineForegroundQueue.push(job);
+      promoted = true;
+    } else {
+      i += 1;
+    }
+  }
+  if (promoted) pumpEngineQueue();
+}
+
+export type EngineCallOptions = {background?: boolean; backgroundKey?: string};
+
+/** 发一个请求；timeoutMs 到了就 reject（编译 90KB 级 BIN 本机约 1~3 秒，留 60 秒）。
+ *  options.background=true 的请求走低优先级道，见上方队列说明。 */
 export function callEngine(
   kind: EngineKind,
   payload: Record<string, unknown>,
   timeoutMs = 60000,
+  options?: EngineCallOptions,
 ): Promise<Record<string, unknown>> {
   /* 第一次请求才挂隐藏引擎舱；首页/详情不再创建 WebView。
      首次挂载要走 https 加载 engine.html，给它最多 30s（慢网），而不是旧常驻模式下的 8s。
      所有调用在 JS 侧串行排队，保证大 payload 分块期间不会被另一次调用打断/覆盖缓冲。 */
+  if (options?.background && engineBackgroundPaused) {
+    return Promise.reject(engineAbortError('ENGINE_BG_PAUSED'));
+  }
   requestEngineHost();
-  return waitForEngineReady(Math.min(timeoutMs, 30000)).then(() => serializedEngineCall(() => {
+  return waitForEngineReady(Math.min(timeoutMs, 30000)).then(() => enqueueEngine(() => {
     const send = inject;
     if (!send) throw new Error('引擎舱还没挂上：请重启 App（EngineHost 未注册）');
     const id = nextId();
@@ -259,7 +370,7 @@ export function callEngine(
         reject(e instanceof Error ? e : new Error(String(e)));
       }
     });
-  }));
+  }, options));
 }
 
 /** EngineHost 收到 postMessage 时调用；返回 true 表示这条消息属于引擎舱。 */

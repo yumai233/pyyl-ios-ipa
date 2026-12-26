@@ -3,6 +3,7 @@
  * 与 src/watchfaces/watchfaceTargets.mjs 的 8 个目标逐字对齐。
  */
 import {WATCH_TARGETS} from '../domain/fixtures';
+import {normalizeTargetId} from '../engine/targetId';
 import type {WatchTarget} from '../domain/types';
 
 export type ResolvedWatch = {
@@ -36,6 +37,19 @@ function normalizeName(deviceName: string): string {
 /** 型号串里含硬件码（W332/B19S…），按最长码优先；否则用设备名精确匹配。 */
 export function resolveWatchModel(deviceName: string, modelNumber: string): ResolvedWatch | null {
   const model = String(modelNumber || '').trim().toUpperCase();
+  /** 2026-12-26（站长反馈「连上了却提示无法识别这只手表的型号」）：
+   *  以前只认 App 自己的 8 个硬件码，C-LINK 已支持但不在表里的型号（W335 / W542 / B20 / B21 / W706…）
+   *  会直接返回 null，于是连接、读槽位都正常，一到写 BIN 就报无法识别。
+   *  现在复用 targetId.ts 的硬件码/机型别名表（与网页端/编译端同口径）兜底收敛到同一编译组。 */
+  const byAliasToken = (raw: string): WatchTarget | null => {
+    const tokens = raw.split(/[^A-Z0-9]+/).filter(Boolean).sort((a, b) => b.length - a.length);
+    for (const token of tokens) {
+      const normalized = normalizeTargetId(token);
+      const hit = WATCH_TARGETS.find(t => t.id === normalized);
+      if (hit) return hit;
+    }
+    return null;
+  };
   if (model) {
     const byCode = [...WATCH_TARGETS]
       .filter(t => t.hardware)
@@ -46,6 +60,8 @@ export function resolveWatchModel(deviceName: string, modelNumber: string): Reso
       .find(([alias]) => new RegExp(`(^|[^A-Z0-9])${alias}([^A-Z0-9]|$)`).test(model))?.[1];
     const alias = aliasId ? WATCH_TARGETS.find(t => t.id === aliasId) : null;
     if (alias) return {target: alias, source: 'model-number', magic: binMagicFor(alias)};
+    const byToken = byAliasToken(model);
+    if (byToken) return {target: byToken, source: 'model-number', magic: binMagicFor(byToken)};
   }
 
   const name = normalizeName(deviceName);
@@ -64,6 +80,16 @@ export function resolveWatchModel(deviceName: string, modelNumber: string): Reso
     .sort((a, b) => b.label.length - a.label.length)
     .find(t => name.includes(t.label.toUpperCase()));
   if (byLabel) return {target: byLabel, source: 'name', magic: binMagicFor(byLabel)};
+
+  /* 2026-12-26：设备名是别名机型（COROS VERTIX 4 / COROS APEX 2 Pro / COROS PACE 2…）时，
+     同样按 targetId.ts 的标签/别名表收敛到同一编译组。 */
+  const nameForAlias = name.replace(/^COROS\s+/, '');
+  for (const candidate of [name, nameForAlias]) {
+    if (!candidate) continue;
+    const normalized = normalizeTargetId(candidate);
+    const hit = WATCH_TARGETS.find(t => t.id === normalized);
+    if (hit) return {target: hit, source: 'name', magic: binMagicFor(hit)};
+  }
 
   return null;
 }
