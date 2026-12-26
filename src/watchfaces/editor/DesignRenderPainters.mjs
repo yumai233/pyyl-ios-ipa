@@ -1001,10 +1001,13 @@ function paintIcon(ctx, info) {
     return;
   }
   /* FX-2237n：控件槽每个指标的源包图标是**绝对位置**（`control_<metric>_icon_pos`），
-     不是文字盒左侧的图标槽。按 `iconAt` 原样贴，避免图标和数字/别的指标叠在一起。 */
+     不是文字盒左侧的图标槽。按 `iconAt` 原样贴，避免图标和数字/别的指标叠在一起。
+     2026-12-26：只对「未拆分的源包数据层」生效；独立图标层（iconOnly）的盒子本身就是图标盒，
+     必须按盒子画（与编译端 iconGeomOf 同一份几何）——否则残留的 iconAt 会让图标尺寸脱离「大小」设定。 */
   if (metric === "complication") {
     const at = slotStyle?.iconAt && typeof slotStyle.iconAt === "object" ? slotStyle.iconAt : null;
-    if (at) {
+    /* 2026-12-26：独立图标层（iconOnly）不走源包绝对坐标 —— 它的盒子就是图标盒，按盒子画才和「大小」滑杆、编译端一致。 */
+    if (at && !iconOnly) {
       const image = info.iconAssets instanceof Map ? info.iconAssets.get(String(slotStyle?.iconAssetId || "")) : null;
       if (!image) return;
       const size = Math.max(1, Number(at.size) || 0) * info.scale;

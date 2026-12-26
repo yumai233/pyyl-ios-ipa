@@ -442,6 +442,16 @@ export function componentOfLayer(layer, index) {
       binding.iconOnly = true;
       binding.showIcon = true;
     }
+    /* FX-2237am：导入稿的逐项矩形 / 图标原样写回（Link 的 control_<metric>_{rect,icon,icon_pos}）。
+       盒子没被挪动才写回；挪过就按新盒子重算，避免「拖了却弹回原处」。 */
+    const src = layer.slotSource;
+    const sameSourceBox = Boolean(src && src.box) && (() => {
+      const tol = 1.2;
+      return Math.abs(w - Number(src.box.w || 0)) <= tol &&
+        Math.abs(h - Number(src.box.h || 0)) <= tol &&
+        Math.abs(cx - (Number(src.box.x || 0) + Number(src.box.w || 0) / 2)) <= tol &&
+        Math.abs(cy - (Number(src.box.y || 0) + Number(src.box.h || 0) / 2)) <= tol;
+    })();
     /* FX-2237bv：导入稿的控件槽官方图标要能跟着走（预览 + 发布）。
        约定：图标素材 id = `sloticons:<层 id>:<指标>`，发布时把字节写到这个 id 下。 */
     if (layer.slotIcons && typeof layer.slotIcons === 'object') {
@@ -452,6 +462,14 @@ export function componentOfLayer(layer, index) {
            两者不并存（重开持久，二义性消除）。 */
         const slotImage = typeof spec.image === 'string' && spec.image ? spec.image : '';
         const slotGlyph = typeof spec.icon === 'string' && spec.icon && !slotImage ? spec.icon : '';
+        /* 2026-12-26（拖动时图标会自己变大变小 / 和「大小」滑杆对不上）：
+           `iconAt` 是 800 母版的**绝对坐标 + 固定尺寸**，只该给「原封没动过的源包数据层」保留。
+           · 独立图标层（iconOnly）：盒子本身就是图标盒 —— 绝不写 iconAt，否则残留的源包 x/y/size
+             会盖掉图层盒子，预览和编译（编译按盒子算）两套尺寸；
+           · 数据层挪过位置/大小：也不再写旧 iconAt，改为跟着图层盒子走。 */
+        const keepSourceIconAt =
+          layer.iconOnly !== true &&
+          (!src || (sameSourceBox && Array.isArray(src.slots) && src.slots.length > 0));
         const entry = {
           ...(slotGlyph ? {iconGlyph: slotGlyph} : null),
           ...(typeof spec.color === 'string' && spec.color ? {color: spec.color} : null),
@@ -459,7 +477,8 @@ export function componentOfLayer(layer, index) {
           /* FX-2656：layer.slotIcons 是简易画布 466 坐标（bridge 乘过 geomScale=466/800），
              而 `style.controlIcons[].iconAt` 是 800 母版坐标（DesignRender 按 master 绘制）。
              以前直接抄 ⇒ 槽图标缩到 0.58 倍、位置左移盖在数字上。这里乘回 K=800/466。 */
-          ...(Number.isFinite(Number(spec.x)) && Number.isFinite(Number(spec.y)) && Number(spec.size) > 0
+          ...(keepSourceIconAt &&
+          Number.isFinite(Number(spec.x)) && Number.isFinite(Number(spec.y)) && Number(spec.size) > 0
             ? {iconAt: {x: Math.round(Number(spec.x) * K * 100) / 100, y: Math.round(Number(spec.y) * K * 100) / 100, size: Math.round(Number(spec.size) * K * 100) / 100}}
             : null),
         };
@@ -467,17 +486,8 @@ export function componentOfLayer(layer, index) {
       }
       if (Object.keys(icons).length) style.controlIcons = icons;
     }
-    /* FX-2237am：导入稿的逐项矩形 / 图标原样写回（Link 的 control_<metric>_{rect,icon,icon_pos}）。
-       盒子没被挪动才写回；挪过就按新盒子重算，避免「拖了却弹回原处」。 */
-    const src = layer.slotSource;
     if (src && Array.isArray(src.slots) && src.slots.length && src.box) {
-      const tol = 1.2;
-      const sameBox =
-        Math.abs(w - Number(src.box.w || 0)) <= tol &&
-        Math.abs(h - Number(src.box.h || 0)) <= tol &&
-        Math.abs(cx - (Number(src.box.x || 0) + Number(src.box.w || 0) / 2)) <= tol &&
-        Math.abs(cy - (Number(src.box.y || 0) + Number(src.box.h || 0) / 2)) <= tol;
-      if (sameBox) {
+      if (sameSourceBox) {
         binding.controlSlots = JSON.parse(JSON.stringify(src.slots));
       } else {
         /* V2 10：挪动控件槽盒子只作废逐槽旧矩形（让编译按新 box 算 rect），

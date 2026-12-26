@@ -15,7 +15,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import {colors} from '../../design/tokens';
-import {dur, easing, motionEnabled, motionMs} from '../../design/motion';
+import {easing, motionEnabled, motionMs} from '../../design/motion';
 
 export function InstallProgressBar({
   percent,
@@ -35,7 +35,8 @@ export function InstallProgressBar({
 
   useEffect(() => {
     try {
-      fill.value = withTiming(target, {duration: motionMs(dur.normal), easing: easing.decel});
+      /* 百分比本身已是平滑逐格推进；线性短补间顺着接上，不再每次更新都重启缓动曲线造成小抖动。 */
+      fill.value = withTiming(target, {duration: motionMs(120), easing: easing.linear});
     } catch {
       fill.value = target;
     }

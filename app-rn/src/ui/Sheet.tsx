@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useRef, useState} from 'react';
+import React, {createContext, useCallback, useContext, useEffect, useRef, useState} from 'react';
 import {Modal, Pressable as RNPressable, StyleSheet, useWindowDimensions, View} from 'react-native';
 import Animated, {runOnJS, useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {Gesture, GestureDetector, GestureHandlerRootView} from 'react-native-gesture-handler';
@@ -6,6 +6,28 @@ import {colors, radius, space} from '../design/tokens';
 import {shape} from '../design/platform';
 import {distance, dur, easing, motionEnabled, motionMs} from '../design/motion';
 import {textChildren} from './Text';
+import {AccountLoginCard} from '../components/AccountLoginSheet';
+import {DEFAULT_LOGIN_HINT, registerOpenSheet} from '../app/loginPrompt';
+
+/**
+ * 2026-12-26：抽屉内的「登录引力号」入口。
+ * 原生 Modal 不能叠着开 —— 抽屉（也是原生 Modal）还开着时再弹全局登录 Modal 会互相吞掉，
+ * 表现为「登录框弹出来马上消失，编辑器整个卡死」。
+ * 所以抽屉里的选择器/面板要登录时，走这个上下文把登录卡片直接画在**当前抽屉**的覆盖层上。
+ */
+export type SheetLoginRequest = (hint?: string) => void;
+export const SheetLoginContext = createContext<SheetLoginRequest | null>(null);
+export function useSheetLogin(): SheetLoginRequest | null {
+  return useContext(SheetLoginContext);
+}
+/** 渲染在 Sheet 的 children 里，把「当前抽屉内的登录入口」交给外层组件的按钮回调（如选择器的「去登录」）。 */
+export function SheetLoginBridge({onReady}: {onReady: (request: SheetLoginRequest) => void}) {
+  const request = useSheetLogin();
+  useEffect(() => {
+    if (request) onReady(request);
+  }, [request, onReady]);
+  return null;
+}
 
 type Props = {
   visible: boolean;
@@ -112,6 +134,27 @@ function SheetHost({
   /* 可拉伸的「当前高度」：半屏 ↔ 全屏。 */
   const expandHeight = useSharedValue<number>(sheetHeight);
   const dragStart = useSharedValue<number>(sheetHeight);
+  /* 2026-12-26：抽屉内登录卡片（不开第二个原生 Modal）。 */
+  const [loginHint, setLoginHint] = useState<string | null>(null);
+  const LOGIN_HINT_FALLBACK = '请登录引力号后使用';
+  const requestSheetLogin = useCallback((hint?: string) => {
+    const base = typeof DEFAULT_LOGIN_HINT === 'string' && DEFAULT_LOGIN_HINT ? DEFAULT_LOGIN_HINT : LOGIN_HINT_FALLBACK;
+    setLoginHint(String(hint || '').trim() || base);
+  }, []);
+  useEffect(() => {
+    if (!visible) setLoginHint(null);
+  }, [visible]);
+  /* 全局兜底：登记「还开着的原生抽屉」，openLoginPrompt 会先等它们关干净再弹登录 Modal。 */
+  useEffect(() => {
+    if (inline || typeof registerOpenSheet !== 'function') return;
+    return registerOpenSheet(() => {
+      try {
+        onClose();
+      } catch {
+        /* 关闭失败交给超时兜底 */
+      }
+    });
+  }, [inline, onClose]);
 
   /* FX-2680（iOS 真机闪退：RNGH → Reanimated worklet → Hermes abort）：
      worklet 里只做共享值读写 + `runOnJS(真函数)`；`withTiming` / `easing` / 收尾判断全部放回
@@ -247,8 +290,9 @@ function SheetHost({
   });
 
   const inner = (
-    /* FX-2237ap：退场动画期间（或回调没回来时）也不许再吃触摸 —— 全屏 Modal 留在屏上
-       会让整页「什么都点不了」，这是本仓库反复踩过的坑（FX-2179）。 */
+    <SheetLoginContext.Provider value={requestSheetLogin}>
+    {/* FX-2237ap：退场动画期间（或回调没回来时）也不许再吃触摸 —— 全屏 Modal 留在屏上
+       会让整页「什么都点不了」，这是本仓库反复踩过的坑（FX-2179）。 */}
     <View style={styles.root} pointerEvents={visible ? 'auto' : 'none'}>
       <Animated.View style={[styles.backdrop, backdropStyle]}>
         <RNPressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭面板" />
@@ -279,7 +323,17 @@ function SheetHost({
           {overlay}
         </View>
       ) : null}
+      {loginHint ? (
+        <View pointerEvents="auto" style={styles.loginHost}>
+          <AccountLoginCard
+            hint={loginHint}
+            onClose={() => setLoginHint(null)}
+            onLoggedIn={() => setLoginHint(null)}
+          />
+        </View>
+      ) : null}
     </View>
+    </SheetLoginContext.Provider>
   );
 
   /* FX-2695：设备页 / 引导页把连接面板直接渲染在页面根内（不再新开原生 Modal）。
@@ -313,6 +367,8 @@ const styles = StyleSheet.create({
   root: {flex: 1, justifyContent: 'flex-end'},
   backdrop: {...StyleSheet.absoluteFillObject, backgroundColor: colors.overlay},
   overlayHost: {...StyleSheet.absoluteFillObject, zIndex: 30},
+  /* 抽屉内登录卡片：盖在抽屉与 overlay 之上，仍在同一个原生 Modal 里。 */
+  loginHost: {...StyleSheet.absoluteFillObject, zIndex: 40},
   sheet: {
     backgroundColor: colors.panel,
     borderTopLeftRadius: shape.sheet,

@@ -1301,7 +1301,10 @@ export function StyleControls({
               有图标层，图标必须写到图标层（可单独拖动的那个）；以前写到数据层 slotIcons，
               预览/画布上独立图标层仍旧是默认字形，照片也拖不动。 */
             const targetLayer = !iconOnly && sibling?.iconOnly ? sibling : layer;
-            const prev = targetLayer.slotIcons?.[slotPreview] || {};
+            const rawPrev = targetLayer.slotIcons?.[slotPreview] || {};
+            /* 2026-12-26：新选的图标不再沿用源包残留的绝对几何（x/y/size）——
+               图标位置/大小只认图层盒子（「大小」滑杆与拖动），否则预览会按旧坐标画成另一个尺寸。 */
+            const {x: _dropX, y: _dropY, size: _dropSize, ...prev} = rawPrev as Record<string, any>;
             const nextSpec =
               choice.kind === 'glyph'
                 ? {...prev, icon: choice.id, image: undefined, ...(choice.paint ? {paint: choice.paint} : null)}

@@ -8,7 +8,7 @@
  *     下面一句「去手表上看看吧」。
  */
 import {BackButton} from '../../ui/BackButton';
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActivityIndicator, Alert, Image, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {useFocusEffect, useRoute, type RouteProp} from '@react-navigation/native';
@@ -858,10 +858,12 @@ function InstallDial({
 
   useEffect(() => {
     /* 进度按「当前值 → 新值」补间，水平切口/颜色跟着真实百分比连续上涨。 */
+    /* 2026-12-26：百分比本身已是平滑逐格上涨，这里用线性短补间顺着接上；
+       不要每次百分比变化都重启 320ms 缓动曲线，否则每帧都在半路被重置，看起来一顿一顿。 */
     const target = stage === 'done' ? 1 : Math.max(0, Math.min(100, pct)) / 100;
     progress.value = withTiming(target, {
-      duration: motionMs(stage === 'done' ? 280 : 320),
-      easing: stage === 'done' ? easing.decel : easing.standard,
+      duration: motionMs(stage === 'done' ? 200 : 120),
+      easing: stage === 'done' ? easing.decel : easing.linear,
     });
   }, [pct, progress, stage]);
 
@@ -891,7 +893,9 @@ function InstallDial({
   );
 }
 
-function GrayscaleFace({
+/* 2026-12-26：黑白底图与彩色图层都做 memo —— 百分比每涨 1% 只更新数字与裁剪高度，
+   不再把带 FeColorMatrix 滤镜的 SVG 整棵树跟着重建（安卓上这是安装动画卡顿的主因）。 */
+const GrayscaleFace = memo(function GrayscaleFace({
   width,
   height,
   coverUrl,
@@ -922,7 +926,34 @@ function GrayscaleFace({
       />
     </Svg>
   );
-}
+});
+
+const RevealColorFace = memo(function RevealColorFace({
+  width,
+  height,
+  coverUrl,
+}: {
+  width: number;
+  height: number;
+  coverUrl?: string;
+}) {
+  return coverUrl ? (
+    <Image
+      source={{uri: coverUrl}}
+      style={{position: 'absolute', left: 0, bottom: 0, width, height}}
+      resizeMode="cover"
+    />
+  ) : (
+    <View style={[StyleSheet.absoluteFill, styles.colorFallback]} />
+  );
+});
+
+const RevealEdge = memo(function RevealEdge({progress}: {progress: SharedValue<number>}) {
+  const edgeStyle = useAnimatedStyle(() => ({
+    opacity: progress.value >= 0.999 ? 0 : progress.value > 0.002 ? 0.9 : 0,
+  }));
+  return <Animated.View pointerEvents="none" style={[styles.revealEdge, edgeStyle]} />;
+});
 
 function InstallRevealOverlay({
   width,
@@ -945,23 +976,12 @@ function InstallRevealOverlay({
   const fillStyle = useAnimatedStyle(() => ({
     height: Math.max(0, Math.min(height, height * progress.value)),
   }));
-  const edgeStyle = useAnimatedStyle(() => ({
-    opacity: progress.value >= 0.999 ? 0 : progress.value > 0.002 ? 0.9 : 0,
-  }));
   return (
     <View style={[styles.revealStage, {width, height, borderRadius: width / 2}]}>
       <GrayscaleFace width={width} height={height} coverUrl={coverUrl} />
       <Animated.View pointerEvents="none" style={[styles.revealClip, {width}, fillStyle]}>
-        {coverUrl ? (
-          <Image
-            source={{uri: coverUrl}}
-            style={{position: 'absolute', left: 0, bottom: 0, width, height}}
-            resizeMode="cover"
-          />
-        ) : (
-          <View style={[StyleSheet.absoluteFill, styles.colorFallback]} />
-        )}
-        <Animated.View pointerEvents="none" style={[styles.revealEdge, edgeStyle]} />
+        <RevealColorFace width={width} height={height} coverUrl={coverUrl} />
+        <RevealEdge progress={progress} />
       </Animated.View>
       {showNumber ? (
         <View pointerEvents="none" style={styles.faceNumber}>

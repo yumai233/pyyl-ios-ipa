@@ -130,7 +130,7 @@ type Props = {
   settleActive?: boolean;
   /** FX-2658：对齐吸附（边缘/中心 + 同尺寸）；网格本身在画布外叠加层画。 */
   snap?: boolean;
-  /** 2026-12-26：安全区内缩百分比（对齐 CorosLink 默认 10%；拖动/缩放吸附与画布参考线共用）。 */
+  /** 2026-12-26：安全区内缩百分比（对齐 Link 默认 10%；拖动/缩放吸附与画布参考线共用）。 */
   safeAreaInsetPercent?: number;
   /** FX-2762：亮/息屏或样式帧交接过渡期只读 —— 旧画面与新图层几何不一致，禁止误操作。 */
   readOnly?: boolean;

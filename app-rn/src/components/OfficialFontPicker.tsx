@@ -7,7 +7,7 @@
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActivityIndicator, Image, ScrollView, StyleSheet, TextInput, View} from 'react-native';
-import {Sheet} from '../ui/Sheet';
+import {Sheet, SheetLoginBridge, type SheetLoginRequest} from '../ui/Sheet';
 import {Text} from '../ui/Text';
 import {Pressable} from '../ui/Pressable';
 import {Button} from '../ui/Button';
@@ -16,6 +16,8 @@ import {listOfficialFonts, type OfficialFontItem} from '../data/remote/officialF
 import {WATCH_TARGETS} from '../domain/fixtures';
 import {kv} from '../data/local/kv';
 import {Icon} from '../ui/Icon';
+import {useAccount} from '../app/providers/AccountProvider';
+import {openLoginPrompt} from '../app/loginPrompt';
 import {
   recommendOfficialFonts,
   officialFontRecommendReason,
@@ -98,6 +100,25 @@ export function OfficialFontPicker({
   const [error, setError] = useState('');
   const [needLogin, setNeedLogin] = useState(false);
   const [picking, setPicking] = useState('');
+  /* 2026-12-26：官方字模同样「必须登录引力号才能用」——未登录本地先挡，不再先发请求等 401。 */
+  const account = useAccount();
+  const locked = !account.user;
+  const sheetLoginRef = useRef<SheetLoginRequest | null>(null);
+  const onSheetLoginReady = useCallback((request: SheetLoginRequest) => {
+    sheetLoginRef.current = request;
+  }, []);
+  const requestLogin = useCallback((hint: string) => {
+    /* 优先就在当前抽屉里弹登录卡片（不开第二个原生 Modal）；特殊场景再退回全局。 */
+    if (sheetLoginRef.current) {
+      sheetLoginRef.current(hint);
+      return;
+    }
+    if (onLogin) {
+      onLogin();
+      return;
+    }
+    openLoginPrompt(hint);
+  }, [onLogin]);
   /* FX-2209：收藏（本机记住，和网页一样「收藏的排最前」）。 */
   const [favs, setFavs] = useState<string[]>([]);
   /* FX-SECURITY-P1（9.5）：上次使用 —— 按类别记住最近一次选用的官方字模（其他元素也能看到）。 */
@@ -160,6 +181,7 @@ export function OfficialFontPicker({
   };
 
   const load = useCallback(async (nextOffset: number, reset: boolean): Promise<void> => {
+    if (locked) return;
     const seq = ++loadSeq.current;
     loadingRef.current = true;
     setLoading(true);
@@ -226,7 +248,7 @@ export function OfficialFontPicker({
       loadingRef.current = false;
       setLoading(false);
     }
-  }, [favOnly, favs, kind, query, role, screen, view]);
+  }, [favOnly, favs, kind, locked, query, role, screen, view]);
 
   /* FX-2681：滚动到接近底部自动加载下一页（不再只能靠底部按钮；按钮仍保留兜底）。 */
   const loadMore = useCallback(() => {
@@ -250,18 +272,31 @@ export function OfficialFontPicker({
     setScreen(Number(initialScreen) || 0);
   }, [visible, initialScreen]);
 
+  /* 未登录：清空列表状态，等登录成功（locked 变 false）后上面的 effect 自动重新拉取。 */
+  useEffect(() => {
+    if (!locked) return;
+    loadSeq.current += 1;
+    loadingRef.current = false;
+    setLoading(false);
+    setError('');
+    setNeedLogin(false);
+    setItems([]);
+    setTotal(0);
+    setHasMore(false);
+  }, [locked]);
+
   /* 条件变化 ⇒ 从第一页重新读。 */
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || locked) return;
     setOffset(0);
     void load(0, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, kind, role, view, favOnly, screen]);
+  }, [visible, kind, role, view, favOnly, screen, locked]);
 
   /* 搜索防抖：只有关键词真的变了才重读；刚打开弹窗那次由上面「条件变化」统一发一次请求
      （以前 visible=true 时这里也会再发一次，两笔大响应并发把手机拖超时）。 */
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || locked) return;
     if (query === prevQueryRef.current) return;
     prevQueryRef.current = query;
     const timer = setTimeout(() => {
@@ -270,11 +305,11 @@ export function OfficialFontPicker({
     }, 260);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, visible]);
+  }, [query, visible, locked]);
 
   /* 收藏变化（在「只看收藏」里取消收藏）⇒ 重读。 */
   useEffect(() => {
-    if (!visible || !favOnly) return;
+    if (!visible || locked || !favOnly) return;
     setOffset(0);
     void load(0, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -297,6 +332,10 @@ export function OfficialFontPicker({
   );
   const recoReason = reco.length ? officialFontRecommendReason(recoCtx) : '';
   const pickOfficial = async (font: OfficialFontItem) => {
+    if (locked) {
+      requestLogin('官方字模需要登录引力号');
+      return;
+    }
     if (picking) return;
     setPicking(font.id);
     try {
@@ -308,8 +347,35 @@ export function OfficialFontPicker({
     }
   };
 
+  /* 2026-12-26：官方字模同样必须登录引力号才能使用（和开源字体一致，未登录直接显示登录门禁）。 */
+  if (locked) {
+    return (
+      <Sheet visible={visible} onClose={onClose} heightRatio={0.44}>
+        <SheetLoginBridge onReady={onSheetLoginReady} />
+        <View style={styles.locked}>
+          <View style={styles.lockedIcon}>
+            <Icon name="lock" size={24} color="accent" />
+          </View>
+          <Text variant="headline" weight="800" align="center">
+            登录后才能使用官方字模
+          </Text>
+          <Text variant="secondary" color="muted" align="center" style={styles.lockedDesc}>
+            官方字模库只对已登录引力号的用户开放，请先登录后再来挑选字模。
+          </Text>
+          <Button
+            label="去登录"
+            full
+            onPress={() => requestLogin('官方字模需要登录引力号')}
+          />
+          <Button label="取消" variant="ghost" full onPress={onClose} />
+        </View>
+      </Sheet>
+    );
+  }
+
   return (
     <Sheet visible={visible} onClose={onClose} heightRatio={0.88} expandable>
+      <SheetLoginBridge onReady={onSheetLoginReady} />
       <View style={styles.body}>
         <Text variant="headline" weight="800">官方字模</Text>
 
@@ -390,11 +456,9 @@ export function OfficialFontPicker({
           <View style={styles.loginBox}>
             <Text variant="label" color="muted2">官方字模需要登录「引力号」并绑定高驰账号。</Text>
             <View style={styles.chips}>
-              {onLogin ? (
-                <Pressable onPress={onLogin} style={styles.chip}>
-                  <Text variant="caption" weight="700">登录引力账号</Text>
-                </Pressable>
-              ) : null}
+              <Pressable onPress={() => requestLogin('官方字模需要登录引力号')} style={styles.chip}>
+                <Text variant="caption" weight="700">登录引力账号</Text>
+              </Pressable>
               {onBindCoros ? (
                 <Pressable onPress={onBindCoros} style={styles.chip}>
                   <Text variant="caption" weight="700">绑定我的高驰账号</Text>
@@ -569,6 +633,16 @@ function FontMiniCard({
 
 const styles = StyleSheet.create({
   body: {paddingHorizontal: space.l, paddingBottom: space.l, flex: 1},
+  locked: {paddingHorizontal: space.xl, paddingTop: space.xl, alignItems: 'center', gap: space.m},
+  lockedIcon: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.accentSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lockedDesc: {lineHeight: 21, marginBottom: space.s, maxWidth: 300},
   hint: {marginTop: space.xs, marginBottom: space.m, lineHeight: 18},
   search: {
     height: 42,

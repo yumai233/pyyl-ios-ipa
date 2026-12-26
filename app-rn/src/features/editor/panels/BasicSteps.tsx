@@ -632,32 +632,8 @@ export function ElementsStep({
         })}
       </View>
 
-      {/* FX-2714：控件槽拆成「数据层 + 独立图标层」，画布上隐藏的图标层/同 kind 多层时
-          也要能明确点选（选中后第 7 步样式和删除按钮才会跟着走）。 */}
-      {design.layers.some(l => l.kind === 'slot') ? (
-        <View style={styles.slotParts}>
-          <Text variant="label" color="muted2">控件槽部件（点选要改/要删的那一块）</Text>
-          <View style={styles.chips}>
-            {design.layers.filter(l => l.kind === 'slot').map(layer => {
-              const on = selectedId === layer.id;
-              const hidden = layer.visible === false;
-              return (
-                <Pressable
-                  key={`slot-part-${layer.id}`}
-                  onPress={() => onSelect(layer.id)}
-                  accessibilityRole="button"
-                  accessibilityLabel={layer.iconOnly ? '选中控件槽图标' : '选中控件槽'}
-                  accessibilityState={{selected: on}}
-                  style={[styles.chip, on && styles.chipOn]}>
-                  <Text variant="caption" weight="700" color={on ? 'accent' : 'text'}>
-                    {layer.iconOnly ? '控件槽图标' : '控件槽'}{hidden ? '（隐藏）' : ''}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-      ) : null}
+      {/* 2026-12-26：控件槽部件（控件槽 / 控件槽图标）的点选入口移到第 4 步（样式），
+          第 3 步（添加元素）只负责添加。 */}
 
       {current && (current.kind === 'image' || current.kind === 'bgImage') ? (
         <Button

@@ -644,12 +644,27 @@ async function buildSourceBackedWizardPayload(
       const url = await toDataUrl(imageData);
       if (url) assets[imageId] = [url];
     }
-    if (layer.kind === 'slot' && layer.slotIcons && typeof layer.slotIcons === 'object') {
-      for (const [metric, spec] of Object.entries(layer.slotIcons as Record<string, any>)) {
+    if (layer.kind === 'slot') {
+      /* 独立图标层 slotIcons 为空时沿用同屏数据层的图标（否则切片退回默认大号字形）。 */
+      let iconSpecs: Record<string, any> =
+        layer.slotIcons && typeof layer.slotIcons === 'object' ? (layer.slotIcons as Record<string, any>) : {};
+      if (!Object.keys(iconSpecs).length && layer.iconOnly === true) {
+        const aodLayers = Array.isArray((d as any).aod?.layers) ? ((d as any).aod.layers as any[]) : [];
+        const list = aodLayers.includes(layer) ? aodLayers : d.layers;
+        const data = (Array.isArray(list) ? list : []).find(
+          (l: any) => l && l.kind === 'slot' && l.iconOnly !== true && l.visible !== false
+            && l.slotIcons && Object.keys(l.slotIcons).length,
+        );
+        if (data?.slotIcons) iconSpecs = data.slotIcons as Record<string, any>;
+      }
+      for (const [metric, spec] of Object.entries(iconSpecs)) {
         const img = String(spec?.image || '');
         if (!img) continue;
         const url = await toDataUrl(img);
-        if (url) assets[slotIconKey(layer, metric, img)] = [url];
+        if (url) {
+          assets[slotIconKey(layer, metric, img)] = [url];
+          assets[slotIconKey(layer, metric, String(spec.image))] = [url];
+        }
       }
     }
   }

@@ -9,7 +9,7 @@
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {ActivityIndicator, ScrollView, StyleSheet, TextInput, View} from 'react-native';
-import {Sheet} from '../../../ui/Sheet';
+import {Sheet, SheetLoginBridge, type SheetLoginRequest} from '../../../ui/Sheet';
 import {Text} from '../../../ui/Text';
 import {Pressable} from '../../../ui/Pressable';
 import {Button} from '../../../ui/Button';
@@ -54,6 +54,18 @@ export function OpenFontPicker({
   /* FX-2711：开源字体只对已登录引力号的用户开放；未登录不拉目录、不显示列表。 */
   const account = useAccount();
   const locked = !account.user;
+  /* 2026-12-26：登录卡片直接弹在当前抽屉里（不开第二个原生 Modal，避免弹出来马上消失 + 编辑器卡死）。 */
+  const sheetLoginRef = useRef<SheetLoginRequest | null>(null);
+  const onSheetLoginReady = useCallback((request: SheetLoginRequest) => {
+    sheetLoginRef.current = request;
+  }, []);
+  const requestLogin = useCallback((hint: string) => {
+    if (sheetLoginRef.current) {
+      sheetLoginRef.current(hint);
+      return;
+    }
+    openLoginPrompt(hint);
+  }, []);
   const [manifest, setManifest] = useState<FontManifest | null>(null);
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('');
@@ -191,6 +203,7 @@ export function OpenFontPicker({
   if (locked) {
     return (
       <Sheet visible={visible} onClose={onClose} heightRatio={0.44}>
+        <SheetLoginBridge onReady={onSheetLoginReady} />
         <View style={styles.locked}>
           <View style={styles.lockedIcon}>
             <Icon name="lock" size={24} color="accent" />
@@ -204,10 +217,7 @@ export function OpenFontPicker({
           <Button
             label="去登录"
             full
-            onPress={() => {
-              onClose();
-              openLoginPrompt('登录后才能使用开源字体');
-            }}
+            onPress={() => requestLogin('登录后才能使用开源字体')}
           />
           <Button label="取消" variant="ghost" full onPress={onClose} />
         </View>
@@ -224,6 +234,7 @@ export function OpenFontPicker({
 
   return (
     <Sheet visible={visible} onClose={onClose} heightRatio={0.88} expandable>
+      <SheetLoginBridge onReady={onSheetLoginReady} />
       <View style={styles.head}>
         <View style={{flex: 1}}>
           <Text variant="headline" weight="800">开源字体库</Text>

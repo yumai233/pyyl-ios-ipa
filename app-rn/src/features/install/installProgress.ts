@@ -53,16 +53,25 @@ const ORDER: readonly FullPhase[] = [
   'done',
 ];
 
-/** 阶段权重：总和 100；完成阶段保留最后 2%，只由 complete 推进。 */
+/** 阶段权重：两条独立 0→100% 进度流（2026-12-26 站长：编译动画和安装动画都要匀地从 0 到 100%）。
+    · 准备/编译流（prepare 开始）：prepare → resources → compile → save 合计 100%，编译完成即 100%；
+    · 安装流（connect 开始）：connect → transfer → verify → done 合计 100%，其中传输占 94%（传完≈99%，手表此刻也已装完），
+      verify/done 只剩最后 1% 的收尾，不再出现「手表装好了但进度才 60%」。 */
 const WEIGHTS: Record<FullPhase, number> = {
-  prepare: 6,
-  resources: 16,
-  compile: 38,
-  save: 10,
-  connect: 8,
-  transfer: 12,
-  verify: 8,
-  done: 2,
+  prepare: 8,
+  resources: 20,
+  compile: 56,
+  save: 16,
+  connect: 4,
+  transfer: 94,
+  verify: 1,
+  done: 1,
+};
+
+/** 两个进度流各自覆盖的阶段区间：prepare 流到 save 结束；connect 流覆盖 connect→done。 */
+const STREAM_END: Record<InstallProgressStart, FullPhase> = {
+  prepare: 'save',
+  connect: 'done',
 };
 
 const TICK_MS = 40;
@@ -73,13 +82,18 @@ function clamp01(value: number): number {
   return Math.max(0, Math.min(1, n));
 }
 
-/** 某次会话（从 prepare 或 connect 开始）里，一个阶段占的归一化区间 [start, end]。 */
+/** 某次会话（从 prepare 或 connect 开始）里，一个阶段占的归一化区间 [start, end]。
+    两条流各自铺满 0..1：prepare 流只算到 save（编译准备 0→100%）；connect 流算 connect→done（安装 0→100%）。 */
 export function installPhaseBounds(start: InstallProgressStart, phase: FullPhase): [number, number] {
   const startIndex = Math.max(0, ORDER.indexOf(start));
+  const endIndex = ORDER.indexOf(STREAM_END[start] || 'done');
+  const phaseIdx = ORDER.indexOf(phase);
+  if (phaseIdx < startIndex) return [0, 0];
+  if (phaseIdx > endIndex) return [1, 1];
   let total = 0;
-  for (let i = startIndex; i < ORDER.length; i += 1) total += WEIGHTS[ORDER[i]];
+  for (let i = startIndex; i <= endIndex; i += 1) total += WEIGHTS[ORDER[i]];
   let acc = 0;
-  for (let i = startIndex; i < ORDER.length; i += 1) {
+  for (let i = startIndex; i <= endIndex; i += 1) {
     const weight = WEIGHTS[ORDER[i]];
     const from = acc / total;
     acc += weight;
@@ -146,6 +160,15 @@ function stopTimer() {
   }
 }
 
+/** 匀速滑行：速度最多 maxRate（每秒比例），接近目标时指数缓出，避免阶段跳变时进度一下窜一大截。 */
+function glide(cur: number, target: number, dt: number, tauMs: number, maxRatePerSec: number): number {
+  const gap = target - cur;
+  if (gap <= 0) return cur;
+  const eased = gap * (1 - Math.exp(-dt / tauMs));
+  const capped = maxRatePerSec * (dt / 1000);
+  return cur + Math.min(gap, capped, eased);
+}
+
 function tick() {
   if (snapshot.status !== 'running') return;
   const now = Date.now();
@@ -154,8 +177,7 @@ function tick() {
   const before = visual;
   if (snapshot.phase === 'done') {
     /* 完成阶段：快速但平滑地收尾到 100%。 */
-    const k = 1 - Math.exp(-dt / 60);
-    visual += (1 - visual) * k;
+    visual = glide(visual, 1, dt, 150, 0.9);
     if (1 - visual < 0.0015 || visual >= 0.999) {
       visual = 1;
       actual = 1;
@@ -165,15 +187,13 @@ function tick() {
       return;
     }
   } else if (actual > visual + 0.0001) {
-    /* 收到了新的真实进度：较快但连续地追上去，不瞬跳。 */
-    const k = 1 - Math.exp(-dt / 150);
-    visual = Math.min(Math.max(ceiling, actual), visual + (actual - visual) * k);
+    /* 收到了新的真实进度：匀速平滑追上去，不瞬跳（大阶段跳变也至少滑几百毫秒）。 */
+    visual = glide(visual, actual, dt, 420, 0.3);
   } else if (snapshot.phase !== 'idle') {
-    /* 等待下一真实动作：向当前阶段上限减速靠近，但留一点余量，不越过本阶段。 */
+    /* 等待下一真实动作：匀速向当前阶段上限靠近，留一点余量，不越过本阶段。 */
     const softCap = Math.max(actual, ceiling - 0.003);
     if (visual < softCap) {
-      const k = 1 - Math.exp(-dt / 1600);
-      visual = Math.min(softCap, visual + (softCap - visual) * k);
+      visual = glide(visual, softCap, dt, 420, 0.09);
       if (softCap - visual < 0.00025) visual = softCap;
     }
   }
@@ -238,26 +258,29 @@ export function advanceInstallProgress(phase: FullPhase, ratio = 0): void {
   emit(false);
 }
 
-/** 准备完成、等待用户在选择页选安装位置：暂停在当前位置，不发假进度；不重置 visual。 */
+/** 准备完成、离开编译浮层前：如果已经到 done（编译流收尾），把最后一点点视觉进度补到 100% 再暂停；
+    否则按当前位置冻结，不发假进度。 */
 export function pauseInstallProgress(): void {
   if (snapshot.status !== 'running') return;
   stopTimer();
+  if (snapshot.phase === 'done' || visual >= 0.999) {
+    visual = 1;
+    actual = 1;
+    snapshot = {...snapshot, status: 'done'};
+    emit(true);
+    return;
+  }
   snapshot = {...snapshot, status: 'paused'};
   emit(true);
 }
 
 /**
- * 进入发送阶段时调用：有暂停中的准备进度就原地续上；否则从 connect 阶段开始。
- * 这样从编辑器准备 → 槽位选择 → 发送是一条连续进度，不归零。
+ * 进入发送阶段时调用（2026-12-26）：安装流永远从 0% 起跑、独立跑到 100%；
+ * 编辑器的编译流在编译结束时已经自己走到 100%，不再沿用旧进度（参数仅保留兼容旧调用）。
  */
-export function startInstallSending(resumePaused = true): void {
-  if (resumePaused && (snapshot.status === 'paused' || snapshot.status === 'running')) {
-    resumeInstallProgress();
-    advanceInstallProgress('connect', 0.05);
-    return;
-  }
+export function startInstallSending(_resumePaused = false): void {
   beginInstallProgress('connect');
-  advanceInstallProgress('connect', 0.05);
+  advanceInstallProgress('connect', 0.04);
 }
 
 export function resumeInstallProgress(): void {

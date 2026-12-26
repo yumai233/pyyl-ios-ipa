@@ -65,6 +65,9 @@ export function StyleStep({
   const splitLayers = selected && SPLIT_METRIC_KINDS.includes(selected.kind)
     ? layers.filter(l => l && l.kind === selected.kind)
     : [];
+  /* 2026-12-26：控件槽部件（控件槽 / 控件槽图标）的点选从第 3 步（添加元素）挪到第 4 步（样式），
+     不管当前选没选中控件槽，只要稿子里有控件槽就能在这里明确点选要改 / 要删的那一块。 */
+  const slotLayers = layers.filter(l => l && l.kind === 'slot');
 
   return (
     <View style={styles.root}>
@@ -99,8 +102,34 @@ export function StyleStep({
         </Text>
       )}
 
+      {/* 2026-12-26：控件槽部件点选（原在第 3 步底部，站长要求挪到第 4 步样式里）。 */}
+      {slotLayers.length ? (
+        <View style={styles.slotParts}>
+          <Text variant="label" color="muted2">控件槽部件（点选要改/要删的那一块）</Text>
+          <View style={styles.partRow}>
+            {slotLayers.map(layer => {
+              const on = layer.id === selectedId;
+              const hidden = layer.visible === false;
+              return (
+                <Pressable
+                  key={`slot-part-${layer.id}`}
+                  onPress={() => onSelect(layer.id)}
+                  accessibilityRole="button"
+                  accessibilityLabel={layer.iconOnly ? '选中控件槽图标' : '选中控件槽'}
+                  accessibilityState={{selected: on}}
+                  style={[styles.partChip, on && styles.partChipOn]}>
+                  <Text variant="label" weight="700" color={on ? 'accent' : 'text'}>
+                    {layer.iconOnly ? '控件槽图标' : '控件槽'}{hidden ? '（隐藏）' : ''}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+
       {/* FX-2714：控件槽数据层 / 独立图标层（含隐藏图标）都能在这里直接点选，选中后即可改样式或删除。 */}
-      {selected && splitLayers.length > 1 ? (
+      {selected && selected.kind !== 'slot' && splitLayers.length > 1 ? (
         <View style={styles.partRow}>
           {splitLayers.map(layer => {
             const on = layer.id === selectedId;
@@ -150,6 +179,7 @@ export function StyleStep({
 const styles = StyleSheet.create({
   root: {paddingHorizontal: 12, paddingTop: 10},
   outlineBtn: {marginBottom: space.m},
+  slotParts: {marginBottom: space.m, gap: 6},
   partRow: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: space.m},
   partChip: {
     paddingHorizontal: 10,

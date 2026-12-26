@@ -111,6 +111,7 @@ import {hideDownloadProgress} from '../../data/local/downloadProgress';
 import {
   advanceInstallProgress,
   beginInstallProgress,
+  completeInstallProgress,
   failInstallProgress,
   pauseInstallProgress,
   peekInstallProgress,
@@ -438,6 +439,64 @@ function simpleOfficialFontKind(layer: {kind?: string; dateFormat?: string} | nu
   return layerOfficialFontKind(layer) || 'digits';
 }
 
+/** 编译浮层：自己订阅安装进度（只重渲染这一层），避免编辑器主屏每 40ms 跟着整屏重渲染造成卡顿。
+    定义放在 WizardScreen 之前，保证主组件早退分支之后不再出现 hook 调用。 */
+function CompileProgressOverlay({
+  busy,
+  prepFailed,
+  errorText,
+  onRetry,
+  onClose,
+}: {
+  busy: boolean;
+  prepFailed: boolean;
+  errorText: string;
+  onRetry: () => void;
+  onClose: () => void;
+}) {
+  const installProgress = useInstallProgress();
+  const running = installProgress.status === 'running' || installProgress.status === 'done';
+  const compileStalled = useInstallStall(Boolean(busy) && installProgress.status === 'running', installProgress.percent);
+  const failed = installProgress.status === 'failed' || prepFailed;
+  if (!busy && !prepFailed && installProgress.status !== 'failed') return null;
+  if (!failed && !running) return null;
+  return (
+    <View style={styles.installPrepOverlay} accessibilityViewIsModal>
+      <View style={styles.installPrepCard}>
+        <Text variant="title" weight="800" align="center">
+          {prepFailed ? '编译失败' : '编译中'}
+        </Text>
+        <InstallProgressBar
+          percent={installProgress.percent}
+          shimmer={installProgress.status === 'running' && (installProgress.atCeiling || compileStalled)}
+          height={10}
+          style={styles.installPrepBar}
+        />
+        <Text variant="secondary" weight="700" align="center" style={styles.installPrepPct}>
+          {installProgress.percent}%
+        </Text>
+        {failed ? (
+          <>
+            <Text variant="caption" color="err" align="center" style={styles.installPrepError}>
+              {installProgress.error || errorText || '编译失败，请重试。'}
+            </Text>
+            <View style={styles.installPrepActions}>
+              <Button label="重试" onPress={onRetry} style={styles.installPrepBtn} />
+              <Button label="关闭" variant="secondary" onPress={onClose} style={styles.installPrepBtn} />
+            </View>
+          </>
+        ) : compileStalled ? (
+          <InstallStalledHint label="仍在编译中，请不要退出" style={styles.installPrepHint} />
+        ) : (
+          <Text variant="caption" color="muted2" align="center" style={styles.installPrepHint}>
+            正在编译安装包，请保持应用打开
+          </Text>
+        )}
+      </View>
+    </View>
+  );
+}
+
 export function WizardScreen() {
   const nav = useNavigation<Nav>();
   const route = useRoute<RouteProp<RootStackParamList, 'Wizard'>>();
@@ -595,7 +654,6 @@ export function WizardScreen() {
 
   const [busy, setBusy] = useState(false);
   const [compilePercent, setCompilePercent] = useState<number | null>(null);
-  const installProgress = useInstallProgress();
   const [prepFailed, setPrepFailed] = useState(false);
   /** FX-2698：全屏摆位底栏实测高度（适配小屏 / 系统字体 / 安全区），画布按剩余高度自适应。 */
   const [fsPadHeight, setFsPadHeight] = useState(236);
@@ -647,7 +705,7 @@ export function WizardScreen() {
   /* FX-2658：画布左上角「网格」、右上角「对齐」（吸附：边缘/中心/同尺寸）。 */
   const [gridOn, setGridOn] = useState(false);
   const [snapOn, setSnapOn] = useState(true);
-/* 2026-12-26：安全区辅助线默认显示（对齐 CorosLink 的 center + safe-area guides 配色与虚线）；
+/* 2026-12-26：安全区辅助线默认显示（对齐 Link 的 center + safe-area guides 配色与虚线）；
    用户可在画布左上角关掉。安全区只作为设计参考，不改变表盘数据。 */
 const [safeAreaOn, setSafeAreaOn] = useState(true);
   /* FX-2309：底栏按网页简易编辑器同一节奏自动收起/出现（下滑收起、上滑或停下 240ms 出现）。 */
@@ -1785,11 +1843,8 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
       {cancelable: true},
     );
   }, [leaveEditor]);
-  /* FX-2702：安装前先弹「编译中」；同一数字停太久切到「仍在编译中，请不要退出」。 */
-  const compileStalled = useInstallStall(
-    Boolean(busy) && installProgress.status === 'running',
-    installProgress.percent,
-  );
+  /* FX-2702：安装前先弹「编译中」；同一数字停太久切到「仍在编译中，请不要退出」。
+     2026-12-26：订阅进度下沉到 CompileProgressOverlay（子组件），编辑器主屏不再每 40ms 跟着重渲染。 */
 
   /* FX-2237aq：编辑器内的手机返回键只回上一层，绝不退出软件。
      （发布页 → 回到模拟；其它步骤 → 关闭编辑器回创作中心/上一页。） */
@@ -2171,6 +2226,9 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
       advanceInstallProgress('save', 0.6);
       if (runId !== installRunRef.current) throw new Error('已取消本次安装准备');
       advanceInstallProgress('save', 1);
+      /* 2026-12-26（站长）：编译/加载动画自己走到 100% 再交给安装页（安装动画另从 0→100%），
+         不再出现「编译浮层停在 70% 就消失、永远没到 100%」。 */
+      completeInstallProgress();
       setCompilePercent(null);
       setCompiledBin({
         bytes: result.bytes,
@@ -4530,7 +4588,7 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
               </View>
             ) : null}
           </CanvasStage>
-          {/* 2026-12-26：安全区辅助线 —— 复用 CorosLink `watchfaceSafeAreaBounds`（默认 10% 内缩）
+          {/* 2026-12-26：安全区辅助线 —— 复用 Link `watchfaceSafeAreaBounds`（默认 10% 内缩）
               与相同的青绿虚线配色；只画在叠加层，不写设计稿、不进 BIN。 */}
           {safeAreaOn && isEditingStep && !previewOverride ? (
             <View pointerEvents="none" style={StyleSheet.absoluteFillObject}>
@@ -5048,58 +5106,23 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
       }}
     />
 
-      {/* FX-2698：同一个安装进度（普通界面只保留稳定「安装中」；失败立刻停住给原因 + 重试/关闭）。 */}
-      {(busy || prepFailed) && (installProgress.status === 'running' || installProgress.status === 'failed') ? (
-        <View style={styles.installPrepOverlay} accessibilityViewIsModal>
-          <View style={styles.installPrepCard}>
-            <Text variant="title" weight="800" align="center">
-              {prepFailed ? '编译失败' : '编译中'}
-            </Text>
-            <InstallProgressBar
-              percent={installProgress.percent}
-              shimmer={installProgress.status === 'running' && (installProgress.atCeiling || compileStalled)}
-              height={10}
-              style={styles.installPrepBar}
-            />
-            <Text variant="secondary" weight="700" align="center" style={styles.installPrepPct}>
-              {installProgress.percent}%
-            </Text>
-            {installProgress.status === 'failed' || prepFailed ? (
-              <>
-                <Text variant="caption" color="err" align="center" style={styles.installPrepError}>
-                  {installProgress.error || publishError || '编译失败，请重试。'}
-                </Text>
-                <View style={styles.installPrepActions}>
-                  <Button
-                    label="重试"
-                    onPress={() => {
-                      setPrepFailed(false);
-                      setPublishError('');
-                      startDirectInstall();
-                    }}
-                    style={styles.installPrepBtn}
-                  />
-                  <Button
-                    label="关闭"
-                    variant="secondary"
-                    onPress={() => {
-                      setPrepFailed(false);
-                      setPublishError('');
-                      resetInstallProgress();
-                    }}
-                    style={styles.installPrepBtn}
-                  />
-                </View>
-              </>
-            ) : compileStalled ? (
-              <InstallStalledHint label="仍在编译中，请不要退出" style={styles.installPrepHint} />
-            ) : (
-              <Text variant="caption" color="muted2" align="center" style={styles.installPrepHint}>
-                正在编译安装包，请保持应用打开
-              </Text>
-            )}
-          </View>
-        </View>
+      {/* FX-2698 / 2026-12-26：编译进度只在这里订阅；失败立刻停住给原因 + 重试/关闭。 */}
+      {busy || prepFailed ? (
+        <CompileProgressOverlay
+          busy={busy}
+          prepFailed={prepFailed}
+          errorText={publishError}
+          onRetry={() => {
+            setPrepFailed(false);
+            setPublishError('');
+            startDirectInstall();
+          }}
+          onClose={() => {
+            setPrepFailed(false);
+            setPublishError('');
+            resetInstallProgress();
+          }}
+        />
       ) : null}
 
       {/* FX-2695：全屏模式（参照网页端 is-focus 全屏预览）：表盘最大化、两侧贴手机边，
