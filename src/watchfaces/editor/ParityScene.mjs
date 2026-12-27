@@ -34,7 +34,7 @@
    `role` = 颜色角色（DesignTheme.roleOfComponent：Clock / Date / Hands / Number / Live data / Piece），
    不是渲染模式；渲染模式可从 `type` + DesignComponents 注册表推导，避免第二份枚举。
    ============================================================ */
-import { EDITOR_MASTER } from "./EditorMaster.mjs";
+import { EDITOR_MASTER, toAuthoringCoords } from "./EditorMaster.mjs";
 import { applyModeOverrides } from "./DesignModes.mjs";
 import { withProjectedLayers } from "./DesignLayerModel.mjs";
 import { applyThemeToDesign, resolveComponentColor, roleOfComponent, themeColorHex } from "./DesignTheme.mjs";
@@ -162,4 +162,27 @@ export function buildParityScene(design, options = {}) {
   }
 
   return { target, mode, origin, master, layers };
+}
+
+/**
+ * FX-2784：供预览日期层用的「编译同源目标屏整数盒」（组件 id → 设备 px 盒）。
+ * 800 母版源稿（importMeta.sourceConfig.screen===800）与编译 buildCorosConfig 一样走
+ * toAuthoringCoords(exact) + master 800 的 authoringNative 场景；其余沿用 466 场景。
+ */
+export function targetDeviceBoxesOf(design, { target, mode = "bright", sample, nativeMaster = false } = {}) {
+  const s = Number(target) || 0;
+  if (!(s > 0) || !design || !Array.isArray(design.components)) return null;
+  const sceneDesign = nativeMaster ? toAuthoringCoords(design, { exact: true }) : design;
+  const scene = buildParityScene(sceneDesign, {
+    target: s,
+    mode,
+    ...(sample ? { sample } : {}),
+    ...(nativeMaster ? { master: { width: 800, height: 800 } } : {}),
+  });
+  const out = {};
+  for (const layer of scene.layers || []) {
+    if (!layer || layer.visible === false || !layer.box) continue;
+    out[String(layer.id)] = { ...layer.box };
+  }
+  return Object.keys(out).length ? out : null;
 }

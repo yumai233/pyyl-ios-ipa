@@ -19,6 +19,7 @@
    ============================================================ */
 
 import { DESIGN_MASTER } from "./DesignSchema.mjs";
+import { cloneDeep } from "./SafeClone.mjs";
 /* FX-1345：删组件时把完整快照写进 design.removedLayers（可放回）。 */
 import { componentSnapshotOf, normalizeRemovedLayers } from "./RemovedLayers.mjs";
 /* FX-1388：固件固定键只能有一个（与 UI 共用同一份判定）。 */
@@ -125,8 +126,8 @@ function arrayIndex(key, length, allowEnd, path, commandIndex) {
 
 function setPointer(root, segments, value, path, commandIndex) {
   const { parent, key } = parentAtPointer(root, segments, path, commandIndex);
-  if (Array.isArray(parent)) parent[arrayIndex(key, parent.length, false, path, commandIndex)] = structuredClone(value);
-  else parent[key] = structuredClone(value);
+  if (Array.isArray(parent)) parent[arrayIndex(key, parent.length, false, path, commandIndex)] = cloneDeep(value);
+  else parent[key] = cloneDeep(value);
 }
 
 function unsetPointer(root, segments, path, commandIndex) {
@@ -299,7 +300,7 @@ function applyPointer(doc, command, commandIndex) {
     const survivor = new Set(nextComponents.map((component) => String(component?.id ?? "")));
     const lost = locked.filter((id) => !survivor.has(id));
     if (lost.length) fail("layer.locked", `replace_design 会删掉锁定的图层 ${lost.join(", ")}，先解锁`, null, commandIndex);
-    doc.design = structuredClone(replacement);
+    doc.design = cloneDeep(replacement);
     return;
   }
 
@@ -332,7 +333,7 @@ function applyPointer(doc, command, commandIndex) {
     if (!isObject(target)) fail("command.target", "merge 的目标必须是对象", path, commandIndex);
     const patch = requireObject(command.value, "value", commandIndex);
     assertNoDangerousKeys(patch, "merge.value", commandIndex);
-    for (const [key, value] of Object.entries(patch)) target[key] = structuredClone(value);
+    for (const [key, value] of Object.entries(patch)) target[key] = cloneDeep(value);
     return;
   }
 
@@ -341,7 +342,7 @@ function applyPointer(doc, command, commandIndex) {
     if (target.length >= KERNEL_LIMITS.maximumCollectionLength) fail("limit.array", "目标数组已到上限", path, commandIndex);
     const offset = command.index === undefined ? target.length : requireInteger(command.index, "index", commandIndex);
     if (offset > target.length) fail("command.index", "插入下标越界", path, commandIndex);
-    target.splice(offset, 0, structuredClone(command.value));
+    target.splice(offset, 0, cloneDeep(command.value));
     return;
   }
   if (op === "array_remove") {
@@ -414,7 +415,7 @@ function applyLayerCommand(doc, command, commandIndex) {
     else if (className === "backgroundElement") item = requireObject(command.element, "element", commandIndex);
     else {
       const id = requireString(command.id, "id", commandIndex);
-      const box = isObject(command.box) ? structuredClone(command.box) : {
+      const box = isObject(command.box) ? cloneDeep(command.box) : {
         x: requireFinite(command.x ?? 0, "x", commandIndex),
         y: requireFinite(command.y ?? 0, "y", commandIndex),
         w: 200,
@@ -424,7 +425,7 @@ function applyLayerCommand(doc, command, commandIndex) {
         id,
         metric: String(command.metric || id),
         box,
-        style: isObject(command.style) ? structuredClone(command.style) : {},
+        style: isObject(command.style) ? cloneDeep(command.style) : {},
         visible: true,
         locked: false,
       };
@@ -439,7 +440,7 @@ function applyLayerCommand(doc, command, commandIndex) {
       if (!allowed.includes(field)) fail("command.field", `${className} 不接受字段 ${field}（允许：${allowed.join(", ")}）`, null, commandIndex);
     }
     assertNoDangerousKeys(item, className, commandIndex);
-    design[key] = [...existingList, structuredClone(item)];
+    design[key] = [...existingList, cloneDeep(item)];
     return;
   }
 
@@ -457,7 +458,7 @@ function applyLayerCommand(doc, command, commandIndex) {
     for (const field of Object.keys(patch)) {
       if (!allowed.includes(field)) fail("command.field", `${className} 不接受字段 ${field}（允许：${allowed.join(", ")}）`, null, commandIndex);
     }
-    Object.assign(item, structuredClone(patch));
+    Object.assign(item, cloneDeep(patch));
     return;
   }
 
@@ -474,7 +475,7 @@ function applyLayerCommand(doc, command, commandIndex) {
   if (layerIdTaken(design, newId)) fail("id.duplicate", `图层 id ${newId} 已存在`, null, commandIndex);
   requireUnlocked(design, [id], commandIndex);
   const offset = command.offset === undefined ? 16 : requireFinite(Number(command.offset), "offset", commandIndex);
-  const copy = structuredClone(item);
+  const copy = cloneDeep(item);
   copy.id = newId;
   copy.name = `${String(item.name || "图层").slice(0, 55)} 副本`;
   if (isObject(copy.box)) {
@@ -496,7 +497,7 @@ function applyComponentCommand(doc, command, commandIndex) {
     }
     const id = requireString(incoming.id, "component.id", commandIndex);
     if (findComponent(design, id)) fail("id.duplicate", `组件 id ${id} 已存在`, null, commandIndex);
-    const next = structuredClone(incoming);
+    const next = cloneDeep(incoming);
     if (!Number.isInteger(next.z)) next.z = nextZ(design);
     assertNoDangerousKeys(next, "component", commandIndex);
     /* FX-1361：时间层占同一组固件键（time_hour_* / time_minute_* / time_second_*），
@@ -535,7 +536,7 @@ function applyComponentCommand(doc, command, commandIndex) {
       for (const key of Object.keys(patch)) {
         if (!allowed.includes(key)) fail("command.field", `${layered.className} 不接受字段 ${key}（允许：${allowed.join(", ")}）`, null, commandIndex);
       }
-      Object.assign(layered.item, structuredClone(patch));
+      Object.assign(layered.item, cloneDeep(patch));
       return;
     }
     requireUnlocked(design, [id], commandIndex);
@@ -561,7 +562,7 @@ function applyComponentCommand(doc, command, commandIndex) {
       const oldBox = { ...(target.box || {}) };
       shiftSlotPos(target.style, oldBox, { ...oldBox, ...patch.box });
     }
-    Object.assign(target, structuredClone(patch));
+    Object.assign(target, cloneDeep(patch));
     return;
   }
 
@@ -610,7 +611,7 @@ function applyComponentCommand(doc, command, commandIndex) {
       if (!layered) fail("layer.missing", `图层 ${id} 不存在`, null, commandIndex);
       if (layerIdTaken(design, newId) || findLayerTarget(design, newId)) fail("id.duplicate", `图层 id ${newId} 已存在`, null, commandIndex);
       requireUnlocked(design, [id], commandIndex);
-      const copy = structuredClone(layered.item);
+      const copy = cloneDeep(layered.item);
       copy.id = newId;
       copy.name = `${String(layered.item.name || "图层").slice(0, 55)} 副本`;
       if (isObject(copy.box)) {
@@ -622,7 +623,7 @@ function applyComponentCommand(doc, command, commandIndex) {
     }
     if (layerIdTaken(design, newId) || findLayerTarget(design, newId)) fail("id.duplicate", `组件 id ${newId} 已存在`, null, commandIndex);
     requireUnlocked(design, [id], commandIndex);
-    const copy = structuredClone(source);
+    const copy = cloneDeep(source);
     copy.id = newId;
     copy.name = `${String(source.name || "图层").slice(0, 55)} 副本`;
     if (isObject(copy.box)) {
@@ -889,7 +890,7 @@ function applyStructureCommand(doc, command, commandIndex) {
     const components = Array.isArray(design.components) ? design.components : [];
     const original = findComponent(design, originalId);
     if (!original) fail("component.missing", `原部件 ${originalId} 不存在`, null, commandIndex);
-    const incoming = structuredClone(part);
+    const incoming = cloneDeep(part);
     const id = requireString(incoming.id, "part.id", commandIndex);
     if (id === originalId) fail("id.duplicate", "part.id 不能与 originalId 相同", null, commandIndex);
     if (findComponent(design, id)) fail("id.duplicate", `组件 id ${id} 已存在`, null, commandIndex);
@@ -1036,7 +1037,7 @@ function applyStyleCommand(doc, command, commandIndex) {
     const patch = requireObject(command.patch, "patch", commandIndex);
     assertNoDangerousKeys(patch, "patch", commandIndex);
     if (!isObject(target.style)) target.style = {};
-    Object.assign(target.style, structuredClone(patch));
+    Object.assign(target.style, cloneDeep(patch));
     return;
   }
 
@@ -1063,7 +1064,7 @@ function applyStyleCommand(doc, command, commandIndex) {
      老草稿 / 旧客户端可能带着已删组件的覆盖；这里静默丢掉（打开草稿时还会再修一次），
      保证内核永远不写出 `MODE_COMPONENT_UNKNOWN_ID` 的文档。重复 id 只留第一条。 */
   /* `overrides` 可以不传（只有 copyFrom 时就是"照当前布局复制一份"）—— 缺省当空对象。 */
-  const incoming = command.overrides === undefined ? {} : structuredClone(command.overrides);
+  const incoming = command.overrides === undefined ? {} : cloneDeep(command.overrides);
   if (Array.isArray(incoming.components)) {
     const ids = new Set(componentList(design).map((component) => component?.id).filter((id) => typeof id === "string" && id));
     const seen = new Set();
@@ -1081,7 +1082,7 @@ function applyStyleCommand(doc, command, commandIndex) {
       ...current,
       components: componentList(design).map((component) => ({
         id: component.id,
-        box: structuredClone(component.box),
+        box: cloneDeep(component.box),
         visible: component.visible !== false,
         opacity: Number.isFinite(component.opacity) ? component.opacity : 1,
       })),

@@ -318,6 +318,8 @@ export type Draft = {
   id: string;
   name: string;
   targetId: string;
+  /** 2026-12-28：第 1 步选的具体机型选项名（创作中心草稿卡显示用）。 */
+  modelOptionId?: string;
   updatedAt: string;
   design: EditorDesign;
   /** 与网页 draft 同字段：简易模式 / 完整模式。 */

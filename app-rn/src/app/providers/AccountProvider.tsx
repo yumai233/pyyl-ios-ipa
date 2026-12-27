@@ -87,9 +87,18 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
     try {
       setError(null);
       const me = await readMe();
-      setUser(me);
-      if (me) await kv.set(USER_KEY, me);
-      else await kv.remove(USER_KEY);
+      if (me) {
+        setUser(me);
+        await kv.set(USER_KEY, me);
+        return;
+      }
+      /* FX-2791：断网 / 服务端抖动时 readMe 也是 null，不能因此把已登录身份清掉；
+         只有本机确实没有 token 才视为未登录。 */
+      const token = await getAccountToken();
+      if (!token) {
+        setUser(null);
+        await kv.remove(USER_KEY);
+      }
     } catch (e) {
       // 没网：保持当前身份（含上次缓存的资料），不挡主流程
       setError(e instanceof Error ? e.message : String(e));
@@ -137,7 +146,13 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
       }
       const token = String(res.body?.token || '');
       if (token) await setAccountToken(token);
-      const me = await readMe();
+      /* FX-2791：登录成功瞬间网络/鉴权可能抖动一次，读账号资料重试两次再报错，
+         避免 token 已存好却因为一次 readMe 失败让用户再输一遍密码。 */
+      let me = await readMe();
+      for (let attempt = 0; attempt < 2 && !me; attempt += 1) {
+        await new Promise<void>(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+        me = await readMe();
+      }
       if (!me) throw new Error('登录成功但读不到账号信息，请稍后再试');
       setUser(me);
       await kv.set(USER_KEY, me);

@@ -20,6 +20,7 @@
        加新部件 + 隐藏原部件 + 在 design.replacedParts 记 { originalId, newId }。
    ============================================================ */
 import { draftManifest } from "./DraftManifest.mjs";
+import { cloneDeep } from "./SafeClone.mjs";
 
 export const REMIX_ORIGINS = ["made", "remix", "import", "gallery"];
 const ORIGIN_SET = new Set(REMIX_ORIGINS);
@@ -30,11 +31,7 @@ function isObject(value) {
 }
 
 function clone(value) {
-  try {
-    return structuredClone(value);
-  } catch {
-    return JSON.parse(JSON.stringify(value));
-  }
+  return cloneDeep(value);
 }
 
 function text(value, max = 160) {

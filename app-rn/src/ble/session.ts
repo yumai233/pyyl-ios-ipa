@@ -24,8 +24,8 @@ export type ConnectedWatch = {
 
 type Listener = () => void;
 
-/** 连接整体超时：discoverServices 对非 COROS 设备会一直不返回（站长 2026-12-09「卡住」）。 */
-const CONNECT_TIMEOUT_MS = 18000;
+/** 连接整体超时（对齐 C-LINK `clink-ble` 的 connect deadline = 60s，含连接+发现服务+订阅）。 */
+const CONNECT_TIMEOUT_MS = 60000;
 
 function withTimeout<T>(task: Promise<T>, ms: number, onTimeout: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {

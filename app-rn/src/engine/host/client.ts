@@ -191,6 +191,35 @@ export function injectEngineScript(send: (js: string) => void, js: string): void
 }
 
 /**
+ * Android WebView 启动引擎（2026-12-26）：
+ * loadDataWithBaseURL 传 >1MB HTML 会撞 Binder 上限，页面直接加载失败 ⇒ 永远等不到 ready。
+ * 改为先只加载极小的壳 HTML，再把 bundle + runtime 源码按 160KB 分块塞进页面缓冲，最后整体 eval。
+ * 任何 eval 异常都立即回一条 ready(bundle:false,lastError) —— 不再干等 30 秒报「引擎舱还在加载」。
+ */
+export function bootEngineInPage(
+  send: (js: string) => void,
+  bundleJs: string,
+  runtimeJs: string,
+): void {
+  const source = `${bundleJs}\n;\n${runtimeJs}`;
+  const bufName = '__pyylEngineBootBuf';
+  for (let i = 0; i < source.length; i += INJECT_CHUNK_CHARS) {
+    const part = source.slice(i, i + INJECT_CHUNK_CHARS);
+    send(i === 0
+      ? `(window.${bufName}=[]).push(${JSON.stringify(part)}); true;`
+      : `window.${bufName}.push(${JSON.stringify(part)}); true;`);
+  }
+  send(
+    `(function(){var b=window.${bufName};window.${bufName}=null;` +
+    `try{(0,eval)(b.join(''));}catch(e){window.__pyylLastError=String((e&&e.message)||e);` +
+    `try{window.ReactNativeWebView&&window.ReactNativeWebView.postMessage(JSON.stringify({` +
+    `type:'ready',bundle:!!(window.PyylEngine),` +
+    `hasAccount:!!(window.PyylEngine&&window.PyylEngine.Account),` +
+    `lastError:window.__pyylLastError}));}catch(_){}}})(); true;`,
+  );
+}
+
+/**
  * 大 payload 专用注入：分块只传 **JSON 数据**，最后用 `JSON.parse` 还原再调用引擎函数。
  * 相比把几十 MB 的调用源码拼起来 `eval`，不再生成整段 JS AST，WebView 渲染进程峰值内存明显更低；
  * 每次调用使用独立的缓冲名，调用方（callEngine）也串行执行，绝不会把两次注入的块混在一起。

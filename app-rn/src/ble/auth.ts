@@ -50,8 +50,9 @@ export type CorosRegion = (typeof COROS_LOGIN_REGIONS)[number]['id'];
 
 export type CorosWatchKey = {
   userId: string;
-  unit: number;
-  dataCollectSwitch: number;
+  /** FX-2775：旧版本可能缺这两个字段；缺失保持 undefined，绝不补 0 去改手表设置。 */
+  unit?: number;
+  dataCollectSwitch?: number;
   accountType: number;
   privateKeyDer: string;
   /** 4 位十六进制 key ID（大写）；旧凭据可能为空，恢复时引擎会补算。 */
@@ -150,6 +151,14 @@ function maskEmail(email: unknown): string | undefined {
   return text.length > 2 ? `${text.slice(0, 1)}•••` : text;
 }
 
+function validUnit(value: unknown): value is number {
+  return value === 0 || value === 1;
+}
+
+function validDataCollectSwitch(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
+}
+
 function sanitizeWatchKey(src: unknown): CorosWatchKey | null {
   if (!src || typeof src !== 'object') return null;
   const raw = src as Record<string, unknown>;
@@ -161,8 +170,8 @@ function sanitizeWatchKey(src: unknown): CorosWatchKey | null {
   const issuedAt = Number(raw.issuedAt);
   return {
     userId,
-    unit: Number(raw.unit) || 0,
-    dataCollectSwitch: Number(raw.dataCollectSwitch) || 0,
+    ...(validUnit(raw.unit) ? {unit: raw.unit} : null),
+    ...(validDataCollectSwitch(raw.dataCollectSwitch) ? {dataCollectSwitch: raw.dataCollectSwitch} : null),
     accountType: Number(raw.accountType) || 2,
     privateKeyDer,
     ...(keyId ? {keyId} : null),
@@ -219,30 +228,61 @@ function cloudSessionFromCredential(credential: Record<string, unknown> | null):
   return sanitizeCloudSession(credential);
 }
 
-async function saveWatchKey(key: CorosWatchKey): Promise<void> {
-  await kv.set(WATCH_KEY, key).catch(() => {});
-  await kv.set(WATCH_KEY_BACKUP, key).catch(() => {});
+/**
+ * FX-2791：写入必须「写进去 + 读得回来」才算固化。
+ * 以前 `kv.set` 吞掉所有异常，调用方以为已经落盘，实际可能根本没写成功；
+ * 用户把 App 从后台一划掉，内存里的密钥没了、磁盘也没有 ⇒ 登录凭空消失。
+ * 这里对主/备份都做读回校验 + 退避重试；任意一份读回一致就能被 loadStoredState 恢复。
+ */
+async function saveWatchKey(key: CorosWatchKey): Promise<boolean> {
+  const expected = JSON.stringify(key);
+  let primaryOk = false;
+  let backupOk = false;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (!primaryOk) {
+      await kv.set(WATCH_KEY, key);
+      primaryOk = (await kv.raw(WATCH_KEY)) === expected;
+    }
+    if (!backupOk) {
+      await kv.set(WATCH_KEY_BACKUP, key);
+      backupOk = (await kv.raw(WATCH_KEY_BACKUP)) === expected;
+    }
+    if (primaryOk && backupOk) return true;
+    if (attempt < 3) await sleep(200 * (attempt + 1));
+  }
+  return primaryOk || backupOk;
 }
 
-async function saveCloudSession(cloud: CorosCloudSession): Promise<void> {
-  await kv.set(SESSION_KEY, cloud).catch(() => {});
+async function saveCloudSession(cloud: CorosCloudSession): Promise<boolean> {
+  const expected = JSON.stringify(cloud);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    await kv.set(SESSION_KEY, cloud);
+    if ((await kv.raw(SESSION_KEY)) === expected) return true;
+    if (attempt < 3) await sleep(200 * (attempt + 1));
+  }
+  return false;
 }
 
 /** 兼容旧测试/旧调用：把一包凭据拆成手表密钥 + 云端会话分别落盘（不写混合键）。 */
-async function saveCredential(credential: Record<string, unknown>): Promise<void> {
+async function saveCredential(credential: Record<string, unknown>): Promise<{watchKey: boolean; cloud: boolean}> {
   const wk = watchKeyFromCredential(credential);
   const cs = cloudSessionFromCredential(credential);
+  let watchKeySaved = true;
+  let cloudSaved = true;
   if (wk) {
     watchKey = wk;
-    session = {userId: wk.userId, unit: wk.unit};
-    await saveWatchKey(wk);
+    session = {userId: wk.userId, unit: wk.unit ?? 0};
+    watchKeySaved = await saveWatchKey(wk);
   }
   if (cs) {
     cloudSession = cs;
-    await saveCloudSession(cs);
+    cloudSaved = await saveCloudSession(cs);
   }
-  await kv.remove(CRED_KEY).catch(() => {});
-  await kv.remove(CRED_BACKUP_KEY).catch(() => {});
+  if (watchKeySaved && cloudSaved) {
+    await kv.remove(CRED_KEY).catch(() => {});
+    await kv.remove(CRED_BACKUP_KEY).catch(() => {});
+  }
+  return {watchKey: watchKeySaved, cloud: cloudSaved};
 }
 
 /**
@@ -295,8 +335,8 @@ async function readSavedCredential(): Promise<Record<string, unknown> | null> {
     ...(wk
       ? {
           userId: wk.userId,
-          unit: wk.unit,
-          dataCollectSwitch: wk.dataCollectSwitch,
+          ...(validUnit(wk.unit) ? {unit: wk.unit} : null),
+          ...(validDataCollectSwitch(wk.dataCollectSwitch) ? {dataCollectSwitch: wk.dataCollectSwitch} : null),
           accountType: wk.accountType,
           privateKeyDer: wk.privateKeyDer,
           ...(wk.keyId ? {keyId: wk.keyId, keyIdHex: wk.keyId} : null),
@@ -331,8 +371,8 @@ async function syncEngineAfterSplit(key: CorosWatchKey | null, cloud: CorosCloud
         {
           credential: {
             userId: key.userId,
-            unit: key.unit,
-            dataCollectSwitch: key.dataCollectSwitch,
+            ...(validUnit(key.unit) ? {unit: key.unit} : null),
+            ...(validDataCollectSwitch(key.dataCollectSwitch) ? {dataCollectSwitch: key.dataCollectSwitch} : null),
             accountType: key.accountType,
             privateKeyDer: key.privateKeyDer,
             accessToken: '',
@@ -363,7 +403,7 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
  * 旧实现只轮询 isEngineReady() 却不请求挂载，冷启动永远等不到 ready ⇒ restore 必然失败。
  * 现在先 requestEngineHost() 再等 ready。
  */
-async function waitEngine(timeoutMs = 20000): Promise<boolean> {
+async function waitEngine(timeoutMs = 60000): Promise<boolean> {
   requestEngineHost();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -399,8 +439,8 @@ function friendly(message: string): string {
 function credentialForEngine(wk: CorosWatchKey | null, cs: CorosCloudSession | null): Record<string, unknown> {
   return {
     userId: wk?.userId || cs?.userId || '',
-    unit: wk?.unit ?? 0,
-    dataCollectSwitch: wk?.dataCollectSwitch ?? 0,
+    ...(wk && validUnit(wk.unit) ? {unit: wk.unit} : null),
+    ...(wk && validDataCollectSwitch(wk.dataCollectSwitch) ? {dataCollectSwitch: wk.dataCollectSwitch} : null),
     accountType: wk?.accountType ?? 2,
     privateKeyDer: wk?.privateKeyDer || '',
     accessToken: cs?.accessToken || '',
@@ -428,7 +468,7 @@ async function reseedEngineCredential(): Promise<boolean> {
       if (!userId) throw new Error('恢复手表密钥失败');
       const restoredKeyId = normalizeKeyId(res.keyIdHex ?? res.keyId);
       watchKey = {...wk, ...(restoredKeyId ? {keyId: restoredKeyId} : null)};
-      session = {userId: watchKey.userId, unit: watchKey.unit};
+      session = {userId: watchKey.userId, unit: watchKey.unit ?? 0};
       if (watchKey.keyId && watchKey.keyId !== wk.keyId) await saveWatchKey(watchKey);
       return true;
     } catch {
@@ -445,7 +485,15 @@ async function adoptBackendOnce(): Promise<boolean> {
     const saved = await readSavedCredential();
     const userId = String(saved?.userId || "");
     const accessToken = String(saved?.accessToken || "");
-    if (!userId || !accessToken) return false;
+    /* FX-2791：优先用内存里刚登录/恢复的会话；落盘写失败时也能把服务器会话建起来。 */
+    if (watchKey || cloudSession) {
+      const memoryUserId = String(watchKey?.userId || cloudSession?.userId || userId);
+      const memoryToken = String(cloudSession?.accessToken || accessToken);
+      const memoryRegion = String(cloudSession?.region || saved?.region || "cn");
+      if (!memoryUserId || !memoryToken) return false;
+      const memoryRes = await corosUserAdopt(memoryUserId, memoryToken, memoryRegion);
+      return Boolean(memoryRes.ok && memoryRes.loggedIn);
+    }
     const res = await corosUserAdopt(userId, accessToken, String(saved?.region || "cn"));
     return Boolean(res.ok && res.loggedIn);
   } catch {
@@ -462,6 +510,39 @@ async function adoptBackend(): Promise<boolean> {
     if (adoptPromise === run) adoptPromise = null;
   });
   return run;
+}
+
+/**
+ * FX-2791：把引擎舱里当前有效的账号凭据再次安全落盘（导出 + 读回校验）。
+ * 登录时落盘失败、切后台/回前台时都会调它；只允许覆盖同一账号，避免旧会话盖掉新登录。
+ */
+async function persistCurrentCredential(): Promise<boolean> {
+  if (!session && !watchKey && !cloudSession) return false;
+  const epoch = authEpoch;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const exported = await callEngine('exportCredential', {}, 15000);
+      if (epoch !== authEpoch) return false;
+      const credential = (exported?.credential ?? null) as Record<string, unknown> | null;
+      if (!credential || !credential.userId) throw new Error('没有可固化的高驰凭据');
+      const exportedUserId = String(credential.userId);
+      if (watchKey && watchKey.userId !== exportedUserId) return false;
+      if (cloudSession && cloudSession.userId !== exportedUserId) return false;
+      const full = {
+        ...credential,
+        accountEmail: watchKey?.accountEmail || cloudSession?.accountEmail || credential.accountEmail,
+        savedAt: watchKey?.savedAt || cloudSession?.savedAt || Date.now(),
+        region: normalizeRegion(credential.region || cloudSession?.region || 'cn'),
+      };
+      if (epoch !== authEpoch) return false;
+      const saved = await saveCredential(full);
+      if (saved.watchKey && (!credential.accessToken || saved.cloud)) return true;
+    } catch {
+      /* 引擎还没挂上/正在重载：退避后再试 */
+    }
+    if (attempt < 2) await sleep(800);
+  }
+  return false;
 }
 
 export const auth = {
@@ -499,6 +580,12 @@ export const auth = {
   /** 有没有落盘过凭据（手表密钥或云端会话任一即可）。 */
   /** 官方目录报「高驰未登录/过期」时，UI 可以主动再绑定一次（需要引力号已登录）。 */
   adoptBackend,
+
+  /** FX-2791：切后台/回前台时把当前高驰凭据再校验落盘一次（防止写盘偶发失败后进程被杀丢登录）。 */
+  async flushCredential(): Promise<boolean> {
+    if (!session && !watchKey && !cloudSession) return false;
+    return persistCurrentCredential();
+  },
 
   async hasSaved(): Promise<boolean> {
     const stored = await loadStoredState();
@@ -545,12 +632,13 @@ export const auth = {
       const userId = String(res.userId ?? '');
       if (!userId) throw new Error('登录返回里没有用户 ID');
       const epoch = ++authEpoch;
-      session = {userId, unit: Number(res.unit) || 0};
+      session = {userId, unit: validUnit(res.unit) ? res.unit : 0};
       const now = Date.now();
       const accountEmail = account.trim();
       const previousUserId = watchKey?.userId || '';
       let savedForCurrent = false;
-      /* 立刻固化：下次打开 App 不用再登。失败重试 3 次；仍失败也不影响本次使用。 */
+      let cloudSavedForCurrent = false;
+      /* 立刻固化：下次打开 App 不用再登。导出 + 落盘都读回校验；任一失败会重试/后台补写。 */
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
           const exported = await callEngine('exportCredential', {}, 15000);
@@ -563,18 +651,20 @@ export const auth = {
               region: normalizeRegion(credential.region || region),
             };
             if (epoch === authEpoch) {
-              await saveCredential(full);
-              savedForCurrent = true;
+              const saved = await saveCredential(full);
+              savedForCurrent = saved.watchKey;
+              cloudSavedForCurrent = saved.cloud;
+              if (savedForCurrent && (!credential.accessToken || cloudSavedForCurrent)) break;
             }
-            break;
           }
         } catch {
-          if (attempt < 2) await sleep(800);
+          /* 下面统一退避重试 */
         }
+        if (attempt < 2) await sleep(800);
       }
       if (epoch === authEpoch) {
         /* 换账号登录：旧账号的手表密钥已经被覆盖（saveCredential）；它不会留在新账号旁边。
-           若导出失败且换了账号，宁可删掉旧账号的落盘密钥（本次运行仍可凭引擎内存里的新密钥使用）。 */
+           若导出/落盘失败且换了账号，宁可删掉旧账号的落盘密钥（本次运行仍可凭引擎内存里的新密钥使用）。 */
         if (previousUserId && previousUserId !== userId) {
           keyCheck = {};
           await kv.remove(CHECK_KEY).catch(() => {});
@@ -589,6 +679,10 @@ export const auth = {
           cloudSession = {userId, accessToken: '', region: normalizeRegion(region), accountEmail, savedAt: now};
         }
         notifyAuth();
+        /* 落盘没被读回确认时绝不假装成功：立即后台补写，回前台/退后台还会再刷一次。 */
+        if (!savedForCurrent || !cloudSavedForCurrent) {
+          void persistCurrentCredential().catch(() => false);
+        }
       }
       /* 顺手把这个用户的高驰会话交给服务器（官方模板目录要用）；没有引力号就跳过。 */
       void adoptBackend();
@@ -620,7 +714,7 @@ export const auth = {
           const restoredKeyId = normalizeKeyId(res.keyIdHex ?? res.keyId);
           watchKey = wk ? {...wk, ...(restoredKeyId ? {keyId: restoredKeyId} : null)} : null;
           cloudSession = cs;
-          session = watchKey ? {userId: watchKey.userId, unit: watchKey.unit} : null;
+          session = watchKey ? {userId: watchKey.userId, unit: watchKey.unit ?? 0} : null;
           keyCheck = await readKeyCheck();
           if (watchKey) await saveWatchKey(watchKey);
           notifyAuth();

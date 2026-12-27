@@ -89,16 +89,29 @@ export function CorosLoginPanel({
         autoCorrect={false}
       />
       <View style={styles.regions}>
-        {REGIONS.map(item => (
-          <Pressable
-            key={item.id}
-            onPress={() => setRegion(item.id)}
-            style={[styles.region, region === item.id && styles.regionOn]}>
-            <Text variant="caption" weight={region === item.id ? '800' : '600'} color={region === item.id ? 'accent' : 'muted'} style={{textAlign: 'center'}}>
-              {item.label}
-            </Text>
-          </Pressable>
-        ))}
+        {REGIONS.map(item => {
+          const on = region === item.id;
+          return (
+            <Pressable
+              key={item.id}
+              onPress={() => setRegion(item.id)}
+              accessibilityRole="button"
+              accessibilityLabel={`地区：${item.label}`}
+              accessibilityState={{selected: on}}
+              /* FX-2774：Pressable 的 style 落内层，外层容器不吃 flex —— 必须给 containerStyle，
+                 否则三个地区按钮会被 flex:1 压成没有文字的小条（登录弹窗「选择地区空白」）。 */
+              containerStyle={styles.regionCell}
+              style={[styles.region, on && styles.regionOn]}>
+              <Text
+                variant="secondary"
+                weight={on ? '700' : '600'}
+                color={on ? 'accent' : 'text'}
+                style={styles.regionText}>
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
       </View>
       {error ? <Text variant="label" color="err">{error}</Text> : null}
       <View style={styles.actions}>
@@ -145,9 +158,19 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg,
   },
   regions: {flexDirection: 'row', gap: 8},
-  /* FX-2227：中国 / 欧洲 / 全球 三个按钮等宽排一行（以前由文字撑开，宽窄不一）。 */
-  region: {flex: 1, alignItems: 'center', paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.pill, backgroundColor: colors.sand},
+  /* FX-2774：flex 必须挂外层容器（Pressable 的 style 只作用于内层）。 */
+  regionCell: {flex: 1},
+  region: {
+    minHeight: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: radius.pill,
+    backgroundColor: colors.sand,
+  },
   regionOn: {backgroundColor: colors.accentPill},
+  regionText: {textAlign: 'center', includeFontPadding: false},
   actions: {flexDirection: 'row', justifyContent: 'flex-end', gap: 10, paddingTop: 4},
   cancel: {paddingHorizontal: 16, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.sand},
   submit: {minWidth: 120, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.accent},

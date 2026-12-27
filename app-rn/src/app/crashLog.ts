@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {trackAppError} from './appStats';
+import {getDiagSnapshot, type DiagSnapshot} from './diagnostics/context';
 
 /**
  * 崩溃 / 未处理异常留痕（只写本机，不联网）。
@@ -26,6 +27,8 @@ export type CrashEntry = {
   stack?: string;
   /** 崩溃前最后停留的页面（breadcrumb），没有就不写。 */
   route?: string;
+  /** 崩溃时的编辑/页面上下文（正在做哪款表盘、哪一步、哪个目标机型等）。 */
+  context?: DiagSnapshot;
 };
 
 let installed = false;
@@ -52,6 +55,7 @@ export function recordCrash(kind: CrashEntry['kind'], error: unknown): void {
     message: String((e && e.message) || e || '未知错误').slice(0, 600),
     stack: String((e && e.stack) || '').slice(0, 4000),
     ...(lastRoute ? {route: lastRoute} : null),
+    context: getDiagSnapshot(),
   };
   buffer.unshift(entry);
   if (buffer.length > MAX) buffer.length = MAX;
@@ -62,6 +66,11 @@ export function recordCrash(kind: CrashEntry['kind'], error: unknown): void {
   } catch {
     /* ignore */
   }
+}
+
+/** 当前页面名（诊断报告用）。 */
+export function getCrashRoute(): string {
+  return lastRoute;
 }
 
 /** 当前页面（breadcrumb）：由导航容器在每次切页时写一次。 */

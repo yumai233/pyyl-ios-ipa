@@ -177,6 +177,17 @@ export function AppGate({appVersion, appVersionCode}: {appVersion: string; appVe
     };
   }, [onboarded]);
 
+  /* FX-2791：退后台/划掉前把高驰凭据再读回校验落盘一次，防止偶发写盘失败导致下次打开登录消失。 */
+  useEffect(() => {
+    if (onboarded !== true) return;
+    const sub = AppState.addEventListener('change', next => {
+      if (next !== 'active' && auth.isLoggedIn()) {
+        void auth.flushCredential().catch(() => false);
+      }
+    });
+    return () => sub.remove();
+  }, [onboarded]);
+
   /* 回前台：先恢复登录态（如果掉了），再静默连回上次的手表（60 秒冷却，不会频繁轰炸蓝牙）。 */
   useEffect(() => {
     if (onboarded !== true) return;

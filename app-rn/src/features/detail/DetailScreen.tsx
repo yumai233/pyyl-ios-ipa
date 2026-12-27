@@ -50,6 +50,7 @@ import {readShowFullEditor, readEnableRemix, readAllowAppInstall} from '../../da
 import {accountCall} from '../../web/account/client';
 import {API_BASE, fetchInstallCounts} from '../../data/remote/RemoteMarketRepository';
 import {mark} from '../../app/breadcrumb';
+import {clearScreenDiagContext, setScreenDiagContext} from '../../app/diagnostics/context';
 import {files} from '../../data/local/files';
 import {kv} from '../../data/local/kv';
 import {
@@ -156,6 +157,16 @@ export function DetailScreen() {
   const loggedIn = useCorosLoggedIn();
 
   const [design, setDesign] = useState<Design | null>(null);
+  /* 诊断：记录当前打开的是哪款表盘（key / 名称），崩溃时能回答「哪款表盘出问题」。 */
+  useEffect(() => {
+    setScreenDiagContext({
+      screen: 'detail',
+      workId: String(design?.id || route.params.designId || ''),
+      workKey: String(design?.key || design?.id || route.params.designId || ''),
+      workName: String(design?.name || ''),
+    });
+  }, [design?.id, design?.key, design?.name, route.params.designId]);
+  useEffect(() => () => clearScreenDiagContext('detail'), []);
 
 
   const [loading, setLoading] = useState(true);

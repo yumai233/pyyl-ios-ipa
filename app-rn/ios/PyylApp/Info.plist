@@ -72,6 +72,7 @@
     <string>snssdk1128</string>
     <string>douyinopensdk</string>
     <string>douyinlite</string>
+    <string>coros</string>
   </array>
 	<key>CFBundleURLTypes</key>
 	<array>

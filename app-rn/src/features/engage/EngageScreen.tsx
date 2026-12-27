@@ -1,5 +1,7 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Keyboard, Pressable as RNPressable, RefreshControl, ScrollView, StyleSheet, TextInput, View, useWindowDimensions} from 'react-native';
+import {BlurView} from '@react-native-community/blur';
+import {isIOS} from '../../design/platform';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import Animated, {useAnimatedStyle, useSharedValue, withTiming} from 'react-native-reanimated';
 import {colors, radius, shadow, space} from '../../design/tokens';
@@ -25,6 +27,7 @@ import {useSiteConfig} from '../../app/providers/SiteConfigProvider';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {WATCH_TARGETS} from '../../domain/fixtures';
 import {communityPublishAction} from '../../../../src/shared/CommunityPublish.mjs';
+import {COMMUNITY_DISABLED_MESSAGE, COMMUNITY_TEMPORARILY_DISABLED} from '../../../../src/shared/CommunityAvailability.mjs';
 
 const API = 'https://pyyl.club';
 /* 2026-12-25 站长：App 社区从头来 —— 清空网页端旧数据，只展示此后在后台审核通过的新条目。 */
@@ -116,7 +119,54 @@ const FILTERS: {id: Filter; label: string}[] = [
   {id: 'unwant', label: '不想要'},
 ];
 
+/* FX-2790（站长 2026-12-28）：社区功能暂时禁用 —— 点底栏「社区」只看到一层模糊遮罩 +
+   一句「社区功能暂时未开放」，不再露出任何分类 tab / 列表 / 写入口。
+   恢复时改 src/shared/CommunityAvailability.mjs 里的开关即可。 */
+function CommunityLockedScreen() {
+  const insets = useSafeAreaInsets();
+  return (
+    <View style={styles.root}>
+      <TopBarBackdrop height={insets.top + 90} />
+      <View style={styles.lockedWrap}>
+        <View pointerEvents="none" style={styles.lockedBackdrop}>
+          {isIOS ? (
+            <BlurView
+              pointerEvents="none"
+              style={StyleSheet.absoluteFill}
+              blurType="dark"
+              blurAmount={22}
+              reducedTransparencyFallbackColor="rgba(10,11,14,0.94)"
+            />
+          ) : (
+            /* 安卓不使用不稳定的原生 BlurView：用半透明深色遮罩 + 柔化光斑模拟磨砂，
+               稳定不白屏、不卡顿。 */
+            <>
+              <View style={[styles.lockedGlow, {top: '16%', left: '-12%', backgroundColor: 'rgba(255,255,255,0.07)'}]} />
+              <View style={[styles.lockedGlow, {bottom: '12%', right: '-18%', backgroundColor: 'rgba(255,255,255,0.05)'}]} />
+              <View style={styles.lockedScrim} />
+            </>
+          )}
+          <View style={styles.lockedGhostTop} />
+          <View style={styles.lockedGhostRow}>
+            <View style={styles.lockedGhostCard} />
+            <View style={styles.lockedGhostCard} />
+          </View>
+          <View style={styles.lockedScrim} />
+        </View>
+        <Text variant="headline" weight="700" align="center" style={styles.lockedText}>
+          {COMMUNITY_DISABLED_MESSAGE}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
 export function EngageScreen() {
+  if (COMMUNITY_TEMPORARILY_DISABLED) return <CommunityLockedScreen />;
+  return <EngageScreenLive />;
+}
+
+function EngageScreenLive() {
   const insets = useSafeAreaInsets();
   const nav = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
   const {width: windowWidth} = useWindowDimensions();
@@ -700,6 +750,14 @@ function VoteButton({
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
+  lockedWrap: {flex: 1, alignItems: 'center', justifyContent: 'center'},
+  lockedBackdrop: {...StyleSheet.absoluteFillObject, overflow: 'hidden'},
+  lockedScrim: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(8,9,12,0.72)'},
+  lockedGlow: {position: 'absolute', width: 320, height: 320, borderRadius: 160},
+  lockedGhostTop: {position: 'absolute', top: 54, left: space.screenPadding, right: space.screenPadding, height: 58, borderRadius: radius.lg, backgroundColor: 'rgba(255,255,255,0.06)'},
+  lockedGhostRow: {position: 'absolute', top: 128, left: space.screenPadding, right: space.screenPadding, flexDirection: 'row', gap: 12},
+  lockedGhostCard: {flex: 1, height: 190, borderRadius: radius.xl, backgroundColor: 'rgba(255,255,255,0.055)'},
+  lockedText: {fontSize: 18, letterSpacing: 0.5, paddingHorizontal: space.l},
   slowWrap: {paddingHorizontal: space.screenPadding, paddingTop: 72, alignItems: 'center'},
   slowIcon: {
     width: 56,

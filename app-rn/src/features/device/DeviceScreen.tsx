@@ -19,6 +19,7 @@ import {WatchIcon} from '../../ui/WatchIcon';
 import {WatchModel} from '../../ui/WatchModel';
 import {Confetti} from '../onboarding/Confetti';
 import {bleSession} from '../../ble/session';
+import {auth} from '../../ble/auth';
 import {useWatchConnection} from '../../ble/useWatchConnection';
 import {watchConnection} from '../../ble/connection';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
@@ -176,11 +177,16 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
     ).catch(() => null);
     if (!res || res.status !== 200 || res.body?.ok !== true) {
       if (res?.body?.needCorosLogin) {
-        /* 没登录：槽位预览图一律不显示（之前会留一排对不齐的占位图）。 */
+        /* 没登录：槽位预览图一律不显示（之前会留一排对不齐的占位图）。
+           FX-2791：server 的 needCorosLogin 只是「槽位预览云端会话没建好」，不代表本机手表密钥没登录；
+           本机 auth 已登录时绝不重新弹登录框（否则刚输完密码会再弹一次，用户以为登录失败）。 */
         setSlotMeta({});
         setSlotPreview({});
         setSlotMetaNote('');
-        setCorosLoginOpen(true);
+        if (!auth.isLoggedIn()) {
+          const restored = await auth.restore().catch(() => false);
+          if (!restored && !auth.isLoggedIn()) setCorosLoginOpen(true);
+        }
       } else {
         setSlotMetaNote('');
       }
@@ -240,8 +246,14 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
       setSlotMeta({});
       setSlotPreview({});
       if (needCoros) {
-        setSlotsError('');
-        setCorosLoginOpen(true);
+        /* FX-2791：本机已经有手表密钥时先尝试恢复，绝不重复弹登录框；恢复不了才提示登录。 */
+        if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
+        if (!auth.isLoggedIn()) {
+          setSlotsError('');
+          setCorosLoginOpen(true);
+        } else {
+          setSlotsError('高驰登录状态正在恢复，请点重试重新读取槽位。');
+        }
       } else {
         setSlotsError(msg);
       }

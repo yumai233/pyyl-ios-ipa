@@ -110,10 +110,13 @@ export function compareLayouts(original, compiled, { tolerance = 2, overlapRatio
   const usedB = new Set();
 
   /* 时间 hourMinute / 日期 monthDay 会被编译拆成两层：先按“组合”比并集，避免误报。 */
+  /* 编辑稿是「时分合一 / 月日合一」单层时，编译包会拆成多段 —— 仍然只比并集；
+     编辑稿本身就是时、分各自一层（大多数导入稿）时，就必须逐段对账。 */
+  const combinedTime = a.some((c) => c.type === "time" && (!c.metric || c.metric === "hourMinute"));
+  const combinedDate = a.some((c) => c.type === "date" && (!c.metric || c.metric === "monthDay" || c.metric === "date"));
   const groupOf = (c) => {
-    /* 时间 / 日期在编译里可能整块写、也可能拆成时/分/秒、月/日；统一比**并集**。 */
-    if (c.type === "time") return "time:all";
-    if (c.type === "date") return "date:all";
+    if (c.type === "time") return combinedTime ? "time:all" : `time:${c.metric || "all"}`;
+    if (c.type === "date") return combinedDate ? "date:all" : `date:${c.metric || "all"}`;
     return keyOf(c);
   };
 
@@ -130,7 +133,7 @@ export function compareLayouts(original, compiled, { tolerance = 2, overlapRatio
     }
     /* 时间 / 日期会被编译拆成时/分/秒、月/日：固件 rect 是**每段**字的墨迹盒，
        并集天然比编辑器的整块设计盒窄。这里比中心点，比宽高只会制造假告警。 */
-    const combined = key === "time:all" || key === "date:all";
+    const combined = key.startsWith("time:") || key.startsWith("date:");
     const boxA = combined
       ? unionBox(listA.map((c) => c.box))
       : (listA.length === 1 ? expectedTextBox(listA[0]) : unionBox(listA.map((c) => c.box)));

@@ -470,6 +470,10 @@ export type RenderDesignPayload = {
   mode?: 'bright' | 'aod';
   /** 源机型屏幕边长（字模帧 ↔ 母版 800 的换算基准）。 */
   sourceScreen?: number;
+  /** FX-2784：设备真实分辨率（预览画布可放大，固件取整按目标屏 px）。 */
+  targetScreen?: number;
+  /** FX-2784：编译同源的目标屏 ParityScene 盒（组件 id → {x,y,w,h}，设备整数 px）。 */
+  deviceBoxes?: Record<string, {x: number; y: number; w: number; h: number}>;
   master?: {width: number; height: number};
   assets?: Record<string, string[]>;
   fonts?: Record<string, {dataUrl: string}>;

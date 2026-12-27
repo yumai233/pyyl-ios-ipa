@@ -15,6 +15,7 @@
    本模块把这几件事收成一份纯函数，主预览 / 导出预览 / test/parity 共用。
    ============================================================ */
 import { applyModeOverrides } from "./DesignModes.mjs";
+import { cloneDeep } from "./SafeClone.mjs";
 
 /** 编译端 `BAKE_TYPES` 的同一份（这些层会烘进 AODbg.png）。 */
 export const AOD_BAKED_TYPES = Object.freeze(["text", "image", "shape"]);
@@ -44,7 +45,7 @@ export function aodPreviewDesign(design, { onlySelected } = {}) {
   const only = onlySelected === true
     || (onlySelected === undefined && design?.modeOverrides?.aod?.onlySelected === true);
   const applied = applyModeOverrides(design, "aod");
-  const view = applied === design ? structuredClone(design) : applied;
+  const view = applied === design ? cloneDeep(design) : applied;
   /* ① 背景：没有专属背景 = 纯黑（与 AODbg 的 solidPng(#000000) 一致）。 */
   if (!aodHasOwnBackground(design)) {
     view.background = { color: "#000000", opacity: 1 };

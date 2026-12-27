@@ -980,3 +980,56 @@ export function migrateSimpleDefaultSizes(design: EditorDesign): EditorDesign {
     ...( {simpleDefaultSizeVersion: SIMPLE_DEFAULT_SIZE_VERSION} as any),
   } as EditorDesign;
 }
+
+/**
+ * FX-2783：修复「控件槽/指标独立图标被误拉成巨大图标」的旧稿。
+ *
+ * 背景：2026-12-28 前四角把手的 44×44 触摸区以选框角点为中心，小图标四个角一铺就把整个
+ * 图标盖满 —— 用户想拖动，实际命中缩放，一路被拉成 0.39 屏宽（大迫杰.zip 的 ctl_hr 152×152，
+ * 装到表上是一颗占掉 1/3 屏、下端还被表盘裁掉的大心形）。
+ * 把手已改为只占角外区域；这里把已经被拉坏的旧稿收回合理尺寸：
+ *   · 控件槽图标最大 1.25× 默认图标盒（字号 48 → 约 54px@390，与官方 37px 图标同量级）；
+ *   · 步数 / 心率 / 卡路里图标最大 1.75× 默认盒；
+ *   · 缩小时保持中心不动，并把中心夹回屏内，避免缩完仍挂在屏外被裁。
+ * 幂等：没超限的图层原样返回（对象都不换）。
+ */
+export function repairOversizedIconLayers(design: EditorDesign): EditorDesign {
+  if (!design || typeof design !== 'object') return design;
+  const repairList = (list: Layer[]): {layers: Layer[]; changed: boolean} => {
+    if (!Array.isArray(list) || !list.length) return {layers: list, changed: false};
+    let changed = false;
+    const out = list.map(layer => {
+      if (!layer || layer.iconOnly !== true) return layer;
+      const kind = String(layer.kind || '');
+      if (!['slot', 'steps', 'heart', 'calories'].includes(kind)) return layer;
+      const w = Number(layer.w);
+      const h = Number(layer.h);
+      if (!(Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0)) return layer;
+      const fs = Math.max(8, Number(layer.fontSize) || KIND_META[kind as LayerKind]?.fontSize || 36);
+      const base = splitMetricIconBox(kind as LayerKind, fs);
+      const ratio = kind === 'slot' ? 1.25 : 1.75;
+      const capW = Math.min(1, base.w * ratio);
+      const capH = Math.min(1, base.h * ratio);
+      if (w <= capW + 1e-6 && h <= capH + 1e-6) return layer;
+      const nw = Math.min(w, capW);
+      const nh = Math.min(h, capH);
+      const rawX = Number(layer.x);
+      const rawY = Number(layer.y);
+      const cx = Number.isFinite(rawX) ? rawX : 0.5;
+      const cy = Number.isFinite(rawY) ? rawY : 0.5;
+      const nx = Math.min(1 - nw / 2, Math.max(nw / 2, cx));
+      const ny = Math.min(1 - nh / 2, Math.max(nh / 2, cy));
+      changed = true;
+      return {...layer, w: nw, h: nh, x: nx, y: ny};
+    });
+    return changed ? {layers: out, changed: true} : {layers: list, changed: false};
+  };
+  const main = repairList(design.layers || []);
+  const aodLayers = design.aod?.layers ? repairList(design.aod.layers) : null;
+  if (!main.changed && !aodLayers?.changed) return design;
+  return {
+    ...design,
+    ...(main.changed ? {layers: main.layers} : null),
+    ...(aodLayers?.changed && design.aod ? {aod: {...design.aod, layers: aodLayers.layers}} : null),
+  };
+}

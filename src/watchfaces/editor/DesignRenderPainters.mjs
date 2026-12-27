@@ -61,6 +61,8 @@ import { baroTidePreviewPlan } from "./BaroTidePage.mjs";
 import { renderFirmwareText } from "./FirmwareTextRenderer.mjs";
 /* G34G：固件图标只按真实帧画（电量/状态/天气……）。 */
 import { renderFirmwareIcon } from "./FirmwareIconRenderer.mjs";
+/* FX-2784：预览与编译共用设备像素网格（日期月/日底部平齐不再差 1 格）。 */
+import { deviceFrameRectPx, deviceFrameRectPxFromAuthoringBox, boxDeviceToAuthoring800 } from "./DeviceFrameGrid.mjs";
 
 /** 母版 px → 画布 px（铁律 3：style 里的数字全部是母版单位）。 */const scaled = (value, fallback, scale) => ((Number.isFinite(Number(value)) ? Number(value) : fallback) * (Number.isFinite(scale) ? scale : 1));
 
@@ -320,7 +322,11 @@ function firmwareCellLayout(ctx, info, slots, { expandItalic = true } = {}) {
   const count = Math.max(1, Number(slots) || 1);
   const colonAt = Number.isFinite(Number(info.colonAt)) ? Number(info.colonAt) : -1;
   const align = style.align === "left" ? "left" : style.align === "right" ? "right" : "center";
-  const tracking = Math.max(-0.35, Math.min(0.25, Number(style.letterSpacing) || 0)) * face.fontSize * scale;
+  /* 2026-12-27：字距与固件同一口径 —— 固件每个槽位只认整数坐标，编译端先把
+     letterSpacing 乘字号后四舍五入成 px 再逐槽 round；预览以前用浮点字距直接画，
+     带字距的稿子会和表上每槽差 1px。这里先取整再逐槽 round，预览=表上。 */
+  const trackingRaw = Math.max(-0.35, Math.min(0.25, Number(style.letterSpacing) || 0)) * face.fontSize * scale;
+  const tracking = Math.round(trackingRaw);
   let canvasFace = { ...face, fontSize: face.fontSize * scale };
   let ink;
   let cell;
@@ -360,7 +366,7 @@ function firmwareCellLayout(ctx, info, slots, { expandItalic = true } = {}) {
     gutter,
     colonAt,
     tracking,
-    slotX: (i) => slotXAt(i, startX, cell.width, colonAt, gutter, tracking),
+    slotX: (i) => Math.round(slotXAt(i, startX, cell.width, colonAt, gutter, tracking)),
   };
 }
 
@@ -591,7 +597,7 @@ function paintOfficialDigits(ctx, info, text, { slots = [...String(text)].length
   /* FX-2001：官方字模的字距也要生效（只给时间层；编译 `addTime` 用同一算式逐槽右移）。
      其它数字没有逐槽坐标键，硬加字距会预览/真机不一致 ⇒ 保持 0。 */
   const tracking = info.component?.type === "time"
-    ? Math.max(-0.35, Math.min(0.25, Number(info.style?.letterSpacing) || 0)) * ((Number(info.style?.fontSize) || 0) * (Number(info.scale) || 1))
+    ? Math.round(Math.max(-0.35, Math.min(0.25, Number(info.style?.letterSpacing) || 0)) * ((Number(info.style?.fontSize) || 0) * (Number(info.scale) || 1)))
     : 0;
   const totalW = cells.reduce((sum, item) => sum + item.w, 0) + tracking * Math.max(0, count - 1);
   const align = (info.style?.align === "left") ? "left" : (info.style?.align === "right") ? "right" : "center";
@@ -705,7 +711,7 @@ function paintTemplateDigits(ctx, info, text, { slots = [...String(text)].length
   const count = Math.max(1, slots);
   /* V2-09：模板字模与编译 addTime 共用时间字距（仅时间层；其它数字没有逐槽坐标）。 */
   const tracking = info.component?.type === "time"
-    ? Math.max(-0.35, Math.min(0.25, Number(info.style?.letterSpacing) || 0)) * ((Number(info.style?.fontSize) || 0) * (Number(info.scale) || 1))
+    ? Math.round(Math.max(-0.35, Math.min(0.25, Number(info.style?.letterSpacing) || 0)) * ((Number(info.style?.fontSize) || 0) * (Number(info.scale) || 1)))
     : 0;
   const totalW = cell.w * count + tracking * Math.max(0, count - 1);
   const align = (info.style?.align === "left") ? "left" : (info.style?.align === "right") ? "right" : "center";
@@ -810,6 +816,109 @@ function withMetricIconPaintBox(result, info) {
   const r = Math.max(p.x + p.w, box.x + box.w);
   const b = Math.max(p.y + p.h, box.y + box.h);
   return { ...result, paint: { x, y, w: r - x, h: b - y } };
+}
+
+/* FX-2784：日期预览按**目标屏整数像素**落 rect（与编译 fitStudioFontRectBox + rectValue 同口径）。
+   月/日两层盒子高度不同（例：数码 240 模板月盒 14×14、日盒 27×27），预览按高分辨率连续居中时
+   用户能把两层底部对齐得肉眼一致；固件把每层各自四舍五入到整数设备 px，两层取整方向不同就会
+   差 1 格（表上「日」掉下去）。这里把预览的盒子换成固件最终拿到的那个整数 rect（换算回画布坐标），
+   让编辑器里看到的落点 = 表上贴出来的落点。 */
+function rawCanvasBoxOf(info) {
+  const scale = Number(info.scale) > 0 ? Number(info.scale) : 1;
+  const m = info.boxMaster;
+  if (m && ["x", "y", "w", "h"].every((axis) => Number.isFinite(Number(m[axis])))) {
+    return {
+      x: Number(m.x) * scale,
+      y: Number(m.y) * scale,
+      w: Math.max(0, Number(m.w) * scale),
+      h: Math.max(0, Number(m.h) * scale),
+    };
+  }
+  return info.boxPx;
+}
+
+function dateTargetFrameCell(info, { labelRole = "", k }) {
+  let cellW = 0;
+  let cellH = 0;
+  const entry = officialEntryOf(info);
+  if (entry && (labelRole ? entry.kind === labelRole : entry.kind === "digits")) {
+    const cell = officialCell(info, entry);
+    cellW = cell.w;
+    cellH = cell.h;
+  }
+  if (!(cellW > 0) || !(cellH > 0)) {
+    const firmware = info.firmwareFonts instanceof Map ? info.firmwareFonts.get(String(info.component?.id || "")) : null;
+    if (firmware?.frames) {
+      const first = typeof firmware.frames.values === "function"
+        ? firmware.frames.values().next().value
+        : (Array.isArray(firmware.frames) ? firmware.frames[0] : firmware.frames[0]);
+      cellW = Number(firmware.cellW) || Number(first?.width) || 0;
+      cellH = Number(firmware.cellH) || Number(first?.height) || 0;
+    }
+  }
+  if (!(cellW > 0) || !(cellH > 0)) {
+    /* App 引擎的随包字模在绘制时按 firmwareCellLayout 现场栅格（同样按字号得固定格）。 */
+    const style = { ...DEFAULT_TEXT_STYLE, ...(info.style || {}) };
+    const face = faceFromStyle(style);
+    if (!face.fontSize) return null;
+    if (labelRole) return null; /* 自建标签走 paintDateLabels，另行处理 */
+    const scale = Number(info.scale) > 0 ? Number(info.scale) : 1;
+    const cell = fixedMetricDigitCanvasForStyle(style, face.fontSize, requestedFamilyOf(style), {}, scale);
+    cellW = Number(cell?.width) || 0;
+    cellH = Number(cell?.height) || 0;
+  }
+  if (!(cellW > 0) || !(cellH > 0)) return null;
+  return { fw: Math.max(1, Math.round(cellW * k)), fh: Math.max(1, Math.round(cellH * k)) };
+}
+
+function quantizedDateInfo(info, { digits = 1, labelRole = "", box = null, deviceBox = null, authoringBox = null } = {}) {
+  const targetScreen = Number(info.targetScreen) || 0;
+  if (!(targetScreen > 0)) return info;
+  const scale = Number(info.scale) > 0 ? Number(info.scale) : 1;
+  const masterWidth = Number(info.master?.width) || 800;
+  const canvasWidth = masterWidth * scale;
+  if (!(canvasWidth > 0)) return info;
+  const k = targetScreen / canvasWidth; /* 画布 px → 设备 px */
+  const cell = dateTargetFrameCell(info, { labelRole, k });
+  if (!cell) return info;
+  let rect = null;
+  /* FX-2784：优先用**目标屏 ParityScene 盒**（与编译 buildCorosConfig 同一个 scene@target），
+     再用同一串 roundBack/取整运算得 rect —— 预览和固件逐像素一致；没有设备盒时退回按画布盒换算。 */
+  let box800 = null;
+  if (authoringBox && ["x", "y", "w", "h"].every((axis) => Number.isFinite(Number(authoringBox[axis])))) {
+    box800 = authoringBox;
+  } else {
+    const sceneBox = deviceBox || info.deviceBox || null;
+    if (sceneBox && ["x", "y", "w", "h"].every((axis) => Number.isFinite(Number(sceneBox[axis])))) {
+      box800 = boxDeviceToAuthoring800(sceneBox, targetScreen);
+    }
+  }
+  if (box800) {
+    rect = deviceFrameRectPxFromAuthoringBox(
+      box800, cell.fw, cell.fh, targetScreen,
+      info.style?.align, info.style?.alignV, digits,
+    );
+  }
+  if (!rect) {
+    const src = box || rawCanvasBoxOf(info);
+    const boxTarget = { x: src.x * k, y: src.y * k, w: src.w * k, h: src.h * k };
+    rect = deviceFrameRectPx(
+      boxTarget, cell.fw, cell.fh, targetScreen,
+      info.style?.align, info.style?.alignV, digits,
+    );
+  }
+  if (!rect) return info;
+  const inv = 1 / k;
+  return {
+    ...info,
+    boxPx: {
+      x: rect.x0 * inv,
+      y: rect.y0 * inv,
+      w: (rect.x1 - rect.x0) * inv,
+      h: (rect.y1 - rect.y0) * inv,
+    },
+    dateDeviceRect: rect,
+  };
 }
 
 function paintFirmwareDigits(ctx, info, text, { slots = [...String(text)].length, colonAt = -1, suffix = "", suffixAt = "box", effectsExpand = false } = {}) {
@@ -1620,7 +1729,12 @@ export const RENDER_PAINTERS = {
       const lang = String(b.language || DEFAULT_DATE_LANGUAGE);
       const roleName = part === "weekday" ? "week" : "month";
       /* FX-1192：官方字体是用户挑的另一套字形，优先于源模板。 */
-      const official = paintOfficialLabel(ctx, info, text, roleName);
+      /* FX-2784：标签 rect 同样按目标屏整数像素落点。 */
+      const entry = officialEntryOf(info);
+      const labelInfo = entry && entry.kind === roleName
+        ? quantizedDateInfo(info, { labelRole: roleName, digits: 1 })
+        : info;
+      const official = paintOfficialLabel(ctx, labelInfo, text, roleName);
       if (official) return official;
       if (officialRefOf(info)) warnOfficialUnavailable(info);
       const painted = paintTemplateLabel(ctx, info, text, part === "weekday" ? `week_${lang}` : `month_${lang}`);
@@ -1630,15 +1744,24 @@ export const RENDER_PAINTERS = {
     if (!part || part === "monthDay") {
       /* 发布端把 monthDay 拆成 month + day 两个半盒；预览也按半盒画，不能画成一整串 "03/14"。 */
       const [monthText, dayText] = text.split("/");
-      const half = info.boxPx.w / 2;
-      const left = { ...info, boxPx: { ...info.boxPx, w: half } };
-      const right = { ...info, boxPx: { ...info.boxPx, x: info.boxPx.x + half, w: half } };
+      /* FX-2784：两个半盒各自按设备像素 rect 落点（与编译 addDatePart("month"/"day") 同口径）。 */
+      const dev = info.deviceBox && ["x", "y", "w", "h"].every((axis) => Number.isFinite(Number(info.deviceBox[axis]))) ? info.deviceBox : null;
+      const ts = Number(info.targetScreen) || 0;
+      const devBox800 = dev && ts > 0 ? boxDeviceToAuthoring800(dev, ts) : null;
+      const devHalf = devBox800 ? Math.max(1, (Number(devBox800.w) || 0) / 2) : 0;
+      const left = devBox800
+        ? quantizedDateInfo(info, { digits: 2, authoringBox: { ...devBox800, w: devHalf } })
+        : quantizedDateInfo(info, { digits: 2, box: (() => { const rawBox = rawCanvasBoxOf(info); return { ...rawBox, w: rawBox.w / 2 }; })() });
+      const right = devBox800
+        ? quantizedDateInfo(info, { digits: 2, authoringBox: { ...devBox800, x: (Number(devBox800.x) || 0) + devHalf, w: devHalf } })
+        : quantizedDateInfo(info, { digits: 2, box: (() => { const rawBox = rawCanvasBoxOf(info); return { ...rawBox, x: rawBox.x + rawBox.w / 2, w: rawBox.w / 2 }; })() });
       const a = paintFirmwareDigits(ctx, left, String(monthText || "").replace(/[^\d]/g, ""), { slots: 2 });
       const c = paintFirmwareDigits(ctx, right, String(dayText || "").replace(/[^\d]/g, ""), { slots: 2 });
       return { paint: { x: a.paint.x, y: a.paint.y, w: c.paint.x + c.paint.w - a.paint.x, h: Math.max(a.paint.h, c.paint.h) } };
     }
     const digits = text.replace(/[^\d]/g, "");
-    return paintFirmwareDigits(ctx, info, digits, { slots: digits.length });
+    /* FX-2784：单月/单日同样按目标屏整数像素 rect 落点。 */
+    return paintFirmwareDigits(ctx, quantizedDateInfo(info, { digits: 2 }), digits, { slots: digits.length });
   },
 
   text(ctx, info) {

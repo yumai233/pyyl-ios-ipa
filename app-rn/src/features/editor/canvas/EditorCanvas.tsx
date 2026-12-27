@@ -462,6 +462,12 @@ function CornerHandle({
   sy: 1 | -1;
   gate?: {value: number};
 }) {
+  /* FX-2783：把手触摸区必须沿角点**向外**推，绝不能盖住元素内部。
+     以前 44×44 的触摸区以角点为中心，小图标（约 40dp）四个角一铺就把整个元素盖满：
+     用户以为在「拖动」，实际每次都命中角上的缩放手势 ⇒ 图标随手指忽大忽小，
+     甚至被误拉成 0.39 屏宽的巨大控件槽图标（大迫杰 152px 心率图标即此原因）。
+     视觉圆点仍贴在选框角点上；只有触摸区向外偏 18dp（内缘仅探入选框角内 4dp），
+     元素内部留给 move/pan 手势。 */
   const style = useAnimatedStyle(() => {
     const f = metrics.value;
     const lx = sx * f.w / 2;
@@ -473,15 +479,33 @@ function CornerHandle({
     const cy = f.cy + lx * sin + ly * cos;
     return {
       opacity: gate ? gate.value : 1,
-      transform: [{translateX: cx - 22}, {translateY: cy - 22}],
+      transform: [{translateX: cx - 6}, {translateY: cy - 6}],
+    };
+  });
+  const touchStyle = useAnimatedStyle(() => {
+    const f = metrics.value;
+    const HANDLE_TOUCH_OUTWARD = 18;
+    const lx = sx * (f.w / 2 + HANDLE_TOUCH_OUTWARD);
+    const ly = sy * (f.h / 2 + HANDLE_TOUCH_OUTWARD);
+    const rad = f.deg * Math.PI / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const tx = f.cx + lx * cos - ly * sin;
+    const ty = f.cy + lx * sin + ly * cos;
+    return {
+      opacity: gate ? gate.value : 1,
+      transform: [{translateX: tx - 22}, {translateY: ty - 22}],
     };
   });
   return (
-    <GestureDetector gesture={gesture}>
-      <Animated.View style={[styles.handleTouch, style]}>
+    <>
+      <Animated.View pointerEvents="none" style={[styles.handleDot, style]}>
         <View style={styles.handle} />
       </Animated.View>
-    </GestureDetector>
+      <GestureDetector gesture={gesture}>
+        <Animated.View collapsable={false} style={[styles.handleTouch, touchStyle]} />
+      </GestureDetector>
+    </>
   );
 }
 
@@ -2073,6 +2097,14 @@ const styles = StyleSheet.create({
   edgeV: {position: 'absolute', left: 0, top: 0, width: 1.5, height: 1, backgroundColor: colors.accent},
   guideV: {position: 'absolute', left: 0, top: 0, width: 2, backgroundColor: colors.accent, zIndex: 100002},
   guideH: {position: 'absolute', left: 0, top: 0, height: 2, backgroundColor: colors.accent, zIndex: 100002},
+  handleDot: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    width: 12,
+    height: 12,
+    zIndex: 100001,
+  },
   handleTouch: {
     position: 'absolute',
     left: 0,

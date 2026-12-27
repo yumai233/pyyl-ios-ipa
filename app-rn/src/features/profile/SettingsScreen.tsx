@@ -1,6 +1,6 @@
 import {PageHeader} from '../../ui/PageHeader';
-import React, {useCallback, useEffect, useState} from 'react';
-import {Alert, BackHandler, Clipboard, Image, ScrollView, Share, StyleSheet, Switch, View} from 'react-native';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
+import {Alert, BackHandler, Clipboard, Image, ScrollView, StyleSheet, Switch, View} from 'react-native';
 import {launchImageLibrary} from 'react-native-image-picker';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
@@ -27,6 +27,8 @@ import {getRecorderState, setRecordModeEnabled, subscribeRecorder} from '../../a
 import {useSyncExternalStore} from 'react';
 import {getStartupCrash, primeCrashNotice, type CrashEntry} from '../../app/crashLog';
 import {WechatJumpTestScreen} from './WechatJumpTestScreen';
+import {canEnterDeveloperMode, recordDevTap, type DevTapState} from './devGesture';
+import {shareFullDiagnostics} from '../../app/diagnostics/share';
 
 const LICENSE_TEXT =
   '引力表盘包含并改编自开源组件：CorosLink（C-LINK）表盘编译 / 渲染 / BIN-ZIP 解析逻辑，以及 React Native、Hermes 等依赖。相关版权与许可归各自作者所有；本项目自有代码、品牌与用户作品版权归各自权利人所有。用户作品保留作者归属与原始版权信息。';
@@ -132,8 +134,14 @@ export function SettingsScreen({version}: {version: string}) {
     return () => sub.remove();
   }, [wechatTestOpen]);
 
-  /* 开发者模式：正式包也可用，长按「版本」这一行直接进入（普通用户不会误触）。 */
-  const onVersionLongPress = useCallback(() => {
+  /* 隐藏开发者入口：点「关于」标题至少 5 下，再长按「关于」才进入（不再挂在版本号那一行）。 */
+  const aboutTapRef = useRef<DevTapState>({count: 0, lastTapAt: 0});
+  const onAboutTap = useCallback(() => {
+    aboutTapRef.current = recordDevTap(aboutTapRef.current, Date.now());
+  }, []);
+  const onAboutLongPress = useCallback(() => {
+    if (!canEnterDeveloperMode(aboutTapRef.current, Date.now())) return;
+    aboutTapRef.current = {count: 0, lastTapAt: 0};
     setDevOpen(true);
     toast.show('开发者模式已开启', 'ok');
   }, [toast]);
@@ -418,16 +426,11 @@ export function SettingsScreen({version}: {version: string}) {
                 variant="secondary"
                 size="small"
                 onPress={() => {
-                  const payload = [
-                    `类型：${crash.kind}`,
-                    `时间：${crash.at}`,
-                    crash.route ? `页面：${crash.route}` : '',
-                    `信息：${crash.message}`,
-                    crash.stack ? `堆栈：\n${crash.stack}` : '',
-                  ]
-                    .filter(Boolean)
-                    .join('\n');
-                  void Share.share({title: '引力表盘运行记录', message: payload}).catch(() => {});
+                  void shareFullDiagnostics('crash-card').then(result => {
+                    if (!result.ok) {
+                      Alert.alert('分享没打开', `系统分享面板没有响应。日志文件保存在：\n${result.path || '本机诊断目录'}\n可以再点一次重试。`);
+                    }
+                  });
                 }}
               />
             </View>
@@ -475,24 +478,20 @@ export function SettingsScreen({version}: {version: string}) {
         <View style={styles.gap} />
 
         <View style={styles.card}>
-          <Text variant="caption" weight="600" style={styles.cardTitle}>
-            关于
-          </Text>
-          <Row label="应用" value="引力表盘" />
-          {/* 长按版本号进入开发者模式（正式包同样可用，界面不出现入口提示）。 */}
           <Pressable
-            onPress={() => {}}
-            onLongPress={onVersionLongPress}
+            onPress={onAboutTap}
+            onLongPress={onAboutLongPress}
             delayLongPress={450}
-            scaleTo={0.98}
-            style={styles.row}
-            accessibilityLabel="版本号"
-            accessibilityHint="长按进入开发者模式">
-            <Text variant="caption" color="muted">
-              版本
+            hitSlop={8}
+            style={styles.aboutTitlePressable}
+            accessibilityLabel="关于"
+            accessibilityHint="点击五次后长按进入开发者模式">
+            <Text variant="caption" weight="600">
+              关于
             </Text>
-            <Text variant="caption">{version}</Text>
           </Pressable>
+          <Row label="应用" value="引力表盘" />
+          <Row label="版本" value={version} />
 
           <View style={styles.freeBox}>
             <Text variant="secondary" weight="700" style={styles.freeTitle}>
@@ -573,6 +572,7 @@ const styles = StyleSheet.create({
   body: {padding: space.screenPadding, gap: space.m},
   card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line},
   cardTitle: {marginBottom: space.m},
+  aboutTitlePressable: {alignSelf: 'flex-start', paddingVertical: 2, marginBottom: space.m},
   linkRow: {
     flexDirection: 'row',
     alignItems: 'center',

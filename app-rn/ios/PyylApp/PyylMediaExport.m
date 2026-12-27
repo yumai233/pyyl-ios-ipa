@@ -8,8 +8,12 @@
 #import "PyylMediaExport.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <zlib.h>
+#import <sys/utsname.h>
+#import <SystemConfiguration/SystemConfiguration.h>
 @import Photos;
 @import UIKit;
+@import CoreLocation;
+@import CoreBluetooth;
 
 @implementation PyylMediaExport
 
@@ -135,10 +139,149 @@ RCT_EXPORT_METHOD(saveFile:(NSString *)sourcePath
 
 #pragma mark - 开发者模式「记录模式」：分享录屏日志文件
 
+static NSString *PyylMachineIdentifier(void)
+{
+  struct utsname info;
+  if (uname(&info) != 0) return @"";
+  return [NSString stringWithCString:info.machine encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+static NSString *PyylAuthLabel(CLAuthorizationStatus status)
+{
+  switch (status) {
+    case kCLAuthorizationStatusAuthorizedWhenInUse: return @"when_in_use";
+    case kCLAuthorizationStatusAuthorizedAlways: return @"always";
+    case kCLAuthorizationStatusDenied: return @"denied";
+    case kCLAuthorizationStatusRestricted: return @"restricted";
+    case kCLAuthorizationStatusNotDetermined: return @"not_determined";
+    default: return @"unknown";
+  }
+}
+
+/** 完整设备诊断信息（本机只读，不联网，不主动触发权限弹窗）。 */
+RCT_EXPORT_METHOD(deviceInfo:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+{
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @try {
+      NSMutableDictionary *root = [NSMutableDictionary dictionary];
+      root[@"platform"] = @"ios";
+      root[@"capturedAt"] = @((long long)([[NSDate date] timeIntervalSince1970] * 1000));
+
+      UIDevice *dev = UIDevice.currentDevice;
+      NSDictionary *info = NSBundle.mainBundle.infoDictionary ?: @{};
+      NSBundle *bundle = NSBundle.mainBundle;
+
+      NSMutableDictionary *device = [NSMutableDictionary dictionary];
+      device[@"name"] = dev.name ?: @"";
+      device[@"model"] = dev.model ?: @"";
+      device[@"localizedModel"] = dev.localizedModel ?: @"";
+      device[@"systemName"] = dev.systemName ?: @"";
+      device[@"systemVersion"] = dev.systemVersion ?: @"";
+      device[@"machine"] = PyylMachineIdentifier();
+      device[@"idiom"] = dev.userInterfaceIdiom == UIUserInterfaceIdiomPad ? @"pad" : (dev.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? @"phone" : @"other");
+      device[@"locale"] = NSLocale.currentLocale.localeIdentifier ?: @"";
+      device[@"preferredLanguages"] = [NSLocale preferredLanguages] ?: @[];
+      device[@"timezone"] = NSTimeZone.localTimeZone.name ?: @"";
+      NSString *timeTemplate = [NSDateFormatter dateFormatFromTemplate:@"j" options:0 locale:NSLocale.currentLocale] ?: @"";
+      device[@"is24Hour"] = @([timeTemplate rangeOfString:@"H"].location != NSNotFound || [timeTemplate rangeOfString:@"k"].location != NSNotFound);
+      root[@"device"] = device;
+
+      NSMutableDictionary *app = [NSMutableDictionary dictionary];
+      app[@"bundleId"] = bundle.bundleIdentifier ?: @"";
+      app[@"versionName"] = info[@"CFBundleShortVersionString"] ?: @"";
+      app[@"buildNumber"] = info[@"CFBundleVersion"] ?: @"";
+      root[@"app"] = app;
+
+      UIScreen *screen = UIScreen.mainScreen;
+      NSMutableDictionary *display = [NSMutableDictionary dictionary];
+      display[@"boundsWidth"] = @(screen.bounds.size.width);
+      display[@"boundsHeight"] = @(screen.bounds.size.height);
+      display[@"nativeWidth"] = @(screen.nativeBounds.size.width);
+      display[@"nativeHeight"] = @(screen.nativeBounds.size.height);
+      display[@"scale"] = @(screen.scale);
+      display[@"nativeScale"] = @(screen.nativeScale);
+      display[@"brightness"] = @(screen.brightness);
+      root[@"display"] = display;
+
+      NSMutableDictionary *battery = [NSMutableDictionary dictionary];
+      BOOL prevMonitoring = dev.batteryMonitoringEnabled;
+      dev.batteryMonitoringEnabled = YES;
+      float level = dev.batteryLevel;
+      UIDeviceBatteryState bstate = dev.batteryState;
+      dev.batteryMonitoringEnabled = prevMonitoring;
+      battery[@"level"] = @(level);
+      battery[@"levelPct"] = level >= 0 ? @((int)round(level * 100.0)) : @(-1);
+      battery[@"state"] = bstate == UIDeviceBatteryStateCharging ? @"charging" : (bstate == UIDeviceBatteryStateFull ? @"full" : (bstate == UIDeviceBatteryStateUnplugged ? @"unplugged" : @"unknown"));
+      battery[@"lowPowerMode"] = @(NSProcessInfo.processInfo.lowPowerModeEnabled);
+      battery[@"thermalState"] = @(NSProcessInfo.processInfo.thermalState);
+      root[@"battery"] = battery;
+
+      NSMutableDictionary *memory = [NSMutableDictionary dictionary];
+      memory[@"physicalMemoryMb"] = @(NSProcessInfo.processInfo.physicalMemory / (1024ULL * 1024ULL));
+      memory[@"processorCount"] = @(NSProcessInfo.processInfo.processorCount);
+      memory[@"activeProcessorCount"] = @(NSProcessInfo.processInfo.activeProcessorCount);
+      memory[@"systemUptimeSec"] = @(NSProcessInfo.processInfo.systemUptime);
+      memory[@"osVersionString"] = NSProcessInfo.processInfo.operatingSystemVersionString ?: @"";
+      root[@"memory"] = memory;
+
+      NSMutableDictionary *storage = [NSMutableDictionary dictionary];
+      NSDictionary *fs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:NSHomeDirectory() error:nil];
+      if (fs) {
+        NSNumber *total = fs[NSFileSystemSize];
+        NSNumber *freeBytes = fs[NSFileSystemFreeSize];
+        if (total) storage[@"totalMb"] = @([total unsignedLongLongValue] / (1024ULL * 1024ULL));
+        if (freeBytes) storage[@"freeMb"] = @([freeBytes unsignedLongLongValue] / (1024ULL * 1024ULL));
+      }
+      root[@"storage"] = storage;
+
+      NSMutableDictionary *privacy = [NSMutableDictionary dictionary];
+      privacy[@"locationServicesEnabled"] = @([CLLocationManager locationServicesEnabled]);
+      privacy[@"locationAuthorization"] = PyylAuthLabel([CLLocationManager authorizationStatus]);
+      CBManagerAuthorization ba = [CBCentralManager authorization];
+      privacy[@"bluetoothAuthorization"] = ba == CBManagerAuthorizationAllowedAlways ? @"allowed" :
+        (ba == CBManagerAuthorizationDenied ? @"denied" : (ba == CBManagerAuthorizationRestricted ? @"restricted" : @"not_determined"));
+      root[@"permissions"] = privacy;
+
+      NSMutableDictionary *network = [NSMutableDictionary dictionary];
+      SCNetworkReachabilityRef reach = SCNetworkReachabilityCreateWithName(kCFAllocatorDefault, "www.baidu.com");
+      if (reach) {
+        SCNetworkReachabilityFlags flags = 0;
+        BOOL ok = SCNetworkReachabilityGetFlags(reach, &flags);
+        BOOL reachable = ok && (flags & kSCNetworkFlagsReachable) && !(flags & kSCNetworkFlagsConnectionRequired);
+        BOOL isWWAN = (flags & kSCNetworkReachabilityFlagsIsWWAN) != 0;
+        network[@"reachable"] = @(reachable);
+        network[@"connectionRequired"] = @((flags & kSCNetworkFlagsConnectionRequired) != 0);
+        network[@"typeLabel"] = reachable ? (isWWAN ? @"蜂窝移动网络" : @"WiFi/有线") : @"无网络";
+        CFRelease(reach);
+      } else {
+        network[@"typeLabel"] = @"未知";
+      }
+      root[@"network"] = network;
+
+      UIApplication *ui = UIApplication.sharedApplication;
+      NSMutableDictionary *apps = [NSMutableDictionary dictionary];
+      BOOL corosOpen = [ui canOpenURL:[NSURL URLWithString:@"coros://"]];
+      apps[@"iosCorosSchemeOpenable"] = @(corosOpen);
+      apps[@"corosInstalled"] = @"unknown";
+      apps[@"note"] = @"iOS 不允许读取已安装 App 列表；corosSchemeOpenable 仅表示能打开 coros://，不代表一定安装了高驰 App";
+      apps[@"wechatOpenable"] = @([ui canOpenURL:[NSURL URLWithString:@"weixin://"]]);
+      apps[@"douyinOpenable"] = @([ui canOpenURL:[NSURL URLWithString:@"snssdk1128://"]]);
+      root[@"apps"] = apps;
+
+      resolve(root);
+    } @catch (NSException *ex) {
+      reject(@"DEVICE_INFO_FAILED", [NSString stringWithFormat:@"读取设备诊断信息失败：%@", ex.reason ?: @"未知错误"], nil);
+    }
+  });
+}
+
 RCT_EXPORT_METHOD(shareFile:(NSString *)sourcePath
+                  displayName:(NSString *)displayName
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 {
+  (void)displayName;
   dispatch_async(dispatch_get_main_queue(), ^{
     NSString *path = [sourcePath stringByReplacingOccurrencesOfString:@"file://" withString:@""];
     if (!path.length || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {

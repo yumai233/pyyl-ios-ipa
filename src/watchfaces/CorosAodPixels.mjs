@@ -52,6 +52,44 @@ export function keyOutBlack(rgba, threshold = AOD_BLACK_KEY_THRESHOLD) {
   return changed;
 }
 
+/**
+ * FX-2782：息屏背景图（AOD 背景）生成后统一「黑底归零」。
+ *
+ * 固件 AOD 通道会把「非纯黑」的像素都当作点亮：正常息屏里 RGB≈6 的暗底几乎看不见，
+ * 但睡眠模式把点亮像素统一染成黄色后，整张近黑暗底会变成「整屏发黄」（站长实测：
+ * 同一个表盘只换了带 `#060606` 暗底的息屏背景图，睡眠模式整个圆都变黄）。
+ * 官方 AOD 背景（556 份归档实测）都是透明或纯 `(0,0,0)` 底，只有图案本身非黑。
+ *
+ * 处理规则：RGB 三通道都 < threshold 的像素 ⇒ RGBA 全归 0（硬边、不做羽化）；
+ * 已经 alpha=0 的像素也把 RGB 归 0，避免固件按 RGB 判断点亮。
+ * 只用于 AOD 背景，不要拿去处理亮屏背景或普通素材。
+ * @param {Buffer|Uint8Array} raw PNG 字节
+ * @param {number} [threshold]
+ * @returns {Buffer|Uint8Array} 处理后的 PNG 字节（解不开时原样返回）
+ */
+export function keyAodBackgroundPng(raw, threshold = AOD_BLACK_KEY_THRESHOLD) {
+  const decoded = decodePng(Buffer.from(raw || []));
+  if (!decoded) return raw;
+  const { width, height, rgba } = decoded;
+  if (!rgba?.length) return raw;
+  const t = Math.max(1, Math.min(254, Math.round(threshold)));
+  let changed = false;
+  for (let i = 0; i < rgba.length; i += 4) {
+    if (rgba[i + 3] === 0) {
+      if (rgba[i] || rgba[i + 1] || rgba[i + 2]) {
+        rgba[i] = 0; rgba[i + 1] = 0; rgba[i + 2] = 0;
+        changed = true;
+      }
+      continue;
+    }
+    if (Math.max(rgba[i], rgba[i + 1], rgba[i + 2]) < t) {
+      rgba[i] = 0; rgba[i + 1] = 0; rgba[i + 2] = 0; rgba[i + 3] = 0;
+      changed = true;
+    }
+  }
+  return changed ? encodePngRgba(rgba, width, height) : raw;
+}
+
 const AOD_EDGE_DITHER_4X4 = [
   0, 8, 2, 10,
   12, 4, 14, 6,

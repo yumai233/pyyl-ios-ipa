@@ -1,7 +1,8 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {StyleSheet, View} from 'react-native';
+import {isAndroid} from '../../design/platform';
 import {WebView} from 'react-native-webview';
-import {handleEngineMessage, markEngineReady, registerEngineInject, setEngineReloadHandler} from './client';
+import {bootEngineInPage, handleEngineMessage, markEngineReady, registerEngineInject, setEngineReloadHandler} from './client';
 import {subscribeEngineHost} from './mount';
 
 /**
@@ -24,13 +25,31 @@ export function EngineHost() {
      旧实例已经死掉；必须换 key 重新挂载，否则后续编译/安装一直等不到 ready。 */
   const [epoch, setEpoch] = useState(0);
   /* 延迟到第一次真正挂载时才 require 1.7MB 的本地引擎 HTML，首页冷启动不解析它。
-     缓存同一份 source 对象，避免普通重渲染触发 WebView 重新加载。 */
-  const localSource = useRef<{html: string; baseUrl: string} | null>(null);
+     缓存同一份 source 对象，避免普通重渲染触发 WebView 重新加载。
+     2026-12-26 Android 修复：loadDataWithBaseURL 传 >1MB HTML 会撞 Binder 上限导致引擎永远不加载
+     （用户看到「引擎舱还在加载，请稍后再试」）。Android 改为极小壳 HTML + onLoadEnd 后分块注入
+     bundle/runtime；iOS 的 WKWebView loadHTMLString 没有该限制，继续用内联 ENGINE_HTML。 */
+  const localSource = useRef<{
+    html: string;
+    baseUrl: string;
+    boot?: {bundle: string; runtime: string};
+  } | null>(null);
+  const bootedEpochRef = useRef(-1);
   const getLocalEngineSource = useCallback(() => {
     if (!localSource.current) {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const {ENGINE_HTML} = require('./engine-inline.generated') as typeof import('./engine-inline.generated');
-      localSource.current = {html: ENGINE_HTML, baseUrl: ENGINE_BASE_URL};
+      if (isAndroid) {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const {ENGINE_SHELL_HTML, ENGINE_BUNDLE_JS, ENGINE_RUNTIME_JS} = require('./engine-boot.generated') as typeof import('./engine-boot.generated');
+        localSource.current = {
+          html: ENGINE_SHELL_HTML,
+          baseUrl: ENGINE_BASE_URL,
+          boot: {bundle: ENGINE_BUNDLE_JS, runtime: ENGINE_RUNTIME_JS},
+        };
+      } else {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const {ENGINE_HTML} = require('./engine-inline.generated') as typeof import('./engine-inline.generated');
+        localSource.current = {html: ENGINE_HTML, baseUrl: ENGINE_BASE_URL};
+      }
     }
     return localSource.current;
   }, []);
@@ -80,6 +99,11 @@ export function EngineHost() {
           onMessage={onMessage}
           onLoadEnd={() => {
             registerEngineInject(js => ref.current?.injectJavaScript(js));
+            const src = localSource.current;
+            if (src?.boot && ref.current && bootedEpochRef.current !== epoch) {
+              bootedEpochRef.current = epoch;
+              bootEngineInPage(js => ref.current?.injectJavaScript(js), src.boot.bundle, src.boot.runtime);
+            }
             /* 不在这里 markReady：页面脚本可能还没跑完；等引擎页自己 post({type:'ready'})。
                FX-2237h：callEngine 会 waitForEngineReady，早到的渲染请求会排队而不是失败。 */
           }}

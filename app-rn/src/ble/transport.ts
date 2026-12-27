@@ -21,6 +21,7 @@ import {
   CHAR_CONTROL_WRITE,
   CHAR_DEVICE_NAME,
   CHAR_MODEL_NUMBER,
+  COROS_EPOCH,
   FILE_INDEX,
   MessageDecoder,
   frameMessage,
@@ -200,6 +201,20 @@ export class BleTransport {
   /** 同一时刻只允许一次认证 / 一次手表操作（Link `exclusively` + 去重任务同口径）。 */
   private authPromise: Promise<void> | null = null;
   private opChain: Promise<unknown> = Promise.resolve();
+  /** FX-2775：后台切走时只有「没有认证/读写在进行」才安全断开蓝牙，避免打断装表。 */
+  private activeOps = 0;
+  get busy(): boolean {
+    return this.activeOps > 0 || this.authPromise !== null;
+  }
+  /** 诊断用：读取已有 BLE 管理器的电源状态；未初始化时返回 unknown（不主动创建，避免触发系统蓝牙授权弹窗）。 */
+  async getManagerState(): Promise<string> {
+    if (!this.manager) return 'unknown(not_initialized)';
+    try {
+      return String(await this.manager.state());
+    } catch {
+      return 'unknown(error)';
+    }
+  }
   /** 2026-12-18：最近一次申请「高连接优先级」的结果（high / failed / unknown），埋点用。 */
   private linkPriority: 'high' | 'failed' | 'unknown' = 'unknown';
   /**
@@ -226,7 +241,10 @@ export class BleTransport {
 
   /** 所有会读写手表通知/槽位/块的操作都排队执行（对齐 Link `WatchSession.exclusively`）。 */
   private exclusive<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.opChain.then(work, work);
+    this.activeOps += 1;
+    const run = this.opChain.then(work, work).finally(() => {
+      this.activeOps = Math.max(0, this.activeOps - 1);
+    });
     this.opChain = run.then(() => undefined, () => undefined);
     return run;
   }
@@ -404,7 +422,7 @@ export class BleTransport {
     this.stopScan();
     this.connectingId = id;
     try {
-      const device = await this.mgr().connectToDevice(id, {timeout: 15000});
+      const device = await this.mgr().connectToDevice(id, {timeout: 60000});
       if (this.connectingId !== id) {
         await this.mgr().cancelDeviceConnection(id).catch(() => {});
         this.connectingId = null;
@@ -635,12 +653,12 @@ export class BleTransport {
   }
 
   /** 单次原生写（不重试）；定时器成功/失败都清理，避免上千帧留下几千个悬空定时器。 */
-  private startWrite(char: string, service: string, data: Uint8Array): Promise<void> {
+  private startWrite(char: string, service: string, data: Uint8Array, timeoutMs = WRITE_TIMEOUT_MS): Promise<void> {
     if (!this.device) return Promise.reject(new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。'));
     const write = this.device.writeCharacteristicWithoutResponseForService(service, char, encodeBase64(data));
     let timer: ReturnType<typeof setTimeout> | null = null;
     const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('蓝牙写入没有回应')), WRITE_TIMEOUT_MS);
+      timer = setTimeout(() => reject(new Error('蓝牙写入没有回应')), Math.max(1, timeoutMs));
     });
     return Promise.race([write, timeout]).then(
       () => { if (timer) clearTimeout(timer); },
@@ -721,27 +739,42 @@ export class BleTransport {
   }
 
   /* ---------------- 控制通道 ---------------- */
+  /**
+   * FX-2778（照 C-LINK native/ble/src/worker.rs `exchange()/control_exchange()`）：
+   *   · 整次请求共用同一个 15s deadline（写帧也在这个预算里）；
+   *   · 控制帧逐帧只写一次，失败立即报错，绝不自动重发 —— 重发会把手表已经处理的
+   *     0xA5 初始包/签名包再写一遍，产生第二个 challenge 或第二个最终应答；前一个迟到时
+   *     会被当成本次结果（status 5 → 误报「需要更新账号密钥 / 没有保存密钥」）；
+   *   · 收帧只认 opcode 相同的控制通知（MessageDecoder.push 自动忽略其它 opcode）。
+   */
   async controlExchange(payload: Uint8Array, opcode: number, maximum = 20, timeoutMs = 15000): Promise<Uint8Array | null> {
     if (!this.device) throw new BleTransportError('BLE_NOT_CONNECTED', '手表已断开。');
     const frameMax = Math.max(3, Math.min(maximum, this.maxWriteBytes));
     const frames = frameMessage(opcode, payload, frameMax);
+    const deadline = Date.now() + timeoutMs;
     this.queue = [];
-    /* 2026-12-18（提速，对齐 C-LINK native/ble/src/worker.rs:620 `write()`）：
-       参考实现是一次 for 循环连续写完全部控制帧、**帧间没有任何 sleep**；我们原来每帧 sleep(30ms)。
-       装一块 4KB 要发一次块头（20 字节模式下 1 帧），298 块累计就是 9 秒左右纯等待。 */
     for (const frame of frames) {
-      await this.write(CHAR_CONTROL_WRITE, SERVICE_CONTROL, frame);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return null;
+      try {
+        await this.startWrite(CHAR_CONTROL_WRITE, SERVICE_CONTROL, frame, remaining);
+      } catch (e) {
+        throw new BleTransportError(
+          'BLE_WRITE_FAILED',
+          `往控制通道写入失败：${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
     }
     const decoder = new MessageDecoder(opcode, timeoutMs);
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const frame = await this.take(Math.max(1, deadline - Date.now()));
-      if (!frame) break;
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return null;
+      const frame = await this.take(remaining);
+      if (!frame) return null;
       const done = decoder.push(frame);
       if (done === false) return null;
       if (done) return done;
     }
-    return null;
   }
 
   /** 2026-12-18（提速）：连接优先级在认证/读槽位这些 GATT 往返里会被部分机型打回默认（Balanced）。
@@ -1253,17 +1286,17 @@ function ackProblem(ack: Uint8Array): string {
 }
 
 /**
- * bindProfile 之后补「当前完整 Unix 秒」（SystemBind 0xA5 初始包）。
+ * bindProfile 之后补「当前时间」（SystemBind 0xA5 初始包）。
  *
- * FX-2720（对齐官方 App / CorosLink）：官方 `CorosAccountAuth.initialPayload` 写的是
- * `System.currentTimeMillis() / 1000` 完整 Unix 秒；CorosLink 0.1.76 `initialPayload`
- * 同样是 `writeUInt32LE(floor(Date.now()/1000), 5)`。C-LINK 的「Unix 减 2014 基准」
- * 只属于另一条协议（0x8C SYNC_TIME 的 `encodeSyncTime`，在 protocol.ts 单独保留
- * COROS 2014 基准），不能混到这 17 字节里。
+ * FX-2778（完全对齐 C-LINK 0.2.0 `SystemBind.initialPayload`）：写
+ * `Math.floor(Date.now()/1000) - COROS_EPOCH(1388534400)`，而不是完整 Unix 秒。
+ * 手表把这 4 字节当时间同步；完整 Unix 秒会让表把时间当成 2040 年（FX-2237w 实测会
+ * 触发 12/24 小时制异常），也可能让较老固件（PACE 2）直接拒绝这次 bind 并回非 challenge 应答。
+ * 与 0x8C SYNC_TIME 的 encodeSyncTime 现在是同一基准（COROS 2014）。
  */
 export function initialPayload(profile: Uint8Array): Uint8Array {
   const p = new Uint8Array(profile);
-  const t = Math.floor(Date.now() / 1000) >>> 0;
+  const t = (Math.floor(Date.now() / 1000) - COROS_EPOCH) >>> 0;
   p[5] = t & 0xff;
   p[6] = (t >>> 8) & 0xff;
   p[7] = (t >>> 16) & 0xff;

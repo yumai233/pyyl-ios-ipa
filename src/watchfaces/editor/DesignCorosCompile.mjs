@@ -71,6 +71,8 @@ import { hasEffects } from "./DesignRenderEffects.mjs";
 import { WATCH_LANGUAGE_NAMES } from "./WatchfaceLanguages.mjs";
 /* FX-1197：AOD 可以有自己的位置/字体/颜色 —— 编译 AOD 时必须走同一个合并口径。 */
 import { applyModeOverrides } from "./DesignModes.mjs";
+/* FX-2782：息屏背景图必须把近黑暗底归零（否则睡眠模式会整屏发黄）。 */
+import { keyAodBackgroundPng } from "../CorosAodPixels.mjs";
 /* FX-1273：三类层在编译前投影成组件（纯函数、幂等）。 */
 import { withProjectedLayers } from "./DesignLayerModel.mjs";
 /* FX-1343：配置图标覆盖层（负号）——编译与预览共用同一份计划。 */
@@ -465,6 +467,40 @@ export function fitStudioNumericRectBox(box, font, fontMetrics, screen, align = 
   return { ...box, x: nx, y: ny, w, h };
 }
 
+/* 2026-12-27：随包字库的 rect 必须与固件实际贴图尺寸一致，不能「只按编辑器盒子」直接写。
+   实测（最新草稿 未命名表盘.zip，390）：中文星期字模帧 123×40，编辑器盒子 86×52，
+   预览按自然尺寸居中画 115×40（允许溢出盒子）；固件拿到 86×52 的 rect 会把整张标签帧
+   等比压进 86 宽 ⇒ 星期只剩 0.70×，字变矮、上下边内缩，正是「表上比浏览器字小、位置差一点」。
+   日期数字/电量同理：电量 3 位需要 3×帧宽（17×3=51），编辑器盒子 44 宽不够就会压小。
+   规则：只处理随包生成的 studio\\ 字库；rect 收成与 `fitStudioNumericRectBox` 同一套帧格
+   —— 宽 = 帧宽 × 位数、高 = 帧高，锚点（left/right/hcenter、top/vcenter/bottom）沿用原盒子。
+   这样固件 1:1 贴帧，预览里「整组标签中心在盒心」的落点不变。 */
+export function fitStudioFontRectBox(box, fontValue, fontMetrics, screen, align = "center", alignV = "center", digits = 1) {
+  if (!box || !(fontMetrics instanceof Map)) return box;
+  const value = String(fontValue || "");
+  /* 只处理随包生成的 studio\f_* 字库；内置官方字库 studio\df_* 的 rect 继续走原盒子口径，
+     否则包侧按 config rect 渲染会和预览逐像素对不上（G43）。 */
+  if (!value.startsWith("studio\\f_")) return box;
+  const meter = fontMetrics.get(value);
+  const frameW = Number(meter?.w) || 0;
+  const frameH = Number(meter?.h) || 0;
+  if (!(frameW > 0) || !(frameH > 0)) return box;
+  const px = Number(screen) > 0 ? Number(screen) / 800 : 1;
+  if (!(px > 0)) return box;
+  const n = Math.max(1, Number(digits) || 1);
+  const w = (frameW / px) * n;
+  const h = frameH / px;
+  const x = Number(box.x) || 0;
+  const y = Number(box.y) || 0;
+  const bw = Math.max(0, Number(box.w) || 0);
+  const bh = Math.max(0, Number(box.h) || 0);
+  const a = align === "left" ? "left" : align === "right" ? "right" : "hcenter";
+  const v = alignV === "top" ? "top" : alignV === "bottom" ? "bottom" : "vcenter";
+  const nx = a === "left" ? x : a === "right" ? x + bw - w : x + (bw - w) / 2;
+  const ny = v === "top" ? y : v === "bottom" ? y + bh - h : y + (bh - h) / 2;
+  return { ...box, x: nx, y: ny, w, h };
+}
+
 /* FX-1337（方案 A）：太阳页跟随源模板直通时，只带这些 chart_* 键；
    几何值按「目标屏 / 源模板屏」缩放，图标/颜色/字体目录原样保留。 */
 const SUN_CHART_KEYS = [
@@ -741,6 +777,7 @@ function colorValue(style, factor = 1) {
 export function buildCorosConfig({
   design, screen, staticMode = false, mode = "normal", fonts = null, aodOpacity = null, fontMetrics = null, templateFonts = null, fontPad = null, baseStudioDirs = null,
   baseLayoutPresent = true, baseAssetDirs = null, verbatimConfig = false, preservedAodBgIconValue = undefined,
+  baseTargetConfigText = "",
 } = {}) {
   /* FX-1273：三类层投影成组件后再编（幂等；没有三类层时原样返回）。
      CLINK-G13：设计时主题也在这一层解析，预览与发布读的是同一份。 */
@@ -759,6 +796,27 @@ export function buildCorosConfig({
      我们保留同一个原点、control_* 也保持相对 ⇒ 这一类键可以跟源包**逐字节相同**
      （语义也一致；以前写 {0,0}+绝对，能跑但字节不同）。 */
   const importSrc = design?.importMeta?.sourceConfig || null;
+  /* 2026-12-28（错位修复）：编辑稿（verbatim=false）编译到某机型时，若底稿里本来就有该机型
+     的目录，未改动过的固件组件应沿用**目标机型源 config 的原值**，不要拿 800 母版重新取整。
+     800 与 390 原本就常常差 1px（宝宝.zip：hour y 800=175、390=86；175×390/800→85）；
+     以前任何一次编辑都会把全表重算，安装后整表悄悄位移/字模缩水。 */
+  const parseKeyMap = (text) => {
+    const map = new Map();
+    for (const line of String(text || "").split(/\r?\n/)) {
+      const m = /^\s*\[([^\]]+)\]\s*=(.*)$/.exec(line);
+      if (m && !map.has(m[1])) map.set(m[1], String(m[2]).trim());
+    }
+    return map;
+  };
+  const baseTargetValues = parseKeyMap(baseTargetConfigText);
+  const pairFromMap = (map, key) => {
+    const raw = map.get(key);
+    if (raw === undefined) return null;
+    const m = /^\{\s*(-?\d+)\s*,\s*(-?\d+)\s*\}$/.exec(raw);
+    return m ? { x: Number(m[1]), y: Number(m[2]) } : null;
+  };
+  const source800Values = Number(importSrc?.screen) === 800
+    ? parseKeyMap(aod ? importSrc?.aodText : importSrc?.text) : null;
   /* FX-1727：每次编译重新收集「生成字库 id → 源包目录」；同分辨率时把 `*_font` 换回源目录。 */
   SOURCE_FONT_DIRS.clear();
   CURRENT_SOURCE_SCREEN = Number(importSrc?.screen) || 0;
@@ -1163,7 +1221,7 @@ export function buildCorosConfig({
     return Number.isFinite(c?.opacity) ? Math.max(0, Math.min(1, c.opacity)) : 1;
   };
 
-  const addDatePart = (part, box, fontFor, color, align, alignV = "center", family = "", langStyle = null, langs = DATE_LANGS) => {
+  const addDatePart = (part, box, fontFor, color, align, alignV = "center", family = "", langStyle = null, langs = DATE_LANGS, rectDigits = 2) => {
     /* 设计包叫 weekday，COROS config 叫 week（真实键：english_date_week_rect）。 */
     const corosPart = part === "weekday" ? "week" : part;
     for (const lang of langs) {
@@ -1216,9 +1274,16 @@ export function buildCorosConfig({
         /* 坏矩形只在**亮屏**照抄：息屏有自己的 AODconfig 矩形，不能被亮屏的坏值盖掉。 */
         emit(`${prefix}_date_${corosPart}_rect`, String(langRaw));
       } else {
-      const rect = langRect && Number.isFinite(Number(langRect.x)) && Number.isFinite(Number(langRect.w))
-        ? rectValue(langBox, s, langRect.align || align, pad, langRect.alignV || alignV, rectOpts)
-        : rectValue(mainBox, s, align, pad, alignV, rectOpts);
+      /* 2026-12-27：星期/月份是**整张标签帧**（7/12 帧，每帧宽各不相同语言不同），
+         日期数字是 1–2 位。用目标分辨率下的真实帧尺寸（星期/月份按语言各取各的帧）
+         检查 rect：盒子比帧小就按原锚点外扩到刚好装下，装得下则原样不动。
+         否则固件会把标签/数字压进小 rect，表上就比预览小一圈。 */
+      const useLangBox = langRect && Number.isFinite(Number(langRect.x)) && Number.isFinite(Number(langRect.w));
+      const rawRectBox = useLangBox ? langBox : mainBox;
+      const rectAlign = useLangBox ? (langRect.align || align) : align;
+      const rectAlignV = useLangBox ? (langRect.alignV || alignV) : alignV;
+      const fittedRectBox = fitStudioFontRectBox(rawRectBox, fontValue, fontMetrics, s, rectAlign, rectAlignV, rectDigits);
+      const rect = rectValue(fittedRectBox, s, rectAlign, pad, rectAlignV, rectOpts);
       emit(`${prefix}_date_${corosPart}_rect`, rect);
       }
       /* FX-2627：导入源包同屏的 AOD 日期语言字库（例如 416 AOD 用 recovered/group-28..36）
@@ -1326,7 +1391,11 @@ export function buildCorosConfig({
     const startX = align === "left" ? boxPx.x
       : align === "right" ? boxPx.x + boxPx.w - totalW
         : boxPx.x + (boxPx.w - totalW) / 2;
-    const startY0 = boxPx.y + (boxPx.h - cellH) / 2;
+    /* 2026-12-27：纵向锚点与预览 `alignVStartY` 同一口径；以前固定居中，用户选 top/bottom 时表上会偏。 */
+    const timeAlignV = alignVOf(style);
+    const startY0 = timeAlignV === "top" ? boxPx.y
+      : timeAlignV === "bottom" ? boxPx.y + boxPx.h - cellH
+        : boxPx.y + (boxPx.h - cellH) / 2;
     if (startX - effectPad < 0 || startY0 - effectPad < 0) {
       warnings.push(`${c.id}: 时间块超出表盘边界（x=${Math.round(startX)}, y=${Math.round(startY0)}）；固件的 parsePos 会吞掉负号 ⇒ 位置会跑，建议把盒子放大或居中`);
     }
@@ -1422,11 +1491,21 @@ export function buildCorosConfig({
       /* FX-1690：冒号以后的槽整体右移一条 gutter（与预览 `slotXAt()` 同一算式）。 */
       const shifted = colonAt >= 0 && index >= colonAt ? gutter : 0;
       /* FX-1191：槽位 = 墨迹格子的左上角；扩过边的帧再往左上挪回扩边量。 */
+      /* 未改动的源槽位：沿用目标机型源 config 的原坐标（避免 800→390 二次取整少 1px）。 */
+      const posKey = `${key}_pos`;
+      const explicitAtSource800 = !aod && explicit && source800Values
+        ? (() => {
+          const src = pairFromMap(source800Values, posKey);
+          return src && Number(src.x) === Number(explicit.x) && Number(src.y) === Number(explicit.y) ? src : null;
+        })()
+        : null;
+      const keepTargetRaw = explicitAtSource800 && baseTargetValues.has(posKey)
+        ? baseTargetValues.get(posKey) : null;
       const x = hasExplicit
         ? posFloor(Math.round(Number(explicit.x) * px + index * trackingPx))
         : posFloor(Math.round(startX + index * (cellW + trackingPx) + shifted));
       const y = hasExplicit ? posFloor(Math.round(Number(explicit.y) * px)) : posFloor(Math.round(startY));
-      emit(`${key}_pos`, `{${x},${y}}`);
+      emit(posKey, keepTargetRaw !== null ? keepTargetRaw : `{${x},${y}}`);
       /* FX-1967：同分辨率 + 源包有这套字库 ⇒ 原目录直出（同一层 high/low 可以各写各的）。
          不同分辨率则引用浏览器按槽位烘出来的 `<fontId>__high|__low`（两套源字模不会串）。 */
       const reuseDir = part !== "hourMinute" && sourceSlotDirs && level
@@ -1595,16 +1674,16 @@ export function buildCorosConfig({
     const dateLangs = controlDateLangs || undefined;
     if (dateLangs) for (const l of dateLangs) controlDateWrittenLangs.add(l);
     if (part === "weekday") {
-      addDatePart(part, box, weekFontFor, color, align, alignV, dateFamily, style, dateLangs);
+      addDatePart(part, box, weekFontFor, color, align, alignV, dateFamily, style, dateLangs, 1);
     } else if (part === "month") {
-      addDatePart(part, box, labels ? monthFontFor : digitFont.value, color, align, alignV, dateFamily, style, dateLangs);
+      addDatePart(part, box, labels ? monthFontFor : digitFont.value, color, align, alignV, dateFamily, style, dateLangs, labels ? 1 : 2);
     } else if (part === "day") {
-      addDatePart(part, box, digitFont.value, color, align, alignV, dateFamily, style, dateLangs);
+      addDatePart(part, box, digitFont.value, color, align, alignV, dateFamily, style, dateLangs, 2);
     } else {
       /* monthDay（默认）与未知值：拆成 month + day，绝不发明一个不存在的单键。 */
       const half = Math.max(1, (Number(box.w) || 0) / 2);
-      addDatePart("month", { ...box, w: half }, labels ? monthFontFor : digitFont.value, color, align, alignV, dateFamily, style, dateLangs);
-      addDatePart("day", { ...box, x: (Number(box.x) || 0) + half, w: half }, digitFont.value, color, align, alignV, dateFamily, style, dateLangs);
+      addDatePart("month", { ...box, w: half }, labels ? monthFontFor : digitFont.value, color, align, alignV, dateFamily, style, dateLangs, labels ? 1 : 2);
+      addDatePart("day", { ...box, x: (Number(box.x) || 0) + half, w: half }, digitFont.value, color, align, alignV, dateFamily, style, dateLangs, 2);
       warnings.push(`${c.id}: date.part="${b.part || "monthDay"}" 已拆成 month + day 两个 COROS 元素`);
     }
   };
@@ -1994,9 +2073,9 @@ export function buildCorosConfig({
         });
         /* 6 键 = 只有 rect/font；颜色键在源包里一个都没写，这里也绝不补。 */
         const dateStyle = { colorUnset: true };
-        addDatePart("week", dateBox("week"), weekFont.value, color, align, alignV, "control", dateStyle, [lang]);
-        addDatePart("month", dateBox("month"), font.value, color, align, alignV, "control", dateStyle, [lang]);
-        addDatePart("day", dateBox("day"), font.value, color, align, alignV, "control", dateStyle, [lang]);
+        addDatePart("week", dateBox("week"), weekFont.value, color, align, alignV, "control", dateStyle, [lang], 1);
+        addDatePart("month", dateBox("month"), font.value, color, align, alignV, "control", dateStyle, [lang], 2);
+        addDatePart("day", dateBox("day"), font.value, color, align, alignV, "control", dateStyle, [lang], 2);
         warnings.push(`${c.id}: 控件槽「日期」已按 ${lang} 写 6 键（星期/月/日）；预览与编译用同一语言。`);
         continue;
       }
@@ -2008,8 +2087,20 @@ export function buildCorosConfig({
           const hourBox = activeParts?.hour ? controlBox(activeParts.hour) : synthetic.hour;
           const minuteBox = activeParts?.minute ? controlBox(activeParts.minute) : synthetic.minute;
           /* FX-1613：图标在左 ⇒ 时/分两段各自让位（两段都比原盒窄，不能让完再切）。 */
-          emit(`control_${def.prefix}_hour_rect`, rectValue(shiftForIcon(hourBox, id), s, activeParts?.hour?.align || (activeParts?.hour ? align : "right"), 0, activeParts?.hour?.alignV || alignV, activeParts?.hour ? slotRectOpts : null));
-          emit(`control_${def.prefix}_minute_rect`, rectValue(shiftForIcon(minuteBox, id), s, activeParts?.minute?.align || (activeParts?.minute ? align : "left"), 0, activeParts?.minute?.alignV || alignV, activeParts?.minute ? slotRectOpts : null));
+          const hourAlign = activeParts?.hour?.align || (activeParts?.hour ? align : "right");
+          const minuteAlign = activeParts?.minute?.align || (activeParts?.minute ? align : "left");
+          const hourAlignV = activeParts?.hour?.alignV || alignV;
+          const minuteAlignV = activeParts?.minute?.alignV || alignV;
+          const hourRect = shiftForIcon(hourBox, id);
+          const minuteRect = shiftForIcon(minuteBox, id);
+          /* 2026-12-27：时分两段各最多 2 位；随手生成字库的 rect 不够 2×帧宽 / 帧高时，
+             固件会压小（预览是按帧原尺寸铺开）⇒ 只扩不够的那一维，锚点不变。 */
+          const hourFitted = activeParts?.hour ? hourRect
+            : fitStudioFontRectBox(hourRect, font.value, fontMetrics, s, hourAlign, hourAlignV, 2);
+          const minuteFitted = activeParts?.minute ? minuteRect
+            : fitStudioFontRectBox(minuteRect, font.value, fontMetrics, s, minuteAlign, minuteAlignV, 2);
+          emit(`control_${def.prefix}_hour_rect`, rectValue(hourFitted, s, hourAlign, 0, hourAlignV, activeParts?.hour ? slotRectOpts : null));
+          emit(`control_${def.prefix}_minute_rect`, rectValue(minuteFitted, s, minuteAlign, 0, minuteAlignV, activeParts?.minute ? slotRectOpts : null));
         }
       } else if (!iconOnly) {
         /* FX-2681：随包生成字库的控件槽 rect 收成「最多位数 × 帧宽、高=帧高」；源包透传（slotRectOpts）不动。 */
@@ -2546,8 +2637,14 @@ export function buildCorosConfig({
       }
       : box;
     const batteryLevelFamily = String(b.keyFamily || "") === "control" ? "control_" : "";
+    /* 2026-12-27：电量百分比是 3 位（100%）固定格，不足 3×帧宽时预先外扩，避免固件把「82」
+       按 3 位宽压小；同时高度不足帧高也补齐。只对 studio\\ 随包字库生效。 */
+    const batteryBoxRaw = batteryLevelFamily === "control_" ? controlBox(textBox) : textBox;
+    const batteryBoxFit = fitStudioFontRectBox(
+      batteryBoxRaw, font.value, fontMetrics, s, alignOf(style), alignVOf(style), 3,
+    );
     emit(`${batteryLevelFamily}battery_level_rect`, rectValue(
-      batteryLevelFamily === "control_" ? controlBox(textBox) : textBox,
+      batteryBoxFit,
       s, alignOf(style), 0, alignVOf(style),
     ));
     emit(`${batteryLevelFamily}battery_level_font`, font.value);
@@ -4634,6 +4731,15 @@ function compileDesignPackageToCorosBody(input = {}) {
       if (aodBackgroundTarget?.ok === false) return aodBackgroundTarget;
       aodBackground800 = overrideAodBg800 || verbatimAodBg800 || buildBackgroundPng({ design: aodDesign, screen: 800, previewPng: parsed.previewPng, assets: parsed.assets, staticMode });
       if (aodBackground800?.ok === false) return aodBackground800;
+      /* FX-2782：生成的/用户改的息屏背景把近黑暗底（如 #060606）归零为透明+纯黑，
+         与官方 AOD 背景一致；睡眠模式就不会把它整屏点亮成黄色。原件直出的官方
+         源图保持原字节（未编辑稿的逐字节对账不能被重编码破坏）。 */
+      if (Buffer.isBuffer(aodBackgroundTarget) && aodBackgroundTarget !== verbatimAodBg) {
+        aodBackgroundTarget = keyAodBackgroundPng(aodBackgroundTarget);
+      }
+      if (Buffer.isBuffer(aodBackground800) && aodBackground800 !== verbatimAodBg800) {
+        aodBackground800 = keyAodBackgroundPng(aodBackground800);
+      }
     }
   } catch (e) {
     return fail("BACKGROUND_BUILD_FAILED", `背景图生成失败：${e?.message || e}`);
@@ -4761,7 +4867,9 @@ function compileDesignPackageToCorosBody(input = {}) {
   const sourceAod800Text = input.baseZipBytes ? readBaseConfigText(input.baseZipBytes, "watchface_800x800", "AODconfig.txt") : "";
   const aodBgPreservedTarget = sourceAodBackgroundIcon({ design, screen, sourceAodText: sourceAodTargetText, availableNames: baseNameSet });
   const aodBgPreserved800 = sourceAodBackgroundIcon({ design, screen: 800, sourceAodText: sourceAod800Text, availableNames: baseNameSet });
-  const cfgTarget = buildCorosConfig({ design, screen, staticMode, fonts: parsed.fonts, fontMetrics: metricsTarget, templateFonts: planTarget, fontPad: fontPadTarget, baseStudioDirs, baseLayoutPresent: baseLayoutPresent, baseAssetDirs, verbatimConfig: verbatim });
+  const baseTargetConfigText = input.baseZipBytes ? readBaseConfigText(input.baseZipBytes, layout) : "";
+  const baseTargetAodConfigText = input.baseZipBytes ? readBaseConfigText(input.baseZipBytes, layout, "AODconfig.txt") : "";
+  const cfgTarget = buildCorosConfig({ design, screen, staticMode, fonts: parsed.fonts, fontMetrics: metricsTarget, templateFonts: planTarget, fontPad: fontPadTarget, baseStudioDirs, baseLayoutPresent: baseLayoutPresent, baseAssetDirs, verbatimConfig: verbatim, baseTargetConfigText });
   const cfg800 = buildCorosConfig({ design, screen: 800, staticMode, fonts: parsed.fonts, fontMetrics: metrics800, templateFonts: plan800, fontPad: fontPad800, baseStudioDirs: baseStudioDirs800, baseLayoutPresent: true, baseAssetDirs: baseAssetDirs800, verbatimConfig: verbatim });
   /* FX-1169：AMOLED 机型生成与当前表同布局的息屏配置；MIP / 静态包不生成。
      `modeOverrides.aod.components` 里的 opacity 在这里生效（0 = 息屏不显示）。 */
@@ -4772,7 +4880,7 @@ function compileDesignPackageToCorosBody(input = {}) {
   }
   /* FX-1197：`aodDesign` 已在背景生成前算好（位置/样式/背景合并），这里直接用。 */
   const cfgAodTarget = supportsAodEffective
-    ? buildCorosConfig({ design: aodDesign, screen, staticMode, mode: "aod", fonts: parsed.fonts, aodOpacity, fontMetrics: metricsTarget, templateFonts: planTarget, fontPad: fontPadTarget, baseStudioDirs, baseLayoutPresent: baseLayoutPresent, baseAssetDirs, verbatimConfig: verbatim, preservedAodBgIconValue: aodBgPreservedTarget })
+    ? buildCorosConfig({ design: aodDesign, screen, staticMode, mode: "aod", fonts: parsed.fonts, aodOpacity, fontMetrics: metricsTarget, templateFonts: planTarget, fontPad: fontPadTarget, baseStudioDirs, baseLayoutPresent: baseLayoutPresent, baseAssetDirs, verbatimConfig: verbatim, preservedAodBgIconValue: aodBgPreservedTarget, baseTargetConfigText: baseTargetAodConfigText })
     : null;
   const cfgAod800 = supportsAodEffective
     ? buildCorosConfig({ design: aodDesign, screen: 800, staticMode, mode: "aod", fonts: parsed.fonts, aodOpacity, fontMetrics: metrics800, templateFonts: plan800, fontPad: fontPad800, baseStudioDirs: baseStudioDirs800, baseLayoutPresent: true, baseAssetDirs: baseAssetDirs800, verbatimConfig: verbatim, preservedAodBgIconValue: aodBgPreserved800 })

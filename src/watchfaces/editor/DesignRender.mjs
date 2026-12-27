@@ -364,11 +364,16 @@ export async function renderDesignToCanvas(ctx, design, options = {}) {
     const importSrc = design?.importMeta?.sourceConfig || null;
     const clampEdge = importSrc ? (value) => value : (value) => Math.max(0, Math.min(master.width, value));
     const firmwareLayer = modeOf(component) === "firmware";
+    /* FX-2783：独立图标层（控件槽/步数/心率/卡路里的 iconOnly）的盒子就是图标尺寸本身
+       （drawMetricIcon fillBox=true 取 min(w,h)）。以前贴边时按屏边夹盒子高宽 ⇒
+       图标被压扁/缩小（拖到底部只剩一条细缝、鞋图标变得极小），而编译链按未夹的盒子出 PNG，
+       预览与真机又是两套。图标层不夹盒子，越界部分交给画布自然裁掉（与编译一致）。 */
+    const iconOnlyBox = component?.binding?.iconOnly === true;
     const edgeX0 = clampEdge(boxMaster.x * scale);
     const edgeY0 = clampEdge(boxMaster.y * scale);
     const edgeX1 = clampEdge((boxMaster.x + boxMaster.w) * scale);
     const edgeY1 = clampEdge((boxMaster.y + boxMaster.h) * scale);
-    const boxPx = firmwareLayer
+    const boxPx = firmwareLayer && !iconOnlyBox
       ? { x: edgeX0, y: edgeY0, w: Math.max(0, edgeX1 - edgeX0), h: Math.max(0, edgeY1 - edgeY0) }
       : { x: boxMaster.x * scale, y: boxMaster.y * scale, w: boxMaster.w * scale, h: boxMaster.h * scale };
     const defaults = DESIGN_TYPE_DEFAULTS[type] || { binding: {}, style: {} };
@@ -381,6 +386,15 @@ export async function renderDesignToCanvas(ctx, design, options = {}) {
       master,
       /* FX-1346：目标机型分辨率（native/height 模式把设备 px 换到母版 px）。 */
       screen: Number(options.screen) > 0 ? Number(options.screen) : (Number(master.width) || 800),
+      /* FX-2784：设备真实分辨率（预览画布可以放大到 800+，固件取整仍按目标屏 px）。 */
+      targetScreen: Number(options.targetScreen) > 0 ? Number(options.targetScreen) : 0,
+      /* FX-2784：编译端 ParityScene@目标屏 的每层整数盒（键=组件 id，Map 或普通对象）。 */
+      deviceBox: (() => {
+        const table = options.deviceBoxes || component?.deviceBox;
+        if (!table) return null;
+        const box = typeof table.get === "function" ? table.get(String(component?.id || "")) : table[String(component?.id || "")];
+        return box && ["x", "y", "w", "h"].every((axis) => Number.isFinite(Number(box[axis]))) ? box : null;
+      })(),
       /* FX-1933：当前预览是亮屏还是息屏 —— 控件槽 AOD 两段矩形要用 aodPartRects。 */
       ...(options.mode ? { mode: String(options.mode) } : {}),
       binding: { ...(defaults.binding || {}), ...(component?.binding || {}) },

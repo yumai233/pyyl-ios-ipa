@@ -22,6 +22,7 @@ import {buildProjectPackage} from '../../editor-core/package.mjs';
 import {componentOfLayer, componentsOfLayer, designJsonFromEditor, simpleBackgroundZoom, metricIconAssetBase, buildHybridDesignFromSource as buildHybridDesignFromSourceCore, AOD_BG_IMAGE_ID, customBatteryFramesOfDesign} from '../../editor-core/designFromEditor.mjs';
 import {sourceSnapshotRequirement} from '../../editor-core/SourceEditModel.mjs';
 import {normalizeAppTemplateDefaultFonts} from '../../editor-core/AppFontNormalize.mjs';
+import {repairOversizedIconLayers} from '../editor/wizard/createDesign';
 import {slotIconKey, stableHash, mimeOfPath} from '../../../../src/watchfaces/editor/ResourceResolver.mjs';
 import {normalizeDesignForPublish} from '../../../../src/watchfaces/editor/DesignRepair.mjs';
 import {buildZipStored} from '../../../../src/watchfaces/editor/DesignPackage.mjs';
@@ -849,6 +850,8 @@ export async function compileSimpleDesign(
   design = await materializePaintedGlyphLayers(design, screen) as EditorDesignLike;
   /* 相册 JPEG/WebP 照片在打包前统一转 PNG（否则 bgphoto.jpg 与校验器要的 .png 对不上，安装爆红）。 */
   design = await normalizeEditorImagesToPng(design);
+  /* FX-2783：旧版把手误触把控件槽/指标图标拉成巨大盒子（大迫杰 152px 心率图标）——编译前同样回收，导出必须与编辑画面一致。 */
+  design = repairOversizedIconLayers(design as any) as EditorDesignLike;
   onProgress?.(null, '正在生成设计稿…');
   const built = designJsonFromEditor(design as any, {
     targetId: normalizedTarget,

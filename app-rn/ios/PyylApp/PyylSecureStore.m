@@ -22,10 +22,15 @@ RCT_EXPORT_METHOD(setItem:(NSString *)key value:(NSString *)value resolver:(RCTP
   if (key.length == 0) { reject(@"SECURE_STORE_BAD_KEY", @"empty key", nil); return; }
   NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
   NSMutableDictionary *q = [PyylSecureStore baseQuery:key];
-  SecItemDelete((__bridge CFDictionaryRef)q);
-  [q setObject:data forKey:(__bridge id)kSecValueData];
-  [q setObject:(__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly forKey:(__bridge id)kSecAttrAccessible];
-  OSStatus st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+  NSMutableDictionary *add = [q mutableCopy];
+  [add setObject:data forKey:(__bridge id)kSecValueData];
+  [add setObject:(__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly forKey:(__bridge id)kSecAttrAccessible];
+  /* FX-2791：先新增；已存在就原地更新，不再「先删旧值再写新值」（写失败会直接丢登录）。 */
+  OSStatus st = SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+  if (st == errSecDuplicateItem) {
+    NSDictionary *changes = @{(__bridge id)kSecValueData: data};
+    st = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)changes);
+  }
   if (st != errSecSuccess) { reject(@"SECURE_STORE_WRITE_FAILED", [NSString stringWithFormat:@"keychain %d", (int)st], nil); return; }
   resolve(@YES);
 }
@@ -37,7 +42,12 @@ RCT_EXPORT_METHOD(getItem:(NSString *)key resolver:(RCTPromiseResolveBlock)resol
   [q setObject:(__bridge id)kSecMatchLimitOne forKey:(__bridge id)kSecMatchLimit];
   CFTypeRef out = NULL;
   OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
-  if (st != errSecSuccess || out == NULL) { resolve([NSNull null]); return; }
+  if (st == errSecItemNotFound) { resolve([NSNull null]); return; }
+  if (st != errSecSuccess || out == NULL) {
+    /* FX-2791：Keychain 偶发不可用交给 JS 重试，不能一次失败就当成未登录。 */
+    reject(@"SECURE_STORE_READ_FAILED", [NSString stringWithFormat:@"keychain %d", (int)st], nil);
+    return;
+  }
   NSData *data = (__bridge_transfer NSData *)out;
   NSString *value = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
   resolve(value ?: [NSNull null]);

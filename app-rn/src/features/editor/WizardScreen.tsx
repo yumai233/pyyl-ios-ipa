@@ -44,6 +44,7 @@ import {useAccount} from '../../app/providers/AccountProvider';
 import {openLoginPrompt} from '../../app/loginPrompt';
 import {blockMarketUpload} from '../../app/marketUploadGate';
 import {mark} from '../../app/breadcrumb';
+import {markEditorDiagInactive, setEditorDiagContext} from '../../app/diagnostics/context';
 import {trackInstallStep} from '../../app/appStats';
 import {traceFunction} from '../../app/recorder/recorder';
 import {getDraft, takeDraftTooBig, saveDraft, subscribeDraftName} from '../../data/local/drafts';
@@ -95,6 +96,7 @@ import {
   migrateSimpleDefaultSizes,
   migrateSlotIconsToIconLayers,
   migrateSplitDateDesign,
+  repairOversizedIconLayers,
   placeLayer,
   placeLayerGroup,
   SINGLETON_KINDS,
@@ -210,6 +212,7 @@ function draftOf(design: EditorDesign, step: string): Draft {
     id: design.id,
     name: design.name,
     targetId: design.targetId,
+    ...(design.modelOptionId ? {modelOptionId: design.modelOptionId} : null),
     updatedAt: new Date().toISOString(),
     design,
     editorMode: 'wizard',
@@ -910,9 +913,11 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
               layers: [],
             },
       };
-      const migratedDesign = migrateSimpleDefaultSizes(
-        migrateSlotIconsToIconLayers(
-          migrateSplitDateDesign(migrateSourceEditModel(base as any).design as EditorDesign),
+      const migratedDesign = repairOversizedIconLayers(
+        migrateSimpleDefaultSizes(
+          migrateSlotIconsToIconLayers(
+            migrateSplitDateDesign(migrateSourceEditModel(base as any).design as EditorDesign),
+          ),
         ),
       );
       /* FX-2677：旧稿/快速连点可能留下重复的控件槽或电量层（数据层+图标层各只该一份），
@@ -961,6 +966,25 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
   useEffect(() => {
     latest.current = {design, step};
   }, [design, step]);
+
+  /* 诊断日志：把「正在做哪款表盘、什么机型、停在第几步、亮屏/息屏有多少元素、读取是否报错」同步给崩溃记录。 */
+  const wizDiagDesign = design as any;
+  const wizardLayerCount = Array.isArray(wizDiagDesign?.layers) ? wizDiagDesign.layers.length : 0;
+  const wizardAodLayerCount = Array.isArray(wizDiagDesign?.aod?.layers) ? wizDiagDesign.aod.layers.length : 0;
+  useEffect(() => {
+    setEditorDiagContext({
+      mode: 'wizard',
+      draftId: String((design as any)?.id || route.params?.designId || ''),
+      name: String(design?.name || ''),
+      targetId: String(design?.targetId || ''),
+      step: String(step || ''),
+      layers: wizardLayerCount,
+      aodLayers: wizardAodLayerCount,
+      loadError: String(loadError || ''),
+      active: true,
+    });
+  }, [design?.id, design?.name, design?.targetId, step, wizardLayerCount, wizardAodLayerCount, loadError, route.params?.designId]);
+  useEffect(() => () => markEditorDiagInactive(), []);
 
   /* FX-2758：在安装页改表盘名并落回草稿后，这里立刻同步内存里的 design.name；
      否则返回编辑器再自动保存，会把安装页刚改的名字覆盖回旧名。 */

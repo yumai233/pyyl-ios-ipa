@@ -35,6 +35,7 @@ import {auth} from '../../ble/auth';
 import {files} from '../../data/local/files';
 import {getDraft, renameDraft} from '../../data/local/drafts';
 import {kv} from '../../data/local/kv';
+import {clearScreenDiagContext, setScreenDiagContext} from '../../app/diagnostics/context';
 import {listSlotFaces, rememberSlotFace, type SlotFace} from '../../data/local/slotFaces';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
 import {CorosLoginModal} from '../editor-pro/ui/CorosLoginModal';
@@ -181,6 +182,22 @@ export function InstallScreen() {
 
   const connected = Boolean(conn.connected);
   const connectedTargetId = conn.connected?.target?.id || '';
+  /* 诊断：记录正在安装哪款表盘、到哪个阶段、有没有报错，崩溃/卡死时一并写进报告。 */
+  useEffect(() => {
+    setScreenDiagContext({
+      screen: 'install',
+      workId: String(designId || ''),
+      workKey: String(watchKey || designId || ''),
+      workName: String(cleanName || initialName || ''),
+      targetId: String(connectedTargetId || bleSession.connected?.target?.id || ''),
+      installStage: String(stage || ''),
+      installPercent: Number(pct || 0),
+      installError: String(error || ''),
+      installVerification: String(verification || ''),
+      installWarn: String(warn || ''),
+    });
+  }, [designId, watchKey, cleanName, initialName, connectedTargetId, stage, pct, error, verification, warn]);
+  useEffect(() => () => clearScreenDiagContext('install'), []);
 
   const loadSlots = useCallback(async () => {
     if (!bleSession.connected) return;
@@ -213,10 +230,15 @@ export function InstallScreen() {
         firmwareType: bleSession.connected?.target?.id || '',
       });
       const needCoros = code === 'BLE_AUTH_REQUIRED' || /COROS_LOGIN|高驰账号|还没有登录/.test(msg);
+      if (needCoros && !auth.isLoggedIn()) await auth.restore().catch(() => false);
       if (needCoros) {
-        /* 首次装表还没登录高驰：直接弹登录，不再让用户卡在「读不到槽位」重试。 */
-        setSlotsError('');
-        setBindOpen(true);
+        /* FX-2791：本机凭据已登录时只提示重试，不重复弹窗（避免刚登录完又被弹一次）。 */
+        if (!auth.isLoggedIn()) {
+          setSlotsError('');
+          setBindOpen(true);
+        } else {
+          setSlotsError('高驰登录状态正在恢复，请点重试重新读取槽位。');
+        }
       } else {
         setSlotsError(msg);
       }

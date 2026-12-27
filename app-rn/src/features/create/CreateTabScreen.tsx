@@ -164,6 +164,8 @@ const DraftCard = React.memo(function DraftCard({
   openMenu: (d: DraftMeta) => void;
 }) {
   const target = targetById(d.targetId);
+  /* 2026-12-28：卡片显示用户在第 1 步选的具体机型（targetId 是共享编译组，只作兜底）。 */
+  const modelLabel = String(d.modelOptionId || target.label);
   /* FX-2237ay：列表只用索引元数据（不再把每份草稿几 MB 的设计读出来）；
      预览用保存好的封面，没有封面就静态占位。 */
   const advanced = d.editorMode === 'advanced';
@@ -231,7 +233,7 @@ const DraftCard = React.memo(function DraftCard({
           {advanced ? '完整编辑器' : '简易编辑器'} · {elementCount} 个元素
         </Text>
         <Text variant="label" color="muted2">
-          {dateText(d.updatedAt)} · {target.label}
+          {dateText(d.updatedAt)} · {modelLabel}
         </Text>
       </Pressable>
     </View>
@@ -405,13 +407,17 @@ export function CreateTabScreen({
   }, [drafts, query, sort]);
 
   const openGallery = useCallback(
-    async (kind: 'editable' | 'official', modelId = activeModelId, retried = false) => {
-      /* FX-2711：官方模板 / 官方表盘必须先登录引力号；未登录连目录都不请求。 */
+    async (kind: 'editable' | 'official', modelId = activeModelId, retried = false, authed = false) => {
+      /* FX-2711：官方模板 / 官方表盘必须先登录引力号；未登录连目录都不请求。
+         FX-2791：登录成功后的回调用 authed=true 直接继续——不能再用登录前闭包里的旧 account.user
+         判断，否则第一次输完密码后会被重新弹回登录框，要再输一次才真正进去。 */
       if (!account.user) {
-        pendingGalleryRef.current = kind;
-        setLoginHint('请先登录引力号，再使用官方模板和官方表盘');
-        setLoginOpen(true);
-        return;
+        if (!authed) {
+          pendingGalleryRef.current = kind;
+          setLoginHint('请先登录引力号，再使用官方模板和官方表盘');
+          setLoginOpen(true);
+          return;
+        }
       }
       const req = galleryReq.current + 1;
       galleryReq.current = req;
@@ -479,6 +485,9 @@ export function CreateTabScreen({
     },
     [activeModelId, account.user],
   );
+  /* FX-2791：登录成功 560ms 后才继续打开目录，必须走最新闭包（旧闭包 account.user 还是 null）。 */
+  const openGalleryRef = useRef(openGallery);
+  openGalleryRef.current = openGallery;
 
   /* 预览要带 Bearer：<Image> 不会带 token，滚到可见时才取。
      FX-2237f：**落成文件再给 Image**（不再把几百 KB 的 base64 塞进 state）；
@@ -2291,7 +2300,7 @@ export function CreateTabScreen({
           const pendingUpload = pendingUploadRef.current;
           pendingUploadRef.current = null;
           /* 登录态刷新 + 登录卡片退场后再打开刚才点的官方目录 / 草稿上传表单（避免 iOS 连续 present 被吞）。 */
-          if (pending) setTimeout(() => void openGallery(pending, activeModelId), 560);
+          if (pending) setTimeout(() => void openGalleryRef.current(pending, activeModelId, false, true), 560);
           if (pendingUpload) setTimeout(() => void openUploadSheet(pendingUpload), 560);
         }}
       />

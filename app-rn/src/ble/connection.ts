@@ -229,7 +229,7 @@ class WatchConnection {
         new Promise<void>(resolve => setTimeout(resolve, 900)),
       ]);
     } else {
-      /* 启动时的自动连接可能还挂着（connectToDevice 最长 15 秒）：扫描前先取消它，
+      /* 启动时的自动连接可能还挂着（connectToDevice 最长 60 秒，对齐 C-LINK connect deadline）：扫描前先取消它，
          否则原生层会把新的 scan 请求丢掉。 */
       void bleSession.transport.disconnect().catch(() => {});
     }
@@ -446,7 +446,7 @@ class WatchConnection {
         await bleSession.disconnect().catch(() => {});
         return null;
       }
-      /* 对齐 Link：身份校验通过后立即做 SystemBind + 对时，再保持这条已认证会话。
+      /* 对齐 Link：身份校验通过后立即做 SystemBind（不再自动写时钟/时间制），再保持这条已认证会话。
          没登录高驰账号时保持物理连接（界面会引导登录，登录后同一连接可继续认证）；
          认证被表拒绝（密钥/账号不对）则立即断链，不留半认证状态。 */
       try {
@@ -500,7 +500,7 @@ class WatchConnection {
    * FX-2712：真正的「停止连接」。
    *   · 作废 connectSeq（正在等待的 connect() 回来会看到 stale()，不写 error/不弹失败）；
    *   · 清 connectingId / connected / identityMismatch / error；
-   *   · stopScan + transport.cancelConnect()（cancelDeviceConnection 打断 connectToDevice 最长 15s 等待）
+   *   · stopScan + transport.cancelConnect()（cancelDeviceConnection 打断 connectToDevice 最长 60s 等待）
    *     + bleSession.disconnect() 清会话；无论原生回调多晚回来，stale 门闸都会丢弃它。
    */
   cancelConnect(): void {

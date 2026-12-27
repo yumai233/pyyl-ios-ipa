@@ -14,6 +14,7 @@
    ⚠ 纯函数、返回深拷贝；不改入参。`mode !== "aod"` 原样返回（亮屏就是设计稿本身）。
    ============================================================ */
 import { supportsRotation } from "./DesignComponents.mjs";
+import { cloneDeep } from "./SafeClone.mjs";
 
 export const MODE_IDS = Object.freeze(["normal", "aod"]);
 
@@ -38,7 +39,7 @@ export function applyModeOverrides(design, mode) {
   for (const item of Array.isArray(list) ? list : []) {
     if (isObject(item) && typeof item.id === "string") byId.set(item.id, item);
   }
-  const out = structuredClone(design);
+  const out = cloneDeep(design);
   /* FX-1199：AOD 可以有**自己的背景**（Link 的 AOD 专属位图/底色）。 */
   if (isObject(aodBackground)) out.background = { ...(out.background || {}), ...aodBackground };
   if (!byId.size) return out;
@@ -94,7 +95,7 @@ export function applyModeOverrides(design, mode) {
   for (const override of byId.values()) {
     if (baseIds.has(String(override.id || ""))) continue;
     if (!isObject(override) || typeof override.type !== "string" || !isObject(override.box)) continue;
-    out.components.push(structuredClone(override));
+    out.components.push(cloneDeep(override));
   }
   return out;
 }

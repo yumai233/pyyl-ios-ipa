@@ -31,6 +31,7 @@ import {
 import RNFS from 'react-native-fs';
 import {movedBoxBy} from '../../editor-core/BoxMove.mjs';
 import {mark} from '../../app/breadcrumb';
+import {markEditorDiagInactive, setEditorDiagContext} from '../../app/diagnostics/context';
 import {normalizeTargetId} from '../../engine/targetId';
 import {getDraft, listDrafts, takeDraftTooBig, saveDraft} from '../../data/local/drafts';
 import {decodeBase64} from '../../data/local/base64';
@@ -255,6 +256,41 @@ export function useProEditor(options: Options = {}) {
   /* 2026-12-16：有 designId 时，读到真实工程之前绝不允许保存——否则 starter 会覆盖原草稿。 */
   const loadedRef = useRef(!options.designId);
   const [bin, setBin] = useState<{bytes: Uint8Array; sha256: string; magic: string; model: string} | null>(null);
+  /* 诊断日志：记录完整编辑器当前草稿、表盘名、目标机型、面板、AOD 模式与图层数量。 */
+  const proLayerCount = (() => {
+    try {
+      const d = project.design as Record<string, unknown>;
+      let n = 0;
+      for (const key of ['components', 'sprites', 'backgroundElements', 'nativeData']) {
+        if (Array.isArray(d?.[key])) n += (d[key] as unknown[]).length;
+      }
+      return n;
+    } catch {
+      return 0;
+    }
+  })();
+  useEffect(() => {
+    const projectName = String(
+      (project as unknown as {manifest?: {name?: string}; name?: string})?.manifest?.name
+      || (project as unknown as {name?: string})?.name
+      || '',
+    );
+    setEditorDiagContext({
+      mode: 'pro',
+      draftId: String(draftId || ''),
+      name: projectName,
+      targetId: String(targetId || ''),
+      panel: String(panel || ''),
+      aodMode: Boolean(aodMode),
+      selection: selection ? String(selection) : null,
+      layers: proLayerCount,
+      loadError: String(loadError || ''),
+      loading: Boolean(loading),
+      saving: Boolean(saving),
+      active: true,
+    });
+  }, [draftId, targetId, panel, aodMode, selection, proLayerCount, loadError, loading, saving, project]);
+  useEffect(() => () => markEditorDiagInactive(), []);
   /* FX-2237：已经注册进引擎舱的字体家族（避免每次选字体都重下字节）。 */
   const engineFonts = useRef(new Set<string>()).current;
 

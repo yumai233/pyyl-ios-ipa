@@ -311,16 +311,18 @@ export function HomeScreen() {
     return bySort(arr);
   }, [items, sort, tab]);
 
+  /* 2026-12-26（站长）：精选只认后台标了 featured 的手挑名单 —— 一个都没标就是空（下面走「还没有精选」空态），
+     不再回退「按点赞取前 12」。以前这里和网页 chooseFeatured() 各写了一份一模一样的回退算法，
+     结果后台把已精选全取消成 0 之后，App 精选档还挂着一堆按点赞凑出来的作品。 */
   const featured = useMemo(() => {
-    const marked = items.filter(d => d.featured);
-    const list = marked.length
-      ? marked.slice().sort(
-          (a, b) =>
-            String(b.featuredAt || '').localeCompare(String(a.featuredAt || '')) ||
-            (b.stats?.likes || 0) - (a.stats?.likes || 0),
-        )
-      : items.slice().sort((a, b) => (b.stats?.likes || 0) - (a.stats?.likes || 0)).slice(0, 12);
-    return list;
+    return items
+      .filter(d => d.featured === true)
+      .slice()
+      .sort(
+        (a, b) =>
+          String(b.featuredAt || '').localeCompare(String(a.featuredAt || '')) ||
+          (b.stats?.likes || 0) - (a.stats?.likes || 0),
+      );
   }, [items]);
 
   const rankMetric = useCallback(

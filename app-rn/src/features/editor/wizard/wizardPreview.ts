@@ -25,10 +25,13 @@ import {currentPreviewLanguage, localizePreviewDateDesign} from '../../../../../
 import {aodPreviewDesign} from '../../../../../src/watchfaces/editor/AodPreview.mjs';
 import type {EditorDesign} from '../../../domain/types';
 import type {RenderDesignPayload} from '../../../engine/bridge';
+import {targetById} from './createDesign';
 import {materializePaintedGlyphLayers} from './paintedGlyphs';
 import {applyNestedOfficialFontSizesToPreview} from '../../../editor-core/officialFontSizing.mjs';
 import {slotIconKey, mimeOfPath, filePathOfUri, extOfUri} from '../../../../../src/watchfaces/editor/ResourceResolver.mjs';
 import {designWithLayerPart, DRAG_PART} from '../../../editor-core/DragLayerCompose.mjs';
+import {buildParityScene} from '../../../../../src/watchfaces/editor/ParityScene.mjs';
+import {toEditorCoords} from '../../../../../src/watchfaces/editor/EditorMaster.mjs';
 
 const MIME: Record<string, string> = {
   png: 'image/png',
@@ -37,6 +40,35 @@ const MIME: Record<string, string> = {
   webp: 'image/webp',
   gif: 'image/gif',
 };
+
+/** FX-2784：预览按设备真实分辨率取整（设计稿的 targetId 决定目标屏 px）。 */
+function targetScreenOf(design: {targetId?: string}, options: {targetScreen?: number} = {}): number {
+  const explicit = Number(options.targetScreen);
+  if (Number.isFinite(explicit) && explicit > 0) return explicit;
+  const target = targetById(String(design?.targetId || ''));
+  return Number(target?.width) || Number(target?.screen) || 0;
+}
+
+/** FX-2784：按编译端同一条 scene@目标屏（800 母版源稿直通，其余先 toEditorCoords 466）算每层设备整数盒。 */
+function deviceBoxesOf(design800: any, targetScreen: number, mode: 'bright' | 'aod'): Record<string, {x: number; y: number; w: number; h: number}> | undefined {
+  const s = Number(targetScreen) || 0;
+  if (!(s > 0) || !design800 || !Array.isArray(design800.components)) return undefined;
+  try {
+    const native = Number(design800?.importMeta?.sourceConfig?.screen) === 800;
+    const sceneDesign = native ? design800 : toEditorCoords(design800);
+    const scene = buildParityScene(sceneDesign, {
+      target: s,
+      mode,
+      ...(native ? {master: {width: 800, height: 800}} : {}),
+    });
+    const out: Record<string, {x: number; y: number; w: number; h: number}> = {};
+    for (const layer of scene.layers || []) {
+      if (!layer || layer.visible === false || !layer.box) continue;
+      out[String(layer.id)] = {...layer.box};
+    }
+    return Object.keys(out).length ? out : undefined;
+  } catch { return undefined; }
+}
 
 /** `file://…` → `data:image/…;base64,…`（按路径 + 文件 mtime/size 缓存；换图/冷启动不返回旧字节）。 */
 const fileCache = new Map<string, string>();
@@ -226,6 +258,8 @@ type SourceWizardOptions = {
   onlyLayerId?: string | null;
   /** 控件槽当前预览页（`slot:<metric>` / `group:<key>`）；一次只画这一页，不叠别的页。 */
   controlPage?: string;
+  /** FX-2784：设备真实分辨率（不传按 design.targetId 推导）。 */
+  targetScreen?: number;
 };
 
 /** 只保留指定 id 的组件（含 AOD 投影后的扁平组件列表），背景/模式覆盖字段交给调用方处理。 */
@@ -733,6 +767,11 @@ async function buildSourceBackedWizardPayload(
     mode: options.transparentBackground ? 'bright' : (options.aod ? 'aod' : 'bright'),
     roundMode: 'arc',
     sourceScreen: payloadSourceScreen,
+    ...(targetScreenOf(d as any, options) > 0 ? {targetScreen: targetScreenOf(d as any, options)} : null),
+    ...(() => {
+      const boxes = deviceBoxesOf(designObj, targetScreenOf(d as any, options), options.transparentBackground ? 'bright' : (options.aod ? 'aod' : 'bright'));
+      return boxes ? {deviceBoxes: boxes} : null;
+    })(),
     master: {width: 800, height: 800},
     ...(Object.keys(assets).length ? {assets} : null),
     ...((sizedOfficialFonts && Object.keys(sizedOfficialFonts).length) ? {officialFonts: sizedOfficialFonts} : null),
@@ -777,6 +816,8 @@ export async function buildWizardPayload(
     onlyLayerId?: string | null;
     /** FX-2656：控件槽当前预览页（`slot:<metric>` / `group:<key>`）；一次只画这一页。 */
     controlPage?: string;
+    /** FX-2784：覆盖设备真实分辨率（不传则按 design.targetId 推导）。 */
+    targetScreen?: number;
   } = {},
 ): Promise<WizardPreviewPayload | null> {
   /* FX-2631：远程开源图标（不在引擎内置字表）先栅格成 PNG，预览/烘焙才与编辑器所选一致。 */
@@ -1004,6 +1045,11 @@ export async function buildWizardPayload(
     roundMode: 'arc',
     /* FX-2237bw：引擎图按 2× 出（调用方把 screen 放大），显示时缩小 ⇒ 不再模糊。 */
     sourceScreen,
+    ...(targetScreenOf(design, options) > 0 ? {targetScreen: targetScreenOf(design, options)} : null),
+    ...(() => {
+      const boxes = deviceBoxesOf(renderDesign, targetScreenOf(design, options), options.transparentBackground ? 'bright' : (options.aod ? 'aod' : 'bright'));
+      return boxes ? {deviceBoxes: boxes} : null;
+    })(),
     master: {width: 800, height: 800},
     ...(Object.keys(assets).length ? {assets} : null),
     ...(Object.keys(officialFonts).length ? {officialFonts} : null),

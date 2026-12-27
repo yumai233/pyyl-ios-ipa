@@ -43,6 +43,7 @@ import {
 import { designAssetRefs, validateDesignPackage } from "./DesignValidate.mjs";
 import { describeEditorLayers } from "./DesignLayers.mjs";
 import { applyKernelCommands, kernelError } from "./DesignKernelCommands.mjs";
+import { cloneDeep } from "./SafeClone.mjs";
 import { checkKernelCommandCount, kernelViolationMessages, scanKernelLimits } from "./DesignKernelGuards.mjs";
 import {
   KERNEL_OPS,
@@ -86,7 +87,7 @@ function errorKeys(result) {
 }
 
 function cloneDocument(value) {
-  return structuredClone(value);
+  return cloneDeep(value);
 }
 
 /**

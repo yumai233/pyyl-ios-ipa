@@ -90,6 +90,8 @@ function notifyDraftName(id: string, name: string): void {
 let tooBigId = '';
 
 type DraftMeta = Pick<Draft, 'id' | 'name' | 'targetId' | 'updatedAt' | 'editorMode' | 'wizardStep'> & {
+  /** 2026-12-28：用户在第 1 步选的具体机型选项名（targetId 是共享编译组，不能代表具体机型）。 */
+  modelOptionId?: string;
   /** 05 轮：来源（import/remix/made/gallery）随草稿保留，不被重开改写。 */
   origin?: string;
   /** 元素数量（列表直接显示，不必读整份设计）。 */
@@ -116,6 +118,9 @@ function metaOf(draft: Draft): DraftMeta {
     id: draft.id,
     name: draft.name,
     targetId: draft.targetId,
+    ...(String(draft.modelOptionId || (design as any)?.modelOptionId || '')
+      ? { modelOptionId: String(draft.modelOptionId || (design as any)?.modelOptionId) }
+      : null),
     updatedAt: draft.updatedAt,
     editorMode: draft.editorMode,
     wizardStep: draft.wizardStep,

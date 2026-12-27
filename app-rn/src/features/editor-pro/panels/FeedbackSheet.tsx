@@ -28,6 +28,11 @@ export type FeedbackPackagePayload = {
   sourceFiles?: {name: string; dataUrl: string}[];
   /** FX-2707：编译后的 COROS 表盘 ZIP（base64）——与网页同口径，高驰能读懂、能直接编译/安装。 */
   archiveBase64?: string;
+  /** FX-2790：编辑器按目标屏真分辨率渲染的亮屏 / 息屏预览（data:image/png;base64,…）。 */
+  previewBright?: string;
+  previewAod?: string;
+  /** FX-2790：完整诊断包（设备/系统/高驰 App/蓝牙/草稿/崩溃/当前编辑器状态等）。 */
+  diagnostics?: Record<string, unknown>;
 };
 
 export type FeedbackSheetProps = {
@@ -81,6 +86,15 @@ export function FeedbackSheet({visible, onClose, feedbackProvider}: FeedbackShee
     });
   };
 
+  /** FX-2790：把 dataURL 形式的内置预览图转成真字节上传，拿回 /feedback-media/… 地址。 */
+  const uploadDataUrl = async (raw: unknown): Promise<string> => {
+    const text = String(raw || '');
+    const m = /^data:image\/(png|jpeg|jpg|webp);base64,(.+)$/i.exec(text);
+    if (!m) return '';
+    const type = `image/${m[1].toLowerCase() === 'jpg' ? 'jpeg' : m[1].toLowerCase()}`;
+    return uploadOne({base64: m[2], type});
+  };
+
   const pick = () => {
     void launchImageLibrary({mediaType: 'photo', selectionLimit: 1, includeBase64: true}, response => {
       const asset = response.assets?.[0];
@@ -113,9 +127,20 @@ export function FeedbackSheet({visible, onClose, feedbackProvider}: FeedbackShee
       let attach = '';
       let attachName = '';
       let packageNote = '';
+      let previewBright = '';
+      let previewAod = '';
+      let diagnostics: Record<string, unknown> | undefined;
       if (feedbackProvider) {
         try {
           const draft = await Promise.resolve(feedbackProvider());
+          diagnostics = draft?.diagnostics;
+          /* FX-2790：亮屏 / 息屏预览图随反馈上传到后台（上传失败不挡反馈）。 */
+          if (draft?.previewBright) {
+            try { previewBright = await uploadDataUrl(draft.previewBright); } catch { /* 忽略，继续 */ }
+          }
+          if (draft?.previewAod) {
+            try { previewAod = await uploadDataUrl(draft.previewAod); } catch { /* 忽略，继续 */ }
+          }
           /* FX-2707：首选上传编译后的 COROS 表盘 ZIP（与网页反馈包同一种文件，高驰能读懂、能编译）；
              没有编译包或上传失败时才退回旧的设计源包，不能挡反馈提交。 */
           const uploadSource = async () => {
@@ -186,6 +211,9 @@ export function FeedbackSheet({visible, onClose, feedbackProvider}: FeedbackShee
         images,
         source: 'editor',
         ...(attach ? {attach, attachName} : null),
+        ...(previewBright ? {previewBright} : null),
+        ...(previewAod ? {previewAod} : null),
+        ...(diagnostics ? {diagnostics} : null),
       });
       if (res.status === 401) {
         openLoginPrompt('登录后才能提交 Bug（和主站同一个账号）');

@@ -12,6 +12,7 @@
  */
 import {BleTransport, initialPayload} from './transport';
 import {auth} from './auth';
+import {resolveWatchModel} from './models';
 import {OPCODE_AUTH, bytesToHex} from './protocol';
 
 const BIND_STATUS = {success: 1, otherAccount: 2, authFailed: 5} as const;
@@ -66,7 +67,6 @@ export async function authenticateWatch(
   log: (line: string) => void,
   modelNumber = '',
 ): Promise<void> {
-  void modelNumber; /* FX-2720：签名/校验只跟官方 App 口径，不再按机型名做 keyId 拦截 */
   const profile = await auth.profile(deviceName);
   const first = initialPayload(profile);
   log('SystemBind：发送 0xA5 初始包');
@@ -80,15 +80,30 @@ export async function authenticateWatch(
     throw new Error(`手表拒绝认证：${describeBindReply(challenge)}。${BIND_MESSAGES.keyUpdate}`);
   }
 
-  /* FX-2720：keyId 只做 CorosLink 同口径诊断记录（不阻止签名）。
-     官方 App 完全忽略 challenge 字节 7-8，PACE Pro 等机型这两位也不保证是校验和。 */
+  /* FX-2779（2026-12-27，严格照 CorosLink `CorosBleAccountAuth.authenticatedPayload` 159-164 行）：
+     · 只有 pace-4 保证每次都上报 keyId：它的 challenge keyId=0000 表示手表没保存密钥 → 不签；
+     · 任何机型只要 challenge keyId 非零且与当前账号密钥校验和不一致 → 不签名直接报密钥不一致；
+     · 签名不符会让手表擦掉它自己保存的账号密钥（CorosLink 同文件 149-150 行注释）。
+     FX-2710 曾对非 pace-4 放开这条拦截，手表被擦掉密钥后之后每次连接都回
+     `flags 0x06（无密钥）/ reason 2`，装表反复失败；这里恢复 Link 的签名前拦截。 */
+  const modelId = resolveWatchModel(deviceName, modelNumber)?.target.id || '';
+  const reportsWatchKeyId = modelId === 'pace-4';
   const reportedKeyId = (challenge[7] & 0xff) | ((challenge[8] & 0xff) << 8);
   const reportedHex = keyIdHex(reportedKeyId);
   const ownHex = auth.keyIdHex();
-  if (reportedKeyId !== 0 && ownHex && reportedHex !== ownHex) {
-    log(`challenge keyId ${reportedHex} 与本地 ${ownHex} 不同（仅诊断记录，照常发送签名由手表验签）`);
+  const ownKeyId = ownHex ? parseInt(ownHex, 16) : NaN;
+  if (reportedKeyId === 0 && reportsWatchKeyId) {
+    log(`challenge keyId 0000（pace-4 报告手表未保存账号密钥，拒绝签名）`);
     void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
+    throw new Error(`手表拒绝认证：${describeBindReply(challenge)}。${BIND_MESSAGES.keyUpdate}`);
   }
+  if (reportedKeyId !== 0 && (!Number.isFinite(ownKeyId) || reportedKeyId !== ownKeyId)) {
+    log(`challenge keyId ${reportedHex} 与本地 ${ownHex || '未知'} 不同（拒绝签名，避免手表擦除自己的账号密钥）`);
+    void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
+    throw new Error(`手表拒绝认证：${describeBindReply(challenge)}。${BIND_MESSAGES.keyMismatch}`);
+  }
+  if (reportedKeyId !== 0) log(`challenge keyId ${reportedHex} 与本地 ${ownHex} 一致，继续签名`);
+  else log('challenge 未上报 keyId（0000），照常签名由手表验签');
   let signed: Uint8Array;
   try {
     signed = await auth.signBytes(first, challenge);
