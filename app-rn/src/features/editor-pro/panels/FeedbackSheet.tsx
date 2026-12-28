@@ -244,9 +244,6 @@ export function FeedbackSheet({visible, onClose, feedbackProvider}: FeedbackShee
     <Sheet visible={visible} onClose={onClose} heightRatio={0.72} expandable>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         <Text variant="headline" weight="800">反馈 Bug</Text>
-        <Text variant="label" color="muted2">
-          在编辑器里遇到的问题写在这里；提交后归到共创中心的 Bug 页（和主站同一个收件箱）。
-        </Text>
 
         <TextInput
           value={content}

@@ -38,7 +38,9 @@ RCT_EXPORT_METHOD(setItem:(NSString *)key value:(NSString *)value resolver:(RCTP
 RCT_EXPORT_METHOD(getItem:(NSString *)key resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 {
   NSMutableDictionary *q = [PyylSecureStore baseQuery:key];
-  [q setObject:(__bridge id)kSecReturnData forKey:(__bridge id)kSecReturnData];
+  /* FX-2792：值的类型必须分别是 CFBoolean 和匹配枚举；此前把 key 常量本身当成 value，
+     SecItemCopyMatching 每次都返回 errSecParam（-50），secureSet 写后读回永远失败，登录直接报 keychain -50。 */
+  [q setObject:(__bridge id)kCFBooleanTrue forKey:(__bridge id)kSecReturnData];
   [q setObject:(__bridge id)kSecMatchLimitOne forKey:(__bridge id)kSecMatchLimit];
   CFTypeRef out = NULL;
   OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);

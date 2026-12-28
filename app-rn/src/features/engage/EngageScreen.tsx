@@ -123,37 +123,27 @@ const FILTERS: {id: Filter; label: string}[] = [
    一句「社区功能暂时未开放」，不再露出任何分类 tab / 列表 / 写入口。
    恢复时改 src/shared/CommunityAvailability.mjs 里的开关即可。 */
 function CommunityLockedScreen() {
-  const insets = useSafeAreaInsets();
   return (
-    <View style={styles.root}>
-      <TopBarBackdrop height={insets.top + 90} />
+    <View style={styles.lockedRoot}>
+      {/* FX-2793：整屏浅色磨砂 + 品牌色柔光斑，只居中显示一句提示。
+          不挂 TopBarBackdrop（否则顶部会留一条实色米色块），也不画任何假栏目/假卡片。 */}
+      <View pointerEvents="none" style={styles.lockedBackdrop}>
+        <View style={[styles.lockedBlob, styles.lockedBlobOrange]} />
+        <View style={[styles.lockedBlob, styles.lockedBlobGold]} />
+        <View style={[styles.lockedBlob, styles.lockedBlobCaramel]} />
+        {isIOS ? (
+          <BlurView
+            pointerEvents="none"
+            style={StyleSheet.absoluteFill}
+            blurType="light"
+            blurAmount={32}
+            reducedTransparencyFallbackColor={colors.bg}
+          />
+        ) : null}
+        <View style={styles.lockedVeil} />
+      </View>
       <View style={styles.lockedWrap}>
-        <View pointerEvents="none" style={styles.lockedBackdrop}>
-          {isIOS ? (
-            <BlurView
-              pointerEvents="none"
-              style={StyleSheet.absoluteFill}
-              blurType="dark"
-              blurAmount={22}
-              reducedTransparencyFallbackColor="rgba(10,11,14,0.94)"
-            />
-          ) : (
-            /* 安卓不使用不稳定的原生 BlurView：用半透明深色遮罩 + 柔化光斑模拟磨砂，
-               稳定不白屏、不卡顿。 */
-            <>
-              <View style={[styles.lockedGlow, {top: '16%', left: '-12%', backgroundColor: 'rgba(255,255,255,0.07)'}]} />
-              <View style={[styles.lockedGlow, {bottom: '12%', right: '-18%', backgroundColor: 'rgba(255,255,255,0.05)'}]} />
-              <View style={styles.lockedScrim} />
-            </>
-          )}
-          <View style={styles.lockedGhostTop} />
-          <View style={styles.lockedGhostRow}>
-            <View style={styles.lockedGhostCard} />
-            <View style={styles.lockedGhostCard} />
-          </View>
-          <View style={styles.lockedScrim} />
-        </View>
-        <Text variant="headline" weight="700" align="center" style={styles.lockedText}>
+        <Text variant="headline" weight="700" align="center" color="text" style={styles.lockedText}>
           {COMMUNITY_DISABLED_MESSAGE}
         </Text>
       </View>
@@ -750,14 +740,15 @@ function VoteButton({
 
 const styles = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  lockedWrap: {flex: 1, alignItems: 'center', justifyContent: 'center'},
+  lockedRoot: {flex: 1, backgroundColor: colors.bg, overflow: 'hidden'},
+  lockedWrap: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.xxl},
   lockedBackdrop: {...StyleSheet.absoluteFillObject, overflow: 'hidden'},
-  lockedScrim: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(8,9,12,0.72)'},
-  lockedGlow: {position: 'absolute', width: 320, height: 320, borderRadius: 160},
-  lockedGhostTop: {position: 'absolute', top: 54, left: space.screenPadding, right: space.screenPadding, height: 58, borderRadius: radius.lg, backgroundColor: 'rgba(255,255,255,0.06)'},
-  lockedGhostRow: {position: 'absolute', top: 128, left: space.screenPadding, right: space.screenPadding, flexDirection: 'row', gap: 12},
-  lockedGhostCard: {flex: 1, height: 190, borderRadius: radius.xl, backgroundColor: 'rgba(255,255,255,0.055)'},
-  lockedText: {fontSize: 18, letterSpacing: 0.5, paddingHorizontal: space.l},
+  lockedBlob: {position: 'absolute', borderRadius: 999},
+  lockedBlobOrange: {width: 340, height: 340, top: -120, right: -110, backgroundColor: 'rgba(255,90,31,0.30)'},
+  lockedBlobGold: {width: 300, height: 300, bottom: 80, left: -130, backgroundColor: 'rgba(253,199,17,0.30)'},
+  lockedBlobCaramel: {width: 260, height: 260, bottom: -90, right: -80, backgroundColor: 'rgba(201,132,79,0.28)'},
+  lockedVeil: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(255,248,239,0.46)'},
+  lockedText: {fontSize: 19, letterSpacing: 0.4, lineHeight: 28, maxWidth: 280},
   slowWrap: {paddingHorizontal: space.screenPadding, paddingTop: 72, alignItems: 'center'},
   slowIcon: {
     width: 56,
