@@ -3,6 +3,7 @@ import {
   accountCall,
   clearAccountToken,
   getAccountToken,
+  onAccountSessionInvalidated,
   setAccountToken,
 } from '../../web/account/client';
 import {kv} from '../../data/local/kv';
@@ -27,12 +28,27 @@ type Ctx = {
   login: (handle: string, password: string) => Promise<WebsiteUser>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
+  /** 资料保存/换头像接口已经返回最新 profile 时直接合入，不依赖紧随其后的 refresh 一定成功。 */
+  applyProfile: (profile: Record<string, unknown> | null | undefined) => void;
 };
 
 const AccountContext = createContext<Ctx | null>(null);
 
 /** FX-2198：身份也要固化 —— 断网启动时先用上次的资料，不再显示成「未登录」。 */
 const USER_KEY = 'account:user';
+
+function avatarUrlWithBust(rawAvatar: string): string {
+  const fullAvatar = rawAvatar
+    ? /^https?:\/\//i.test(rawAvatar) || rawAvatar.startsWith('data:')
+      ? rawAvatar
+      : `https://pyyl.club${rawAvatar.startsWith('/') ? '' : '/'}${rawAvatar}`
+    : '';
+  /* 头像地址带 v=毫秒/秒级版本，同一时刻连续换头像可能撞版本被 Image 缓存吃掉；
+     这里统一加一次 _t，保证每次拿到新资料都立刻显示新头像。 */
+  return fullAvatar && /\/api\/public\/author-avatar/.test(fullAvatar)
+    ? `${fullAvatar}${fullAvatar.includes('?') ? '&' : '?'}_t=${Date.now()}`
+    : fullAvatar;
+}
 
 /**
  * 原生引力号（Bearer token）。
@@ -54,16 +70,7 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
     const u = body.user as Record<string, unknown>;
     const profile = body.profile as Record<string, unknown> | null;
     const rawAvatar = profile ? String((profile as Record<string, unknown>).avatarUrl ?? '') : '';
-    const fullAvatar = rawAvatar
-      ? /^https?:\/\//i.test(rawAvatar) || rawAvatar.startsWith('data:')
-        ? rawAvatar
-        : `https://pyyl.club${rawAvatar.startsWith('/') ? '' : '/'}${rawAvatar}`
-      : '';
-    /* 头像地址带 v=秒级时间，同一秒内换头像 v 不变会被 Image 缓存吃掉；
-       这里统一加一次 _t，保证 refresh 后立刻显示新头像。 */
-    const avatarUrl = fullAvatar && /\/api\/public\/author-avatar/.test(fullAvatar)
-      ? `${fullAvatar}${fullAvatar.includes('?') ? '&' : '?'}_t=${Date.now()}`
-      : fullAvatar;
+    const avatarUrl = avatarUrlWithBust(rawAvatar);
     return {
       handle: String(u.handle ?? ''),
       displayName: String(u.displayName ?? u.handle ?? ''),
@@ -86,7 +93,12 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
   const refresh = useCallback(async () => {
     try {
       setError(null);
-      const me = await readMe();
+      let me = await readMe();
+      /* 保存接口刚成功时网络可能抖一下：再读一次，避免「提示已保存但界面还是旧资料」。 */
+      if (!me) {
+        await new Promise<void>(resolve => setTimeout(resolve, 280));
+        me = await readMe().catch(() => null);
+      }
       if (me) {
         setUser(me);
         await kv.set(USER_KEY, me);
@@ -104,6 +116,17 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
       setError(e instanceof Error ? e.message : String(e));
     }
   }, [readMe]);
+
+  /* 被踢下线（本机在「登录设备」里退出当前设备，或另一台设备把本机踢掉）时：
+     accountCall 已确认服务端判定会话失效并清掉 token，这里同步清掉界面身份，个人页立刻回到未登录并出现登录入口。 */
+  useEffect(() => {
+    const off = onAccountSessionInvalidated(() => {
+      setUser(null);
+      setError(null);
+      void kv.remove(USER_KEY).catch(() => {});
+    });
+    return off;
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -172,9 +195,27 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
     setUser(null);
   }, []);
 
+  const applyProfile = useCallback((profile: Record<string, unknown> | null | undefined) => {
+    if (!profile) return;
+    setUser(prev => {
+      if (!prev) return prev;
+      const rawAvatar = String(profile.avatarUrl ?? '');
+      const rawName = String(profile.name ?? profile.displayName ?? '').trim();
+      const next: WebsiteUser = {
+        ...prev,
+        displayName: rawName || prev.displayName,
+        uid: typeof profile.uid === 'number' ? profile.uid : prev.uid,
+        avatarUrl: rawAvatar ? avatarUrlWithBust(rawAvatar) : prev.avatarUrl,
+        bio: String(profile.bio ?? ''),
+      };
+      void kv.set(USER_KEY, next).catch(() => {});
+      return next;
+    });
+  }, []);
+
   const value = useMemo<Ctx>(
-    () => ({user, booting, error, login, logout, refresh}),
-    [user, booting, error, login, logout, refresh],
+    () => ({user, booting, error, login, logout, refresh, applyProfile}),
+    [user, booting, error, login, logout, refresh, applyProfile],
   );
 
   return <AccountContext.Provider value={value}>{children}</AccountContext.Provider>;

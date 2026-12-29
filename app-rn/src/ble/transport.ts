@@ -48,6 +48,7 @@ import {
 import {assertWatchfaceBin} from '../engine/bridge';
 import {friendlyScanError, scanAdvertisedName} from './scanMatch';
 import {resolveWatchModel, watchSupportsClockFormat} from './models';
+import {logRuntime} from '../app/diagnostics/runtimeLog';
 
 export type ScannedDevice = {id: string; name: string; rssi: number | null; coros?: boolean; /** FX-2226：系统已配对 */ bonded?: boolean; /** 2026-12-23：系统 GATT 已连接（C-LINK 会先列出，无需广播） */ connected?: boolean};
 
@@ -206,11 +207,33 @@ export class BleTransport {
   get busy(): boolean {
     return this.activeOps > 0 || this.authPromise !== null;
   }
+  /** FX-2801：诊断导出用（只读、纯 JSON，不含密钥/原始数据）。 */
+  getDiagnostics(): Record<string, unknown> {
+    return {
+      managerInitialized: Boolean(this.manager),
+      managerState: this._lastManagerState || 'unknown',
+      connectingId: this.connectingId,
+      deviceId: this.device?.id || '',
+      deviceName: this.device?.name || this.device?.localName || '',
+      authenticated: this.authenticated,
+      authPromisePending: Boolean(this.authPromise),
+      activeOps: this.activeOps,
+      queuedFrames: this.queue.length,
+      pendingWaiters: this.waiters.length,
+      scanning: this.scanning,
+      maxWriteBytes: this.maxWriteBytes,
+      linkPriority: this.linkPriority,
+      hasAuthHandler: Boolean(this.authHandler),
+    };
+  }
+  private _lastManagerState = '';
   /** 诊断用：读取已有 BLE 管理器的电源状态；未初始化时返回 unknown（不主动创建，避免触发系统蓝牙授权弹窗）。 */
   async getManagerState(): Promise<string> {
     if (!this.manager) return 'unknown(not_initialized)';
     try {
-      return String(await this.manager.state());
+      const state = String(await this.manager.state());
+      this._lastManagerState = state;
+      return state;
     } catch {
       return 'unknown(error)';
     }
@@ -419,17 +442,22 @@ export class BleTransport {
   }
 
   async connect(id: string): Promise<WatchInfo> {
+    const connectStarted = Date.now();
     this.stopScan();
     this.connectingId = id;
+    logRuntime('ble', 'transport-connect-start', {id});
     try {
       const device = await this.mgr().connectToDevice(id, {timeout: 60000});
+      logRuntime('ble', 'transport-gatt-connected', {id, elapsedMs: Date.now() - connectStarted});
       if (this.connectingId !== id) {
         await this.mgr().cancelDeviceConnection(id).catch(() => {});
         this.connectingId = null;
+        logRuntime('ble', 'transport-connect-cancelled', {id, stage: 'after-gatt'});
         throw new BleTransportError('BLE_CONNECT_CANCELLED', '连接已取消。');
       }
       /* 顺序与原生 App 一致：先发现服务，再要 MTU（反过来的话部分机型会把 MTU 协商吞掉）。 */
       await device.discoverAllServicesAndCharacteristics();
+      logRuntime('ble', 'transport-services-discovered', {id, elapsedMs: Date.now() - connectStarted});
       /* FX-2210：尽量要更大的 MTU（失败就维持默认，不影响连接）。 */
       this.maxWriteBytes = 20;
       const withMtu = await device.requestMTU(517).catch(() => device);
@@ -437,6 +465,7 @@ export class BleTransport {
       if (Number.isFinite(negotiatedMtu) && negotiatedMtu >= 23) {
         this.maxWriteBytes = Math.max(20, Math.min(240, Math.floor(negotiatedMtu) - 3));
       }
+      logRuntime('ble', 'transport-mtu-negotiated', {id, mtu: negotiatedMtu, maxWriteBytes: this.maxWriteBytes, elapsedMs: Date.now() - connectStarted});
       if (this.connectingId !== id) {
         await this.mgr().cancelDeviceConnection(id).catch(() => {});
         this.connectingId = null;
@@ -455,6 +484,7 @@ export class BleTransport {
           .catch(() => {
             this.linkPriority = 'failed';
           });
+        logRuntime('ble', 'transport-priority-done', {id, linkPriority: this.linkPriority, elapsedMs: Date.now() - connectStarted});
       }
 
       this.notifySub?.remove();
@@ -523,6 +553,7 @@ export class BleTransport {
         }
       };
 
+      logRuntime('ble', 'transport-info-read-start', {id, elapsedMs: Date.now() - connectStarted});
       this.info = {
         deviceId: id,
         deviceName: (await read(SERVICE_GENERIC_ACCESS, CHAR_DEVICE_NAME)) || (device.localName ?? '') || (device.name ?? ''),
@@ -533,9 +564,22 @@ export class BleTransport {
         hardwareRevision: await read(SERVICE_DEVICE_INFO, CHAR_HARDWARE),
         manufacturerName: await read(SERVICE_DEVICE_INFO, CHAR_MANUFACTURER),
       };
+      logRuntime('ble', 'transport-connect-done', {
+        id,
+        name: this.info.deviceName,
+        modelNumber: this.info.modelNumber,
+        serialNumber: this.info.serialNumber ? 'present' : '',
+        elapsedMs: Date.now() - connectStarted,
+      });
       return this.info;
     } catch (error) {
       if (this.connectingId === id) this.connectingId = null;
+      logRuntime('ble', 'transport-connect-error', {
+        id,
+        elapsedMs: Date.now() - connectStarted,
+        error: String((error as {message?: unknown})?.message || error),
+        code: String((error as {code?: unknown})?.code || ''),
+      });
       throw error;
     }
   }
@@ -568,8 +612,19 @@ export class BleTransport {
     const pendingId = this.connectingId;
     this.device = null;
     this.connectingId = null;
-    if (device) await this.mgr().cancelDeviceConnection(device.id).catch(() => {});
-    else if (pendingId) await this.mgr().cancelDeviceConnection(pendingId).catch(() => {});
+    const idToCancel = device ? device.id : pendingId;
+    if (idToCancel) {
+      /* FX-2801：原生 cancelDeviceConnection 在个别机型上会一直不回；最多等 800ms，不能把断开/取消连接拖死。 */
+      const started = Date.now();
+      let timedOut = false;
+      await Promise.race([
+        this.mgr().cancelDeviceConnection(idToCancel).catch(() => {}),
+        sleep(800).then(() => {
+          timedOut = true;
+        }),
+      ]);
+      if (timedOut) logRuntime('ble', 'transport-disconnect-timeout', {id: idToCancel, elapsedMs: Date.now() - started});
+    }
   }
 
   /** 装表失败（已开始写块）后按 Link 的做法关闭链路，避免半截数据留在手表上被当正常表盘。 */
@@ -587,16 +642,31 @@ export class BleTransport {
   }
 
   async readBattery(): Promise<number | null> {
-    if (!this.device) return null;
+    const device = this.device;
+    if (!device) return null;
+    /* FX-2801：电量只是锦上添花，单次读特征最多等 2.5 秒；readCharacteristicForService 在部分机型上可能永不回。 */
+    const readOne = (service: string): Promise<number | null> =>
+      new Promise<number | null>(resolve => {
+        let settled = false;
+        const finish = (value: number | null, why?: string) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (why) logRuntime('ble', 'battery-read-timeout-or-error', {service, why});
+          resolve(value);
+        };
+        const timer = setTimeout(() => finish(null, 'timeout-2500ms'), 2500);
+        device
+          .readCharacteristicForService(service, CHAR_BATTERY)
+          .then(c => {
+            const value = c.value ? decodeBase64(c.value) : null;
+            finish(value && value.length ? value[0] & 0xff : null);
+          })
+          .catch(e => finish(null, String((e as {message?: unknown})?.message || e)));
+      });
     for (const service of [SERVICE_BATTERY, SERVICE_CONTROL]) {
-      try {
-        const c = await this.device.readCharacteristicForService(service, CHAR_BATTERY);
-        if (!c.value) continue;
-        const bytes = decodeBase64(c.value);
-        if (bytes.length) return bytes[0] & 0xff;
-      } catch {
-        /* 这个服务上没有电量特征：试下一个 */
-      }
+      const value = await readOne(service);
+      if (value !== null) return value;
     }
     return null;
   }

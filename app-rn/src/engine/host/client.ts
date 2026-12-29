@@ -49,6 +49,13 @@ const readyRejecters = new Map<() => void, (e: Error) => void>();
 let engineReloadHandler: (() => void) | null = null;
 let badReadyTries = 0;
 let lastEngineReadyError = '';
+/* 2026-12-28：鸿蒙卓易通兜底——WebView 的 window.ReactNativeWebView（addJavascriptInterface）
+   可能完全不存在；引擎页改用 pyyl-engine:// 隐藏 iframe 按分片发消息，EngineHost 在
+   onShouldStartLoadWithRequest 里拦下 URL 交给这里拼回完整 JSON。 */
+const NAV_MSG_PREFIX = 'pyyl-engine://m/';
+const navChunks = new Map<string, {total: number; parts: string[]; got: number}>();
+
+import {logRuntime} from '../../app/diagnostics/runtimeLog';
 
 export function setEngineReloadHandler(fn: (() => void) | null): void {
   engineReloadHandler = fn;
@@ -56,6 +63,51 @@ export function setEngineReloadHandler(fn: (() => void) | null): void {
 
 export function getLastEngineReadyError(): string {
   return lastEngineReadyError;
+}
+
+/** 记录启动失败原因：等待中的 waitForEngineReady 超时时会把它带进错误文案（方便真机截图定位）。 */
+export function setEngineBootError(reason: string): void {
+  const text = String(reason || '').trim();
+  if (text) {
+    lastEngineReadyError = text;
+    logRuntime('engine', 'boot-error', {reason: text});
+  }
+}
+
+/** 立刻驳回正在等引擎就绪的请求，并带上真实失败原因（不再空等 30 秒）。 */
+export function rejectEngineWaiters(reason: string): void {
+  const text = String(reason || '').trim();
+  if (text) lastEngineReadyError = text;
+  const err = new Error(text ? `引擎加载失败：${text}` : '引擎舱加载失败，请稍后再试');
+  const waiters = [...readyRejecters.values()];
+  readyWaiters.clear();
+  readyRejecters.clear();
+  for (const fail of waiters) {
+    try {
+      fail(err);
+    } catch {
+      /* 单个等待者异常不影响其他等待者 */
+    }
+  }
+  logRuntime('engine', 'waiters-rejected', {reason: text, waiters: waiters.length});
+}
+
+/** 真机 5 下分享诊断用：引擎舱客户端的当前状态快照（不含账号密码/token/私钥）。 */
+export function getEngineHostDiagnostics(): Record<string, unknown> {
+  return {
+    hostReady,
+    injectRegistered: Boolean(inject),
+    engineEpoch,
+    pendingCount: pending.size,
+    readyWaiterCount: readyWaiters.size,
+    badReadyTries,
+    lastEngineReadyError,
+    navChunkGroups: navChunks.size,
+    engineBusy,
+    foregroundQueue: engineForegroundQueue.length,
+    backgroundQueue: engineBackgroundQueue.length,
+    backgroundPaused: engineBackgroundPaused,
+  };
 }
 
 export function registerEngineInject(fn: ((js: string) => void) | null): void {
@@ -95,20 +147,28 @@ import {requestEngineHost} from './mount';
 
 export function waitForEngineReady(timeoutMs = 8000): Promise<void> {
   if (hostReady && inject) return Promise.resolve();
+  logRuntime('engine', 'wait-start', {timeoutMs, hostReady, inject: Boolean(inject), pending: pending.size});
   return new Promise((resolve, reject) => {
     const done = () => {
       clearTimeout(timer);
       readyWaiters.delete(done);
       readyRejecters.delete(done);
+      logRuntime('engine', 'wait-resolved', {hostReady, inject: Boolean(inject)});
       resolve();
     };
     const fail = (e: Error) => {
       clearTimeout(timer);
       readyWaiters.delete(done);
       readyRejecters.delete(done);
+      logRuntime('engine', 'wait-rejected', {message: e.message});
       reject(e);
     };
-    const timer = setTimeout(() => fail(new Error('引擎舱还在加载，请稍后再试')), timeoutMs);
+    const timer = setTimeout(() => {
+      const why = lastEngineReadyError.trim();
+      const msg = why ? `引擎加载失败：${why}` : '引擎舱还在加载，请稍后再试';
+      logRuntime('engine', 'wait-timeout', {timeoutMs, why, hostReady, inject: Boolean(inject)});
+      fail(new Error(msg));
+    }, timeoutMs);
     readyWaiters.add(done);
     readyRejecters.set(done, fail);
   });
@@ -139,6 +199,7 @@ export function __resetEngineHostForTests(): void {
   engineReloadHandler = null;
   badReadyTries = 0;
   lastEngineReadyError = '';
+  navChunks.clear();
 }
 
 function nextId(): string {
@@ -212,10 +273,15 @@ export function bootEngineInPage(
   send(
     `(function(){var b=window.${bufName};window.${bufName}=null;` +
     `try{(0,eval)(b.join(''));}catch(e){window.__pyylLastError=String((e&&e.message)||e);` +
-    `try{window.ReactNativeWebView&&window.ReactNativeWebView.postMessage(JSON.stringify({` +
-    `type:'ready',bundle:!!(window.PyylEngine),` +
+    `var m=JSON.stringify({type:'ready',bundle:!!(window.PyylEngine),` +
     `hasAccount:!!(window.PyylEngine&&window.PyylEngine.Account),` +
-    `lastError:window.__pyylLastError}));}catch(_){}}})(); true;`,
+    `lastError:window.__pyylLastError,hasSubtle:!!(window.crypto&&window.crypto.subtle)});` +
+    `var sent=false;try{if(window.ReactNativeWebView&&window.ReactNativeWebView.postMessage){` +
+    `window.ReactNativeWebView.postMessage(JSON.stringify({type:'ready',bundle:!!(window.PyylEngine),` +
+    `hasAccount:!!(window.PyylEngine&&window.PyylEngine.Account),lastError:window.__pyylLastError,` +
+    `hasSubtle:!!(window.crypto&&window.crypto.subtle)}));sent=true;}}catch(_){}` +
+    `if(!sent&&window.__pyylAndroidHost&&typeof window.__pyylNavPost==='function'){try{window.__pyylNavPost(m);}catch(_){}}` +
+    `}})(); true;`,
   );
 }
 
@@ -402,6 +468,92 @@ export function callEngine(
   }, options));
 }
 
+const B64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+let b64UrlLut: Int16Array | null = null;
+
+function decodeBase64UrlText(input: string): string {
+  if (!b64UrlLut) {
+    b64UrlLut = new Int16Array(128).fill(-1);
+    for (let i = 0; i < B64URL_ALPHABET.length; i += 1) b64UrlLut[B64URL_ALPHABET.charCodeAt(i)] = i;
+  }
+  const lut = b64UrlLut;
+  const bytes: number[] = [];
+  let buf = 0;
+  let bits = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    const v = code < 128 ? lut[code] : -1;
+    if (v < 0) continue;
+    buf = ((buf << 6) | v) & 0xffffff;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buf >> bits) & 0xff);
+    }
+  }
+  let out = '';
+  for (let i = 0; i < bytes.length;) {
+    const b = bytes[i++];
+    if (b < 0x80) out += String.fromCharCode(b);
+    else if (b >= 0xc0 && b < 0xe0 && i < bytes.length) {
+      out += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i++] & 0x3f));
+    } else if (b >= 0xe0 && b < 0xf0 && i + 1 < bytes.length) {
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      out += String.fromCharCode(((b & 0x0f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f));
+    } else if (b >= 0xf0 && i + 2 < bytes.length) {
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      const b4 = bytes[i++];
+      let cp = ((b & 0x07) << 18) | ((b2 & 0x3f) << 12) | ((b3 & 0x3f) << 6) | (b4 & 0x3f);
+      cp -= 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    } else {
+      out += String.fromCharCode(b);
+    }
+  }
+  return out;
+}
+
+/**
+ * 2026-12-28：处理引擎页走 pyyl-engine:// 隐藏 iframe 发来的消息（鸿蒙卓易通
+ * window.ReactNativeWebView 不存在时的第二通道）。URL 形状：
+ *   pyyl-engine://m/<消息id>/<第几片>/<总片数>/<base64url 分片>
+ * 返回 true 表示该 URL 已被引擎舱消费（EngineHost 必须拦截，不允许真的导航）。
+ */
+export function handleEngineNavUrl(url: string): boolean {
+  const raw = String(url || '');
+  if (!raw.startsWith(NAV_MSG_PREFIX)) return false;
+  const rest = raw.slice(NAV_MSG_PREFIX.length);
+  const p1 = rest.indexOf('/');
+  const p2 = p1 >= 0 ? rest.indexOf('/', p1 + 1) : -1;
+  const p3 = p2 >= 0 ? rest.indexOf('/', p2 + 1) : -1;
+  if (p1 <= 0 || p2 < 0 || p3 < 0) return true;
+  const id = rest.slice(0, p1);
+  const seq = Number(rest.slice(p1 + 1, p2));
+  const total = Number(rest.slice(p2 + 1, p3));
+  const chunk = rest.slice(p3 + 1);
+  if (!id || !Number.isFinite(seq) || !Number.isFinite(total) || seq < 1 || total < 1 || seq > total) return true;
+  let entry = navChunks.get(id);
+  if (!entry || entry.total !== total) {
+    entry = {total, parts: new Array<string>(total).fill(''), got: 0};
+    navChunks.set(id, entry);
+  }
+  if (entry.parts[seq - 1]) return true;
+  entry.parts[seq - 1] = chunk;
+  entry.got += 1;
+  if (entry.got < total) return true;
+  navChunks.delete(id);
+  const text = decodeBase64UrlText(entry.parts.join(''));
+  logRuntime('engine', 'nav-message', {chunks: total, length: text.length});
+  try {
+    handleEngineMessage(text);
+  } catch {
+    /* 坏消息直接丢弃：不阻塞后续消息，等待超时/重连兜底 */
+  }
+  return true;
+}
+
 /** EngineHost 收到 postMessage 时调用；返回 true 表示这条消息属于引擎舱。 */
 export function handleEngineMessage(raw: string): boolean {
   let msg: Record<string, unknown>;
@@ -411,15 +563,28 @@ export function handleEngineMessage(raw: string): boolean {
     return false;
   }
   if (msg.type === 'ready') {
+    /* 同一个文档里 runtime 结尾和启动失败兜底可能各发一次 ready，重复的忽略。 */
+    if (hostReady) return true;
+    logRuntime('engine', 'ready-message', {
+      bundle: msg.bundle,
+      hasAccount: msg.hasAccount,
+      hasSubtle: msg.hasSubtle,
+      lastError: msg.lastError,
+    });
     /* 2026-12-26：只有 bundle 与 Account 都真正就绪才算 ready。
        以前只看 type=ready：engine 内联脚本一旦没执行/顶层抛错，ready 仍会来但 bundle=false，
        callEngine 立刻放行，登录随后报「登录模块未加载」。坏 ready 自动重挂 WebView 重试，
        等待中的登录/编译请求继续排队，用户无感。 */
     const bundleOk = msg.bundle !== false;
     const accountOk = msg.hasAccount !== false;
-    if (!bundleOk || !accountOk) {
+    const subtleOk = msg.hasSubtle !== false;
+    if (!bundleOk || !accountOk || !subtleOk) {
       const detail = String(msg.lastError || '').trim();
-      lastEngineReadyError = detail || (!bundleOk ? '引擎脚本没有正常执行' : '登录模块为空');
+      lastEngineReadyError = detail
+        || (!bundleOk ? '引擎脚本没有正常执行'
+          : !accountOk ? '登录模块为空'
+            : 'WebCrypto 不可用（引擎页不是安全上下文）');
+      logRuntime('engine', 'ready-invalid', {detail: lastEngineReadyError, tries: badReadyTries});
       if (engineReloadHandler && badReadyTries < 3) {
         badReadyTries += 1;
         engineReloadHandler();
@@ -438,6 +603,7 @@ export function handleEngineMessage(raw: string): boolean {
     /* 页面 ready 必须同时唤醒 waitForEngineReady 的等待者（以前只置 hostReady，
        若 onLoadEnd 早于 ready 消息，首次调用要白等 30 秒超时）。 */
     markEngineReady(true);
+    logRuntime('engine', 'ready-ok', {epoch: engineEpoch});
     return true;
   }
   if (msg.type !== 'result') return false;

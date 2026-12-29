@@ -1,5 +1,5 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {AppState, Image, StyleSheet, View} from 'react-native';
+import {AppState, Image, StyleSheet, Text, View} from 'react-native';
 import {DecodedImage} from './StableImage';
 import Animated, {
   runOnJS,
@@ -16,8 +16,9 @@ import {
   hitZIndexOf,
   INTERACTION_PHASE,
   movePatchFromCanvas,
+  nearestFontMatch,
   nearestSameSize,
-  nearestSnapWithHysteresis,
+  nearestSnapWithHysteresisSorted,
   SNAP_ENTER_DP,
   SNAP_RELEASE_DP,
   snapTargetsFor,
@@ -248,26 +249,58 @@ export function EditorCanvas({
      FX-2761：非固定盒层缺真实边界时不再用设计盒估算吸附目标（避免覆盖相邻元素）。 */
   const snapInfo = useMemo(() => {
     const boxes: Array<{id: string; cx: number; cy: number; w: number; h: number}> = [];
+    const fonts: Array<{id: string; name: string; fontSize: number}> = [];
     for (const item of layers) {
       if (!item || item.visible === false) continue;
       const id = String(item.id || '');
       const b = displayBoundsOfLayer(item, layerBounds);
-      if (!b) continue;
-      boxes.push({
-        id,
-        cx: (b.x + b.w / 2) * size,
-        cy: (b.y + b.h / 2) * size,
-        w: Math.max(1, b.w * size),
-        h: Math.max(1, b.h * size),
-      });
+      if (b) {
+        boxes.push({
+          id,
+          cx: (b.x + b.w / 2) * size,
+          cy: (b.y + b.h / 2) * size,
+          w: Math.max(1, b.w * size),
+          h: Math.max(1, b.h * size),
+        });
+      }
+      const kind = String(item.kind || '');
+      const fontSize = Number(item.fontSize);
+      if (item.iconOnly !== true && kind !== 'shape' && kind !== 'image' && kind !== 'bgImage'
+        && Number.isFinite(fontSize) && fontSize > 0) {
+        fonts.push({id, name: String(item.name || kind || '元素'), fontSize});
+      }
     }
-    return {size, boxes, safeAreaInsetPercent};
+    return {size, boxes, fonts, safeAreaInsetPercent};
   }, [layers, size, layerBounds, safeAreaInsetPercent]);
   const snapInfoShared = useSharedValue(snapInfo);
   /* FX-2761：禁止 render 期间写 SharedValue（快动画布会反复重渲）；effect 同步最新吸附目标即可。 */
   useEffect(() => {
     snapInfoShared.value = snapInfo;
   }, [snapInfo, snapInfoShared]);
+  /* FX-2804：整张画布只维护一份「当前选中层的已排序吸附目标」，不再每个图层各自
+     useDerivedValue 排序全部目标（图层多时那是 O(N² logN) 且每个图层各存 6N 条线）。
+     图层/选中层边界变化时在 JS 侧排序一次写入 SharedValue，拖动每帧只做二分查找。 */
+  const selectedSnapTargets = useMemo(() => {
+    if (!snap) return {vLines: [] as number[], hLines: [] as number[], widths: [] as number[], heights: [] as number[]};
+    const raw = snapTargetsFor(snapInfo.boxes, String(selectedId || ''), size, snapInfo.safeAreaInsetPercent ?? safeAreaInsetPercent);
+    return {
+      vLines: raw.vLines.slice().sort((a, b) => a - b),
+      hLines: raw.hLines.slice().sort((a, b) => a - b),
+      widths: raw.widths,
+      heights: raw.heights,
+    };
+  }, [snap, snapInfo, selectedId, size, safeAreaInsetPercent]);
+  const snapTargetsShared = useSharedValue(selectedSnapTargets);
+  useEffect(() => {
+    snapTargetsShared.value = selectedSnapTargets;
+  }, [selectedSnapTargets, snapTargetsShared]);
+  /* FX-2804：直接按住未选中图层拖动时，selectedId 同步到这次渲染前旧的吸附目标
+     还包含该层自己（含自己的中心线），会被自己吸住；手势起手核对当前选中层，
+     未同步前这次手势先不吸附，绝不出现「拖住不动」。 */
+  const selectedIdSV = useSharedValue(String(selectedId || ''));
+  useEffect(() => {
+    selectedIdSV.value = String(selectedId || '');
+  }, [selectedId, selectedIdSV]);
   const overVisibleStyle = useAnimatedStyle(() => {
     const gate = dragSceneVisibleSV ? dragSceneVisibleSV.value : (dragOverActive && dragOverUri ? 1 : 0);
     return {opacity: gate ? 1 : 0};
@@ -392,6 +425,8 @@ export function EditorCanvas({
             settleActive={selectedId === layer.id ? settleActive : false}
             snap={snap}
             snapInfo={snapInfoShared}
+            snapTargets={snapTargetsShared}
+            selectedIdSV={selectedIdSV}
             readOnly={readOnly}
             onSpriteDecoded={stableSpriteDecoded}
             onSelect={stableSelect}
@@ -417,7 +452,12 @@ export function EditorCanvas({
   );
 }
 
-type SnapInfo = {size: number; boxes: Array<{id: string; cx: number; cy: number; w: number; h: number}>; safeAreaInsetPercent?: number};
+type SnapInfo = {
+  size: number;
+  boxes: Array<{id: string; cx: number; cy: number; w: number; h: number}>;
+  fonts?: Array<{id: string; name: string; fontSize: number}>;
+  safeAreaInsetPercent?: number;
+};
 type FrameMetrics = {cx: number; cy: number; w: number; h: number; deg: number};
 
 /** 手势异常统一在 JS 线程结构化记录（含 gesture/phase/layerId/sessionId/错误与可用调用栈），绝不静默吞掉。 */
@@ -530,6 +570,8 @@ function DraggableLayer({
   settleActive = false,
   snap = false,
   snapInfo,
+  snapTargets: snapTargetsProp,
+  selectedIdSV,
   readOnly = false,
   onSpriteDecoded,
   onSelect,
@@ -565,6 +607,8 @@ function DraggableLayer({
   settleActive?: boolean;
   snap?: boolean;
   snapInfo: {value: SnapInfo};
+  snapTargets?: {value: {vLines: number[]; hLines: number[]; widths: number[]; heights: number[]}};
+  selectedIdSV?: {value: string};
   readOnly?: boolean;
   onSpriteDecoded?: (uri: string | null) => void;
   onSelect: (id: string | null) => void;
@@ -647,10 +691,14 @@ function DraggableLayer({
   const rotateActive = useSharedValue(0);
   const guideV = useSharedValue(-1);
   const guideH = useSharedValue(-1);
+  const fontBadgeLast = useSharedValue('');
+  const fontSnapId = useSharedValue('');
+  const fontSnapSize = useSharedValue(0);
   const snapLockVLine = useSharedValue(-1);
   const snapLockVEdge = useSharedValue(-1);
   const snapLockHLine = useSharedValue(-1);
   const snapLockHEdge = useSharedValue(-1);
+  const snapEligibleSV = useSharedValue(1);
   /* FX-2757（第 1 轮）：UI 线程会话序号/当前会话 id；JS 侧只接受当前活动会话的终态回调。 */
   const sessionSeq = useSharedValue(sessionBase);
   const sessionIdSV = useSharedValue(0);
@@ -665,8 +713,15 @@ function DraggableLayer({
   const geomVY = useSharedValue(initialY - boxH / 2);
   const geomVW = useSharedValue(boxW);
   const geomVH = useSharedValue(boxH);
+  /* FX-2804：吸附目标由 EditorCanvas 父层统一预计算并排序（仅选中层一份），
+     这里不再为每个图层创建 useDerivedValue 重复排序全部图层目标。 */
+  const snapTargets = snapTargetsProp ?? {value: {vLines: [] as number[], hLines: [] as number[], widths: [] as number[], heights: [] as number[]}};
 
-  const [decodedSpriteUri, setDecodedSpriteUri] = useState<string | null>(null);
+  const [fontBadge, setFontBadge] = useState('');
+  const updateFontBadgeJs = useCallback((text: string) => setFontBadge(text), []);
+  useEffect(() => {
+    if (!selected) setFontBadge('');
+  }, [selected]);
   const validatedSpriteMeta = dragSpriteMeta
     && dragSpriteUri
     && dragSpriteMeta.uri === dragSpriteUri
@@ -758,6 +813,12 @@ function DraggableLayer({
     phase.value = INTERACTION_PHASE.CANCELLED;
     guideV.value = -1;
     guideH.value = -1;
+    if (fontBadgeLast.value !== '') {
+      fontBadgeLast.value = '';
+      runOnJS(updateFontBadgeJs)('');
+    }
+    fontSnapId.value = '';
+    fontSnapSize.value = 0;
     snapLockVLine.value = -1;
     snapLockVEdge.value = -1;
     snapLockHLine.value = -1;
@@ -792,6 +853,7 @@ function DraggableLayer({
   }, [
     sessionIdSV,
     gestureOwner, dragging, gestureMode, phase, guideV, guideH,
+    fontBadgeLast, updateFontBadgeJs, fontSnapId, fontSnapSize,
     snapLockVLine, snapLockVEdge, snapLockHLine, snapLockHEdge,
     x, y, startX, startY, scale, startScale, rotation, startRotation,
     liveW, liveH, liveFont, liveShiftX, liveShiftY,
@@ -1045,15 +1107,24 @@ function DraggableLayer({
        绝不出现「选框单独移动、内容留在原地」。位移值仍照常每帧累计并提交。 */
     const beginSceneGate = () => {
       'worklet';
+      /* FX-2803：选框/参考线永远是 UI 线程跟手的；只有整帧底图+切片未就绪时
+         迟一步显示内容，绝不隐藏选框，也不再让用户以为「拖不动」。 */
+      if (dragSelectionGateSV) dragSelectionGateSV.value = 1;
       if (!dragSceneVisibleSV) return;
       const ready = dragSceneReadySV ? dragSceneReadySV.value === 1 : false;
       dragSceneVisibleSV.value = ready ? 1 : 0;
-      if (dragSelectionGateSV) dragSelectionGateSV.value = ready ? 1 : 0;
     };
     const resetSceneGateOnCancel = () => {
       'worklet';
       if (dragSceneVisibleSV) dragSceneVisibleSV.value = 0;
       if (dragSelectionGateSV) dragSelectionGateSV.value = 1;
+    };
+    const setFontBadgeText = (text: string) => {
+      'worklet';
+      if (fontBadgeLast.value !== text) {
+        fontBadgeLast.value = text;
+        runOnJS(updateFontBadgeJs)(text);
+      }
     };
     const claimSession = (kind: string, select: boolean, adoptExisting: boolean): number => {
       'worklet';
@@ -1151,6 +1222,9 @@ function DraggableLayer({
             beginSceneGate();
             guideV.value = -1;
             guideH.value = -1;
+            setFontBadgeText('');
+            fontSnapId.value = '';
+            fontSnapSize.value = 0;
             snapLockVLine.value = -1;
             snapLockVEdge.value = -1;
             snapLockHLine.value = -1;
@@ -1210,7 +1284,7 @@ function DraggableLayer({
               ky = Math.min(1 / Math.max(0.0001, startH.value), Math.max(0.05 / Math.max(0.0001, startH.value), (startBoxH.value + ty * sy) / Math.max(1, startBoxH.value)));
               if (snap) {
                 const sizeTh = Math.max(SNAP_ENTER_DP, 6);
-                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size, snapInfo.value.safeAreaInsetPercent ?? 10);
+                const targets = snapTargets.value;
                 /* FX-2755：删除默认自动同尺寸吸附（只保留位置辅助线）；普通用户不需要一拖就跳成别层尺寸。 */
                 const sameW = 0;
                 const sameH = 0;
@@ -1221,7 +1295,7 @@ function DraggableLayer({
                   snapLockVEdge.value = -1;
                 } else {
                   const edgeX = startX.value + anchorRelX + sx * visW * kx;
-                  const hitX = nearestSnapWithHysteresis(edgeX, 0, targets.vLines, snapLockVLine.value, snapLockVEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
+                  const hitX = nearestSnapWithHysteresisSorted(edgeX, 0, targets.vLines, snapLockVLine.value, snapLockVEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
                   if (hitX.line >= 0) {
                     kx = ((edgeX + hitX.delta - startX.value - anchorRelX) * sx) / Math.max(1, visW);
                     kx = Math.min(1 / Math.max(0.0001, startW.value), Math.max(0.05 / Math.max(0.0001, startW.value), kx));
@@ -1240,7 +1314,7 @@ function DraggableLayer({
                   snapLockHEdge.value = -1;
                 } else {
                   const edgeY = startY.value + anchorRelY + sy * visH * ky;
-                  const hitY = nearestSnapWithHysteresis(edgeY, 0, targets.hLines, snapLockHLine.value, snapLockHEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
+                  const hitY = nearestSnapWithHysteresisSorted(edgeY, 0, targets.hLines, snapLockHLine.value, snapLockHEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
                   if (hitY.line >= 0) {
                     ky = ((edgeY + hitY.delta - startY.value - anchorRelY) * sy) / Math.max(1, visH);
                     ky = Math.min(1 / Math.max(0.0001, startH.value), Math.max(0.05 / Math.max(0.0001, startH.value), ky));
@@ -1278,9 +1352,33 @@ function DraggableLayer({
                 boxLayer ? 100 : 200 / Math.max(1, startFont.value),
               );
               let k = Math.min(maxK, Math.max(minK, rawK));
-              if (snap) {
+              let fontSnapped = false;
+              const startFontSize = Number(startFont.value);
+              if (snap && !boxLayer && Number.isFinite(startFontSize) && startFontSize > 0) {
+                const proposedFs = Math.min(200, Math.max(8, startFontSize * k));
+                const match = nearestFontMatch(
+                  proposedFs,
+                  snapInfo.value.fonts || [],
+                  layerId,
+                  fontSnapId.value,
+                );
+                if (match.matched) {
+                  k = Math.min(maxK, Math.max(minK, match.fontSize / startFontSize));
+                  fontSnapId.value = match.id;
+                  fontSnapSize.value = match.fontSize;
+                  setFontBadgeText(`字号 ${Math.round(match.fontSize)}px · 与「${match.name}」一致`);
+                  fontSnapped = true;
+                } else {
+                  fontSnapId.value = '';
+                  fontSnapSize.value = 0;
+                  setFontBadgeText(match.nearestName
+                    ? `字号 ${Math.round(proposedFs)}px · 较「${match.nearestName}」${match.percent}%`
+                    : `字号 ${Math.round(proposedFs)}px`);
+                }
+              }
+              if (snap && !fontSnapped) {
                 const sizeTh = Math.max(SNAP_ENTER_DP, 6);
-                const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size, snapInfo.value.safeAreaInsetPercent ?? 10);
+                const targets = snapTargets.value;
                 const rawW = visW * k;
                 const rawH = visH * k;
                 const sameW = 0;
@@ -1299,7 +1397,7 @@ function DraggableLayer({
                   snapLockHEdge.value = -1;
                 } else if (Math.abs(tx) * 2 >= Math.abs(ty)) {
                   const edgeX = startX.value + anchorRelX + sx * visW * k;
-                  const hitX = nearestSnapWithHysteresis(edgeX, 0, targets.vLines, snapLockVLine.value, snapLockVEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
+                  const hitX = nearestSnapWithHysteresisSorted(edgeX, 0, targets.vLines, snapLockVLine.value, snapLockVEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
                   if (hitX.line >= 0) {
                     k = ((edgeX + hitX.delta - startX.value - anchorRelX) * sx) / Math.max(1, visW);
                     k = Math.min(maxK, Math.max(minK, k));
@@ -1312,7 +1410,7 @@ function DraggableLayer({
                   }
                 } else {
                   const edgeY = startY.value + anchorRelY + sy * visH * k;
-                  const hitY = nearestSnapWithHysteresis(edgeY, 0, targets.hLines, snapLockHLine.value, snapLockHEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
+                  const hitY = nearestSnapWithHysteresisSorted(edgeY, 0, targets.hLines, snapLockHLine.value, snapLockHEdge.value, SNAP_ENTER_DP, SNAP_RELEASE_DP);
                   if (hitY.line >= 0) {
                     k = ((edgeY + hitY.delta - startY.value - anchorRelY) * sy) / Math.max(1, visH);
                     k = Math.min(maxK, Math.max(minK, k));
@@ -1366,6 +1464,9 @@ function DraggableLayer({
               phase.value = INTERACTION_PHASE.SETTLING;
               guideV.value = -1;
               guideH.value = -1;
+              setFontBadgeText('');
+              fontSnapId.value = '';
+              fontSnapSize.value = 0;
               snapLockVLine.value = -1;
               snapLockVEdge.value = -1;
               snapLockHLine.value = -1;
@@ -1377,9 +1478,12 @@ function DraggableLayer({
               });
             } else {
               const k = liveFont.value;
+              const snappedFont = fontSnapSize.value;
               const fs = boxLayer
                 ? Math.max(1, startFont.value)
-                : Math.min(200, Math.max(8, startFont.value * k));
+                : (snappedFont > 0
+                  ? snappedFont
+                  : Math.min(200, Math.max(8, (Number(startFont.value) || 16) * k)));
               const kApplied = boxLayer ? k : fs / Math.max(1, startFont.value);
               const nw = Math.min(1, Math.max(0.05, startW.value * kApplied));
               const nh = Math.min(1, Math.max(0.05, startH.value * kApplied));
@@ -1392,6 +1496,9 @@ function DraggableLayer({
               phase.value = INTERACTION_PHASE.SETTLING;
               guideV.value = -1;
               guideH.value = -1;
+              setFontBadgeText('');
+              fontSnapId.value = '';
+              fontSnapSize.value = 0;
               snapLockVLine.value = -1;
               snapLockVEdge.value = -1;
               snapLockHLine.value = -1;
@@ -1448,6 +1555,7 @@ function DraggableLayer({
           snapLockVEdge.value = -1;
           snapLockHLine.value = -1;
           snapLockHEdge.value = -1;
+          snapEligibleSV.value = !selectedIdSV || selectedIdSV.value === layerId ? 1 : 0;
           applySliceGeometry();
           startX.value = x.value;
           startY.value = y.value;
@@ -1483,14 +1591,14 @@ function DraggableLayer({
           let ny = rawY;
           let vLine = -1;
           let hLine = -1;
-          if (snap) {
-            const targets = snapTargetsFor(snapInfo.value.boxes, layerId, size, snapInfo.value.safeAreaInsetPercent ?? 10);
+          const visCenterOffX = geomVX.value + geomVW.value / 2 - geomOX.value;
+          const visCenterOffY = geomVY.value + geomVH.value / 2 - geomOY.value;
+          if (snap && snapEligibleSV.value === 1) {
+            const targets = snapTargets.value;
             /* 吸附用同一份可见几何：选框中心/边缘 = 设计中心 + 可见边界相对设计中心的偏移。 */
-            const visCenterOffX = geomVX.value + geomVW.value / 2 - geomOX.value;
-            const visCenterOffY = geomVY.value + geomVH.value / 2 - geomOY.value;
             const halfW = Math.max(0.5, geomVW.value / 2);
             const halfH = Math.max(0.5, geomVH.value / 2);
-            const hitX = nearestSnapWithHysteresis(
+            const hitX = nearestSnapWithHysteresisSorted(
               rawX + visCenterOffX, halfW, targets.vLines,
               snapLockVLine.value, snapLockVEdge.value,
               SNAP_ENTER_DP, SNAP_RELEASE_DP,
@@ -1504,7 +1612,7 @@ function DraggableLayer({
               snapLockVLine.value = -1;
               snapLockVEdge.value = -1;
             }
-            const hitY = nearestSnapWithHysteresis(
+            const hitY = nearestSnapWithHysteresisSorted(
               rawY + visCenterOffY, halfH, targets.hLines,
               snapLockHLine.value, snapLockHEdge.value,
               SNAP_ENTER_DP, SNAP_RELEASE_DP,
@@ -1526,17 +1634,12 @@ function DraggableLayer({
           }
           x.value = Math.min(size, Math.max(0, nx));
           y.value = Math.min(size, Math.max(0, ny));
+          /* FX-2803：拖动时始终画出穿过元素中心的十字参考线；命中吸附线时显示吸附线。
+             全部在 UI 线程随 x/y 同帧更新，不再等 JS 渲染或只在吸附瞬间闪现。 */
+          if (!(vLine >= 0)) vLine = Math.min(size, Math.max(0, x.value + visCenterOffX));
+          if (!(hLine >= 0)) hLine = Math.min(size, Math.max(0, y.value + visCenterOffY));
           guideV.value = vLine;
           guideH.value = hLine;
-          diagFrameCounterSV.value += 1;
-          if (diagFrameCounterSV.value % 8 === 0) {
-            runOnJS(reportGestureUpdate)({
-              sessionId: sessionIdSV.value, layerId, scope, kind: 'move',
-              x: x.value, y: y.value,
-              dx: x.value - startX.value, dy: y.value - startY.value,
-              canvasSize: size,
-            });
-          }
         } catch (err) {
           failSession(sessionIdSV.value, 'move', 'update', err);
         }
@@ -1822,7 +1925,7 @@ function DraggableLayer({
   }, [
     layerId, layerLocked, layer.fontSize, size, fixedBoxLayer, boxLayer, uniformResize,
     boxW, boxH, normW, normH, snap, snapInfo,
-    guideV, guideH, snapLockVLine, snapLockVEdge, snapLockHLine, snapLockHEdge,
+    guideV, guideH, fontBadgeLast, updateFontBadgeJs, fontSnapId, fontSnapSize, snapLockVLine, snapLockVEdge, snapLockHLine, snapLockHEdge,
     dragging, startW, startH, startFont, startBoxW, startBoxH, liveW, liveH, liveFont,
     liveShiftX, liveShiftY, dragOriginTx, dragOriginTy,
     dragSceneVisibleSV, dragSceneReadySV, dragSelectionGateSV,
@@ -1837,6 +1940,127 @@ function DraggableLayer({
   ]);
   const {gesture, gTL, gTR, gBL, gBR} = gestures;
 
+  if (!layer.visible) return null;
+
+  /* FX-2761：唯一命中容器 —— 由父级 buildLayerHitRects 生成的真实内容框（dp），
+     选中/取消选中不切换定位体系（不再有 left/top ↔ transform 两套），不覆盖相邻真实内容。 */
+  const hitStyle = hitRect
+    ? {
+        left: Math.max(0, Number(hitRect.left) || 0),
+        top: Math.max(0, Number(hitRect.top) || 0),
+        width: Math.max(1, Number(hitRect.width) || 1),
+        height: Math.max(1, Number(hitRect.height) || 1),
+        zIndex,
+        backgroundColor: 'transparent',
+      }
+    : {
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+        zIndex,
+        pointerEvents: 'none' as const,
+      };
+  const layerHitView = (
+    <View
+      collapsable={false}
+      style={[styles.layer, hitStyle]}
+      accessibilityLabel={`canvas-layer:${layerId}:${contentProvider}:${geometryToken}`} />
+  );
+  return (
+    <>
+      {gesture ? (
+        <GestureDetector gesture={gesture}>
+          {layerHitView}
+        </GestureDetector>
+      ) : layerHitView}
+      {/* FX-2804：选框/切片/参考线的动画样式只挂在「当前选中层」一个子组件里；
+          以前每个图层都无条件创建 ~10 个 useAnimatedStyle/useDerivedValue，图层越多
+          UI 线程每帧要跑的 mapper 越多，直接导致元素多就卡。 */}
+      {selected ? (
+        <SelectionChrome
+          selected={selected}
+          size={size}
+          layerId={layerId}
+          layerLocked={layerLocked}
+          handles={handles}
+          snap={snap}
+          geometryReady={geometryReady}
+          fixedBoxLayer={fixedBoxLayer}
+          selectionPad={selectionPad}
+          dragSpriteUri={dragSpriteUri}
+          dragSpriteActive={dragSpriteActive}
+          dragSceneVisibleSV={dragSceneVisibleSV}
+          dragSelectionGateSV={dragSelectionGateSV}
+          validatedSpriteMeta={validatedSpriteMeta}
+          origin={origin}
+          renderBoxW={renderBoxW}
+          renderBoxH={renderBoxH}
+          fontBadge={fontBadge}
+          onSpriteDecoded={onSpriteDecoded}
+          x={x}
+          y={y}
+          scale={scale}
+          rotation={rotation}
+          liveW={liveW}
+          liveH={liveH}
+          liveFont={liveFont}
+          liveShiftX={liveShiftX}
+          liveShiftY={liveShiftY}
+          geomOX={geomOX}
+          geomOY={geomOY}
+          geomVX={geomVX}
+          geomVY={geomVY}
+          geomVW={geomVW}
+          geomVH={geomVH}
+          guideV={guideV}
+          guideH={guideH}
+          gTL={gTL}
+          gTR={gTR}
+          gBL={gBL}
+          gBR={gBR}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/** FX-2804：只给当前选中层挂载的动画覆盖层（选框/把手/切片/参考线/字号徽标）。 */
+function SelectionChrome({
+  selected, size, layerId, layerLocked, handles, snap, geometryReady,
+  fixedBoxLayer, selectionPad, dragSpriteUri, dragSpriteActive,
+  dragSceneVisibleSV, dragSelectionGateSV, validatedSpriteMeta, origin,
+  renderBoxW, renderBoxH, fontBadge, onSpriteDecoded,
+  x, y, scale, rotation, liveW, liveH, liveFont, liveShiftX, liveShiftY,
+  geomOX, geomOY, geomVX, geomVY, geomVW, geomVH, guideV, guideH,
+  gTL, gTR, gBL, gBR,
+}: {
+  selected: boolean;
+  size: number;
+  layerId: string;
+  layerLocked: boolean;
+  handles: boolean;
+  snap: boolean;
+  geometryReady: boolean;
+  fixedBoxLayer: boolean;
+  selectionPad: number;
+  dragSpriteUri: string | null;
+  dragSpriteActive: boolean;
+  dragSceneVisibleSV?: {value: number};
+  dragSelectionGateSV?: {value: number};
+  validatedSpriteMeta: any;
+  origin: any;
+  renderBoxW: number;
+  renderBoxH: number;
+  fontBadge: string;
+  onSpriteDecoded?: (uri: string | null) => void;
+  x: any; y: any; scale: any; rotation: any;
+  liveW: any; liveH: any; liveFont: any; liveShiftX: any; liveShiftY: any;
+  geomOX: any; geomOY: any; geomVX: any; geomVY: any; geomVW: any; geomVH: any;
+  guideV: any; guideH: any;
+  gTL: any; gTR: any; gBL: any; gBR: any;
+}) {
+  const [decodedSpriteUri, setDecodedSpriteUri] = useState<string | null>(null);
   /* 内容切片变换：与选框共用 x/y/liveShift/liveK/scale/rotation；不再有 externalGeom/resizeFreeze
      两套额外几何叠加（避免双倍缩放、松手回弹和新旧 props 交错）。 */
   const anim = useAnimatedStyle(() => {
@@ -1954,58 +2178,23 @@ function DraggableLayer({
     return {opacity: spriteReady && gate ? 1 : 0};
   });
   const selectionOverlayStyle = useAnimatedStyle(() => ({
-    opacity: dragSelectionGateSV ? dragSelectionGateSV.value : 1,
+    /* FX-2803：选框永远显示；拖动中不再被内容门闸一起隐藏。 */
+    opacity: 1,
   }));
 
   /* 切片预解码：选中后就把切片 Image 常驻挂载（opacity 0），onLoad 才允许显示。 */
   useEffect(() => {
-    if (!selected) {
-      setDecodedSpriteUri(null);
-      return;
-    }
     if (!dragSpriteUri) {
       setDecodedSpriteUri(null);
       onSpriteDecoded?.(null);
       return;
     }
     if (decodedSpriteUri === dragSpriteUri) onSpriteDecoded?.(dragSpriteUri);
-  }, [selected, dragSpriteUri, decodedSpriteUri, onSpriteDecoded]);
+  }, [dragSpriteUri, decodedSpriteUri, onSpriteDecoded]);
 
-  if (!layer.visible) return null;
-
-  /* FX-2761：唯一命中容器 —— 由父级 buildLayerHitRects 生成的真实内容框（dp），
-     选中/取消选中不切换定位体系（不再有 left/top ↔ transform 两套），不覆盖相邻真实内容。 */
-  const hitStyle = hitRect
-    ? {
-        left: Math.max(0, Number(hitRect.left) || 0),
-        top: Math.max(0, Number(hitRect.top) || 0),
-        width: Math.max(1, Number(hitRect.width) || 1),
-        height: Math.max(1, Number(hitRect.height) || 1),
-        zIndex,
-        backgroundColor: 'transparent',
-      }
-    : {
-        left: 0,
-        top: 0,
-        width: 0,
-        height: 0,
-        zIndex,
-        pointerEvents: 'none' as const,
-      };
   const showSelection = Boolean(selected && geometryReady);
-  const layerHitView = (
-    <View
-      collapsable={false}
-      style={[styles.layer, hitStyle]}
-      accessibilityLabel={`canvas-layer:${layerId}:${contentProvider}:${geometryToken}`} />
-  );
   return (
     <>
-      {gesture ? (
-        <GestureDetector gesture={gesture}>
-          {layerHitView}
-        </GestureDetector>
-      ) : layerHitView}
       {showSprite ? (
         /* 临时切片画面独立于命中容器：只由同一份 x/y/liveShift/liveK/scale/rotation 矩阵驱动，
            松手后保留到新高清整帧真正上屏，命中容器位置全程不因选中/切片到达改变。 */
@@ -2051,10 +2240,10 @@ function DraggableLayer({
       ) : null}
       {showSelection && handles && !layerLocked ? (
         <>
-          <CornerHandle gesture={gTL} metrics={frameMetrics} sx={-1} sy={-1} gate={dragSelectionGateSV} />
-          <CornerHandle gesture={gTR} metrics={frameMetrics} sx={1} sy={-1} gate={dragSelectionGateSV} />
-          <CornerHandle gesture={gBL} metrics={frameMetrics} sx={-1} sy={1} gate={dragSelectionGateSV} />
-          <CornerHandle gesture={gBR} metrics={frameMetrics} sx={1} sy={1} gate={dragSelectionGateSV} />
+          <CornerHandle gesture={gTL} metrics={frameMetrics} sx={-1} sy={-1} />
+          <CornerHandle gesture={gTR} metrics={frameMetrics} sx={1} sy={-1} />
+          <CornerHandle gesture={gBL} metrics={frameMetrics} sx={-1} sy={1} />
+          <CornerHandle gesture={gBR} metrics={frameMetrics} sx={1} sy={1} />
         </>
       ) : null}
       {selected && snap ? (
@@ -2062,6 +2251,13 @@ function DraggableLayer({
           <Animated.View pointerEvents="none" style={[styles.guideV, {height: size}, guideVStyle]} />
           <Animated.View pointerEvents="none" style={[styles.guideH, {width: size}, guideHStyle]} />
         </>
+      ) : null}
+      {selected && fontBadge ? (
+        <View pointerEvents="none" style={styles.fontBadgeWrap}>
+          <View style={styles.fontBadgePill}>
+            <Text style={styles.fontBadgeText} allowFontScaling={false}>{fontBadge}</Text>
+          </View>
+        </View>
       ) : null}
     </>
   );
@@ -2095,8 +2291,18 @@ const styles = StyleSheet.create({
   selectionOverlay: {zIndex: 100000},
   edgeH: {position: 'absolute', left: 0, top: 0, width: 1, height: 1.5, backgroundColor: colors.accent},
   edgeV: {position: 'absolute', left: 0, top: 0, width: 1.5, height: 1, backgroundColor: colors.accent},
-  guideV: {position: 'absolute', left: 0, top: 0, width: 2, backgroundColor: colors.accent, zIndex: 100002},
-  guideH: {position: 'absolute', left: 0, top: 0, height: 2, backgroundColor: colors.accent, zIndex: 100002},
+  guideV: {position: 'absolute', left: 0, top: 0, width: 1, backgroundColor: colors.accent, opacity: 0.7, zIndex: 100002},
+  guideH: {position: 'absolute', left: 0, top: 0, height: 1, backgroundColor: colors.accent, opacity: 0.7, zIndex: 100002},
+  fontBadgeWrap: {position: 'absolute', top: 10, left: 12, right: 12, alignItems: 'center', zIndex: 100003},
+  fontBadgePill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: 'rgba(18,18,22,0.9)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255,255,255,0.24)',
+  },
+  fontBadgeText: {color: '#FFFFFF', fontSize: 12, fontWeight: '600'},
   handleDot: {
     position: 'absolute',
     left: 0,

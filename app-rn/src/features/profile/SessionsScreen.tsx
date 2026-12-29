@@ -13,7 +13,7 @@ import {Button} from '../../ui/Button';
 import {Divider} from '../../ui/Divider';
 import {Skeleton} from '../../ui/Skeleton';
 import {useToast} from '../../ui/Toast';
-import {accountCall} from '../../web/account/client';
+import {accountCall, getAccountToken} from '../../web/account/client';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {deviceLabelOf} from './deviceLabel';
 import type {RootStackParamList} from '../../app/navigation/types';
@@ -23,6 +23,8 @@ type Session = {
   key: string;
   label: string;
   ids: string[];
+  /** 服务端按当前 Bearer 会话标出「本机正在用的这一行」。 */
+  current: boolean;
   /** 这台设备最早/最近一次登录与最近活动（毫秒时间戳，0 = 服务端没给）。 */
   createdAt: number;
   lastSeenAt: number;
@@ -67,11 +69,13 @@ function groupSessions(raw: unknown[]): Session[] {
     const o = (item ?? {}) as Record<string, unknown>;
     const label = deviceLabelOf(o.userAgent);
     const id = String(o.id ?? '');
+    const isCurrent = o.current === true;
     const createdAt = timeOf(o.createdAt);
     const lastSeenAt = timeOf(o.lastSeenAt);
     const row = map.get(label);
     if (row) {
       if (id) row.ids.push(id);
+      if (isCurrent) row.current = true;
       row.createdAt = Math.min(row.createdAt || createdAt, createdAt || row.createdAt);
       row.lastSeenAt = Math.max(row.lastSeenAt, lastSeenAt);
     } else {
@@ -79,6 +83,7 @@ function groupSessions(raw: unknown[]): Session[] {
         key: label,
         label,
         ids: id ? [id] : [],
+        current: isCurrent,
         createdAt,
         lastSeenAt: lastSeenAt || createdAt,
       });
@@ -123,8 +128,25 @@ export function SessionsScreen() {
   const revoke = async (row: Session) => {
     if (!row.ids.length) return;
     try {
-      await Promise.all(row.ids.map(id => accountCall('POST', '/api/account/sessions/revoke', {id})));
-      toast.show('已退出该设备', 'ok');
+      const results = await Promise.all(row.ids.map(id => accountCall('POST', '/api/account/sessions/revoke', {id})));
+      if (row.current) {
+        /* 在「登录设备」里退出当前这台设备：服务端会话已删，立刻清掉本机 token 和账号界面，
+           返回个人页马上是未登录态（有登录入口），不能只删服务端却还显示已登录。 */
+        await account.logout();
+        toast.show('已退出当前设备', 'ok');
+        nav.goBack();
+        return;
+      }
+      /* 兜底：服务端没给 current 标记（旧服务端）时，刷新一次 /api/account/me；
+         如果本机 token 已被这次撤销连带清掉，说明退的就是当前设备，同样立刻回未登录态。 */
+      await account.refresh();
+      const tokenLeft = await getAccountToken().catch(() => '');
+      if (!tokenLeft) {
+        toast.show('已退出当前设备', 'ok');
+        nav.goBack();
+        return;
+      }
+      toast.show(results.some(r => r.body?.ok === true) ? '已退出该设备' : '操作失败', results.some(r => r.body?.ok === true) ? 'ok' : 'err');
       void load();
     } catch {
       toast.show('操作失败', 'err');
@@ -162,9 +184,16 @@ export function SessionsScreen() {
                   {i > 0 ? <Divider /> : null}
                   <View style={styles.row}>
                     <View style={styles.rowMeta}>
-                      <Text variant="secondary" weight="700" numberOfLines={1}>
-                        {row.label}
-                      </Text>
+                      <View style={styles.rowTitle}>
+                        <Text variant="secondary" weight="700" numberOfLines={1}>
+                          {row.label}
+                        </Text>
+                        {row.current ? (
+                          <View style={styles.currentTag}>
+                            <Text variant="label" weight="700" color="accent">当前设备</Text>
+                          </View>
+                        ) : null}
+                      </View>
                       <View style={styles.rowSub}>
                         {row.createdAt ? (
                           <Text variant="label" color="muted2" numberOfLines={1}>
@@ -207,6 +236,15 @@ const styles = StyleSheet.create({
   card: {backgroundColor: colors.panel, borderRadius: radius.lg, padding: space.l, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line},
   row: {flexDirection: 'row', alignItems: 'center', paddingVertical: space.m},
   rowMeta: {flex: 1, marginRight: space.m, gap: 3},
+  rowTitle: {flexDirection: 'row', alignItems: 'center', gap: 6, minWidth: 0},
+  currentTag: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    backgroundColor: colors.accentSoft,
+  },
   rowSub: {gap: 1},
   gapTop: {marginTop: space.s},
 });

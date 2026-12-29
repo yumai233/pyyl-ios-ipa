@@ -14,6 +14,7 @@ import {BleTransport, initialPayload} from './transport';
 import {auth} from './auth';
 import {resolveWatchModel} from './models';
 import {OPCODE_AUTH, bytesToHex} from './protocol';
+import {logRuntime} from '../app/diagnostics/runtimeLog';
 
 const BIND_STATUS = {success: 1, otherAccount: 2, authFailed: 5} as const;
 const BIND_REASON = {challengeExpired: 1, otherAccount: 3, signatureRejected: 4, nonceMismatch: 9, noKey: 11} as const;
@@ -67,10 +68,19 @@ export async function authenticateWatch(
   log: (line: string) => void,
   modelNumber = '',
 ): Promise<void> {
+  const started = Date.now();
+  logRuntime('ble', 'auth-flow-start', {deviceName, modelNumber});
   const profile = await auth.profile(deviceName);
   const first = initialPayload(profile);
+  logRuntime('ble', 'auth-profile-built', {deviceName, payloadBytes: first.length, elapsedMs: Date.now() - started});
   log('SystemBind：发送 0xA5 初始包');
   const challenge = await transport.controlExchange(first, OPCODE_AUTH, 20, 15000);
+  logRuntime('ble', 'auth-challenge', {
+    deviceName,
+    elapsedMs: Date.now() - started,
+    bytes: challenge?.length ?? 0,
+    reply: challenge ? describeBindReply(challenge) : 'none',
+  });
   if (!challenge) throw new Error('手表没有返回认证挑战值（0xA5 超时）');
   log(`challenge：${bytesToHex(challenge, 32)}`);
   if (challenge.length === 17 && (challenge[0] & 7) === BIND_STATUS.otherAccount) {
@@ -92,17 +102,26 @@ export async function authenticateWatch(
   const reportedHex = keyIdHex(reportedKeyId);
   const ownHex = auth.keyIdHex();
   const ownKeyId = ownHex ? parseInt(ownHex, 16) : NaN;
+  const candidates = typeof (auth as any).keyIdsHex === 'function' ? (auth as any).keyIdsHex() as string[] : (ownHex ? [ownHex] : []);
+  const candidateMatch = reportedKeyId !== 0 && candidates.some(hex => hex && parseInt(hex, 16) === reportedKeyId);
   if (reportedKeyId === 0 && reportsWatchKeyId) {
     log(`challenge keyId 0000（pace-4 报告手表未保存账号密钥，拒绝签名）`);
+    logRuntime('ble', 'key-check', {watch: deviceName, model: modelId, reported: reportedHex, own: ownHex || 'unknown', result: 'no-key'});
     void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
     throw new Error(`手表拒绝认证：${describeBindReply(challenge)}。${BIND_MESSAGES.keyUpdate}`);
   }
   if (reportedKeyId !== 0 && (!Number.isFinite(ownKeyId) || reportedKeyId !== ownKeyId)) {
-    log(`challenge keyId ${reportedHex} 与本地 ${ownHex || '未知'} 不同（拒绝签名，避免手表擦除自己的账号密钥）`);
-    void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
-    throw new Error(`手表拒绝认证：${describeBindReply(challenge)}。${BIND_MESSAGES.keyMismatch}`);
-  }
-  if (reportedKeyId !== 0) log(`challenge keyId ${reportedHex} 与本地 ${ownHex} 一致，继续签名`);
+    if (!candidateMatch) {
+      log(`challenge keyId ${reportedHex} 与本地 ${ownHex || '未知'} 不同（拒绝签名，避免手表擦除自己的账号密钥）`);
+      logRuntime('ble', 'key-check', {watch: deviceName, model: modelId, reported: reportedHex, own: ownHex || 'unknown', result: 'mismatch'});
+      void auth.recordWatchKeyCheck('mismatch', deviceName, reportedHex).catch(() => {});
+      throw new Error(`手表拒绝认证：${describeBindReply(challenge)}。${BIND_MESSAGES.keyMismatch}（手表绑定密钥 ${reportedHex}，当前账号密钥 ${ownHex || '未知'}）`);
+    }
+    /* FX-2803：登录响应里另有和这只手表匹配的密钥（如 deviceList[] 里的表级密钥），
+       由引擎 authenticatedPayload 选用同一 keyId 的备用私钥签名，不再误报不一致。 */
+    log(`challenge keyId ${reportedHex} 命中登录响应里的备用密钥（主密钥 ${ownHex || '未知'}），改用备用密钥签名`);
+    logRuntime('ble', 'key-check', {watch: deviceName, model: modelId, reported: reportedHex, own: ownHex || 'unknown', result: 'alt-key', candidates});
+  } else if (reportedKeyId !== 0) log(`challenge keyId ${reportedHex} 与本地 ${ownHex} 一致，继续签名`);
   else log('challenge 未上报 keyId（0000），照常签名由手表验签');
   let signed: Uint8Array;
   try {
@@ -115,8 +134,15 @@ export async function authenticateWatch(
     throw new Error(`手表认证失败：${reason}`);
   }
   log(`签名成功（challenge ${challenge.length} 字节）`);
+  logRuntime('ble', 'auth-signed', {deviceName, elapsedMs: Date.now() - started});
 
   const resp = await transport.controlExchange(signed, OPCODE_AUTH, 240, 15000);
+  logRuntime('ble', 'auth-reply', {
+    deviceName,
+    elapsedMs: Date.now() - started,
+    bytes: resp?.length ?? 0,
+    reply: resp ? describeBindReply(resp) : 'none',
+  });
   if (!resp) throw new Error('手表没有回应认证结果（0xA5 超时）');
   if (resp.length !== 17 || (resp[0] & 7) !== BIND_STATUS.success) {
     /* CorosLink：只有手表明确回 signatureRejected(4) 才记 rejected。 */
@@ -127,4 +153,5 @@ export async function authenticateWatch(
   }
   void auth.recordWatchKeyCheck('ok', deviceName).catch(() => {});
   log('认证通过');
+  logRuntime('ble', 'auth-flow-ok', {deviceName, elapsedMs: Date.now() - started});
 }

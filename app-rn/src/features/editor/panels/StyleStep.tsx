@@ -26,7 +26,6 @@ type Props = {
   onToggleVisible: (id: string) => void;
   onMove: (id: string, dir: -1 | 1) => void;
   onOpenFonts?: (kind: 'official' | 'open' | 'upload') => void;
-  onFixLayout?: () => void;
   /** FX-2714：第 7 步一键把所有息屏元素描边化（内填背景色）。 */
   onOutlineAll?: () => void;
   /** FX-SECURITY-P1（9.5）：只给当前选中的息屏元素单独描边化。 */
@@ -45,7 +44,6 @@ export function StyleStep({
   onToggleVisible,
   onMove,
   onOpenFonts,
-  onFixLayout,
   onOutlineAll,
   onOutlineSelected,
   slotPreviewOverride = '',
@@ -165,7 +163,6 @@ export function StyleStep({
         onCommit={patch => selected && onCommit(selected.id, patch)}
         onOpenFonts={onOpenFonts}
         onDelete={selected ? () => onDelete(selected.id) : undefined}
-        onFixLayout={onFixLayout}
         screen={targetById(design.targetId)?.width || 466}
         slotPreviewOverride={slotPreviewOverride}
         splitIconOn={splitIconOn}

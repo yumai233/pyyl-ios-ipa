@@ -34,6 +34,8 @@ export type DiagnosticsBundle = {
   javaCrash?: string;
   recorder?: unknown;
   runtime?: unknown;
+  engine?: unknown;
+  runtimeLogs?: unknown;
 };
 
 const KIND_LABEL: Record<string, string> = {
@@ -146,6 +148,24 @@ export function formatDiagnosticsReport(bundle: DiagnosticsBundle): string {
   out.push(safeJson(bundle.recorder));
   out.push('\n【其他运行状态】');
   out.push(safeJson(bundle.runtime));
+
+  out.push(section('九、引擎舱 / 高驰登录诊断（含最近运行日志）'));
+  out.push('【引擎舱客户端状态】');
+  out.push(safeJson(bundle.engine));
+  out.push('\n【最近运行日志（旧→新，最多 160 条）】');
+  if (Array.isArray(bundle.runtimeLogs) && bundle.runtimeLogs.length) {
+    out.push(
+      bundle.runtimeLogs
+        .map((row: unknown) => {
+          const r = (row || {}) as Record<string, unknown>;
+          const data = r.data ? ` ${safeJson(r.data)}` : '';
+          return `${String(r.at || '')} [${String(r.tag || '')}] ${String(r.msg || '')}${data}`;
+        })
+        .join('\n'),
+    );
+  } else {
+    out.push('（无）');
+  }
 
   out.push('\n—— 报告结束 ——');
   return out.join('\n');

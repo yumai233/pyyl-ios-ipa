@@ -1,6 +1,7 @@
 import {PageHeader} from '../../ui/PageHeader';
 import React, {useCallback, useEffect, useState} from 'react';
-import {ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {NativeModules, ScrollView, StyleSheet, TextInput, View} from 'react-native';
+import {isIOS} from '../../design/platform';
 import {useSafeNavigation as useNavigation} from '../../app/navigation/useSafeNavigation';
 import type {NativeStackNavigationProp} from '@react-navigation/native-stack';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -15,6 +16,7 @@ import {launchImageLibrary} from 'react-native-image-picker';
 import {accountCall} from '../../web/account/client';
 import {useAccount} from '../../app/providers/AccountProvider';
 import {photoDataUrl} from '../editor/panels/photoData';
+import RNFS from 'react-native-fs';
 import type {RootStackParamList} from '../../app/navigation/types';
 
 type Nav = NativeStackNavigationProp<RootStackParamList>;
@@ -25,6 +27,59 @@ function avatarMime(type?: string): string {
   if (t === 'image/webp') return 'image/webp';
   if (t === 'image/gif') return 'image/gif';
   return 'image/jpeg';
+}
+
+type NativeAvatarPicker = {
+  pickAndCrop?: () => Promise<AvatarPickResult>;
+  crop?: (uri: string) => Promise<AvatarPickResult>;
+};
+type AvatarPickResult = {
+  didCancel?: boolean;
+  uri?: string;
+  path?: string;
+  type?: string;
+  fileName?: string;
+  width?: number;
+  height?: number;
+};
+
+function nativeAvatarPicker(): NativeAvatarPicker | null {
+  const mod = (NativeModules as Record<string, unknown> | undefined)?.PyylAvatarPicker as NativeAvatarPicker | undefined;
+  return mod && (typeof mod.pickAndCrop === 'function' || typeof mod.crop === 'function') ? mod : null;
+}
+
+/**
+ * 选头像并进入系统/原生裁剪：
+ * · iOS：PyylAvatarPicker.pickAndCrop 直接起 UIImagePickerController，allowsEditing=YES 用系统原生裁剪器；
+ * · Android：相册选图后交给 PyylAvatarPicker.crop 原生裁剪页（系统无统一裁剪器）；
+ * · 原生模块还没装进旧包时回退旧的选图压缩路径，避免按钮没反应。
+ */
+async function pickCroppedAvatar(): Promise<{uri?: string; base64?: string; type?: string; fileName?: string} | null> {
+  const native = nativeAvatarPicker();
+  if (isIOS && native?.pickAndCrop) {
+    const picked = await native.pickAndCrop();
+    if (picked?.didCancel) return null;
+    if (!picked?.uri) throw new Error('没有拿到裁剪后的头像');
+    return {uri: picked.uri, type: picked.type || 'image/jpeg', fileName: picked.fileName || 'avatar.jpg'};
+  }
+  const result = await launchImageLibrary({
+    mediaType: 'photo',
+    selectionLimit: 1,
+    ...(native?.crop ? {} : {maxWidth: 256, maxHeight: 256, quality: 0.8}),
+    includeBase64: !native?.crop,
+  });
+  if (result.didCancel) return null;
+  if (result.errorCode) throw new Error(result.errorMessage || '没有打开相册，请检查相册权限');
+  const asset = result.assets?.[0];
+  if (!asset) throw new Error('没有选中图片');
+  if (native?.crop) {
+    if (!asset.uri) throw new Error('没有读到图片路径，请换一张 JPG / PNG 再试');
+    const cropped = await native.crop(String(asset.uri));
+    if (cropped?.didCancel) return null;
+    if (!cropped?.uri) throw new Error('裁剪失败，请重试');
+    return {uri: cropped.uri, type: cropped.type || 'image/jpeg', fileName: cropped.fileName || 'avatar.jpg'};
+  }
+  return {uri: asset.uri, base64: asset.base64, type: asset.type, fileName: asset.fileName};
 }
 
 /** 「账号资料」：头像、昵称、简介、密码、退出（与网页端同一套账号接口）。 */
@@ -50,31 +105,36 @@ export function MeCenterScreen() {
 
   const pickAvatar = useCallback(async () => {
     if (uploadingAvatar) return;
+    setUploadingAvatar(true);
     try {
-      const result = await launchImageLibrary({
-        mediaType: 'photo',
-        selectionLimit: 1,
-        maxWidth: 256,
-        maxHeight: 256,
-        quality: 0.8,
-        includeBase64: true,
-      });
-      if (result.didCancel) return;
-      if (result.errorCode) throw new Error(result.errorMessage || '没有打开相册，请检查相册权限');
-      const asset = result.assets?.[0];
-      if (!asset) throw new Error('没有选中图片');
-      /* 先走原生优化（HEIC → PNG/JPEG、修正方向、压到 256）；过大再回退选图器压好的 base64。 */
-      let data = await photoDataUrl(asset, 'icon').catch(() => '');
-      if (!data || data.length > 350_000) {
-        const b64 = String(asset.base64 || '');
-        if (!b64) throw new Error('没有读到图片内容，请换一张 JPG / PNG 再试');
-        data = `data:${avatarMime(asset.type)};base64,${b64}`;
+      const asset = await pickCroppedAvatar();
+      if (!asset) return;
+      /* 服务端头像上限 256KB：按解码后的真实字节判断，避免大 PNG 被 400 挡回来。 */
+      const fitsServerBytes = (url: string): boolean => {
+        const comma = url.indexOf(',');
+        const b64 = comma >= 0 ? url.slice(comma + 1) : '';
+        return b64.length > 0 && Math.floor((b64.length * 3) / 4) <= 256 * 1024 - 16;
+      };
+      /* 先在原生层优化（修正方向、压到 256）再上传；过大时回退裁剪好的 512 JPEG 原文件。 */
+      let data = await photoDataUrl(asset as Parameters<typeof photoDataUrl>[0], 'icon').catch(() => '');
+      if (!fitsServerBytes(data)) {
+        const b64FromAsset = String(asset.base64 || '');
+        if (b64FromAsset) {
+          data = `data:${avatarMime(asset.type)};base64,${b64FromAsset}`;
+        } else if (asset.uri && asset.uri.startsWith('file://')) {
+          const b64 = await RNFS.readFile(asset.uri.replace(/^file:\/\//, ''), 'base64').catch(() => '');
+          if (b64) data = `data:${avatarMime(asset.type)};base64,${b64}`;
+        }
       }
-      setUploadingAvatar(true);
+      if (!data) throw new Error('没有读到图片内容，请重新选择一张头像');
+      if (!fitsServerBytes(data)) throw new Error('头像图片处理后仍然过大，请换一张小一点的图片');
       const r = await accountCall('POST', '/api/account/avatar', {data}, 30000);
       if (r.status !== 200 || r.body?.ok !== true) {
         throw new Error(String(r.body?.message || '上传失败'));
       }
+      /* 服务端返回的就是最新公开档案：先立刻合入界面，再刷新一次账户兜底。
+         只靠 refresh 时一旦刷新抖动，界面会停在旧头像，看着像「保存完全没反应」。 */
+      if (r.body?.profile) account.applyProfile?.(r.body.profile as Record<string, unknown>);
       toast.show(String(r.body?.message || '头像已更新'), 'ok');
       await account.refresh();
     } catch (e) {
@@ -102,6 +162,7 @@ export function MeCenterScreen() {
         if (res.status !== 200 || res.body?.ok !== true) {
           throw new Error(String(res.body?.message || '提交失败'));
         }
+        if (res.body?.profile) account.applyProfile?.(res.body.profile as Record<string, unknown>);
         toast.show(String(res.body?.message || '资料已更新'), 'ok');
         await account.refresh();
       })
@@ -153,7 +214,7 @@ export function MeCenterScreen() {
                 </View>
               </View>
               <Text variant="label" color="muted2" style={styles.gapTop}>
-                支持 JPG / PNG / WebP，会自动裁成头像尺寸并立即生效。
+                支持 JPG / PNG / WebP，点「更换头像」后可自己拖动裁剪要保留的位置并立即生效。
               </Text>
             </View>
 

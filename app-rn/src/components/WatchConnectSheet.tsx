@@ -39,6 +39,8 @@ import {resolveDeviceModelCode} from '../assets/deviceModels';
 import {splitDeviceDisplayName} from '../features/device/deviceDisplay';
 import type {ScannedDevice} from '../ble/transport';
 import type {ConnectedWatch} from '../ble/session';
+import {shareFullDiagnostics} from '../app/diagnostics/share';
+import {logRuntime} from '../app/diagnostics/runtimeLog';
 
 type Props = {
   visible: boolean;
@@ -82,6 +84,43 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
   const conn = useWatchConnection();
   const started = useRef(false);
   const connectRunRef = useRef(0);
+  /* FX-2801：连接面板的蓝牙图标 4 秒内连点 5 下 → 导出完整诊断 TXT（蓝牙阶段/连接快照/运行日志/设备信息）。 */
+  const bluetoothTapTimesRef = useRef<number[]>([]);
+  const sharingDiagnosticsRef = useRef(false);
+  const handleBluetoothIconPress = () => {
+    try {
+      const now = Date.now();
+      const taps = bluetoothTapTimesRef.current.filter(t => now - t < 4000);
+      taps.push(now);
+      bluetoothTapTimesRef.current = taps;
+      if (taps.length < 5) return;
+      bluetoothTapTimesRef.current = [];
+      if (sharingDiagnosticsRef.current) return;
+      sharingDiagnosticsRef.current = true;
+      logRuntime('ble', 'diagnostics-share-triggered', {taps: 5, from: 'connect-sheet-bluetooth-icon'});
+      void shareFullDiagnostics('connect-sheet-bluetooth-icon-5tap')
+        .then(res => {
+          logRuntime('ble', 'diagnostics-share-result', {
+            ok: res.ok,
+            method: res.method,
+            error: res.error || '',
+            textLength: res.textLength ?? 0,
+            path: res.path || '',
+          });
+          if (!res.ok) toast.show(`诊断日志导出失败：${res.error || '未知错误'}`, 'err');
+        })
+        .catch(e => {
+          const msg = String((e as Error)?.message || e);
+          logRuntime('ble', 'diagnostics-share-error', {error: msg});
+          toast.show(`诊断日志导出失败：${msg}`, 'err');
+        })
+        .finally(() => {
+          sharingDiagnosticsRef.current = false;
+        });
+    } catch {
+      /* 诊断入口失败不影响连接 */
+    }
+  };
   const deviceIconRefs = useRef<Record<string, View | null>>({});
   /** 点击连接时被放大的那只表（扫描行/记住的手表共用同一个共享元素动画）。 */
   const [focus, setFocus] = useState<FocusState | null>(null);
@@ -365,9 +404,14 @@ export function WatchConnectSheet({visible, onClose, onConnected, title = '连�
             <>
               <View style={styles.radar}>
                 <ScanPulse />
-                <View style={styles.radarCore}>
+                <Pressable
+                  style={styles.radarCore}
+                  onPress={handleBluetoothIconPress}
+                  hitSlop={16}
+                  accessibilityLabel="蓝牙图标"
+                >
                   <Icon name="bluetooth" size={28} color="accent" />
-                </View>
+                </Pressable>
               </View>
               <Text variant="caption" color="muted" align="center" style={styles.hint}>
                 {conn.scanning ? '正在扫描…' : conn.scanElapsed ? '没有找到手表' : ''}

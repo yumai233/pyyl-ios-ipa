@@ -27,16 +27,23 @@ function hexOr(value, fallback) {
   return HEX6.test(String(value || '').trim()) ? String(value).trim() : fallback;
 }
 
-/** 给单个图层套「内部填背景色 + 外圈原色描边」。 */
-export function outlineAodLayer(layer, backgroundColor = '#000000') {
+function outlineWidthOr(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return AOD_OUTLINE_WIDTH;
+  return Math.min(64, Math.max(0.5, n));
+}
+
+/** 给单个图层套「内部填背景色 + 外圈原色描边」。outlineWidth 复用现有 strokeWidth / shapeStrokeWidth 字段。 */
+export function outlineAodLayer(layer, backgroundColor = '#000000', outlineWidth = AOD_OUTLINE_WIDTH) {
   if (!layer || typeof layer !== 'object') return layer;
   const fill = hexOr(backgroundColor, '#000000');
+  const width = outlineWidthOr(outlineWidth);
   if (layer.kind === 'shape') {
     const originalFill = hexOr(layer.fillColor, hexOr(layer.color, '#FFFFFF'));
     return {
       ...layer,
       fillColor: fill,
-      shapeStrokeWidth: Math.max(Number(layer.shapeStrokeWidth) || 0, AOD_OUTLINE_WIDTH),
+      shapeStrokeWidth: width,
       shapeStrokeColor: originalFill,
     };
   }
@@ -45,7 +52,7 @@ export function outlineAodLayer(layer, backgroundColor = '#000000') {
   const next = {
     ...layer,
     color: fill,
-    strokeWidth: Math.max(Number(layer.strokeWidth) || 0, AOD_OUTLINE_WIDTH),
+    strokeWidth: width,
     strokeColor: original,
     autoContrast: false,
   };
@@ -61,7 +68,36 @@ export function outlineAodLayer(layer, backgroundColor = '#000000') {
   return next;
 }
 
-export function outlineAodLayers(layers, backgroundColor = '#000000') {
+export function outlineAodLayers(layers, backgroundColor = '#000000', outlineWidth = AOD_OUTLINE_WIDTH) {
   const list = Array.isArray(layers) ? layers : [];
-  return list.map((layer) => outlineAodLayer(layer, backgroundColor));
+  return list.map((layer) => outlineAodLayer(layer, backgroundColor, outlineWidth));
+}
+
+/**
+ * 只改息屏层：亮屏的 `layers` 引用、顺序、内容一个字节都不动（返回同一份引用）。
+ * selectedId 为空 = 所有息屏元素；否则只描边这一层。无改动的层直接沿用原对象。
+ * @param {any} design
+ * @param {{backgroundColor?: string, selectedId?: string|null, outlineWidth?: number}} [options]
+ */
+export function outlineAodDesign(design, {
+  backgroundColor = '#000000',
+  selectedId = null,
+  outlineWidth = AOD_OUTLINE_WIDTH,
+} = {}) {
+  if (!design || typeof design !== 'object') return design;
+  const aod = design.aod && typeof design.aod === 'object' ? design.aod : {mode: 'custom', layers: []};
+  const sourceLayers = Array.isArray(aod.layers) ? aod.layers : [];
+  const selected = selectedId == null ? null : String(selectedId);
+  const layers = selected == null
+    ? outlineAodLayers(sourceLayers, backgroundColor, outlineWidth)
+    : sourceLayers.map((layer) => (
+      layer && String(layer.id) === selected
+        ? outlineAodLayer(layer, backgroundColor, outlineWidth)
+        : layer
+    ));
+  return {
+    ...design,
+    layers: design.layers,
+    aod: {...aod, mode: 'custom', layers},
+  };
 }

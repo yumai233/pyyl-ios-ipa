@@ -1,6 +1,6 @@
 {
   "name": "PyylApp",
-  "version": "26.12.28(3)",
+  "version": "26.12.29(3)",
   "private": true,
   "scripts": {
     "android": "react-native run-android",
@@ -17,7 +17,7 @@
     "ios:prepare": "node scripts/ios-prepare.mjs",
     "build:release": "npm run engine:all && cd android && gradlew.bat assembleRelease",
     "verify": "tsc --noEmit && jest --silent",
-    "postinstall": "node -e \"const fs=require('fs');if(fs.existsSync('scripts/patch-blur-android.mjs'))require('child_process').execFileSync(process.execPath,['scripts/patch-blur-android.mjs'],{stdio:'inherit'})\""
+    "postinstall": "node scripts/patch-blur-android.mjs && node scripts/patch-webview-focus-android.mjs"
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "^2.1.0",

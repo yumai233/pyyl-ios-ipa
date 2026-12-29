@@ -26,6 +26,7 @@
  */
 import {callEngine, isEngineReady} from '../engine/host/client';
 import {requestEngineHost} from '../engine/host/mount';
+import {logRuntime, maskAccount} from '../app/diagnostics/runtimeLog';
 import {bindProfile} from '../engine/bridge';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {kv} from '../data/local/kv';
@@ -57,6 +58,9 @@ export type CorosWatchKey = {
   privateKeyDer: string;
   /** 4 位十六进制 key ID（大写）；旧凭据可能为空，恢复时引擎会补算。 */
   keyId?: string;
+  /** FX-2803：登录响应里同一账号的其他可读密钥（如 deviceList[] 里的表级密钥），
+      按手表上报的 keyId 自动选用；不含任何主密钥。 */
+  altKeys?: Array<{privateKeyDer: string; keyId: string; keyIdHex?: string; source?: string}>;
   accountEmail?: string;
   /** 本机保存时间（ms）。 */
   savedAt?: number;
@@ -168,6 +172,18 @@ function sanitizeWatchKey(src: unknown): CorosWatchKey | null {
   const keyId = normalizeKeyId(raw.keyId ?? raw.keyIdHex ?? raw.keyIdNum);
   const savedAt = Number(raw.savedAt);
   const issuedAt = Number(raw.issuedAt);
+  const accountEmail = typeof raw.accountEmail === 'string' && raw.accountEmail.trim() ? raw.accountEmail.trim() : null;
+  const altKeys: NonNullable<CorosWatchKey['altKeys']> = [];
+  if (Array.isArray(raw.altKeys)) {
+    for (const item of raw.altKeys.slice(0, 8)) {
+      if (!item || typeof item !== 'object') continue;
+      const it = item as Record<string, unknown>;
+      const altDer = String(it.privateKeyDer ?? '').trim();
+      const altId = normalizeKeyId(it.keyId ?? it.keyIdHex);
+      if (!altDer || !altId || altId === keyId || altKeys.some(k => k.keyId === altId)) continue;
+      altKeys.push({privateKeyDer: altDer, keyId: altId, keyIdHex: altId, ...(typeof it.source === 'string' && it.source ? {source: it.source.slice(0, 120)} : null)});
+    }
+  }
   return {
     userId,
     ...(validUnit(raw.unit) ? {unit: raw.unit} : null),
@@ -175,7 +191,8 @@ function sanitizeWatchKey(src: unknown): CorosWatchKey | null {
     accountType: Number(raw.accountType) || 2,
     privateKeyDer,
     ...(keyId ? {keyId} : null),
-    ...(typeof raw.accountEmail === 'string' && raw.accountEmail.trim() ? {accountEmail: raw.accountEmail.trim()} : null),
+    ...(altKeys.length ? {altKeys} : null),
+    ...(accountEmail ? {accountEmail} : null),
     ...(Number.isFinite(savedAt) && savedAt > 0 ? {savedAt} : null),
     ...(Number.isFinite(issuedAt) && issuedAt > 0 ? {issuedAt} : null),
   };
@@ -340,6 +357,7 @@ async function readSavedCredential(): Promise<Record<string, unknown> | null> {
           accountType: wk.accountType,
           privateKeyDer: wk.privateKeyDer,
           ...(wk.keyId ? {keyId: wk.keyId, keyIdHex: wk.keyId} : null),
+          ...(wk.altKeys?.length ? {altKeys: wk.altKeys} : null),
           ...(wk.accountEmail ? {accountEmail: wk.accountEmail} : null),
           ...(wk.savedAt ? {savedAt: wk.savedAt} : null),
           ...(wk.issuedAt ? {issuedAt: wk.issuedAt} : null),
@@ -375,6 +393,7 @@ async function syncEngineAfterSplit(key: CorosWatchKey | null, cloud: CorosCloud
             ...(validDataCollectSwitch(key.dataCollectSwitch) ? {dataCollectSwitch: key.dataCollectSwitch} : null),
             accountType: key.accountType,
             privateKeyDer: key.privateKeyDer,
+            ...(key.altKeys?.length ? {altKeys: key.altKeys} : null),
             accessToken: '',
             region: cloud?.region || 'cn',
             ...(key.issuedAt ? {issuedAt: key.issuedAt} : null),
@@ -443,6 +462,7 @@ function credentialForEngine(wk: CorosWatchKey | null, cs: CorosCloudSession | n
     ...(wk && validDataCollectSwitch(wk.dataCollectSwitch) ? {dataCollectSwitch: wk.dataCollectSwitch} : null),
     accountType: wk?.accountType ?? 2,
     privateKeyDer: wk?.privateKeyDer || '',
+    ...(wk?.altKeys?.length ? {altKeys: wk.altKeys} : null),
     accessToken: cs?.accessToken || '',
     region: cs?.region || 'cn',
     ...(wk?.issuedAt ? {issuedAt: wk.issuedAt} : null),
@@ -577,6 +597,16 @@ export const auth = {
     return watchKey?.keyId || '';
   },
 
+  /** FX-2803：当前账号可用来认证这只表的所有密钥编号（主密钥 + 登录响应里的备用密钥）。 */
+  keyIdsHex(): string[] {
+    const ids: string[] = [];
+    if (watchKey?.keyId) ids.push(watchKey.keyId);
+    for (const item of watchKey?.altKeys ?? []) {
+      if (item.keyId && !ids.includes(item.keyId)) ids.push(item.keyId);
+    }
+    return ids;
+  },
+
   /** 有没有落盘过凭据（手表密钥或云端会话任一即可）。 */
   /** 官方目录报「高驰未登录/过期」时，UI 可以主动再绑定一次（需要引力号已登录）。 */
   adoptBackend,
@@ -627,8 +657,18 @@ export const auth = {
 
   async login(account: string, password: string, region: CorosRegion = 'cn'): Promise<CorosSession> {
     if (!account.trim() || !password) throw new Error('账号或密码不对（请把两个都填上）');
+    const loginStarted = Date.now();
+    logRuntime('login', 'start', {
+      account: maskAccount(account),
+      region,
+      engineReady: isEngineReady(),
+      accountLength: account.trim().length,
+      passwordLength: password.length,
+    });
     try {
       const res = await callEngine('login', {account: account.trim(), password, region}, 30000);
+      logRuntime('login', 'engine-login-ok', {elapsedMs: Date.now() - loginStarted, userId: String(res.userId ?? '')});
+      let loginKeyIdLogged = false;
       const userId = String(res.userId ?? '');
       if (!userId) throw new Error('登录返回里没有用户 ID');
       const epoch = ++authEpoch;
@@ -643,6 +683,14 @@ export const auth = {
         try {
           const exported = await callEngine('exportCredential', {}, 15000);
           const credential = (exported?.credential ?? null) as Record<string, unknown> | null;
+          if (!loginKeyIdLogged) {
+            loginKeyIdLogged = true;
+            logRuntime('login', 'credential-export', {
+              keyId: String(exported?.keyIdHex ?? credential?.keyIdHex ?? credential?.keyId ?? '') || 'unknown',
+              altKeyIds: credential && Array.isArray(credential.altKeys) ? credential.altKeys.map((k: any) => String(k?.keyIdHex ?? k?.keyId ?? '')).filter(Boolean) : [],
+              hasPrivateKey: Boolean(credential?.privateKeyDer),
+            });
+          }
           if (credential && credential.userId) {
             const full = {
               ...credential,
@@ -686,9 +734,17 @@ export const auth = {
       }
       /* 顺手把这个用户的高驰会话交给服务器（官方模板目录要用）；没有引力号就跳过。 */
       void adoptBackend();
+      logRuntime('login', 'success', {elapsedMs: Date.now() - loginStarted});
       return session;
     } catch (e) {
-      throw new Error(friendly(e instanceof Error ? e.message : String(e)));
+      const raw = e instanceof Error ? e.message : String(e);
+      const msg = friendly(raw);
+      logRuntime('login', 'failed', {
+        rawMessage: raw,
+        friendlyMessage: msg,
+        elapsedMs: Date.now() - loginStarted,
+      });
+      throw new Error(msg);
     }
   },
 
@@ -759,6 +815,27 @@ export const auth = {
     notifyAuth();
     await kv.remove(SESSION_KEY).catch(() => {});
     await syncEngineAfterSplit(keptKey, null);
+  },
+
+  /** FX-2801：诊断导出用（只含状态与 keyId 校验摘要，绝不导出私钥/token/密码）。 */
+  getDiagnostics(): Record<string, unknown> {
+    try {
+      return {
+        loggedIn: Boolean(session),
+        cloudSession: Boolean(cloudSession),
+        hasWatchKey: Boolean(watchKey),
+        keyIdHex: keyCheck.lastUsed?.keyId || keyCheck.problem?.keyId || '',
+        watchKeyStoredId: watchKey?.keyId || '',
+        keyCandidates: [
+          ...(watchKey?.keyId ? [watchKey.keyId] : []),
+          ...(watchKey?.altKeys ?? []).map(k => k.keyId).filter(Boolean),
+        ],
+        keyCheck: keyCheck ? JSON.parse(JSON.stringify(keyCheck)) : {},
+        authEpoch,
+      };
+    } catch (error) {
+      return {error: String((error as {message?: unknown})?.message || error)};
+    }
   },
 
   /**

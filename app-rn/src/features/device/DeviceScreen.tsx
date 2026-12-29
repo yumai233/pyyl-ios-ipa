@@ -445,6 +445,9 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
               {conn.known[0] ? (
                 <Button label="重试上次的手表" variant="secondary" size="small" onPress={() => void retryLastWatch()} />
               ) : null}
+              {/账号密钥|不一致|另一个高驰账号/.test(conn.error) ? (
+                <Button label="切换高驰账号" size="small" onPress={() => setCorosLoginOpen(true)} />
+              ) : null}
               <Button label="扫描附近手表" size="small" onPress={() => setScanVisible(true)} />
               {conn.known[0] ? (
                 <Button label="忘记这只表" variant="ghost" size="small" onPress={forgetLastWatch} />
@@ -627,7 +630,12 @@ export function DeviceScreen({asTab = false}: {asTab?: boolean}) {
           onClose={() => setCorosLoginOpen(false)}
           onBound={() => {
             setCorosLoginOpen(false);
-            void loadSlots();
+            if (bleSession.connected) void loadSlots();
+            else {
+              /* FX-2802：密钥不一致 → 用户点了「切换高驰账号」并登录成功 → 自动重连一次上次的手表。 */
+              const last = conn.known[0];
+              if (last) setTimeout(() => void retryLastWatch(), 250);
+            }
           }}
         />
       ) : null}

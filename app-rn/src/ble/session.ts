@@ -9,6 +9,7 @@ import {authenticateWatch} from './authFlow';
 import {auth} from './auth';
 import {resolveWatchModel, binMagicFor, type ResolvedWatch} from './models';
 import type {WatchTarget} from '../domain/types';
+import {logRuntime} from '../app/diagnostics/runtimeLog';
 
 export type ConnectedWatch = {
   id: string;
@@ -82,6 +83,8 @@ class BleSession {
   }
 
   async connect(id: string, fallbackName: string): Promise<ConnectedWatch> {
+    const started = Date.now();
+    logRuntime('ble', 'session-connect-start', {id, hasOld: Boolean(this.info || this.transport.isConnected)});
     /* 对齐 Link `engine.ts:196-197`：每次连接前先断开旧会话（同一时刻只保留一条连接）。 */
     if (this.info || this.transport.isConnected) {
       try {
@@ -92,9 +95,21 @@ class BleSession {
       this.info = null;
       this.emit();
     }
-    const watchInfo = await withTimeout(this.transport.connect(id), CONNECT_TIMEOUT_MS, () => {
-      void this.transport.disconnect().catch(() => {});
-    });
+    let watchInfo: WatchInfo;
+    try {
+      watchInfo = await withTimeout(this.transport.connect(id), CONNECT_TIMEOUT_MS, () => {
+        logRuntime('ble', 'session-connect-timeout', {id, elapsedMs: Date.now() - started});
+        void this.transport.disconnect().catch(() => {});
+      });
+    } catch (error) {
+      logRuntime('ble', 'session-transport-failed', {
+        id,
+        elapsedMs: Date.now() - started,
+        error: String((error as {message?: unknown})?.message || error),
+      });
+      throw error;
+    }
+    logRuntime('ble', 'session-transport-ok', {id, elapsedMs: Date.now() - started, name: watchInfo.deviceName || fallbackName});
     /* FX-2237w：连接只做连接。SystemBind（0xA5）会把时间/时区/单位/12-24 小时制一起带给手表，
        以前每次连上都做 ⇒ 只是连一下，表盘设置就可能被改。现在交给真正需要授权时
        （读槽位 / 装表盘）再懒执行，见 `transport.ensureAuthenticated()`。
@@ -120,8 +135,13 @@ class BleSession {
         this.emit();
       }
     };
-    /* 电量只是锦上添花：读不到不影响连接（以前这里会一起卡住）。 */
-    const battery = await this.transport.readBattery().catch(() => null);
+    /* 电量只是锦上添花：读不到不影响连接（以前这里会一起卡住）。FX-2801：整体最多等 6 秒。 */
+    const batteryStarted = Date.now();
+    const battery = await withTimeout(this.transport.readBattery().catch(() => null), 6000, () => {
+      logRuntime('ble', 'session-read-battery-timeout', {id, elapsedMs: Date.now() - batteryStarted});
+    })
+      .catch(() => null);
+    logRuntime('ble', 'session-read-battery-done', {id, battery, elapsedMs: Date.now() - batteryStarted});
     const resolved = resolveWatchModel(watchInfo.deviceName, watchInfo.modelNumber);
     this.info = {
       id,
@@ -134,12 +154,30 @@ class BleSession {
       resolvedBy: resolved?.source ?? null,
     };
     this.emit();
+    logRuntime('ble', 'session-connect-done', {
+      id,
+      elapsedMs: Date.now() - started,
+      model: resolved?.target?.id || '',
+      resolvedBy: resolved?.source || '',
+      battery,
+    });
     return this.info;
   }
 
   /** 连接后立即认证（Link 连接流程：身份校验通过 → SystemBind → 对时 → 保持会话）。 */
   async authenticateNow(): Promise<void> {
-    await this.transport.ensureAuthenticated();
+    const started = Date.now();
+    logRuntime('ble', 'session-auth-start', {});
+    try {
+      await this.transport.ensureAuthenticated();
+      logRuntime('ble', 'session-auth-done', {elapsedMs: Date.now() - started});
+    } catch (error) {
+      logRuntime('ble', 'session-auth-failed', {
+        elapsedMs: Date.now() - started,
+        error: String((error as {message?: unknown})?.message || error),
+      });
+      throw error;
+    }
   }
 
   setBattery(battery: number | null): void {

@@ -63,6 +63,28 @@ export async function clearAccountToken(): Promise<void> {
   await kv.remove(ACCOUNT_TOKEN_KEY);
 }
 
+type AccountSessionListener = () => void;
+const accountSessionListeners = new Set<AccountSessionListener>();
+
+/** 会话被服务端判定失效（例如在另一台设备的「登录设备」里被踢掉）时通知账号层清掉本地身份。 */
+export function onAccountSessionInvalidated(listener: AccountSessionListener): () => void {
+  accountSessionListeners.add(listener);
+  return () => {
+    accountSessionListeners.delete(listener);
+  };
+}
+
+async function invalidateAccountSession(): Promise<void> {
+  await clearAccountToken().catch(() => {});
+  for (const listener of Array.from(accountSessionListeners)) {
+    try {
+      listener();
+    } catch {
+      /* 单个监听器失败不影响其他页面收口 */
+    }
+  }
+}
+
 export async function accountCall(
   method: 'GET' | 'POST',
   path: string,
@@ -94,8 +116,18 @@ export async function accountCall(
     } catch {
       json = {};
     }
-    /* token 失效：清掉，下一轮按访客处理（不清会让所有页面持续 401） */
-    /* FX-2237j：401 不再自动清 token —— 一次抖动就把用户踢下线正是站长不要的。 */
+    /* token 失效：清掉，下一轮按访客处理（不清会让所有页面持续 401）
+       FX-2237j：普通 401 不自动清 token（一次抖动把用户踢下线不行）；
+       但服务端明确判定「会话已失效」时必须清 —— 例如被另一台设备踢下线后：
+         · 需要登录的接口返回 401 + code=ACCOUNT_AUTH_REQUIRED；
+         · /api/account/me 对这个已带上但已失效的 token 返回 200 + authenticated:false。
+       只对这两种确定回执清本地 token 并通知账号层，网络错误/密码错误/403 都不清。 */
+    const code = String(json?.code || '');
+    const sessionInvalid = Boolean(token) && (
+      (res.status === 401 && code === 'ACCOUNT_AUTH_REQUIRED')
+      || (path.split('?')[0] === '/api/account/me' && res.status === 200 && json?.authenticated === false)
+    );
+    if (sessionInvalid) await invalidateAccountSession();
     return {status: res.status, body: json};
   } catch (e) {
     return {status: 0, body: {}, error: e instanceof Error ? e.message : String(e)};

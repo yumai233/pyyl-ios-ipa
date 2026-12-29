@@ -8,7 +8,7 @@
  *   · 拿到密钥后就在这一屏连接手表（现场扫描 + 连接），连上直接去首页；
  *   · 连接过程不许教用户「去手表设置里配对」——直接就能连。
  */
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {Modal, ScrollView, StatusBar, StyleSheet, TextInput, View} from 'react-native';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {colors, radius, space} from '../../design/tokens';
@@ -19,6 +19,9 @@ import {Button} from '../../ui/Button';
 import {Icon} from '../../ui/Icon';
 import {Pressable} from '../../ui/Pressable';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
+import {requestEngineHost} from '../../engine/host/mount';
+import {shareFullDiagnostics} from '../../app/diagnostics/share';
+import {logRuntime, maskAccount} from '../../app/diagnostics/runtimeLog';
 
 
 export function OnboardingScreen({onDone}: {onDone: () => void}) {
@@ -34,8 +37,52 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [scanVisible, setScanVisible] = useState(false);
   const [ready, setReady] = useState(auth.isLoggedIn());
+  const iconTapTimesRef = useRef<number[]>([]);
+  const sharingRef = useRef(false);
 
   const topPad = Math.max(insets.top, StatusBar.currentHeight ?? 0);
+
+  /* 2026-12-28：登录页一进来就预热引擎舱（隐藏 WebView），用户输完账号密码时引擎通常已就绪，
+     不再等点击登录才开始加载。失败原因会记入运行日志，供顶部图标点 5 下分享诊断。 */
+  useEffect(() => {
+    logRuntime('onboarding', 'screen-mount', {alreadyLoggedIn: auth.isLoggedIn()});
+    requestEngineHost();
+  }, []);
+
+  /* 隐藏入口：连续点顶部图标 5 下（4 秒内）→ 调起系统分享，把登录失败原因、引擎舱状态、
+     手机型号/系统/WebView 版本、最近运行日志打包成 TXT 分享给站长排查。界面不提示、不弹窗。 */
+  const handleIconPress = () => {
+    try {
+      const now = Date.now();
+      const taps = iconTapTimesRef.current.filter(t => now - t < 4000);
+      taps.push(now);
+      iconTapTimesRef.current = taps;
+      if (taps.length < 5) return;
+      iconTapTimesRef.current = [];
+      if (sharingRef.current) return;
+      sharingRef.current = true;
+      logRuntime('onboarding', 'diagnostics-share-triggered', {taps: 5});
+      void shareFullDiagnostics('onboarding-login-icon-5tap')
+        .then(res => {
+          logRuntime('onboarding', 'diagnostics-share-result', {
+            ok: res.ok,
+            method: res.method,
+            error: res.error || '',
+            textLength: res.textLength ?? 0,
+          });
+        })
+        .catch(e => {
+          logRuntime('onboarding', 'diagnostics-share-error', {
+            error: String((e as Error)?.message || e),
+          });
+        })
+        .finally(() => {
+          sharingRef.current = false;
+        });
+    } catch {
+      /* 诊断入口失败不影响登录 */
+    }
+  };
 
 
   const startLogin = () => {
@@ -52,12 +99,19 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
     setConfirmOpen(false);
     setLogging(true);
     setError('');
+    logRuntime('onboarding', 'submit-login', {
+      account: maskAccount(account),
+      region,
+      engineWarm: true,
+    });
     try {
       await auth.login(account, password, region);
       setPassword('');
       setReady(true);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '登录失败');
+      const msg = e instanceof Error ? e.message : '登录失败';
+      logRuntime('onboarding', 'login-error-shown', {message: msg});
+      setError(msg);
     } finally {
       setLogging(false);
     }
@@ -79,9 +133,15 @@ export function OnboardingScreen({onDone}: {onDone: () => void}) {
       <ScrollView
         contentContainerStyle={[styles.body, {paddingBottom: insets.bottom + 28}]}
         showsVerticalScrollIndicator={false}>
-        <View style={styles.keyCircle}>
+        <Pressable
+          onPress={handleIconPress}
+          containerStyle={styles.keyCircle}
+          style={styles.keyCircleInner}
+          accessibilityRole="image"
+          accessibilityLabel="登录图标"
+          accessibilityHint={undefined}>
           <Icon name={ready ? 'check' : 'lock'} size={38} color={colors.accent} strokeWidth={2.2} />
-        </View>
+        </Pressable>
 
         <Text variant="title" weight="700" align="center" style={styles.title}>
           {ready ? '连接手表' : '登录高驰'}
@@ -275,10 +335,14 @@ const styles = StyleSheet.create({
     height: 96,
     borderRadius: 48,
     alignSelf: 'center',
-    alignItems: 'center',
-    justifyContent: 'center',
     backgroundColor: colors.accentSoft,
     marginTop: space.s,
+  },
+  keyCircleInner: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 48,
   },
   title: {marginTop: space.m},
   subtitle: {marginTop: space.s, paddingHorizontal: space.m, lineHeight: 20},

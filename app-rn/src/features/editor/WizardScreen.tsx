@@ -80,7 +80,6 @@ import {FeedbackSheet} from '../editor-pro/panels/FeedbackSheet';
 import {EarlyTestModal} from '../../ui/EarlyTestModal';
 import {BackgroundStep} from './panels/BackgroundStep';
 import {StyleStep} from './panels/StyleStep';
-import {fixLayout} from './wizard/layoutIssues';
 import {AodStep} from './panels/AodStep';
 import {AodBackgroundStep} from './panels/AodBackgroundStep';
 import {EditorCanvas, type GestureMeta} from './canvas/EditorCanvas';
@@ -137,7 +136,7 @@ import {aodFollowLightLayers, buildHybridDesignFromSource, componentOfLayer, ded
 import {buildDragSnapshotMeta, canReuseDragSnapshot, dragDesignReuseFingerprint, dragLayerDesignParts, isValidDragSlice, visibleBoundsMapOfLayers, withDragSliceEvidence} from '../../editor-core/DragLayerCompose.mjs';
 import {createDragBundleCache, preheatCandidatesOf} from '../../editor-core/DragRenderCache.mjs';
 import {recordEditorEvent, recordEditorMetric, recordEditorWait} from '../../editor-core/EditorDiagnostics.mjs';
-import {outlineAodLayer, outlineAodLayers} from '../../editor-core/aodOutline.mjs';
+import {AOD_OUTLINE_WIDTH, outlineAodDesign} from '../../editor-core/aodOutline.mjs';
 import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
 import {
@@ -1356,7 +1355,8 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
   }, [design, commit, toast]);
 
 
-  /* FX-2714（站长）：第 7 步一键把所有息屏元素描边化 —— 外层描原色边、内部填息屏背景色（默认纯黑）。 */
+  /* FX-2795：第 7 步把所有息屏元素描边化 —— 只动物化后的 aod.layers，亮屏 layers 原样不动。
+     描边粗细沿用现有 strokeWidth / shapeStrokeWidth，之后在下方样式控件里继续调。 */
   const outlineAllAodElements = useCallback(() => {
     const cur = latest.current.design ?? design;
     if (!cur) return;
@@ -1366,14 +1366,19 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
       toast.show('息屏还没有元素，先在第 6 步添加或迁移', 'normal');
       return;
     }
-    const layers = outlineAodLayers(sourceLayers, baseDesign.aod.backgroundColor || '#000000');
-    commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
-    toast.show('已把所有息屏元素描边化（内部填充为背景色）', 'ok');
+    const next = outlineAodDesign(baseDesign, {
+      backgroundColor: baseDesign.aod.backgroundColor || '#000000',
+      outlineWidth: AOD_OUTLINE_WIDTH,
+    });
+    commit(next);
+    const outlined = next.aod.layers.find((l: Layer) => (Number(l.strokeWidth) || 0) > 0 || (Number(l.shapeStrokeWidth) || 0) > 0);
+    setSelectedAod(outlined?.id ?? next.aod.layers[0]?.id ?? null);
+    toast.show('已把所有息屏元素描边化（下方可调描边粗细）', 'ok');
   }, [design, commit, toast]);
 
   /* FX-SECURITY-P1（9.5）：只给当前选中的息屏元素单独描边化（亮屏层原样不动），
      描边粗细/颜色写入同一套 strokeWidth/strokeColor（形状为 shapeStrokeWidth/shapeStrokeColor），
-     下方「描边」控件直接回显、可继续调。 */
+     下方「描边」控件直接回显、可继续调粗细 / 字号 / 大小。 */
   const outlineSelectedAodElement = useCallback(() => {
     const cur = latest.current.design ?? design;
     if (!cur || !selectedAod) return;
@@ -1384,14 +1389,19 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
       return;
     }
     const bg = baseDesign.aod.backgroundColor || '#000000';
-    const outlined = outlineAodLayer(hit, bg);
+    const next = outlineAodDesign(baseDesign, {
+      backgroundColor: bg,
+      selectedId: selectedAod,
+      outlineWidth: AOD_OUTLINE_WIDTH,
+    });
+    const outlined = next.aod.layers.find((l: Layer) => l.id === selectedAod);
     if (outlined === hit) {
       toast.show('这个元素不支持描边（图标/图片没有内部填充）', 'normal');
       return;
     }
-    const layers = baseDesign.aod.layers.map(l => (l.id === hit.id ? outlined : l));
-    commit({...baseDesign, aod: {...baseDesign.aod, mode: 'custom', layers}});
-    toast.show(`已描边「${hit.name || '所选元素'}」（内部填充为背景色）`, 'ok');
+    commit(next);
+    setSelectedAod(selectedAod);
+    toast.show(`已描边「${hit.name || '所选元素'}」（下方可调描边粗细）`, 'ok');
   }, [design, selectedAod, commit, toast]);
 
   /* FX-2714：息屏面板点选入口（包含隐藏的控件槽图标层）；点可见层时清掉隐藏选中豁免。 */
@@ -1401,13 +1411,6 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
     aodHiddenPickRef.current = hit && hit.visible === false ? String(id) : '';
     setSelectedAod(id);
   }, [design]);
-
-  const fixLayoutNow = useCallback((scope: 'light' | 'aod') => {
-    if (!design) return;
-    const next = fixLayout(design, scope);
-    commit(next);
-    toast.show('已一键修复：越界 / 重叠 / 重复时间', 'ok');
-  }, [design, commit, toast]);
 
   const patchDesign = useCallback(
     (patch: Partial<EditorDesign>) => {
@@ -3810,6 +3813,11 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
   /* 纯位移提交后：只有摘要证明除选中层 x/y 外完全等价，才把同一 bundle 改挂新键；
      原 origin/几何元数据继续保留为渲染时快照，绝不按当前 layer 反推。 */
   useEffect(() => {
+    /* FX-2804：松手后的 settle 期间设计稿已经换成新坐标，但冻结的拖动 bundle 必须
+       留到新高清整帧真正上屏；这里若因纯位移指纹/缓存未命中就 setDragBundle(null)，
+       临时底图+切片会瞬间消失、旧整帧露出来，看起来就是元素「回一下」。
+       手势进行中或 settle 中一律不碰 dragBundle，等 settle 结束再由下面的逻辑改挂新键。 */
+    if (dragging || settleRef.current || settleDrag) return;
     const move = lastMoveCommitRef.current;
     if (!move) return;
     lastMoveCommitRef.current = null;
@@ -3836,11 +3844,13 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
     dragLayerCache.current = next;
     dragUriKeys.current = {base: dragBaseKey, sprite: dragBaseKey};
     setDragBundle(next);
-  }, [dragBaseKey, editingLayer, dragScope, design, canUseBundleFor, findCachedDragBundle]);
+  }, [dragBaseKey, editingLayer, dragScope, design, canUseBundleFor, findCachedDragBundle, dragging, settleDrag]);
 
   /* 选中后后台预热三件套；静止画面始终保留完整引擎整帧，未被选中拖动前绝不切换来源。 */
   useEffect(() => {
     const rev = design?.updatedAt ?? '';
+    /* FX-2804：换选中层立即预热（0ms，快速按住能命中缓存）；改样式/拖完落定等
+       设计版本变化时仍延后 600ms，让主预览先跑 —— 元素多时一起抢引擎会更卡。 */
     const designChanged = preheatDesignRevRef.current !== rev;
     preheatDesignRevRef.current = rev;
     if (!editingLayer || dragging || settleDrag || !design) return;
@@ -3879,7 +3889,9 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
       layers: scopedLayers,
       selectedId: editingLayer,
       recentIds: recentLayerIdsRef.current,
-      max: 3,
+      /* FX-2804：不再空闲预热其它层。元素多时每层 3 张整帧渲染会把引擎/JS 线程占满，
+         真正拖动反而排队卡顿；只预热当前选中层即可。 */
+      max: 0,
     }).filter(id => id !== editingLayer);
     if (!candidates.length) return;
     let alive = true;
@@ -3926,12 +3938,14 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
       setDragBundle(next);
       return;
     }
-    /* 缓存不可证明等价：立即撤下旧画面，保持完整整帧；手势继续累计完整位移并照常提交，
-       后台请求完成后在画面门闸处原子接管（不再因未就绪丢位移/取消）。 */
-    dragCache.current = null;
-    dragLayerCache.current = null;
-    dragUriKeys.current = {base: '', sprite: ''};
-    setDragBundle(null);
+    /* 缓存不可证明等价：保留同层上一份 bundle（不要先 setDragBundle(null) 闪掉原来那帧），
+       手势继续累计完整位移并照常提交；新 bundle 就绪后原子接管。 */
+    if (!(dragBundleRef.current && dragBundleRef.current.id === id && dragBundleRef.current.scope === dragScope)) {
+      dragCache.current = null;
+      dragLayerCache.current = null;
+      dragUriKeys.current = {base: '', sprite: ''};
+      setDragBundle(null);
+    }
     void startDragRender(id, snapshotDesign);
   }, [design, snapshotKeyOf, dragScope, canUseBundleFor, startDragRender, findCachedDragBundle, dragGate, rememberRecentLayer, cancelPrewarmRequests]);
 
@@ -4047,15 +4061,13 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
   }));
   useEffect(() => {
     dragSceneReadySV.value = dragSceneReadyNow ? 1 : 0;
+    dragSelectionGateSV.value = 1;
     if (!dragActive) {
       dragSceneVisibleSV.value = 0;
-      dragSelectionGateSV.value = 1;
     } else if (dragVisualReady) {
       dragSceneVisibleSV.value = 1;
-      dragSelectionGateSV.value = 1;
     } else {
       dragSceneVisibleSV.value = 0;
-      dragSelectionGateSV.value = 0;
     }
   }, [dragSceneReadyNow, dragActive, dragVisualReady, dragSceneReadySV, dragSceneVisibleSV, dragSelectionGateSV]);
   const canvasRenderUri = dragActive ? dragPlan.uri : (previewUri ?? fallbackPreviewUri ?? initialCoverUri);
@@ -4917,7 +4929,6 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
             onDelete={id => removeLayer('light', id)}
             onToggleVisible={id => toggleVisible('light', id)}
             onMove={(id, dir) => moveLayer('light', id, dir)}
-            onFixLayout={() => fixLayoutNow('light')}
             slotPreviewOverride={currentControlPage.startsWith('slot:') ? currentControlPage.slice(5) : ''}
           />
         ) : null}
@@ -4966,7 +4977,6 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
               onDelete={id => removeLayer('aod', id)}
               onToggleVisible={id => toggleVisible('aod', id)}
               onMove={(id, dir) => moveLayer('aod', id, dir)}
-              onFixLayout={() => fixLayoutNow('aod')}
               onOutlineAll={outlineAllAodElements}
               onOutlineSelected={outlineSelectedAodElement}
               slotPreviewOverride={currentControlPage.startsWith('slot:') ? currentControlPage.slice(5) : ''}

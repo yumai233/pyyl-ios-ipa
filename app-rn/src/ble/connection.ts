@@ -29,6 +29,35 @@ import {listBondedDevices, unpairBondedDevice} from './bonded';
 import {decideIdentity, normalizeIdentity, normalizeSerial, rotatedSerialMatches} from './watchIdentity';
 import {forgetDeviceSlotFaces} from '../data/local/slotFaces';
 import {isCorosLoginRequiredError} from './protocol';
+import {logRuntime} from '../app/diagnostics/runtimeLog';
+
+/** FX-2801：SystemBind 认证整体超时，避免连接页永远停在「正在连接…」。 */
+const AUTH_TIMEOUT_MS = 60_000;
+
+function withAuthTimeout<T>(task: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      reject(new Error(`账号认证超时（${Math.round(ms / 1000)} 秒）：手表没有完成账号认证`));
+    }, ms);
+    task.then(
+      value => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 /**
  * 2026-12-15（站长：「只显示英文超时，不说发生了什么、该怎么做」）：
@@ -61,7 +90,11 @@ export function friendlyConnectError(error: unknown, deviceName = ''): string {
      无论真实原因是什么都会带这两个字样 ⇒ 所有认证拒绝都被误报成「手表里还没有保存账号密钥」。
      现在只按真正的原因文案匹配（与 CorosLink 0.1.76 的 BIND_MESSAGES 一一对应）。 */
   if (/不一致|key\s*mismatch|密钥.*不同/i.test(raw)) {
-    return `${label}里保存的账号密钥和当前登录账号不一致。请重新登录这只表绑定的高驰账号；如果仍不行，先用高驰 App 连接一次这只表再回来重试。`;
+    /* FX-2802：把两个密钥编号写进提示：手表里绑定的是哪个账号的密钥（D03E）一目了然，
+       避免每次都被误当成软件连不上；这两个值来自真实 SystemBind challenge 与当前登录账号私钥。 */
+    const ids = raw.match(/手表绑定密钥\s*([0-9A-F]{4})[，,]\s*当前账号密钥\s*([0-9A-F]{4}|未知)/i);
+    const detail = ids ? `（这只手表绑定的密钥编号 ${ids[1].toUpperCase()}，当前登录账号的密钥编号 ${ids[2].toUpperCase()}）` : '';
+    return `${label}里保存的账号密钥和当前登录账号不一致${detail}。请改用绑定这只表的高驰账号登录；如果这只表确实要换绑当前账号，请先在官方高驰 App 里解绑或恢复出厂，再用官方 App 重新绑定这只表，然后回来重试。`;
   }
   if (/拒绝了当前账号密钥|清除了它|signatureRejected/i.test(raw)) {
     return `${label}拒绝了当前账号密钥并清除了它。请先用高驰 App 连接一次这只手表，再回来重新登录高驰账号并重试。`;
@@ -371,6 +404,9 @@ class WatchConnection {
     const stale = () => seq !== this.connectSeq;
     const mode = options.mode ?? 'user';
     const confirm = options.confirmIdentity === true;
+    const startedAt = Date.now();
+    const label = device.name || device.id;
+    logRuntime('ble', 'connect-start', {seq, mode, id: device.id, name: label});
     this.stopScan();
     this.patch({
       connectingId: device.id,
@@ -379,7 +415,11 @@ class WatchConnection {
     });
     try {
       const known = await this.refreshKnown();
-      if (stale()) return null;
+      if (stale()) {
+        logRuntime('ble', 'connect-stale', {seq, stage: 'after-refreshKnown'});
+        return null;
+      }
+      logRuntime('ble', 'connect-known-checked', {seq, knownCount: known.length});
       const decision = decideIdentity(known, device, confirm);
       if (decision.action === 'refuse') {
         const remembered = known.find(k => k.id === decision.rememberedId) ?? known[0];
@@ -404,7 +444,9 @@ class WatchConnection {
         return null;
       }
 
+      logRuntime('ble', 'connect-transport-call', {seq, id: device.id});
       const info = await bleSession.connect(device.id, device.name);
+      logRuntime('ble', 'connect-transport-returned', {seq, elapsedMs: Date.now() - startedAt, ok: Boolean(info), connectedId: info?.id || ''});
       if (stale()) {
         await bleSession.disconnect().catch(() => {});
         return null;
@@ -450,20 +492,30 @@ class WatchConnection {
          没登录高驰账号时保持物理连接（界面会引导登录，登录后同一连接可继续认证）；
          认证被表拒绝（密钥/账号不对）则立即断链，不留半认证状态。 */
       try {
-        await bleSession.authenticateNow();
+        logRuntime('ble', 'connect-auth-call', {seq, elapsedMs: Date.now() - startedAt});
+        await withAuthTimeout(bleSession.authenticateNow(), AUTH_TIMEOUT_MS);
+        logRuntime('ble', 'connect-auth-returned', {seq, elapsedMs: Date.now() - startedAt});
       } catch (authError) {
         if (stale()) {
           await bleSession.disconnect().catch(() => {});
           return null;
         }
         const needLogin = isCorosLoginRequiredError(authError);
+        logRuntime('ble', 'connect-auth-error', {
+          seq,
+          elapsedMs: Date.now() - startedAt,
+          needLogin,
+          error: String((authError as {message?: unknown})?.message || authError),
+        });
         if (!needLogin) {
           await bleSession.disconnect().catch(() => {});
+          const friendly = friendlyConnectError(authError, info.name || ('name' in device ? device.name : ''));
+          logRuntime('ble', 'connect-failed', {seq, stage: 'auth', elapsedMs: Date.now() - startedAt, error: friendly, raw: String((authError as {message?: unknown})?.message || authError)});
           this.patch({
             connectingId: null,
             connected: null,
             identityMismatch: null,
-            error: friendlyConnectError(authError, info.name || ('name' in device ? device.name : '')),
+            error: friendly,
           });
           return null;
         }
@@ -473,16 +525,49 @@ class WatchConnection {
         return null;
       }
       this.patch({connectingId: null, connected: info, identityMismatch: null, error: ''});
+      logRuntime('ble', 'connect-success', {seq, elapsedMs: Date.now() - startedAt, id: info.id, name: info.name});
       return info;
     } catch (e) {
-      if (stale()) return null;
+      if (stale()) {
+        logRuntime('ble', 'connect-stale', {seq, stage: 'error', elapsedMs: Date.now() - startedAt});
+        return null;
+      }
+      const friendly = friendlyConnectError(e, 'name' in device ? device.name : '');
+      logRuntime('ble', 'connect-failed', {
+        seq,
+        stage: 'transport',
+        elapsedMs: Date.now() - startedAt,
+        error: friendly,
+        raw: String((e as {message?: unknown})?.message || e),
+      });
       this.patch({
         connectingId: null,
         ...(mode === 'user' ? {identityMismatch: null} : null),
-        error: friendlyConnectError(e, 'name' in device ? device.name : ''),
+        error: friendly,
       });
       return null;
     }
+  }
+
+  /** FX-2801：诊断导出用（连接排队/记住手表/错误等，不含凭据）。 */
+  getDiagnostics(): Record<string, unknown> {
+    const s = this.snapshot;
+    return {
+      scanning: s.scanning,
+      scanElapsed: s.scanElapsed,
+      connectingId: s.connectingId,
+      autoConnecting: s.autoConnecting,
+      permissionDenied: s.permissionDenied,
+      error: s.error,
+      identityMismatch: s.identityMismatch,
+      connected: s.connected
+        ? {id: s.connected.id, name: s.connected.name, connectedAt: s.connected.connectedAt, target: s.connected.target || null}
+        : null,
+      known: s.known.slice(0, 10).map(k => ({id: k.id, name: k.name, modelNumber: k.modelNumber || '', serialNumber: k.serialNumber || ''})),
+      devices: s.devices.slice(0, 20).map(d => ({id: d.id, name: d.name, rssi: d.rssi, connected: Boolean(d.connected), bonded: Boolean(d.bonded)})),
+      connectSeq: this.connectSeq,
+      lastSilentAt: this.lastSilentAt,
+    };
   }
 
   /** 用户确认「仍然连接这只」：信任刚被拒绝的同名/新身份设备，并把它记成新的记住手表。 */
@@ -504,6 +589,7 @@ class WatchConnection {
    *     + bleSession.disconnect() 清会话；无论原生回调多晚回来，stale 门闸都会丢弃它。
    */
   cancelConnect(): void {
+    logRuntime('ble', 'connect-cancel', {seq: this.connectSeq, connectingId: this.snapshot.connectingId || ''});
     this.connectSeq += 1;
     this.lastSilentAt = Date.now();
     try {

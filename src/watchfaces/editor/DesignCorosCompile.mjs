@@ -2037,7 +2037,23 @@ export function buildCorosConfig({
       const slot = slotOf(id);
       const aodRect = slot && slot.aodRect && typeof slot.aodRect === "object" ? slot.aodRect : null;
       const slotRect = slot && slot.rect && typeof slot.rect === "object" ? slot.rect : null;
-      const baseBox = controlBox(aod && aodRect ? aodRect : (slotRect || box));
+      /* FX-2805（站长 2026-12-29「一起变强吧」）：源包逐项 rect 只是**初始几何**。
+         用户把控件槽组件拖到别处后，按当前组件盒相对源 rect 的位移平移——不能再拿旧槽 rect 覆盖组件位置
+         （那会让预览能拖动、装到表上还钉在旧坐标，看起来「不能往下移 / 坐标和预览不符」）。
+         宽高仍保留逐项 rect（指标之间宽/对齐本来就不同）；只有用户也改了盒尺寸时才跟随当前盒。 */
+      const slotOriginBox = controlBox(aod && aodRect ? aodRect : (slotRect || box));
+      const currentSlotBox = controlBox(box);
+      let baseBox = slotOriginBox;
+      if (!aod && slotRect) {
+        /* 导入时组件盒 = 第一个指标的 rect；只有用户真的把组件从初始位置拖走（相对第一个槽 rect 有位移）才平移。 */
+        const firstRect = Array.isArray(slots) && slots[0]?.rect && typeof slots[0].rect === "object" ? slots[0].rect : slotRect;
+        const anchorBox = controlBox(firstRect);
+        const moveDx = currentSlotBox.x - anchorBox.x;
+        const moveDy = currentSlotBox.y - anchorBox.y;
+        if (Math.abs(moveDx) > 0.5 || Math.abs(moveDy) > 0.5) {
+          baseBox = { ...slotOriginBox, x: slotOriginBox.x + moveDx, y: slotOriginBox.y + moveDy };
+        }
+      }
       const slotAlign = slot && slot.align && typeof slot.align === "object" ? slot.align : null;
       const align = slotAlign?.align ? String(slotAlign.align) : alignOf(style);
       const alignV = slotAlign?.alignV ? String(slotAlign.alignV) : alignVOf(style);
@@ -2105,8 +2121,20 @@ export function buildCorosConfig({
       } else if (!iconOnly) {
         /* FX-2681：随包生成字库的控件槽 rect 收成「最多位数 × 帧宽、高=帧高」；源包透传（slotRectOpts）不动。 */
         const slotBox0 = shiftForIcon(baseBox, id);
-        /* 只有源包逐项矩形（slotRect）才原样保留；手绘新槽（即使稿子来自导入模板）照同一帧格收齐。 */
-        const slotBox = slotRect ? slotBox0 : fitStudioNumericRectBox(slotBox0, font, fontMetrics, s, align, alignV, def.id);
+        /* FX-2805（站长 2026-12-29）：只要是**随包 studio 字模**（含源包导入的 studio\f_*、源模板逐项 slot.rect），
+           就必须按字模帧格收齐 rect —— 仅「手绘新建的新字库」也走 fitStudioNumericRectBox 的同一口径。
+           实测「一起变强吧」源包 control_step_rect 高 19px、f_slot 帧高 36px：旧分支因 slotRect 存在原样透传 19px，
+           固件按 19/36 把数字压小且贴边；预览按 36px 帧居中绘制 ⇒ 装表偏小、位置也不符。
+           用 fitStudioFontRectBox 后：宽 = 帧宽×最多位数、高 = 帧高，中心沿用盒中心（底部允许越界，verbatim 不 clamp）。 */
+        const studioFrameFont = /^studio\\(?:f_|zipfont_)/i.test(String(font?.value || ""));
+        let slotBox = slotRect ? slotBox0 : fitStudioNumericRectBox(slotBox0, font, fontMetrics, s, align, alignV, def.id);
+        if (studioFrameFont) {
+          const fittedSlot = fitStudioFontRectBox(slotBox0, font.value, fontMetrics, s, align, alignV, Math.max(1, Number(NUMERIC_MAX_DIGITS[def.id]) || 5));
+          /* 只有源包旧 rect 比帧格「小」（固件会把它压小）才替换；本来够大/更大的官方源值逐字节透传。 */
+          if (!slotRect || Number(slotBox0.w) < Number(fittedSlot.w) - 0.01 || Number(slotBox0.h) < Number(fittedSlot.h) - 0.01) {
+            slotBox = fittedSlot;
+          }
+        }
         emit(`control_${def.prefix}_rect`, rectValue(slotBox, s, align, 0, alignV, slotRectOpts));
       }
       if (!iconOnly) {

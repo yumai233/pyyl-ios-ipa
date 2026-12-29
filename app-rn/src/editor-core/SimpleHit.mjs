@@ -295,6 +295,74 @@ export function nearestSnapWithHysteresis(
     : {delta: 0, line: -1, edge: -1, locked: false};
 }
 
+/**
+ * FX-2804：与 nearestSnapWithHysteresis 同一判定口径，但输入是按数值升序的
+ * sortedLines：每帧用二分定位阈值区间，只检查区间内几条候选线（O(log N)），
+ * 不再每个拖动帧线性扫全部图层的 6N 条线并分配中间数组 —— 元素越多越卡
+ * 的根因就在这里。调用方只在 snapInfo（图层/边界）变化时排序一次。
+ */
+export function nearestSnapWithHysteresisSorted(
+  rawCenter,
+  halfSize,
+  sortedLines,
+  lockLine,
+  lockEdge,
+  enterThreshold,
+  releaseThreshold,
+) {
+  'worklet';
+  const center = Number(rawCenter);
+  const half = Math.max(0, Number(halfSize) || 0);
+  const list = Array.isArray(sortedLines) ? sortedLines : [];
+  if (!Number.isFinite(center)) return {delta: 0, line: -1, edge: -1, locked: false};
+  const lockedLine = Number(lockLine);
+  const lockedEdge = Number(lockEdge);
+  if (Number.isFinite(lockedLine) && lockedLine >= 0 && (lockedEdge === 0 || lockedEdge === 1 || lockedEdge === 2)) {
+    const lockedOffset = lockedEdge === 0 ? -half : lockedEdge === 2 ? half : 0;
+    const candidate = center + lockedOffset;
+    const delta = lockedLine - candidate;
+    if (Math.abs(delta) <= releaseThreshold) {
+      return {delta, line: lockedLine, edge: lockedEdge, locked: true};
+    }
+  }
+  let bestAbs = enterThreshold + 1;
+  let bestDelta = 0;
+  let bestLine = -1;
+  let bestEdge = -1;
+  const count = list.length;
+  for (let edge = 0; edge < 3; edge += 1) {
+    const offset = edge === 0 ? -half : edge === 2 ? half : 0;
+    const candidate = center + offset;
+    const low = candidate - enterThreshold;
+    const high = candidate + enterThreshold;
+    /* lower_bound：第一条 >= low 的线 */
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const value = Number(list[mid]);
+      if (value < low) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < count; i += 1) {
+      const line = Number(list[i]);
+      if (!Number.isFinite(line)) continue;
+      if (line > high) break;
+      const delta = line - candidate;
+      const abs = delta < 0 ? -delta : delta;
+      if (abs <= enterThreshold && abs < bestAbs) {
+        bestAbs = abs;
+        bestDelta = delta;
+        bestLine = line;
+        bestEdge = edge;
+      }
+    }
+  }
+  return bestLine >= 0
+    ? {delta: bestDelta, line: bestLine, edge: bestEdge, locked: true}
+    : {delta: 0, line: -1, edge: -1, locked: false};
+}
+
 /** 用户主动四角缩放时的同尺寸辅助（只用于 resize，不允许普通平移调用）。 */
 export function nearestSameSize(proposed, sizes, threshold) {
   'worklet';
@@ -310,4 +378,78 @@ export function nearestSameSize(proposed, sizes, threshold) {
     }
   }
   return best;
+}
+
+/**
+ * 字体缩放时的「与另一个字体同字号」吸附（纯函数，UI 线程 worklet 直接调用）。
+ * - 返回 matched + 目标字体（字号完全对齐；写回现有 fontSize 字段，不另造字号系统）；
+ * - 未命中时也给出最近字体与百分比，供拖动手势像 AI / PS 一样实时提示「当前字号是对方的百分之多少」；
+ * - lockedId 提供松手前的滞回：已吸住的字体在释放阈值内不来回跳。
+ */
+export function nearestFontMatch(
+  proposed,
+  fonts,
+  excludeId = '',
+  lockedId = '',
+  options = {},
+) {
+  'worklet';
+  const p = Number(proposed);
+  const list = Array.isArray(fonts) ? fonts : [];
+  const opt = options && typeof options === 'object' ? options : {};
+  const enterRatio = Number(opt.enterRatio) > 0 ? Number(opt.enterRatio) : 0.025;
+  const releaseRatio = Number(opt.releaseRatio) > 0 ? Number(opt.releaseRatio) : 0.06;
+  const minEnterPx = Number(opt.minEnterPx) > 0 ? Number(opt.minEnterPx) : 1.5;
+  const minReleasePx = Number(opt.minReleasePx) > 0 ? Number(opt.minReleasePx) : 3;
+  const out = {
+    matched: false,
+    id: '',
+    name: '',
+    fontSize: 0,
+    nearestId: '',
+    nearestName: '',
+    nearestFontSize: 0,
+    percent: 0,
+  };
+  if (!Number.isFinite(p) || p <= 0) return out;
+  let locked = null;
+  let nearest = null;
+  let nearestRelative = Infinity;
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (!item) continue;
+    const id = String(item.id || '');
+    const target = Number(item.fontSize);
+    if (!id || id === String(excludeId) || !Number.isFinite(target) || target <= 0) continue;
+    if (lockedId && id === String(lockedId)) locked = item;
+    const relative = Math.abs(target - p) / target;
+    if (relative < nearestRelative) {
+      nearestRelative = relative;
+      nearest = item;
+    }
+  }
+  if (nearest) {
+    out.nearestId = String(nearest.id || '');
+    out.nearestName = String(nearest.name || nearest.id || '');
+    out.nearestFontSize = Number(nearest.fontSize);
+    out.percent = Math.max(1, Math.round((p / Number(nearest.fontSize)) * 100));
+  }
+  const within = (candidate, release) => {
+    const target = Number(candidate.fontSize);
+    const diff = Math.abs(target - p);
+    const tol = release
+      ? Math.max(minReleasePx, target * releaseRatio)
+      : Math.max(minEnterPx, target * enterRatio);
+    return diff <= tol;
+  };
+  const matched = locked && within(locked, true)
+    ? locked
+    : (nearest && within(nearest, false) ? nearest : null);
+  if (matched) {
+    out.matched = true;
+    out.id = String(matched.id || '');
+    out.name = String(matched.name || matched.id || '');
+    out.fontSize = Number(matched.fontSize);
+  }
+  return out;
 }

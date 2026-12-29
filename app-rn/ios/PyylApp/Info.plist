@@ -13,6 +13,8 @@
 	<string>引力表盘</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>保存导出的表盘预览图到相册</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>选择相册里的图片作为头像并裁剪</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

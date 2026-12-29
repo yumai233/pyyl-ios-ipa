@@ -62,11 +62,15 @@ export function AuthorHomeScreen() {
       if (res.status !== 200 || res.body?.ok !== true) {
         throw new Error(String(res.body?.message || '读取作者资料失败'));
       }
-      setProfile((res.body.profile as AuthorProfile) || null);
+      const p = res.body.profile as AuthorProfile | null;
+      /* 头像地址带 v 参数仍可能撞同秒缓存，补一次 _t 保证作者主页刷新后立刻换图。 */
+      if (p && p.avatarUrl && /\/api\/public\/author-avatar/.test(p.avatarUrl)) {
+        p.avatarUrl = `${p.avatarUrl}${p.avatarUrl.includes('?') ? '&' : '?'}_t=${Date.now()}`;
+      }
+      setProfile(p);
       setReviewStatus(String(res.body.reviewStatus || 'none'));
       setReviewNote(String(res.body.reviewNote || ''));
       setMessage(String(res.body.message || ''));
-      const p = res.body.profile as AuthorProfile | null;
       setEditName(String(p?.name || account.user?.displayName || ''));
       setEditBio(String(p?.bio || ''));
     } catch (e) {
@@ -188,7 +192,7 @@ export function AuthorHomeScreen() {
                   style={[styles.input, styles.inputArea]}
                 />
                 <Button
-                  label={saving ? '提交中…' : '提交审核'}
+                  label={saving ? '保存中…' : '保存资料'}
                   size="small"
                   disabled={!editName.trim() || saving}
                   onPress={() => {
@@ -198,8 +202,10 @@ export function AuthorHomeScreen() {
                         if (res.status !== 200 || res.body?.ok !== true) {
                           throw new Error(String(res.body?.message || '提交失败'));
                         }
-                        setMessage(String(res.body?.message || '已提交作者资料审核'));
+                        if (res.body?.profile) account.applyProfile?.(res.body.profile as Record<string, unknown>);
+                        setMessage(String(res.body?.message || '资料已更新。'));
                         setEditing(false);
+                        void account.refresh();
                         void load();
                       })
                       .catch(e => setMessage(e instanceof Error ? e.message : '提交失败'))

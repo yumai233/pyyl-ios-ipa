@@ -9,11 +9,15 @@ import {readCrumbs} from '../breadcrumb';
 import {formatBeijingTime} from '../beijingTime';
 import {getRecorderState} from '../recorder/recorder';
 import {bleSession} from '../../ble/session';
+import {watchConnection} from '../../ble/connection';
+import {auth} from '../../ble/auth';
 import {readExitInfo, readJavaCrashFile} from '../../data/local/exitInfo';
 import {listDrafts} from '../../data/local/drafts';
 import {getDiagSnapshot} from './context';
 import {formatDiagnosticsReport, type DiagnosticsBundle} from './format';
 import {isAndroid} from '../../design/platform';
+import {getEngineHostDiagnostics} from '../../engine/host/client';
+import {getRuntimeLogs} from './runtimeLog';
 
 function errText(error: unknown): string {
   return String((error as {message?: unknown})?.message || error || '未知错误');
@@ -105,11 +109,33 @@ async function readBleState(): Promise<Record<string, unknown>> {
   } catch (error) {
     managerState = `unknown(${errText(error)})`;
   }
+  let connection: unknown = null;
+  try {
+    connection = watchConnection.getDiagnostics();
+  } catch (error) {
+    connection = {error: errText(error)};
+  }
+  let transport: unknown = null;
+  try {
+    transport = bleSession.transport.getDiagnostics();
+  } catch (error) {
+    transport = {error: errText(error)};
+  }
+  let corosAuth: unknown = null;
+  try {
+    corosAuth = auth.getDiagnostics();
+  } catch (error) {
+    corosAuth = {error: errText(error)};
+  }
   return {
     managerState,
     transportConnected: Boolean(bleSession.transport.isConnected),
     busy: Boolean(bleSession.transport.busy),
     scanning: Boolean(bleSession.transport.scanning),
+    /* FX-2801：连接卡住/连不上蓝牙时最关键的现场：连接阶段、传输层等待、账号 keyId 校验。 */
+    connection,
+    transport,
+    corosAuth,
     connected: connected
       ? {
           id: connected.id,
@@ -206,6 +232,8 @@ export async function collectDiagnosticsBundle(trigger = 'diagnostics-screen'): 
       appState: AppState?.currentState || 'unknown',
       snapshotCapturedAt: new Date().toISOString(),
     },
+    engine: getEngineHostDiagnostics(),
+    runtimeLogs: getRuntimeLogs(),
   };
 }
 

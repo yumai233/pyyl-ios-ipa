@@ -28,8 +28,6 @@ type Props = {
   aod?: boolean;
   onOpenFonts?: (kind: 'official' | 'open' | 'upload') => void;
   onDelete?: () => void;
-  /** 一键修复：越界 / 重叠 / 重复时间。 */
-  onFixLayout?: () => void;
   /** 官方图标按目标机型屏取帧。 */
   screen?: number;
   /** FX-2658：画布右下角「下一页」切到的指标（只影响面板显示与图标选择，不改设计稿）。 */
@@ -323,7 +321,6 @@ export function StyleControls({
   aod = false,
   onOpenFonts,
   onDelete,
-  onFixLayout,
   screen = 466,
   slotPreviewOverride = '',
   splitIconOn = false,
@@ -331,7 +328,6 @@ export function StyleControls({
   onPatchSibling,
 }: Props) {
   const [more, setMore] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(false);
   const [iconOpen, setIconOpen] = useState(false);
 
   if (!layer) {
@@ -539,6 +535,21 @@ export function StyleControls({
       {isGraphicColor ? (
         <Section title="颜色">
           <ColorField label="颜色" value={layer.color || '#FF5A1F'} onChange={c => onCommit({color: c})} />
+        </Section>
+      ) : null}
+
+      {/* 息屏描边化会把进度等图形也写入同一套 strokeWidth/strokeColor；这里复用同一对描边粗细/颜色控件。 */}
+      {isGraphicColor && (Number(layer.strokeWidth) || 0) > 0 ? (
+        <Section title="描边">
+          <RangeRow
+            label="描边粗细"
+            value={layer.strokeWidth}
+            min={0}
+            max={8}
+            step={0.5}
+            onCommit={v => onCommit({strokeWidth: v})}
+          />
+          <ColorField label="描边色" value={layer.strokeColor ?? '#000000'} onChange={c => onCommit({strokeColor: c})} />
         </Section>
       ) : null}
 
@@ -1211,33 +1222,7 @@ export function StyleControls({
         </>
       ) : null}
 
-      {/* 2026-12-18（站长）：一键修复以前是最后一张「排版」大卡 + 通栏按钮，权重太高。
-          收进最下方默认折叠的低权重「高级工具」，两级点击才找得到；不占主样式区。 */}
-      {onFixLayout ? (
-        <View style={styles.tools}>
-          <Pressable
-            onPress={() => setToolsOpen(v => !v)}
-            scaleTo={0.98}
-            accessibilityLabel="高级工具"
-            accessibilityState={{expanded: toolsOpen}}
-            style={styles.toolsToggle}>
-            <Text variant="label" color="muted2">
-              {toolsOpen ? '收起高级工具' : '高级工具'}
-            </Text>
-          </Pressable>
-          {toolsOpen ? (
-            <Pressable
-              onPress={onFixLayout}
-              scaleTo={0.98}
-              accessibilityLabel="一键修复排版"
-              style={styles.toolsItem}>
-              <Text variant="caption" color="muted2">
-                一键修复（越界 / 重叠 / 重复时间）
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
+      {/* FX-2795：原卡片菜单底部的排版修复入口已按站长要求下架，不再渲染。 */}
 
       <IconPickerSheet
         visible={iconOpen}
@@ -1410,9 +1395,6 @@ const styles = StyleSheet.create({
   },
   slotChipOn: {backgroundColor: colors.accentSoft, borderWidth: 1, borderColor: colors.accent},
   moreBtn: {marginTop: space.l, paddingVertical: space.s},
-  tools: {marginTop: space.l, alignItems: 'center', paddingBottom: space.m},
-  toolsToggle: {paddingVertical: 4, paddingHorizontal: 8},
-  toolsItem: {paddingVertical: 6, paddingHorizontal: 10},
   row: {flexDirection: 'row', alignItems: 'center', marginTop: space.l},
   rowLabel: {width: 44},
   input: {
@@ -1429,14 +1411,6 @@ const styles = StyleSheet.create({
   linkRow: {paddingVertical: 6},
   iconAltBtn: {marginTop: 8},
   batteryFrameHint: {marginTop: 8, lineHeight: 17},
-  fix: {
-    marginTop: space.l,
-    padding: space.m,
-    borderRadius: radius.md,
-    backgroundColor: colors.accentSoft,
-    borderWidth: 1,
-    borderColor: colors.accent,
-  },
   deleteBtn: {marginTop: space.l},
   hint: {marginTop: space.s},
   current: {marginTop: space.l},
