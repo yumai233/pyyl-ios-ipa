@@ -47,10 +47,13 @@ const KIND_META: Record<LayerKind, {name: string; fontSize: number; color: strin
        · 步数 / 心率 / 卡路里 / 控件槽 40（可见墨迹 ≈ 官方 group-04/09 读数比例）；
        · 电量保持 28（和 7.5% 屏宽电池图标同一行，放大反而压住图标）。
     旧草稿里仍是旧默认值的添加层由 migrateSimpleDefaultSizes 一次性迁移（见下方）。 */
-  date: {name: '日期', fontSize: 48, color: '#6E675C'},
+  /* FX-2808：日期 / 星期 48 在 390 表上可见墨迹只有约 24px（时间 63px 的三分之一），
+     站长连续两轮反馈仍偏小。默认字号提到 64（可见墨迹≈32px，约为时间一半），
+     并在 migrateSimpleDefaultSizes 里把旧默认 48 的日期/星期/斜杠一起迁移。 */
+  date: {name: '日期', fontSize: 64, color: '#6E675C'},
   steps: {name: '步数', fontSize: 48, color: '#1A1A1A'},
   calories: {name: '卡路里', fontSize: 48, color: '#FF5A1F'},
-  weekday: {name: '星期', fontSize: 48, color: '#6E675C'},
+  weekday: {name: '星期', fontSize: 64, color: '#6E675C'},
   heart: {name: '心率', fontSize: 48, color: '#B3261E'},
   battery: {name: '电量', fontSize: 34, color: '#1A1A1A'},
   progress: {name: '进度', fontSize: 26, color: '#FF5A1F'},
@@ -62,15 +65,15 @@ const KIND_META: Record<LayerKind, {name: string; fontSize: number; color: strin
 };
 
 /** FX-2686：日期 / 斜杠 / 星期新建时的默认字号（BasicSteps 拆分日期时与 KIND_META 共用这一份）。 */
-export const SIMPLE_DATE_DEFAULT_FONT_SIZE = 48;
-export const SIMPLE_DEFAULT_SIZE_VERSION = 3;
+export const SIMPLE_DATE_DEFAULT_FONT_SIZE = 64;
+export const SIMPLE_DEFAULT_SIZE_VERSION = 4;
 const LEGACY_DEFAULT_FONT_SIZES: Partial<Record<LayerKind, number[]>> = {
   time: [72, 56],
   hours: [72, 56],
   minutes: [72, 56],
   seconds: [72, 56],
-  date: [26, 22, 20, 40],
-  weekday: [26, 24, 22, 20, 40],
+  date: [26, 22, 20, 40, 48],
+  weekday: [26, 24, 22, 20, 40, 48],
   steps: [36, 20, 18, 40],
   calories: [36, 20, 18, 40],
   heart: [36, 20, 18, 40],
@@ -857,7 +860,7 @@ function migrateLayerList(layers: Layer[]): {layers: Layer[]; changed: boolean; 
     let nextFs = 0;
     if (layer.kind === 'text' && layer.textLocked === true) {
       if (String(layer.text || '').trim() === ':' && [72, 56].includes(fs)) nextFs = KIND_META.time.fontSize;
-      else if (String(layer.text || '').trim() === '/' && [26, 22, 20, 40].includes(fs)) nextFs = KIND_META.date.fontSize;
+      else if (String(layer.text || '').trim() === '/' && [26, 22, 20, 40, 48].includes(fs)) nextFs = KIND_META.date.fontSize;
     } else {
       const legacy = LEGACY_DEFAULT_FONT_SIZES[layer.kind];
       if (legacy && legacy.includes(fs)) nextFs = KIND_META[layer.kind]?.fontSize || 0;

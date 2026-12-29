@@ -22,7 +22,7 @@ import {DEFAULT_FOLLOW_CONFIG, openFollowTarget, type FollowTargetId} from '../.
 import {getWechatOaQr, setWechatOaQr} from '../../app/wechat-oa';
 import {enforceCacheLimit, getCacheLimitMb} from '../../data/local/cachePolicy';
 import {photoDataUrl} from '../editor/panels/photoData';
-import {readShowFullEditor, writeShowFullEditor, readEnableRemix, writeEnableRemix, readAllowAppInstall, writeAllowAppInstall, readShowMaterialImport, writeShowMaterialImport} from '../../data/local/uiPrefs';
+import {readShowFullEditor, writeShowFullEditor, readEnableRemix, writeEnableRemix, readAllowAppInstall, writeAllowAppInstall, readShowMaterialImport, writeShowMaterialImport, readShowAfterInstallTip, writeShowAfterInstallTip} from '../../data/local/uiPrefs';
 import {getRecorderState, setRecordModeEnabled, subscribeRecorder} from '../../app/recorder/recorder';
 import {useSyncExternalStore} from 'react';
 import {getStartupCrash, primeCrashNotice, type CrashEntry} from '../../app/crashLog';
@@ -53,6 +53,7 @@ export function SettingsScreen({version}: {version: string}) {
   const [enableRemix, setEnableRemix] = useState(false);
   const [allowAppInstall, setAllowAppInstall] = useState(false);
   const [showMaterialImport, setShowMaterialImport] = useState(false);
+  const [showAfterInstallTip, setShowAfterInstallTip] = useState(false);
   const recorderState = useSyncExternalStore(subscribeRecorder, getRecorderState, getRecorderState);
   const [wechatQr, setWechatQr] = useState<string | null>(null);
   const [guide, setGuide] = useState(false);
@@ -65,6 +66,7 @@ export function SettingsScreen({version}: {version: string}) {
     void readEnableRemix().then(setEnableRemix);
     void readAllowAppInstall().then(setAllowAppInstall);
     void readShowMaterialImport().then(setShowMaterialImport);
+    void readShowAfterInstallTip().then(setShowAfterInstallTip);
     void primeCrashNotice().then(() => setCrash(getStartupCrash()));
   }, []);
 
@@ -100,6 +102,15 @@ export function SettingsScreen({version}: {version: string}) {
       setShowMaterialImport(next);
       void writeShowMaterialImport(next).catch(() => {});
       toast.show(next ? '已显示创作页「导入素材」' : '已隐藏创作页「导入素材」', 'ok');
+    },
+    [toast],
+  );
+
+  const toggleAfterInstallTip = useCallback(
+    (next: boolean) => {
+      setShowAfterInstallTip(next);
+      void writeShowAfterInstallTip(next).catch(() => {});
+      toast.show(next ? '已开启安装完成后打赏弹窗' : '已关闭安装完成后打赏弹窗', 'ok');
     },
     [toast],
   );
@@ -304,6 +315,23 @@ export function SettingsScreen({version}: {version: string}) {
                 trackColor={{false: colors.line, true: colors.accent}}
                 thumbColor="#FFFFFF"
                 accessibilityLabel="允许 App 内安装表盘"
+              />
+            </View>
+            <View style={styles.devRowItem}>
+              <View style={styles.devRowMeta}>
+                <Text variant="secondary" weight="700" style={styles.devRowTitle}>
+                  安装完成后弹出打赏
+                </Text>
+                <Text variant="label" color="muted2" style={styles.devRowDesc}>
+                  默认关闭：安装成功后才弹打赏弹窗；用户支付过会记录到账号，之后不再主动弹出
+                </Text>
+              </View>
+              <Switch
+                value={showAfterInstallTip}
+                onValueChange={toggleAfterInstallTip}
+                trackColor={{false: colors.line, true: colors.accent}}
+                thumbColor="#FFFFFF"
+                accessibilityLabel="安装完成后弹出打赏"
               />
             </View>
             <Pressable

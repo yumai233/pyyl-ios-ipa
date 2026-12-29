@@ -35,6 +35,9 @@ import {auth} from '../../ble/auth';
 import {files} from '../../data/local/files';
 import {getDraft, renameDraft} from '../../data/local/drafts';
 import {kv} from '../../data/local/kv';
+import {readShowAfterInstallTip} from '../../data/local/uiPrefs';
+import {useAccount} from '../../app/providers/AccountProvider';
+import {InstallTipModal} from './InstallTipModal';
 import {clearScreenDiagContext, setScreenDiagContext} from '../../app/diagnostics/context';
 import {listSlotFaces, rememberSlotFace, type SlotFace} from '../../data/local/slotFaces';
 import {WatchConnectSheet} from '../../components/WatchConnectSheet';
@@ -76,6 +79,10 @@ export function InstallScreen() {
   const insets = useSafeAreaInsets();
   const conn = useWatchConnection();
   const transport = bleSession.transport;
+  const account = useAccount();
+  /* FX-2807：安装完成后打赏弹窗（只有开发者模式里打开开关才弹；已打赏账号不再主动弹）。 */
+  const [tipVisible, setTipVisible] = useState(false);
+  const tipPromptedRef = useRef(false);
 
   /* FX-2318（站长）：上架作品「上架是什么，安装在用户设备上就是什么样」——
      市场/别人作品安装屏不能改名（只读展示上架名）；只有自己的作品/改编稿允许重命名。 */
@@ -133,6 +140,20 @@ export function InstallScreen() {
   const [loadingSlots, setLoadingSlots] = useState(false);
   const [selected, setSelected] = useState(0);
   const [stage, setStage] = useState<Stage>('choose');
+  useEffect(() => {
+    if (stage !== 'done' || tipPromptedRef.current || account.booting) return undefined;
+    tipPromptedRef.current = true;
+    if (account.user?.hasDonated === true) return undefined;
+    let alive = true;
+    void readShowAfterInstallTip()
+      .then(enabled => {
+        if (alive && enabled) setTipVisible(true);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [stage, account.booting, account.user?.hasDonated]);
   /* FX-2698：整条安装（准备→资源→编译→文件→连接→传输→确认→完成）共用同一份连续进度；发送页不重置。 */
   const installProgress = useInstallProgress();
   const pct = installProgress.percent;
@@ -588,6 +609,12 @@ export function InstallScreen() {
             </>
           )}
         </View>
+        {stage === 'done' ? (
+          <InstallTipModal
+            visible={tipVisible && account.user?.hasDonated !== true}
+            onClose={() => setTipVisible(false)}
+          />
+        ) : null}
       </View>
     );
   }

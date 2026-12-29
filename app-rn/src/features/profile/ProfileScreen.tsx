@@ -11,7 +11,6 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import Svg, {Path} from 'react-native-svg';
 import {DEFAULT_FOLLOW_CONFIG, openFollowTarget} from '../../app/follow-links';
 import Animated, {useAnimatedStyle, useReducedMotion, useSharedValue, withTiming} from 'react-native-reanimated';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
@@ -186,13 +185,12 @@ export function ProfileScreen() {
         {/* FX-2709：「关注我们」卡片从设置移到「我的」最下方、备案号上方。
             按站长要求上面不放照片/二维码，只放一个微信图标。 */}
         <View style={styles.followCard}>
+          {/* FX-2807：不再用 SVG Path 手绘微信图标（Android 上出现严重视觉移位）；
+              改成纯文字「微信」徽标，不涉及路径坐标与缩放偏移。 */}
           <View style={styles.wechatIcon}>
-            <Svg width={38} height={34} viewBox="0 0 576 512">
-              <Path
-                fill="#22C15E"
-                d="M385.2 167.6c6.4 0 12.6.3 18.8.8C387.4 90.3 303.3 32 208 32 93.1 32 0 103.5 0 192c0 46.3 25.2 88.2 64.7 116.4L46.1 384.6l69.8-34.9c25.1 7.1 51.6 10.9 79.1 10.9 8.7 0 17.3-.4 25.8-1.1-5.4-18.6-8.3-38.2-8.3-58.3 0-99.3 81.4-133.6 173.7-133.6zM136 160c-13.3 0-24-10.7-24-24s10.7-24 24-24 24 10.7 24 24-10.7 24-24 24zm144 0c-13.3 0-24-10.7-24-24s10.7-24 24-24 24 10.7 24 24-10.7 24-24 24zm96 96c-88.4 0-160 57.3-160 128s71.6 128 160 128c18.8 0 36.8-2.7 53.6-7.6l50.4 28.3-13.4-46.6C516.9 455.3 576 419.2 576 384c0-70.7-71.6-128-160-128zm-56 88c-13.3 0-24-10.7-24-24s10.7-24 24-24 24 10.7 24 24-10.7 24-24 24zm112 0c-13.3 0-24-10.7-24-24s10.7-24 24-24 24 10.7 24 24-10.7 24-24 24z"
-              />
-            </Svg>
+            <Text variant="secondary" weight="700" color="ok" style={styles.wechatIconText}>
+              微信
+            </Text>
           </View>
           <Text variant="secondary" weight="700" align="center" style={styles.followTitle}>
             关注我们
@@ -337,6 +335,7 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   wechatIcon: {width: 52, height: 52, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(34,193,94,0.10)'},
+  wechatIconText: {lineHeight: 20},
   followTitle: {marginTop: space.s},
   followSub: {marginTop: 4, lineHeight: 18},
   followActions: {flexDirection: 'row', gap: space.s, marginTop: space.m},

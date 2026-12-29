@@ -19,6 +19,11 @@ export type WebsiteUser = {
   avatarUrl?: string;
   bio?: string;
   authorReview?: {status: string; note: string} | null;
+  /** FX-2807：账号是否已有支付回调确认的打赏（有则安装完成后不再主动弹窗）。 */
+  hasDonated?: boolean;
+  donationTotalFen?: number;
+  donationCount?: number;
+  lastDonatedAt?: string;
 };
 
 type Ctx = {
@@ -71,6 +76,9 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
     const profile = body.profile as Record<string, unknown> | null;
     const rawAvatar = profile ? String((profile as Record<string, unknown>).avatarUrl ?? '') : '';
     const avatarUrl = avatarUrlWithBust(rawAvatar);
+    const donation = (body.donation && typeof body.donation === 'object'
+      ? body.donation
+      : {}) as Record<string, unknown>;
     return {
       handle: String(u.handle ?? ''),
       displayName: String(u.displayName ?? u.handle ?? ''),
@@ -87,6 +95,10 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
             note: String((body.authorReview as Record<string, unknown>).note ?? ''),
           }
         : null,
+      hasDonated: donation.paid === true,
+      donationTotalFen: Number(donation.totalFen || 0) || 0,
+      donationCount: Number(donation.count || 0) || 0,
+      lastDonatedAt: String(donation.lastPaidAt || ''),
     } satisfies WebsiteUser;
   }, []);
 
