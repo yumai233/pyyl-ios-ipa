@@ -30,6 +30,14 @@ export function ColorField({
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(value || '#FFFFFF');
   const current = value || '#FFFFFF';
+  const confirmDraft = () => {
+    const raw = String(draft || '').trim();
+    const hex = raw.startsWith('#') ? raw : `#${raw}`;
+    if (/^#[0-9a-f]{6}$/i.test(hex)) {
+      onChange(hex.toUpperCase());
+      setOpen(false);
+    }
+  };
 
   return (
     <View style={styles.row}>
@@ -75,25 +83,25 @@ export function ColorField({
               </Pressable>
             ))}
           </View>
-          <TextInput
-            value={draft}
-            onChangeText={setDraft}
-            autoCapitalize="characters"
-            placeholder="#FF5A1F"
-            placeholderTextColor={colors.muted2}
-            style={styles.input}
-          />
-          <Button
-            label="用这个颜色"
-            full
-            onPress={() => {
-              const hex = draft.startsWith('#') ? draft : `#${draft}`;
-              if (/^#[0-9a-f]{6}$/i.test(hex)) {
-                onChange(hex.toUpperCase());
-                setOpen(false);
-              }
-            }}
-          />
+          <View style={styles.inputRow}>
+            <TextInput
+              value={draft}
+              onChangeText={setDraft}
+              onSubmitEditing={confirmDraft}
+              autoCapitalize="characters"
+              autoCorrect={false}
+              returnKeyType="done"
+              placeholder="#FF5A1F"
+              placeholderTextColor={colors.muted2}
+              style={styles.input}
+            />
+            <Button
+              label="确定"
+              variant="primary"
+              onPress={confirmDraft}
+              style={styles.confirmBtn}
+            />
+          </View>
         </View>
       </Sheet>
     </View>
@@ -120,12 +128,14 @@ const styles = StyleSheet.create({
   swatchWrap: {padding: 2, borderRadius: radius.pill, borderWidth: 2, borderColor: 'transparent'},
   swatchOn: {borderColor: colors.accent},
   swatch: {width: 30, height: 30, borderRadius: 15, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line2},
+  inputRow: {flexDirection: 'row', alignItems: 'center', gap: space.s},
   input: {
+    flex: 1,
     height: 44,
     borderRadius: radius.md,
     backgroundColor: colors.panel2,
     paddingHorizontal: space.m,
     color: colors.text,
-    marginBottom: space.m,
   },
+  confirmBtn: {height: 44, paddingHorizontal: space.l},
 });

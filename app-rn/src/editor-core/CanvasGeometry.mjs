@@ -167,8 +167,11 @@ export function normalizePixelBounds(bounds, screen) {
  * ====================================================================== */
 
 export const HIT_BASE_PAD_DP = 2;
-export const HIT_MIN_TOUCH_DP = 16;
-export const HIT_MAX_PAD_DP = 8;
+/* FX-2819：控件槽小数字（如 8.42）真实墨迹只有 ~16dp 高，手指稍偏就落到画布空白被当成
+   「取消选中」（用户视频里连点几次都变回"先点画布上一条元素"），根本拖不动。
+   命中容错提到 44dp（Android 可点最小触控尺寸），仍通过邻层真实墨迹避让避免抢选。 */
+export const HIT_MIN_TOUCH_DP = 44;
+export const HIT_MAX_PAD_DP = 20;
 
 export function isValidBounds(bounds) {
   if (!bounds || typeof bounds !== 'object') return false;

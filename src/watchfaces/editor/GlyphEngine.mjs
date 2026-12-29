@@ -118,6 +118,28 @@ function letterSpacingOf(typography) {
   return Math.max(-0.35, Math.min(0.25, Number(typography?.letterSpacing) || 0));
 }
 
+/* FX-2819：数字类（步数/心率/卡路里/电量/日期数字/控件槽）在固件里只认一张
+   `_font` + 固定格子宽度，没有逐槽坐标/字距字段。正字距只能烘进字模格子本身：
+   把每帧画布横向加宽 trackingPx、字形居中，固件按新格子宽度排数字 ⇒ 预览/实装一致。
+   时间字模另有逐槽坐标（addTime 写 tracking），继续走原路径，不在这里烘焙。
+   负字距无法让固件格子重叠，按 0 处理（App 数字滑杆下限也改为 0）。 */
+export function bakesDigitTracking(component, fontKind = "digits") {
+  if (!component || String(fontKind || "") !== "digits") return false;
+  const type = String(component.type || "");
+  if (type === "time" || !type) return false;
+  return type === "number" || type === "heartRate" || type === "battery" || type === "date" || type === "complication";
+}
+
+export function bakedDigitTrackingPx(component, fontKind, targetFontHeight) {
+  if (!bakesDigitTracking(component, fontKind)) return 0;
+  const ratio = Math.max(0, Math.min(0.25, Number(component?.style?.letterSpacing) || 0));
+  /* FX-2819：字距像素必须由调用方给出目标字高（预览/编译/网页归一化都已有真实目标框），
+     缺省时不做任何估算（返回 0，保持旧像素路径），不发明字号→字高的比例常量。 */
+  const height = Number(targetFontHeight);
+  if (!(height > 0)) return 0;
+  return Math.max(0, Math.round(ratio * height));
+}
+
 function setCanvasLetterSpacing(context, pixels) {
   if ("letterSpacing" in context) context.letterSpacing = `${pixels}px`;
 }
@@ -364,18 +386,20 @@ export function labelSpriteCanvasSize(labels, style, fontSize, fontFamily, typog
   };
 }
 
-/** 产品接入层：合成 italicAngle 非 0 时给格子留出斜切外扩（默认 0 时不加宽）。 */
-export function fixedMetricDigitCanvasForStyle(style, fontSize, fontFamily, typography = {}, nativeScale = 1) {
+/** 产品接入层：合成 italicAngle 非 0 时给格子留出斜切外扩（默认 0 时不加宽）。
+ *  FX-2819：extraWidthPx 用于把数字字距烘进固定格子（正字距 = 每帧加宽、字形居中）。 */
+export function fixedMetricDigitCanvasForStyle(style, fontSize, fontFamily, typography = {}, nativeScale = 1, extraWidthPx = 0) {
   const angle = syntheticItalicAngle(style);
   const resolved = resolveWatchfaceComponentTypography(typography, style);
   const result = fixedMetricDigitCanvas({ width: 1, height: 1 }, style, fontSize, fontFamily, angle ? { ...resolved, fontStyle: "normal" } : resolved, nativeScale);
-  if (!angle || !fontFamily) return result;
+  const extra = Math.max(0, Math.round(Number(extraWidthPx) || 0));
+  if (!angle || !fontFamily) return extra ? { ...result, width: result.width + extra } : result;
   const k = nativeScale > 0 ? nativeScale : 1;
   const master = measureDigitFamilyMetrics(fontFamily, fontSize, { ...resolved, fontStyle: "normal" });
-  if (!master) return result;
+  if (!master) return extra ? { ...result, width: result.width + extra } : result;
   const shear = syntheticShear(angle, master.ascent, master.descent);
   const pad = Math.ceil(Math.max(0, shear.left, shear.right) * k);
-  return { ...result, width: result.width + pad * 2 };
+  return { ...result, width: result.width + pad * 2 + extra };
 }
 
 export function labelSpriteCanvasSizeForStyle(labels, style, fontSize, fontFamily, typography = {}, nativeScale = 1) {

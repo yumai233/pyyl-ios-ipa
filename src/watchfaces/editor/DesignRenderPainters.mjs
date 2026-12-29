@@ -24,6 +24,8 @@ import { faceFromStyle, fontString, layoutText, drawLayout, shearOffsets, TEXT_A
 /* FX-1177：格子几何的唯一真源（与导出的 PNG 帧同一份算法）。 */
 import { applyFace, cellSizeFromInk, digitInkBox, fillTextSheared, inkCenteredOrigin, labelInkBox } from "./GlyphGeometry.mjs";
 import {
+  bakedDigitTrackingPx,
+  bakesDigitTracking,
   decorateGlyphCanvas,
   fixedMetricDigitCanvasForStyle,
   hasGlyphCanvas,
@@ -324,16 +326,22 @@ function firmwareCellLayout(ctx, info, slots, { expandItalic = true } = {}) {
   const align = style.align === "left" ? "left" : style.align === "right" ? "right" : "center";
   /* 2026-12-27：字距与固件同一口径 —— 固件每个槽位只认整数坐标，编译端先把
      letterSpacing 乘字号后四舍五入成 px 再逐槽 round；预览以前用浮点字距直接画，
-     带字距的稿子会和表上每槽差 1px。这里先取整再逐槽 round，预览=表上。 */
+     带字距的稿子会和表上每槽差 1px。这里先取整再逐槽 round，预览=表上。
+     FX-2819：数字类（控件槽/步数/心率/电量/日期数字）没有逐槽坐标，正字距烘进每帧格子宽度；
+     此时 tracking=0，宽度随 cell.width 增长，预览/实装同一份。 */
+  const bakeTracking = bakesDigitTracking(info.component, "digits");
+  const bakedTrackingPx = bakeTracking
+    ? bakedDigitTrackingPx({ ...info.component, style }, "digits", face.fontSize * scale)
+    : 0;
   const trackingRaw = Math.max(-0.35, Math.min(0.25, Number(style.letterSpacing) || 0)) * face.fontSize * scale;
-  const tracking = Math.round(trackingRaw);
+  const tracking = Math.round(bakeTracking ? 0 : trackingRaw);
   let canvasFace = { ...face, fontSize: face.fontSize * scale };
   let ink;
   let cell;
   let glyphFontSize = canvasFace.fontSize;
   if (hasGlyphCanvas()) {
     /* R2：与导出字库同一条权威格子 —— 母版格 × nativeScale 取整，不低于目标墨迹。 */
-    cell = fixedMetricDigitCanvasForStyle(style, face.fontSize, requestedFamilyOf(style), {}, scale);
+    cell = fixedMetricDigitCanvasForStyle(style, face.fontSize, requestedFamilyOf(style), {}, scale, bakedTrackingPx);
     const metrics = measureDigitInkMetrics(requestedFamilyOf(style), face.fontSize * scale, engineTypographyOf(style, face));
     ink = metrics || { width: 0, height: 0, ascent: 0, descent: 0 };
     glyphFontSize = Number(cell.fontSize) > 0 ? Number(cell.fontSize) : canvasFace.fontSize;
@@ -341,6 +349,7 @@ function firmwareCellLayout(ctx, info, slots, { expandItalic = true } = {}) {
     /* 仅 Node 假 ctx 单测路径（没有 document / 真 canvas）；浏览器与 App 永远走上面的权威实现。 */
     const legacyInk = digitInkBox(ctx, canvasFace, { expandItalic });
     cell = cellSizeFromInk(legacyInk);
+    if (bakedTrackingPx > 0) cell = { ...cell, width: cell.width + bakedTrackingPx };
     ink = legacyInk;
   }
   /* FX-1312：冒号要占一条 gutter（见 colonGutter 注释），否则会压在数字接缝上。 */
@@ -863,7 +872,10 @@ function dateTargetFrameCell(info, { labelRole = "", k }) {
     if (!face.fontSize) return null;
     if (labelRole) return null; /* 自建标签走 paintDateLabels，另行处理 */
     const scale = Number(info.scale) > 0 ? Number(info.scale) : 1;
-    const cell = fixedMetricDigitCanvasForStyle(style, face.fontSize, requestedFamilyOf(style), {}, scale);
+    const bakedTrackingPx = info.component
+      ? bakedDigitTrackingPx({ ...info.component, style }, "digits", face.fontSize * scale)
+      : 0;
+    const cell = fixedMetricDigitCanvasForStyle(style, face.fontSize, requestedFamilyOf(style), {}, scale, bakedTrackingPx);
     cellW = Number(cell?.width) || 0;
     cellH = Number(cell?.height) || 0;
   }

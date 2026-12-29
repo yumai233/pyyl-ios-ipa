@@ -34,6 +34,7 @@ import {aodPreviewDesign} from '../../../../src/watchfaces/editor/AodPreview.mjs
 import {withProjectedLayers} from '../../../../src/watchfaces/editor/DesignLayerModel.mjs';
 import {filterHiddenGroupsForPublish} from '../../../../src/watchfaces/editor/EditorGroups.mjs';
 import {fontIdForComponent, officialKindFor, withFontIds} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
+import {bakedDigitTrackingPx} from '../../../../src/watchfaces/editor/GlyphEngine.mjs';
 import {getIconPaint, registerIconPaint} from '../../../../src/watchfaces/editor/FaceIconCatalog.mjs';
 import {defaultControlIconGlyph} from '../../../../src/watchfaces/editor/DesignRenderIcons.mjs';
 import {collectControlSlotIconFonts, formatControlIconIssue} from '../../../../src/watchfaces/editor/ControlSlotIcons.mjs';
@@ -369,6 +370,11 @@ export async function buildFontPlan(
     const fontSize = sizeInfo.fontSize;
     const nestedOwnSize = sizeInfo.nestedOwnSize;
     const height = officialFontFrameHeight(fontSize, targetScreen, {nestedOwnSize, sourceScreen});
+    /* FX-2819：数字类（控件槽/步数/心率/电量/日期数字）正字距烘进字模帧宽；
+       与预览 normalizePreviewOfficialFonts / DesignFontExport 同一口径。 */
+    const trackingPx = component
+      ? bakedDigitTrackingPx({ ...component, style }, String(official?.kind || src.kind || 'digits'), height)
+      : 0;
     /* 2026-12-15（对账工具 tools/watchface-recon.mjs 实测）：App 以前的 normalizeFont 只做
        「每帧各自拉高到 height」，跟网页 ensureOfficialFonts 差了三件事：
          · 导入官方稿的 mask 字模（officialFont.mask=true）没有按亮度当 alpha 并染成组件颜色
@@ -381,6 +387,26 @@ export async function buildFontPlan(
     if (prebaked) {
       const size = dataUrlPngSize(src.images[0]);
       if (size.h > 0 && size.w > 0) {
+        /* FX-2816：随模板/旧设计包带进来的预烘焙帧可能是**旧字号**烘的（如日期 31px、星期 40px），
+           而当前组件 fontSize 已经是 64 → 预览会按 fontSize 归一放大，编译却原样贴旧小帧 ⇒ 实装偏小。
+           帧高与当前 fontSize 应得的目标帧高不一致时，只做等比缩放归一（不重新上色/描边，保留已烘焙像素）；
+           一致时仍原样直通（FX-2707 防二次缩小不变）。 */
+        if (height > 0 && Math.abs(size.h - height) > 1) {
+          try {
+            const norm = await normalizeOfficialFont(src.images, height, {});
+            if (norm.dataUrls?.length) {
+              officialFonts[key] = {
+                kind: String(official?.kind || src.kind || 'digits'),
+                dataUrls: norm.dataUrls,
+                w: norm.w,
+                h: norm.h,
+              };
+              continue;
+            }
+          } catch {
+            /* 归一失败时保留原预烘焙帧，不让整单缺字模。 */
+          }
+        }
         officialFonts[key] = {
           kind: String(official?.kind || src.kind || 'digits'),
           dataUrls: src.images,
@@ -418,6 +444,7 @@ export async function buildFontPlan(
         /* 旧云端解析数据把黑色已上色字模也标成 mask=true；自动按源帧亮度判断，
            黑色字模保留原色，不让默认 #ffffff 把官方黑字洗成白字。 */
         ...(importedFont && official?.mask === true && official?.recolor !== true ? {autoMask: true} : null),
+        ...(trackingPx > 0 ? {trackingPx} : null),
         ...(hasFx ? {effects: effectValues, effectScale: k} : null),
       });
       if (norm.dataUrls?.length) {

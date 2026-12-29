@@ -500,32 +500,9 @@ async function buildSourceBackedBase(
     if (hybrid.modeOverrides?.aod) hybrid.modeOverrides = {...hybrid.modeOverrides, aod: {...hybrid.modeOverrides.aod, components: []}};
   }
   const dir = String(d.importMeta?.sourceDir || d.importMeta?.sourceConfig?.dir || 'watchface_800x800').replace(/\/+$/, '');
-  const entries: {path: string; dataUrl: string; width: number; height: number; mime?: string}[] = [];
-  const seenPaths = new Set<string>();
   const sourceFiles = Array.isArray(d.sourceEntries) ? d.sourceEntries : [];
-  const entryUrlCache = sourceEntryCacheOf(sourceFiles);
-  await preloadSourceEntryUrls(sourceFiles, entryUrlCache);
-  for (const file of sourceFiles) {
-    const name = String(file?.name || '').replace(/^\/+/, '');
-    const dataUrl = await sourceEntryDataUrl(entryUrlCache, file);
-    if (!name || !dataUrl) continue;
-    /* 严格 V2 07：源路径已带分辨率目录时保持原样（两尺寸同名异图不覆盖）；旧稿不带则补 dir。 */
-    const path = /^watchface_\d+x\d+\//.test(name) ? name : `${dir}/${name}`;
-    if (seenPaths.has(path)) continue;
-    seenPaths.add(path);
-    entries.push({path, dataUrl, width: Number(file?.width) || 0, height: Number(file?.height) || 0, mime: String(file?.mime || '') || mimeOfPath(path)});
-  }
-  if (bgDataUrl && !entries.some((e) => e.path === `${dir}/background.png`)) {
-    entries.push({path: `${dir}/background.png`, dataUrl: bgDataUrl, width: 0, height: 0});
-  }
-  if (aodBgDataUrl) {
-    if (!entries.some((e) => e.path === 'assets/images/aod_bg_import.png')) {
-      entries.push({path: 'assets/images/aod_bg_import.png', dataUrl: aodBgDataUrl, width: 0, height: 0});
-    }
-    if (!entries.some((e) => e.path === `${dir}/AODbg.png`)) {
-      entries.push({path: `${dir}/AODbg.png`, dataUrl: aodBgDataUrl, width: 0, height: 0});
-    }
-  }
+  /* FX-2819（换色/改样式卡顿）：解析缓存命中时不再重扫 300+ 源条目构造 entries
+     （以前每次换色都要 await 全部源文件 dataUrl + 重建 entries，哪怕命中缓存）。 */
   const resolutionKey = resolutionSignatureOf(hybrid);
   let perSource = sourceResolutionCache.get(sourceFiles as object);
   if (!perSource) {
@@ -540,6 +517,31 @@ async function buildSourceBackedBase(
       design: reapplyResolvedDesign(cachedResolution, hybrid),
     };
   } else {
+    const entries: {path: string; dataUrl: string; width: number; height: number; mime?: string}[] = [];
+    const seenPaths = new Set<string>();
+    const entryUrlCache = sourceEntryCacheOf(sourceFiles);
+    await preloadSourceEntryUrls(sourceFiles, entryUrlCache);
+    for (const file of sourceFiles) {
+      const name = String(file?.name || '').replace(/^\/+/, '');
+      const dataUrl = await sourceEntryDataUrl(entryUrlCache, file);
+      if (!name || !dataUrl) continue;
+      /* 严格 V2 07：源路径已带分辨率目录时保持原样（两尺寸同名异图不覆盖）；旧稿不带则补 dir。 */
+      const path = /^watchface_\d+x\d+\//.test(name) ? name : `${dir}/${name}`;
+      if (seenPaths.has(path)) continue;
+      seenPaths.add(path);
+      entries.push({path, dataUrl, width: Number(file?.width) || 0, height: Number(file?.height) || 0, mime: String(file?.mime || '') || mimeOfPath(path)});
+    }
+    if (bgDataUrl && !entries.some((e) => e.path === `${dir}/background.png`)) {
+      entries.push({path: `${dir}/background.png`, dataUrl: bgDataUrl, width: 0, height: 0});
+    }
+    if (aodBgDataUrl) {
+      if (!entries.some((e) => e.path === 'assets/images/aod_bg_import.png')) {
+        entries.push({path: 'assets/images/aod_bg_import.png', dataUrl: aodBgDataUrl, width: 0, height: 0});
+      }
+      if (!entries.some((e) => e.path === `${dir}/AODbg.png`)) {
+        entries.push({path: `${dir}/AODbg.png`, dataUrl: aodBgDataUrl, width: 0, height: 0});
+      }
+    }
     resolved = resolveImportSourceAssets({design: hybrid, entries}) as Record<string, any>;
     if (resolutionKey) {
       perSource.set(resolutionKey, {

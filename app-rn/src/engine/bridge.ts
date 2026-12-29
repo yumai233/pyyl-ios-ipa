@@ -9,6 +9,7 @@
  * ZIP（PK\x03\x04）一律拒绝。**不再有任何 ZIP 兜底**。
  */
 import type {Design, EditorDesign, Layer} from '../domain/types';
+import {bakedDigitTrackingPx} from '../../../src/watchfaces/editor/GlyphEngine.mjs';
 import {sha256Hex} from './sha256';
 import {decodeBase64, encodeBase64} from '../data/local/base64';
 import {callEngine, getEngineEpoch, isEngineReady} from './host/client';
@@ -442,6 +443,8 @@ export async function normalizeOfficialFont(
     /** 2026-12-15：旧服务端把黑色已上色字模也标 mask=true 时，引擎先看源帧亮度，
         暗色字模保留原色不再被 `recolor` 洗白。 */
     autoMask?: boolean;
+    /** FX-2819：数字类正字距（目标屏 px）烘进每帧格子宽度（0/不传=旧行为逐字节不变）。 */
+    trackingPx?: number;
   },
 ): Promise<{w: number; h: number; dataUrls: string[]}> {
   const res = await callEngine(
@@ -452,6 +455,7 @@ export async function normalizeOfficialFont(
       ...(options?.recolor ? {recolor: options.recolor} : null),
       ...(options?.maskKey ? {maskKey: true} : null),
       ...(options?.autoMask ? {autoMask: true} : null),
+      ...(Number(options?.trackingPx) > 0 ? {trackingPx: Math.max(0, Math.round(Number(options?.trackingPx)))} : null),
       ...(options?.effects ? {effects: options.effects, effectScale: options.effectScale} : null),
     },
     45000,
@@ -508,6 +512,13 @@ export type RenderDesignPayload = {
 };
 
 const PREVIEW_FONT_CACHE = new Map<string, Record<string, any>>();
+/* FX-2818：拖动三件套（底图/切片/上层）会并行调 renderDesignPreview；以前同一份未命中字模
+   会被每个调用各归一化一遍（引擎队列里重复跑 N 次 normalizeFont）。同一 cacheKey 只跑一次。 */
+const PREVIEW_FONT_INFLIGHT = new Map<string, Promise<Record<string, any>>>();
+/* FX-2818：单套字模的独立归一化缓存。以前整份 styles 任意字段变化都会 miss 整张计划缓存，
+   然后把设计里所有官方字模（几百帧）全部重新 normalizeFont 一遍。现在即使整图缓存 miss，
+   没变的每一套字模都直接复用上次的归一化帧（字符串共享，不额外占图片内存）。 */
+const SINGLE_FONT_NORMALIZED_CACHE = new Map<string, Record<string, any>>();
 const PREVIEW_FONT_CACHE_MAX = 8;
 const PREVIEW_FONT_CACHE_MAX_BYTES = 48 * 1024 * 1024;
 let previewFontCacheBytes = 0;
@@ -516,29 +527,26 @@ let previewFontCacheBytes = 0;
 const REGISTERED_FONT_KEYS = new Set<string>();
 const REGISTERED_FONT_LIMIT = 64;
 
-function utf8BytesOfText(text: string): Uint8Array {
-  try {
-    const TE = (globalThis as any).TextEncoder;
-    if (typeof TE === 'function') return new TE().encode(text);
-  } catch {
-    /* 回退手写 UTF-8 */
+/* FX-2818（编辑器卡顿根治）：以前 previewFontPlanKey 每次渲染都用纯 JS SHA-256 重新哈希
+   每一帧字模 dataURL（官方模板几百帧 = 每次几 MB~几十 MB 的哈希，改一个样式还要跑好几遍），
+   是改字体/改样式十几秒才反应的元凶之一。这里改为「同一 dataURL 只算一次 64 位双 FNV 摘要」，
+   缓存命中后 O(1)；摘要对内容确定（清缓存也不变），图片不同仍会得到不同键。 */
+const PREVIEW_MEDIA_SIG_CACHE = new Map<string, string>();
+function previewMediaSig(text: string): string {
+  const value = String(text ?? '');
+  const hit = PREVIEW_MEDIA_SIG_CACHE.get(value);
+  if (hit !== undefined) return hit;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b) >>> 0;
   }
-  const out: number[] = [];
-  for (let i = 0; i < text.length; i += 1) {
-    let code = text.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const low = text.charCodeAt(i + 1);
-      if (low >= 0xdc00 && low <= 0xdfff) {
-        code = ((code - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
-        i += 1;
-      }
-    }
-    if (code < 0x80) out.push(code);
-    else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
-    else if (code < 0x10000) out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
-    else out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
-  }
-  return new Uint8Array(out);
+  const out = `${value.length}:${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+  if (PREVIEW_MEDIA_SIG_CACHE.size > 4096) PREVIEW_MEDIA_SIG_CACHE.clear();
+  PREVIEW_MEDIA_SIG_CACHE.set(value, out);
+  return out;
 }
 
 function previewFontCacheCost(value: Record<string, any>): number {
@@ -580,6 +588,8 @@ export function __resetPreviewFontCachesForTests() {
   for (const key of Array.from(PREVIEW_FONT_CACHE.keys())) PREVIEW_FONT_CACHE.delete(key);
   previewFontCacheBytes = 0;
   REGISTERED_FONT_KEYS.clear();
+  PREVIEW_FONT_INFLIGHT.clear();
+  SINGLE_FONT_NORMALIZED_CACHE.clear();
 }
 
 function previewFontMeta(value: any) {
@@ -606,7 +616,12 @@ function previewFontPlanKey(
     ...(Array.isArray(design?.modeOverrides?.aod?.components) ? design.modeOverrides.aod.components : []),
     ...(Array.isArray(design?.components) ? design.components : []),
   ];
-  const styles = comps.map((comp: any) => {
+  /* FX-2818：只把「确实有官方字模引用」的组件样式放进缓存键。以前把设计里所有组件的样式
+     全塞进来，改一个图标的颜色/位置都会让官方字模缓存整张失效，进而把所有字模重新归一化。 */
+  const fontCompIds = new Set(Object.keys(fonts).map((key) => String(key).split(':')[0]));
+  const styles = comps
+    .filter((comp: any) => fontCompIds.has(String(comp?.id || '')))
+    .map((comp: any) => {
     const s = comp?.style && typeof comp.style === 'object' ? comp.style : {};
     const slotFonts = s.slotFonts && typeof s.slotFonts === 'object'
       ? {high: previewFontMeta(s.slotFonts.high), low: previewFontMeta(s.slotFonts.low)}
@@ -640,12 +655,7 @@ function previewFontPlanKey(
       String(entry?.kind || ''),
       Number(entry?.fontSize) || 0,
       entry?.normalized === true,
-      images.map((url: any) => {
-        const text = String(url || '');
-        /* FX-2762：以前只取长度 + 末尾 40 字符，不同内容可能撞键；改为整串 SHA-256，
-           同时保留长度，缓存命中才真正可信。 */
-        return `${text.length}:${sha256Hex(utf8BytesOfText(text))}`;
-      }),
+      images.map((url: any) => previewMediaSig(String(url || ''))),
     ];
   });
   /* R3：缓存键必须包含亮/息屏模式、资源版本与全部影响字模像素的样式字段。
@@ -653,7 +663,9 @@ function previewFontPlanKey(
      切到息屏或改字重/字距后可能命中旧缓存，出现「旧帧盖住新设置」。 */
   let resourceVersion = '';
   try {
-    resourceVersion = `${resourceDigestOf(design, {mode: String((payload as any).mode || 'bright')})}:${hashText(JSON.stringify(design?.importMeta?.sourceConfig || {}))}`;
+    /* FX-2818：resourceDigestOf 的 extra 只按资源字段收集（mode 不在资源字段里，本来就不影响结果），
+       以前传 {mode} 会绕过按 design 对象的 WeakMap 缓存、每次渲染重走完整资源树；直接用缓存版。 */
+    resourceVersion = `${resourceDigestOf(design)}:${hashText(JSON.stringify(design?.importMeta?.sourceConfig || {}))}`;
   } catch {
     resourceVersion = String(design?.updatedAt || '');
   }
@@ -696,7 +708,11 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload, allow
     throw err;
   }
 
+  let inflight = PREVIEW_FONT_INFLIGHT.get(cacheKey);
+  if (!inflight) {
+    const run = (async (): Promise<Record<string, any>> => {
   const styles = new Map<string, any>();
+  const components = new Map<string, any>();
   const addComps = (list: any, exclusive = false) => {
     if (!Array.isArray(list)) return;
     for (const comp of list) {
@@ -704,7 +720,10 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload, allow
       if (!id) continue;
       if (exclusive && styles.has(id)) continue;
       const prev = styles.get(id) || {};
-      styles.set(id, {...prev, ...(comp?.style && typeof comp.style === 'object' ? comp.style : {})});
+      const mergedStyle = {...prev, ...(comp?.style && typeof comp.style === 'object' ? comp.style : {})};
+      styles.set(id, mergedStyle);
+      const prevComp = components.get(id);
+      components.set(id, {...(prevComp || comp || {}), ...(comp || {}), style: mergedStyle});
     }
   };
   addComps(design?.modeOverrides?.aod?.components, true);
@@ -719,12 +738,17 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload, allow
       out[fontKey] = src;
       continue;
     }
-    const style = styles.get(String(fontKey).split(':')[0]) || {};
+    const compId = String(fontKey).split(':')[0];
+    const style = styles.get(compId) || {};
+    const component = components.get(compId) || {style};
     const official = style.officialFont && typeof style.officialFont === 'object' ? style.officialFont : {};
     const declared = Number(src.fontSize) > 0
       ? Number(src.fontSize)
       : (Number(style.fontSize) > 0 ? Number(style.fontSize) : 40);
     const height = officialFontFrameHeight(declared, screen);
+    /* FX-2819：数字类（控件槽/步数/心率/电量/日期数字）正字距烘进字模格子宽度，
+       与编译 buildFontPlan 和 DesignFontExport 同一口径；时间换行逐槽坐标不烘。 */
+    const trackingPx = bakedDigitTrackingPx(component, String(src.kind || official.kind || 'digits'), height);
     const importedFont = String(official.source || '') === 'zip-import';
     const colorOk = /^#[0-9a-f]{6}$/i.test(String(style.color || ''));
     const wantsRecolor = official.recolor === true || (importedFont && official.mask === true);
@@ -747,15 +771,29 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload, allow
       || (effectValues.shadowBlur > 0 && effectValues.shadowAlpha > 0)
       || (effectValues.glow > 0 && effectValues.glowAlpha > 0)
       || Math.abs(effectValues.italicAngle) > 0.01;
+    const fontCoreSig = JSON.stringify([
+      screen, String(fontKey), String(src.kind || ''), Number(src.fontSize) || 0,
+      String(official.kind || ''), String(official.source || ''), recolor,
+      importedFont && official.mask === true, importedFont && official.mask === true && official.recolor !== true,
+      height, k, trackingPx, hasFx ? effectValues : null,
+      src.images.map((url: any) => previewMediaSig(String(url || ''))),
+    ]);
+    const singleHit = SINGLE_FONT_NORMALIZED_CACHE.get(fontCoreSig);
+    if (singleHit) {
+      out[fontKey] = singleHit;
+      changed = true;
+      continue;
+    }
     try {
       const norm = await normalizeOfficialFont(src.images.map(String), height, {
         ...(recolor ? {recolor} : null),
         ...(importedFont && official.mask === true ? {maskKey: true} : null),
         ...(importedFont && official.mask === true && official.recolor !== true ? {autoMask: true} : null),
+        ...(trackingPx > 0 ? {trackingPx} : null),
         ...(hasFx ? {effects: effectValues, effectScale: k} : null),
       });
       if (norm.dataUrls?.length) {
-        out[fontKey] = {
+        const normalizedEntry = {
           kind: String(src.kind || official.kind || 'digits'),
           images: norm.dataUrls,
           w: norm.w,
@@ -763,7 +801,13 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload, allow
           normalized: true,
           baseWidth: screen,
         };
+        out[fontKey] = normalizedEntry;
         changed = true;
+        if (SINGLE_FONT_NORMALIZED_CACHE.size >= 96) {
+          const oldest = SINGLE_FONT_NORMALIZED_CACHE.keys().next().value;
+          if (oldest !== undefined) SINGLE_FONT_NORMALIZED_CACHE.delete(oldest);
+        }
+        SINGLE_FONT_NORMALIZED_CACHE.set(fontCoreSig, normalizedEntry);
         continue;
       }
     } catch {
@@ -776,6 +820,14 @@ async function normalizePreviewOfficialFonts(payload: RenderDesignPayload, allow
     /* FX-2762：按真实图片字节数有上限淘汰 LRU 最旧项；不再超 8 套就 clear() 全部清空。 */
     previewFontCacheTouch(cacheKey, result);
   }
+  return result;
+    })();
+    inflight = run.finally(() => {
+      if (PREVIEW_FONT_INFLIGHT.get(cacheKey) === inflight) PREVIEW_FONT_INFLIGHT.delete(cacheKey);
+    });
+    PREVIEW_FONT_INFLIGHT.set(cacheKey, inflight);
+  }
+  const result = await inflight;
   return {...payload, officialFonts: result};
 }
 

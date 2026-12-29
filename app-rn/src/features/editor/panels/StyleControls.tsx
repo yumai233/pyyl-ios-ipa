@@ -422,6 +422,9 @@ export function StyleControls({
   const iconSheetTitle = isSlot ? slotIconTitle : isBatteryIconLayer ? '换图标（电量 · 自动生成 12 帧）' : `换图标（${metricIconLabel}）`;
 
   const setSlot = (patch: Partial<Layer>) => onCommit(patch);
+  /* FX-2819：数字类字距靠烘进固定字模格子宽度实现（固件没有逐槽坐标/字距字段），
+     只能加宽不能负排；时间/自由文本仍走原来的 ±比例滑杆。 */
+  const letterSpacingMin = ['time', 'hours', 'minutes', 'seconds', 'text'].includes(String(layer.kind)) ? -0.35 : 0;
 
   /* FX-2666：图标大小与位置（大小 / 左右 / 上下）抽成同一份 —— 控件槽和单加的心率/步数/
      卡路里/电量都用它；拖动时 onLive 实时改（不再等松手才动），− / + 由 Slider 单次提交。 */
@@ -799,11 +802,12 @@ export function StyleControls({
               />
             ) : null}
             {['time', 'hours', 'minutes', 'seconds', 'date'].includes(String(layer.kind))
+              || ['steps', 'calories', 'heart', 'battery', 'slot'].includes(String(layer.kind))
               || (layer.kind === 'text' && (layer.text || '').trim().length > 1) ? (
               <RangeRow
                 label="字距"
-                value={Math.max(-0.35, Math.min(0.25, Number(layer.letterSpacing) || 0))}
-                min={-0.35}
+                value={Math.max(letterSpacingMin, Math.min(0.25, Number(layer.letterSpacing) || 0))}
+                min={letterSpacingMin}
                 max={0.25}
                 step={0.01}
                 formatValue={v => `${Math.round(Number(v) * 100)}%`}

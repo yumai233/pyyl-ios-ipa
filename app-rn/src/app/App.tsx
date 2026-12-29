@@ -1,5 +1,5 @@
 import React, {useEffect} from 'react';
-import {AppState, StatusBar} from 'react-native';
+import {StatusBar} from 'react-native';
 import {GestureHandlerRootView} from 'react-native-gesture-handler';
 import {SafeAreaProvider} from 'react-native-safe-area-context';
 import {colors} from '../design/tokens';
@@ -16,10 +16,9 @@ import {EngineHost} from '../engine/host/EngineHost';
 import {DownloadProgressBar} from '../components/DownloadProgressBar';
 import {RecordModeOverlay} from './recorder/RecordModeOverlay';
 import {hydrateRecorder, setRecorderAppVersion} from './recorder/recorder';
-import {bleSession} from '../ble/session';
 
-export const APP_VERSION = '26.12.29(6)';
-export const APP_VERSION_CODE = 382;
+export const APP_VERSION = '26.12.30(2)';
+export const APP_VERSION_CODE = 383;
 
 /**
  * App 根：GestureHandlerRootView → SafeAreaProvider → 数据/收藏/Toast → AppGate。
@@ -34,18 +33,11 @@ export default function App() {
     setRecorderAppVersion(APP_VERSION);
   }, []);
 
-  useEffect(() => {
-    /* FX-2775：App 退到后台就断开蓝牙，把连接让给高驰官方 App 同步运动记录。
-       本 App 不读运动记录、也不阻止官方 App 在前台同步，但不能一直占着手表的 BLE 连接。
-       正在认证/装表（transport.busy）时不打断，等装完用户自行切后台时再断开。 */
-    const sub = AppState.addEventListener('change', next => {
-      if (next === 'active') return;
-      if (bleSession.connected && !bleSession.transport.busy) {
-        void bleSession.disconnect().catch(() => {});
-      }
-    });
-    return () => sub.remove();
-  }, []);
+  /* FX-2820（2026-12-30，对齐 C-LINK）：退出前台不断开 BLE。
+     C-LINK 的 Activity.onStop / ProcessLifecycle 观察者都只保存状态和打点，不关 GATT；
+     GATT 只在蓝牙关闭、链路丢失、用户显式断开或进程被系统杀掉时断开。
+     旧 FX-2775 在 AppState 非 active 时主动断开 BLE 会话，导致按 Home/锁屏就真实断链；
+     回到前台又受 60 秒静默重连冷却影响，所以 UI 时连时断。这里彻底删除该监听。 */
 
   return (
     <GestureHandlerRootView style={{flex: 1}}>

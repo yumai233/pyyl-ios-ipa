@@ -30,6 +30,7 @@ import {
 } from "./DesignRenderEffects.mjs";
 import {
   GLYPH_ENGINE_SOURCE,
+  bakedDigitTrackingPx,
   decorateGlyphCanvas,
   fixedMetricDigitCanvasForStyle,
   labelSpriteCanvasSizeForStyle,
@@ -37,6 +38,7 @@ import {
   renderLabelSpriteCanvas,
   resolveWatchfaceComponentTypography,
 } from "./GlyphEngine.mjs";
+export { bakedDigitTrackingPx, bakesDigitTracking } from "./GlyphEngine.mjs";
 /* FX-1273：字库渲染也要认三类层（投影成组件，幂等）。 */
 import { withProjectedLayers } from "./DesignLayerModel.mjs";
 
@@ -254,7 +256,7 @@ export function hardenSmallGlyphAlpha(canvas, { cutoff = 128 } = {}) {
  *   `includePadding` 恒为 false —— 不扩格、不改坐标、不再缩字形迁就旧 pad。
  * - `italicAngle` 是产品独有扩展：仅非 0 时才额外留斜切边距（见 GlyphEngine）。
  */
-function renderFrameSet(texts, { family, style, kind = "digits", fontSize, nativeScale = 1, color, labels = null }) {
+function renderFrameSet(texts, { family, style, kind = "digits", fontSize, nativeScale = 1, color, labels = null, bakeTrackingPx = 0 }) {
   const resolvedTypography = resolveWatchfaceComponentTypography({}, style);
   const masterSize = Math.max(8, Math.round(Number(fontSize) || 40));
   const k = Number(nativeScale) > 0 ? Number(nativeScale) : 1;
@@ -265,7 +267,7 @@ function renderFrameSet(texts, { family, style, kind = "digits", fontSize, nativ
     const group = Array.isArray(labels) && labels.length ? labels : texts;
     cell = labelSpriteCanvasSizeForStyle(group, style, effectiveSize, family, {}, k);
   } else {
-    cell = fixedMetricDigitCanvasForStyle(style, effectiveSize, family, {}, k);
+    cell = fixedMetricDigitCanvasForStyle(style, effectiveSize, family, {}, k, Math.max(0, Number(bakeTrackingPx) || 0));
   }
   if (!cell) throw new Error("这个浏览器拿不到 2D 画布，无法导出字体。");
   const width = Math.max(1, Math.round(Number(cell.width) || 1));
@@ -557,6 +559,10 @@ export function renderDesignFontAssets(design, { screen = 800, officialFonts = n
               nativeScale: k,
               color: style.color,
               labels,
+              /* FX-2819：数字类字距烘进格子宽度（时间/标签/电量不走这里）。 */
+              bakeTrackingPx: kind === "digits"
+                ? bakedDigitTrackingPx({ ...component, style }, "digits", Math.round(fontSize * k))
+                : 0,
             });
           frames = rendered.frames;
         }

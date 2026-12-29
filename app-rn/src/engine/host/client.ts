@@ -40,6 +40,78 @@ let seq = 0;
 /* FX-2762：引擎舱 WebView 每次重新就绪（重载/崩溃恢复）都换一个文档代数；
    bridge 用它作字体注册去重键的一部分，重载后不会误以为字体还在。 */
 let engineEpoch = 0;
+/* FX-2818（编辑器卡顿根治）：预览/拖动/改样式每次都把 300+ 张 base64 素材和全部字模帧原样
+   JSON 序列化、分块注入 WebView（几十 MB），RN JS 线程 + WebView 每次都重新解析/解码。
+   这里按「引擎文档代数」做素材去重：同一张 dataURL 第一次出现才带字节，之后只发短 token；
+   引擎页按 token 持久缓存解码后的位图/字体/归一化字模（见 engine.html __pyylMediaImages）。 */
+const MEDIA_TOKEN_PREFIX = 'pyylm:';
+let mediaSeq = 0;
+const mediaTokenByData = new Map<string, string>();
+function resetMediaRegistry(): void {
+  mediaTokenByData.clear();
+  mediaSeq = 0;
+}
+function isInlineMediaDataUrl(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 16 && /^data:(?:image|font)\//i.test(value);
+}
+function tokenizeMediaString(raw: string): string {
+  const hit = mediaTokenByData.get(raw);
+  if (hit) return hit;
+  const token = `${MEDIA_TOKEN_PREFIX}${engineEpoch}:${++mediaSeq}`;
+  mediaTokenByData.set(raw, token);
+  /* 首次出现：`token|dataURL`，引擎登记进缓存并解码；以后只发 token。 */
+  return `${token}|${raw}`;
+}
+function compactMediaValue(value: unknown): unknown {
+  if (isInlineMediaDataUrl(value)) return tokenizeMediaString(value);
+  if (Array.isArray(value)) return value.map(item => compactMediaValue(item));
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.dataUrl === 'string' && isInlineMediaDataUrl(obj.dataUrl)) {
+      return {...obj, dataUrl: tokenizeMediaString(obj.dataUrl)};
+    }
+    if (Array.isArray(obj.frames)) {
+      return {...obj, frames: obj.frames.map(item => compactMediaValue(item))};
+    }
+  }
+  return value;
+}
+/** 仅压缩 renderDesign 载荷里的媒体字段（引擎真正会解码的那些），design 结构原样保留。 */
+export function compactRenderDesignMedia<T extends Record<string, unknown>>(payload: T): T {
+  const out: Record<string, unknown> = {...payload};
+  for (const key of ['assets', 'iconFrames', 'batteryFrames']) {
+    const table = payload[key];
+    if (!table || typeof table !== 'object' || Array.isArray(table)) continue;
+    const next: Record<string, unknown> = {};
+    for (const [id, value] of Object.entries(table as Record<string, unknown>)) next[id] = compactMediaValue(value);
+    out[key] = next;
+  }
+  const official = payload.officialFonts;
+  if (official && typeof official === 'object' && !Array.isArray(official)) {
+    const next: Record<string, unknown> = {};
+    for (const [id, entry] of Object.entries(official as Record<string, unknown>)) {
+      if (!entry || typeof entry !== 'object') { next[id] = entry; continue; }
+      const rec = entry as Record<string, unknown>;
+      next[id] = Array.isArray(rec.images)
+        ? {...rec, images: rec.images.map(item => (typeof item === 'string' ? compactMediaValue(item) : item))}
+        : rec;
+    }
+    out.officialFonts = next;
+  }
+  const fonts = payload.fonts;
+  if (fonts && typeof fonts === 'object' && !Array.isArray(fonts)) {
+    const next: Record<string, unknown> = {};
+    for (const [family, entry] of Object.entries(fonts as Record<string, unknown>)) {
+      if (!entry || typeof entry !== 'object') { next[family] = entry; continue; }
+      const rec = entry as Record<string, unknown>;
+      next[family] = typeof rec.dataUrl === 'string' && isInlineMediaDataUrl(rec.dataUrl)
+        ? {...rec, dataUrl: tokenizeMediaString(rec.dataUrl)}
+        : rec;
+    }
+    out.fonts = next;
+  }
+  return out as T;
+}
 const pending = new Map<string, Pending>();
 const readyWaiters = new Set<() => void>();
 const readyRejecters = new Map<() => void, (e: Error) => void>();
@@ -130,6 +202,7 @@ function failPending(reason: Error): void {
 export function markEngineReady(ready: boolean): void {
   if (ready && !hostReady) engineEpoch += 1;
   if (!ready && hostReady) engineEpoch += 1;
+  if (ready !== hostReady) resetMediaRegistry();
   hostReady = ready;
   if (ready && inject) {
     for (const done of [...readyWaiters]) done();
@@ -192,6 +265,7 @@ export function __resetEngineHostForTests(): void {
   hostReady = false;
   seq = 0;
   engineEpoch = 0;
+  resetMediaRegistry();
   engineBusy = false;
   engineBackgroundPaused = false;
   engineForegroundQueue.length = 0;
@@ -444,7 +518,11 @@ export function callEngine(
     const fnName = FN[kind];
     /* 引擎各入口都兼容「对象 / JSON 字符串」两种入参；这里只序列化一次。
        小 payload 直接调用；大 payload 走纯 JSON 分块 + JSON.parse，避免 eval 巨型脚本，
-       而且大 payload **不再**额外拼一份 `window.fn(全文)` 的 JS 字符串（省一整份几十 MB 拷贝）。 */
+       而且大 payload **不再**额外拼一份 `window.fn(全文)` 的 JS 字符串（省一整份几十 MB 拷贝）。
+       FX-2818：renderDesign 的图片/字模/字体 dataURL 先换成短 token（同一引擎代数内只首发一次），
+       否则每次点选/改样式都要把几十 MB base64 重新 stringify + 分块注入 WebView。 */
+    const wirePayload = kind === 'renderDesign' ? compactRenderDesignMedia(payload) : payload;
+    payload = wirePayload;
     const json = JSON.stringify({...payload, id});
 
     return new Promise<Record<string, unknown>>((resolve, reject) => {

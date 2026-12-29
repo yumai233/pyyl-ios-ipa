@@ -1724,7 +1724,7 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
     /* FX-2695：所有元素都可删除（简易编辑器不再因为 locked 拦住删除）。 */
     /* FX-2812：拆分的「数据层 + 独立图标层」是一个逻辑元素（如控件槽）。
        只丢当前元素的另一半，不再把同 kind 的所有 slot 层一锅端（多套控件槽时会把别的
-       「菜单按钮」一起删掉，画面只剩灰掉的槽位、也没法再选回编辑）。 */
+       「菜单按钮」一起删掉，画面只剩灰掉的控件、也没法再选回编辑）。 */
     let sibling: Layer | null = null;
     const siblingIds: string[] = [];
     if (one && SPLIT_METRIC_KINDS.includes(one.kind)) {
@@ -3457,10 +3457,9 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
   const cancelPrewarmRequests = useCallback((keepId?: string) => {
     for (const record of dragInflightMapRef.current.values()) {
       if (record.purpose !== 'prewarm') continue;
-      if (keepId && record.id === keepId) {
-        record.purpose = 'active';
-        continue;
-      }
+      /* 当前选中层仍在进行的预热保留原 purpose（真起手拖动时由 startDragRender 晋升前台）；
+         以前这里把它改成 active，等于让「只是点选」的后台预热变成前台任务堵住主预览。 */
+      if (keepId && record.id === keepId) continue;
       record.cancelled = true;
     }
   }, []);
@@ -3790,11 +3789,36 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
   const handleCanvasSelect = useCallback((id: string | null) => {
     traceFunction('WizardScreen.handleCanvasSelect', {id});
     editingLayerRef.current = id;
+    /* FX-2818（点击元素 5~6 秒才反应）：点选本身只做选中——不再在点击回调里同步发起
+       拖动三件套渲染（buildDragSnapshotMeta 的整份设计摘要 + buildWizardPayload + 2~3 张整帧
+       前台任务会把 JS 线程和引擎队列一起堵住，选中框和样式面板要等它们跑完才刷新）。
+       后台预热统一交给下面「选中后预热」effect：它在 React 提交选中态之后以 purpose='prewarm'
+       低优先级启动；真正按下拖动时 startDrag 会立刻晋升为前台 active。 */
     if (id) {
+      /* FX-2760 合同保留：同一层同一快照的预热还在途时再次点选仍记一次合并（不重复发起渲染）。 */
+      const inflightDrag = dragInflightRef.current;
+      const currentDesign = latest.current.design;
+      if (inflightDrag && inflightDrag.id === id && currentDesign
+        && inflightDrag.key.startsWith(`${String(currentDesign.updatedAt ?? '')}|`)) {
+        recordEditorMetric('drag_render_dedupe', 1);
+      }
       rememberRecentLayer(id);
       cancelPrewarmRequests(id);
-      const snapshotDesign = latest.current.design;
-      if (snapshotDesign) void startDragRenderRef.current(id, snapshotDesign);
+      /* FX-2818：把后台预热放到 setTimeout 0 —— React 提交完选中态、样式面板刷完这一帧之后
+         才做整份设计摘要/载荷构建与低优先级 prewarm 渲染；点击本身不再被它堵住。
+         真正起手拖动时 startDrag 会把在途 prewarm 晋升为前台 active。 */
+      setTimeout(() => {
+        if (editingLayerRef.current !== id) return;
+        const snapshotDesign = latest.current.design;
+        if (!snapshotDesign) return;
+        const current = dragInflightRef.current;
+        if (current && current.id === id
+          && current.key.startsWith(`${String(snapshotDesign.updatedAt ?? '')}|`)) {
+          recordEditorMetric('drag_render_dedupe', 1);
+          return;
+        }
+        void startDragRenderRef.current(id, snapshotDesign, {purpose: 'prewarm'});
+      }, 0);
     } else {
       cancelPrewarmRequests();
     }
@@ -3813,7 +3837,7 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
      原 origin/几何元数据继续保留为渲染时快照，绝不按当前 layer 反推。 */
   useEffect(() => {
     /* FX-2804：松手后的 settle 期间设计稿已经换成新坐标，但冻结的拖动 bundle 必须
-       留到新高清整帧真正上屏；这里若因纯位移指纹/缓存未命中就 setDragBundle(null)，
+       留到新高清整帧真正上屏；这里若因纯位移摘要/缓存未命中就 setDragBundle(null)，
        临时底图+切片会瞬间消失、旧整帧露出来，看起来就是元素「回一下」。
        手势进行中或 settle 中一律不碰 dragBundle，等 settle 结束再由下面的逻辑改挂新键。 */
     if (dragging || settleRef.current || settleDrag) return;
@@ -3849,8 +3873,11 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
   useEffect(() => {
     const rev = design?.updatedAt ?? '';
     /* FX-2804：换选中层立即预热（0ms，快速按住能命中缓存）；改样式/拖完落定等
-       设计版本变化时仍延后 600ms，让主预览先跑 —— 元素多时一起抢引擎会更卡。 */
-    const designChanged = preheatDesignRevRef.current !== rev;
+       设计版本变化时仍延后 600ms，让主预览先跑 —— 元素多时一起抢引擎会更卡。
+       FX-2818：首次选中（之前还没有记录过任何设计版本）也是 0ms；以前空 ref !== rev
+       会被误判成「刚改过样式」等 600ms，第一次点元素几乎吃不到预热。 */
+    const prevRev = preheatDesignRevRef.current;
+    const designChanged = Boolean(prevRev) && prevRev !== rev;
     preheatDesignRevRef.current = rev;
     if (!editingLayer || dragging || settleDrag || !design) return;
     const id = editingLayer;

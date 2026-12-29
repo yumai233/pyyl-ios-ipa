@@ -2030,6 +2030,11 @@ export function buildCorosConfig({
        有就用它（固件里控件槽各项本来就是右对齐/不同宽的），没有才按盒宽等分。 */
     const slots = Array.isArray(c.binding?.controlSlots) ? c.binding.controlSlots : [];
     const slotOf = (id) => slots.find((item) => item && item.id === id) || null;
+    /* FX-2816：当前指标循环里算出的位移供下面的图标闭包（emitCtlFolderIcon / emitImportedSourceIcon）读取。 */
+    let slotShiftX = 0;
+    let slotShiftY = 0;
+    let movedSlotRect = box;
+    let activeIconBox = box;
     for (const id of selected) {
       const def = DESIGN_CONTROL_METRICS.find((item) => item.id === id);
       if (!def) continue;
@@ -2044,6 +2049,11 @@ export function buildCorosConfig({
       const slotOriginBox = controlBox(aod && aodRect ? aodRect : (slotRect || box));
       const currentSlotBox = controlBox(box);
       let baseBox = slotOriginBox;
+      /* FX-2816：控件槽被用户拖走后，文字 rect 跟着当前盒位移（FX-2805），
+         图标（control_*_icon_pos / 源图 pos）也必须跟同一个位移走，否则预览里数字和图标
+         一起下移、实装图标仍钉在旧坐标 ⇒ 看起来数字单独掉到表盘最底部。 */
+      slotShiftX = 0;
+      slotShiftY = 0;
       if (!aod && slotRect) {
         /* 导入时组件盒 = 第一个指标的 rect；只有用户真的把组件从初始位置拖走（相对第一个槽 rect 有位移）才平移。 */
         const firstRect = Array.isArray(slots) && slots[0]?.rect && typeof slots[0].rect === "object" ? slots[0].rect : slotRect;
@@ -2051,9 +2061,15 @@ export function buildCorosConfig({
         const moveDx = currentSlotBox.x - anchorBox.x;
         const moveDy = currentSlotBox.y - anchorBox.y;
         if (Math.abs(moveDx) > 0.5 || Math.abs(moveDy) > 0.5) {
+          slotShiftX = moveDx;
+          slotShiftY = moveDy;
           baseBox = { ...slotOriginBox, x: slotOriginBox.x + moveDx, y: slotOriginBox.y + moveDy };
         }
       }
+      movedSlotRect = slotRect
+        ? { ...slotRect, x: (Number(slotRect.x) || 0) + slotShiftX, y: (Number(slotRect.y) || 0) + slotShiftY }
+        : box;
+      activeIconBox = aod && aodRect ? aodRect : movedSlotRect;
       const slotAlign = slot && slot.align && typeof slot.align === "object" ? slot.align : null;
       const align = slotAlign?.align ? String(slotAlign.align) : alignOf(style);
       const alignV = slotAlign?.alignV ? String(slotAlign.alignV) : alignVOf(style);
@@ -2078,7 +2094,7 @@ export function buildCorosConfig({
         const lang = info.lang;
         controlDateWrittenLangs.add(lang);
         /* 注意：addDatePart 内部会再减一次控件槽原点，所以这里必须传**绝对设计坐标**。 */
-        const dateBase = shiftForIcon(aod && aodRect ? aodRect : (slotRect || box), id);
+        const dateBase = shiftForIcon(aod && aodRect ? aodRect : movedSlotRect, id);
         const dateBoxes = controlDateBoxes(dateBase);
         const dateBox = (part) => (partRects && partRects[part] && typeof partRects[part] === "object"
           ? partRects[part]
@@ -2135,7 +2151,7 @@ export function buildCorosConfig({
             slotBox = fittedSlot;
           }
         }
-        emit(`control_${def.prefix}_rect`, rectValue(slotBox, s, align, 0, alignV, slotRectOpts));
+        emit(`control_${def.prefix}_rect`, rectValue(slotBox, s, align, 0, alignV, studioFrameFont ? { verbatim: true } : slotRectOpts));
       }
       if (!iconOnly) {
         emit(`control_${def.prefix}_font`, font.value);
@@ -2197,7 +2213,7 @@ export function buildCorosConfig({
         if (!claimIconKey(`ctl:${folder}`, label)) return false;
         fontsUsed.add(folder);
         emit(`control_${iconKeyPrefix}_icon`, `studio\\${folder}\\00.png`);
-        const iconBox = aod && aodRect ? aodRect : (slotRect || box);
+        const iconBox = activeIconBox;
         const geom = iconGeomOf(iconBox);
         const ix = posFloor(Math.round(geom.x * px - originTarget.x));
         const iy = posFloor(Math.round(geom.y * px - originTarget.y));
@@ -2216,8 +2232,8 @@ export function buildCorosConfig({
         if (aodIcon) {
           emit(iconPosKey, `{${posFloor(aodIcon.x)},${posFloor(aodIcon.y)}}`);
         } else if (sourceIcon.pos) {
-          const ix = posFloor(Math.round((Number(sourceIcon.pos.x) || 0) * px - originTarget.x));
-          const iy = posFloor(Math.round((Number(sourceIcon.pos.y) || 0) * px - originTarget.y));
+          const ix = posFloor(Math.round(((Number(sourceIcon.pos.x) || 0) + slotShiftX) * px - originTarget.x));
+          const iy = posFloor(Math.round(((Number(sourceIcon.pos.y) || 0) + slotShiftY) * px - originTarget.y));
           emit(iconPosKey, `{${ix},${iy}}`);
         }
         if (sourceIcon.file) {
@@ -2242,7 +2258,7 @@ export function buildCorosConfig({
           else warnings.push(`${c.id}: 控件槽「${label}」源图 ${sourceIcon.file} 缺图片文件，保持源路径透传（不生成默认图标）`);
         }
         if ((sourceIcon.source === "icon-pack" || sourceIcon.source === "editor-glyph") && !sourceIcon.pos && !aodIcon) {
-          const iconBox = aod && aodRect ? aodRect : (slotRect || box);
+          const iconBox = aod && aodRect ? aodRect : movedSlotRect;
           const geom = iconGeomOf(iconBox);
           const ix = posFloor(Math.round(geom.x * px - originTarget.x));
           const iy = posFloor(Math.round(geom.y * px - originTarget.y));
