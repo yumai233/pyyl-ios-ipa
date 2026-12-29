@@ -17,7 +17,7 @@
     "ios:prepare": "node scripts/ios-prepare.mjs",
     "build:release": "npm run engine:all && cd android && gradlew.bat assembleRelease",
     "verify": "tsc --noEmit && jest --silent",
-    "postinstall": "node scripts/patch-blur-android.mjs && node scripts/patch-webview-focus-android.mjs"
+    "postinstall": "node -e \"const fs=require('fs'),cp=require('child_process');for(const s of ['scripts/patch-blur-android.mjs','scripts/patch-webview-focus-android.mjs'])if(fs.existsSync(s))cp.execFileSync(process.execPath,[s],{stdio:'inherit'})\""
   },
   "dependencies": {
     "@react-native-async-storage/async-storage": "^2.1.0",
