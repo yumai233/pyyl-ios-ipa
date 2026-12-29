@@ -109,6 +109,9 @@ export function DiagnosticsScreen() {
             onPress={shareAll}
             disabled={sharing}
           />
+          <Text variant="label" color="muted2" style={styles.shareHint}>
+            TXT 完整包含：手机/系统/网络/权限、系统已配对与 GATT 已连蓝牙设备、蓝牙全链路操作日志（扫描/连接/认证/MTU/读写/槽位/安装分块与补发/断线）、当前表盘与编辑器上下文、最近崩溃与退出记录。
+          </Text>
         </View>
 
         {crumbs.length ? (

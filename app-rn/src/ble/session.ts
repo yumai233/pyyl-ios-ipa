@@ -60,6 +60,18 @@ class BleSession {
   readonly transport = new BleTransport();
   private info: ConnectedWatch | null = null;
   private listeners = new Set<Listener>();
+  private sessionDiag = {
+    connectCount: 0,
+    authHandlerCalls: 0,
+    authRestoreAttempts: 0,
+    authOkCount: 0,
+    authFailedCount: 0,
+    authLastError: '',
+    lostCount: 0,
+    lastLostAt: 0,
+    disconnectCount: 0,
+    lastDisconnectAt: 0,
+  };
 
   get connected(): ConnectedWatch | null {
     return this.info;
@@ -118,9 +130,31 @@ class BleSession {
        现在永远挂：真正需要时先尝试用本机固化凭据恢复，恢复不了才要求用户登录。 */
     const tr = this.transport;
     tr.setAuthHandler(async () => {
-      if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
-      if (!auth.isLoggedIn()) throw new Error('COROS_LOGIN_REQUIRED');
-      await authenticateWatch(tr, watchInfo.deviceName, () => {}, watchInfo.modelNumber);
+      this.sessionDiag.authHandlerCalls += 1;
+      const authStarted = Date.now();
+      logRuntime('ble', 'session-auth-handler-start', {loggedIn: auth.isLoggedIn(), deviceName: watchInfo.deviceName || ''});
+      try {
+        if (!auth.isLoggedIn()) {
+          this.sessionDiag.authRestoreAttempts += 1;
+          logRuntime('ble', 'session-auth-restore-start', {});
+          let restored = false;
+          if (!auth.isLoggedIn()) await auth.restore().catch(() => false);
+          restored = auth.isLoggedIn();
+          if (restored) this.sessionDiag.authOkCount += 1;
+          logRuntime('ble', 'session-auth-restore-done', {restored, elapsedMs: Date.now() - authStarted});
+        }
+        if (!auth.isLoggedIn()) throw new Error('COROS_LOGIN_REQUIRED');
+        await authenticateWatch(tr, watchInfo.deviceName, () => {}, watchInfo.modelNumber);
+        this.sessionDiag.authOkCount += 1;
+        this.sessionDiag.authLastError = '';
+        logRuntime('ble', 'session-auth-handler-ok', {elapsedMs: Date.now() - authStarted});
+      } catch (error) {
+        const message = String((error as {message?: unknown})?.message || error);
+        this.sessionDiag.authFailedCount += 1;
+        this.sessionDiag.authLastError = message.slice(0, 240);
+        logRuntime('ble', 'session-auth-handler-error', {elapsedMs: Date.now() - authStarted, error: message});
+        throw error;
+      }
       /* 2026-12-26（用户反馈：工具把 24h 手表改成了 12h，要求「本来什么时间制就保持什么」）：
          不再在认证/装表后自动调用 syncClock。SYNC_TIME(0x8C) 的 payload[6] 会写 12/24 小时制标志，
          只要对手表 0xA7 开关字解析有任何偏差就会改写用户的时间制；26.12.26 加入自动对时后出现此反馈，
@@ -130,6 +164,9 @@ class BleSession {
     /* 2026-12-15（对齐 Link：传输失败后 Link 会断开链路）：装表失败/被手表断开时，
        同步层也要立刻把连接状态清掉，避免界面还显示已连接、用户接着往半截包上重试。 */
     tr.onLost = () => {
+      this.sessionDiag.lostCount += 1;
+      this.sessionDiag.lastLostAt = Date.now();
+      logRuntime('ble', 'session-lost', {id, hadSession: this.info?.id === id});
       if (this.info?.id === id) {
         this.info = null;
         this.emit();
@@ -187,9 +224,45 @@ class BleSession {
   }
 
   async disconnect(): Promise<void> {
-    await this.transport.disconnect();
-    this.info = null;
-    this.emit();
+    const started = Date.now();
+    const id = this.info?.id || '';
+    logRuntime('ble', 'session-disconnect-start', {id, transportConnected: this.transport.isConnected});
+    try {
+      await this.transport.disconnect();
+      logRuntime('ble', 'session-disconnect-done', {id, elapsedMs: Date.now() - started});
+    } catch (error) {
+      logRuntime('ble', 'session-disconnect-error', {
+        id,
+        elapsedMs: Date.now() - started,
+        error: String((error as {message?: unknown})?.message || error),
+      });
+      throw error;
+    } finally {
+      this.sessionDiag.disconnectCount += 1;
+      this.sessionDiag.lastDisconnectAt = Date.now();
+      this.info = null;
+      this.emit();
+    }
+  }
+
+  /** FX-2813：诊断导出用 — 当前会话全量摘要（手表信息/解析结果/认证调用统计，不含凭据）。 */
+  getDiagnostics(): Record<string, unknown> {
+    const cur = this.info;
+    return {
+      connected: Boolean(cur),
+      transportConnected: this.transport.isConnected,
+      watch: cur ? {
+        id: cur.id,
+        name: cur.name,
+        battery: cur.battery,
+        connectedAt: cur.connectedAt,
+        info: cur.info,
+        target: cur.target,
+        magic: cur.magic,
+        resolvedBy: cur.resolvedBy,
+      } : null,
+      stats: {...this.sessionDiag},
+    };
   }
 }
 

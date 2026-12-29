@@ -521,18 +521,6 @@ export function SettingsScreen({version}: {version: string}) {
           <Row label="应用" value="引力表盘" />
           <Row label="版本" value={version} />
 
-          <View style={styles.freeBox}>
-            <Text variant="secondary" weight="700" style={styles.freeTitle}>
-              引力表盘永久免费
-            </Text>
-            <Text variant="label" color="muted" style={styles.freeLine}>
-              官方不收取软件下载费、安装费及基础功能使用费。
-            </Text>
-            <Text variant="label" color="muted" style={styles.freeLine}>
-              请通过官方微信公众号获取最新版本，谨防非官方修改及第三方收费。
-            </Text>
-          </View>
-
           {/* 关于页只保留唯一的官方更新/下载指引：微信公众号「跑有引力」。 */}
           <View style={styles.wechatBox}>
             <Text variant="secondary" weight="700" style={styles.wechatTitle}>
@@ -550,17 +538,14 @@ export function SettingsScreen({version}: {version: string}) {
             </View>
           </View>
 
-          <Pressable
-            onPress={() => Alert.alert('第三方开源许可证', LICENSE_TEXT)}
-            scaleTo={0.98}
-            style={styles.linkRow}
-            accessibilityRole="button"
-            accessibilityLabel="第三方开源许可证">
-            <Text variant="caption" color="accent">
+          <View style={styles.licenseBox}>
+            <Text variant="caption" weight="600" style={styles.licenseTitle}>
               第三方开源许可证
             </Text>
-            <Icon name="chevronRight" size={16} color="muted2" />
-          </Pressable>
+            <Text variant="label" color="muted" style={styles.licenseText}>
+              {LICENSE_TEXT}
+            </Text>
+          </View>
         </View>
 
         <View style={styles.card}>
@@ -642,17 +627,6 @@ const styles = StyleSheet.create({
   row: {flexDirection: 'row', justifyContent: 'space-between', paddingVertical: space.s},
   note: {marginTop: space.s},
   fingerprint: {flex: 1, textAlign: 'right', marginLeft: space.m, lineHeight: 16},
-  freeBox: {
-    marginTop: space.m,
-    padding: space.m,
-    borderRadius: radius.md,
-    backgroundColor: colors.panel2,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    gap: 3,
-  },
-  freeTitle: {lineHeight: 20},
-  freeLine: {lineHeight: 18},
   wechatBox: {
     marginTop: space.s,
     padding: space.m,
@@ -673,7 +647,8 @@ const styles = StyleSheet.create({
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  licenseText: {lineHeight: 18},
+  licenseTitle: {marginBottom: space.xs},
+  licenseText: {lineHeight: 18, marginTop: space.xs},
   corosHead: {flexDirection: 'row', alignItems: 'center', gap: space.m},
   corosHeadMeta: {flex: 1, marginLeft: space.m, minWidth: 0},
   corosRows: {marginTop: space.m, gap: space.s},

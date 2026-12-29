@@ -1,19 +1,21 @@
 /**
- * FX-2807：安装成功后的打赏弹窗（仅开发者模式打开开关后出现）。
+ * FX-2807 / FX-2809：安装完成后的打赏弹窗（仅开发者模式打开开关后出现）。
  *
  * - 文案、金额（4.88 / 6.88 / 12.88 / 18.88 / 38.88 / 88.88）、渠道（微信 / 支付宝）来自 src/shared/Appreciation.mjs；
+ * - 安装完成页不自动弹窗；用户在完成页点返回（左上角返回 / 完成 / 手机返回键 / 侧滑）时才弹；
  * - 点击「去打赏」→ POST /api/account/donation/order 创建带账号的订单 → 系统浏览器打开支付 URL；
  * - 「支付成功」只认服务端支付回调写入的 tip_orders.status='paid'，App 端只轮询账号状态，不自行标记已支付；
  * - 已打赏的账号从 /api/account/me 的 donation.paid 得知，之后不再主动弹；
- * - 「我不愿意打赏」必须等待 5 秒才能点击，点击后关闭弹窗正常返回。
+ * - 「我不愿意打赏」必须等待 10 秒才能点击，点击后关闭弹窗并继续刚才的返回。
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {AppState, Linking, Modal, ScrollView, StyleSheet, View} from 'react-native';
 import {
   APPRECIATION_AMOUNTS_FEN,
+  APPRECIATION_BODY_TEXT,
   APPRECIATION_DECLINE_WAIT_SECONDS,
   APPRECIATION_PROVIDERS,
-  APPRECIATION_TEXT,
+  APPRECIATION_TITLE,
   appreciationYuanLabel,
 } from '../../../../src/shared/Appreciation.mjs';
 import {accountCall} from '../../web/account/client';
@@ -32,6 +34,14 @@ type ProviderId = 'wechat' | 'alipay';
 
 const PROVIDER_LABEL: Record<ProviderId, string> = {wechat: '微信', alipay: '支付宝'};
 
+/* FX-2809：金额与支付方式共用同一套两列等宽网格 —— 三行金额 + 一行微信/支付宝，
+   每一行的左右边缘都严格对齐。 */
+const AMOUNT_ROWS: number[][] = [
+  APPRECIATION_AMOUNTS_FEN.slice(0, 2),
+  APPRECIATION_AMOUNTS_FEN.slice(2, 4),
+  APPRECIATION_AMOUNTS_FEN.slice(4, 6),
+];
+
 export function InstallTipModal({visible, onClose}: Props) {
   const account = useAccount();
   const [selectedFen, setSelectedFen] = useState<number>(APPRECIATION_AMOUNTS_FEN[0]);
@@ -42,7 +52,7 @@ export function InstallTipModal({visible, onClose}: Props) {
   const [methods, setMethods] = useState<{wechat: boolean; alipay: boolean} | null>(null);
   const openedAtRef = useRef(0);
 
-  /* 每次打开都重置：默认 4.88 元 / 微信、5 秒拒绝倒计时从打开瞬间算。 */
+  /* 每次打开都重置：默认 4.88 元 / 微信、10 秒拒绝倒计时从打开瞬间算。 */
   useEffect(() => {
     if (!visible) return;
     openedAtRef.current = Date.now();
@@ -61,7 +71,7 @@ export function InstallTipModal({visible, onClose}: Props) {
       .catch(() => {});
   }, [visible]);
 
-  /* 5 秒等待：按真实时间差计算，退后台/切去支付再回来也不会多等或少等。 */
+  /* 10 秒等待：按真实时间差计算，退后台/切去支付再回来也不会多等或少等。 */
   useEffect(() => {
     if (!visible) return undefined;
     const tick = () => {
@@ -142,67 +152,74 @@ export function InstallTipModal({visible, onClose}: Props) {
       <View style={styles.backdrop}>
         <View style={styles.card} accessible accessibilityViewIsModal>
           <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.content}>
-            <Text variant="title" weight="700" align="center" style={styles.title}>
-              感谢你使用引力表盘
+            <Text variant="title" weight="800" align="center" style={styles.title}>
+              {APPRECIATION_TITLE}
             </Text>
+            <View style={styles.titleRule} />
             <Text variant="secondary" color="muted" style={styles.body}>
-              {APPRECIATION_TEXT}
+              {APPRECIATION_BODY_TEXT}
             </Text>
 
             <Text variant="caption" weight="700" color="muted" style={styles.sectionLabel}>
               选择打赏金额
             </Text>
-            <View style={styles.amountGrid}>
-              {APPRECIATION_AMOUNTS_FEN.map(fen => {
-                const active = selectedFen === fen;
-                return (
-                  <Pressable
-                    key={fen}
-                    onPress={() => setSelectedFen(fen)}
-                    disabled={busy}
-                    accessibilityRole="button"
-                    accessibilityState={{selected: active, disabled: busy}}
-                    accessibilityLabel={`${appreciationYuanLabel(fen)}元`}
-                    style={[styles.amountBtn, active && styles.amountBtnActive]}>
-                    <Text variant="secondary" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'}>
-                      ¥{appreciationYuanLabel(fen)}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+            <View style={styles.optionGrid}>
+              {AMOUNT_ROWS.map((row, rowIndex) => (
+                <View key={`amount-row-${rowIndex}`} style={styles.optionRow}>
+                  {row.map(fen => {
+                    const active = selectedFen === fen;
+                    return (
+                      <Pressable
+                        key={fen}
+                        onPress={() => setSelectedFen(fen)}
+                        disabled={busy}
+                        accessibilityRole="button"
+                        accessibilityState={{selected: active, disabled: busy}}
+                        accessibilityLabel={`${appreciationYuanLabel(fen)}元`}
+                        style={[styles.optionBtn, active && styles.optionBtnActive]}>
+                        <Text variant="secondary" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'}>
+                          ¥{appreciationYuanLabel(fen)}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ))}
             </View>
 
             <Text variant="caption" weight="700" color="muted" style={styles.sectionLabel}>
               选择支付方式
             </Text>
-            <View style={styles.providerRow}>
-              {APPRECIATION_PROVIDERS.map(raw => {
-                const id = raw as ProviderId;
-                const active = provider === id;
-                const unavailable = methods != null && methods[id] !== true;
-                return (
-                  <Pressable
-                    key={id}
-                    onPress={() => {
-                      setProvider(id);
-                      setError('');
-                    }}
-                    disabled={busy || unavailable}
-                    accessibilityRole="button"
-                    accessibilityState={{selected: active, disabled: busy || unavailable}}
-                    accessibilityLabel={PROVIDER_LABEL[id]}
-                    style={[
-                      styles.providerBtn,
-                      active && styles.providerBtnActive,
-                      unavailable && styles.providerBtnDisabled,
-                    ]}>
-                    <Text variant="secondary" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'}>
-                      {PROVIDER_LABEL[id]}
-                      {unavailable ? '（暂未开通）' : ''}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+            <View style={styles.optionGrid}>
+              <View style={styles.optionRow}>
+                {APPRECIATION_PROVIDERS.map(raw => {
+                  const id = raw as ProviderId;
+                  const active = provider === id;
+                  const unavailable = methods != null && methods[id] !== true;
+                  return (
+                    <Pressable
+                      key={id}
+                      onPress={() => {
+                        setProvider(id);
+                        setError('');
+                      }}
+                      disabled={busy || unavailable}
+                      accessibilityRole="button"
+                      accessibilityState={{selected: active, disabled: busy || unavailable}}
+                      accessibilityLabel={PROVIDER_LABEL[id]}
+                      style={[
+                        styles.optionBtn,
+                        active && styles.optionBtnActive,
+                        unavailable && styles.optionBtnDisabled,
+                      ]}>
+                      <Text variant="secondary" weight={active ? '700' : '600'} color={active ? 'accent' : 'text'}>
+                        {PROVIDER_LABEL[id]}
+                        {unavailable ? '（暂未开通）' : ''}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
 
             {methods && !methods.wechat && !methods.alipay ? (
@@ -258,37 +275,40 @@ const styles = StyleSheet.create({
     maxHeight: '92%',
     backgroundColor: colors.surface,
     borderRadius: radius.xl,
-    ...shadow.card,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    ...shadow.float,
   },
-  content: {padding: space.xl},
-  title: {marginBottom: space.m},
-  body: {lineHeight: 24},
+  content: {paddingHorizontal: space.xl, paddingTop: space.xxl, paddingBottom: space.xl},
+  title: {lineHeight: 36},
+  titleRule: {
+    alignSelf: 'center',
+    width: 36,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: colors.accent,
+    marginTop: space.s,
+    marginBottom: space.m,
+  },
+  body: {lineHeight: 23},
   sectionLabel: {marginTop: space.l, marginBottom: space.s},
-  amountGrid: {flexDirection: 'row', flexWrap: 'wrap', gap: space.s},
-  amountBtn: {
-    width: '31%',
-    minWidth: 88,
-    flexGrow: 1,
-    paddingVertical: 11,
-    alignItems: 'center',
-    borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line2,
-    backgroundColor: colors.panel,
-  },
-  amountBtnActive: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
-  providerRow: {flexDirection: 'row', gap: space.s},
-  providerBtn: {
+  optionGrid: {gap: space.s},
+  optionRow: {flexDirection: 'row', gap: space.s},
+  optionBtn: {
     flex: 1,
+    minWidth: 0,
+    minHeight: 48,
+    paddingHorizontal: space.s,
     paddingVertical: 11,
     alignItems: 'center',
+    justifyContent: 'center',
     borderRadius: radius.md,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderWidth: 1,
     borderColor: colors.line2,
     backgroundColor: colors.panel,
   },
-  providerBtnActive: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
-  providerBtnDisabled: {opacity: 0.45},
+  optionBtnActive: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  optionBtnDisabled: {opacity: 0.45},
   notice: {marginTop: space.m, lineHeight: 18},
   error: {marginTop: space.s, lineHeight: 18},
   payBtn: {marginTop: space.l},

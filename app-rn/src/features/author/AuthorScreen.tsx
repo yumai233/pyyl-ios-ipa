@@ -200,7 +200,7 @@ export function AuthorScreen() {
       ) : error ? (
         <ErrorState reason={error} onRetry={() => void load()} />
       ) : !author ? (
-        <EmptyState title="作者主页打不开" body="可能已被隐藏，或这位作者还没有已上架的作品。" actionLabel="重试" onAction={() => void load()} />
+        <EmptyState title="作者主页打不开" body="可能已被隐藏，或作者资料还没通过审核。" actionLabel="重试" onAction={() => void load()} />
       ) : (
         <FlatList
           data={shown}

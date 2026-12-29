@@ -149,20 +149,26 @@ export function formatDiagnosticsReport(bundle: DiagnosticsBundle): string {
   out.push('\n【其他运行状态】');
   out.push(safeJson(bundle.runtime));
 
-  out.push(section('九、引擎舱 / 高驰登录诊断（含最近运行日志）'));
+  const formatRuntimeLogRow = (row: unknown): string => {
+    const r = (row || {}) as Record<string, unknown>;
+    const data = r.data ? ` ${safeJson(r.data)}` : '';
+    return `${String(r.at || '')} [${String(r.tag || '')}] ${String(r.msg || '')}${data}`;
+  };
+  const allLogs = Array.isArray(bundle.runtimeLogs) ? bundle.runtimeLogs : [];
+  const bleLogs = allLogs.filter((row: unknown) => String(((row || {}) as Record<string, unknown>).tag || '') === 'ble');
+  out.push(section(`九、蓝牙完整诊断与全链路运行日志（tag=ble，${bleLogs.length} 条，旧→新）`));
+  out.push('【蓝牙权限 / 已配对与 GATT 已连设备 / 原生适配器 / 连接 / 会话 / 传输 / 认证状态机】');
+  out.push(safeJson(bundle.ble));
+  out.push('\n【蓝牙运行日志（完整保留，含扫描、发现、连接、认证、MTU/优先级、特征读写、控制通道码/长度/耗时、槽位、安装分块/ACK/补发/核对、断线）】');
+  if (bleLogs.length) out.push(bleLogs.map(formatRuntimeLogRow).join('\n'));
+  else out.push('（无蓝牙运行日志；可能尚未触发蓝牙操作，或日志已在重启后清空）');
+
+  out.push(section(`十、引擎舱 / 高驰登录诊断（含全部运行日志，最多 2000 条）`));
   out.push('【引擎舱客户端状态】');
   out.push(safeJson(bundle.engine));
-  out.push('\n【最近运行日志（旧→新，最多 160 条）】');
-  if (Array.isArray(bundle.runtimeLogs) && bundle.runtimeLogs.length) {
-    out.push(
-      bundle.runtimeLogs
-        .map((row: unknown) => {
-          const r = (row || {}) as Record<string, unknown>;
-          const data = r.data ? ` ${safeJson(r.data)}` : '';
-          return `${String(r.at || '')} [${String(r.tag || '')}] ${String(r.msg || '')}${data}`;
-        })
-        .join('\n'),
-    );
+  out.push(`\n【全部运行日志（旧→新，共 ${allLogs.length} 条）】`);
+  if (allLogs.length) {
+    out.push(allLogs.map(formatRuntimeLogRow).join('\n'));
   } else {
     out.push('（无）');
   }

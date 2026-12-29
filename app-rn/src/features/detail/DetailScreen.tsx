@@ -35,6 +35,7 @@ import {ErrorState} from '../../ui/ErrorState';
 import {RollingDigits} from '../../ui/RollingDigits';
 import {useToast} from '../../ui/Toast';
 import {ShareSheet} from '../../components/ShareSheet';
+import {DetailFeedbackSheet, type DetailFeedbackMode} from './DetailFeedbackSheet';
 import {LegacyArchNotice} from '../../components/LegacyArchNotice';
 import {DEFAULT_FOLLOW_CONFIG, openFollowTarget} from '../../app/follow-links';
 import {
@@ -449,6 +450,8 @@ export function DetailScreen() {
 
   /* 2026-12-16：全 App 分享统一走同一个 ShareSheet（二维码 + 下方 App 按钮）。 */
   const [shareOpen, setShareOpen] = useState(false);
+  /* FX-2815：表盘详情页反馈 / 举报弹窗。 */
+  const [feedbackMode, setFeedbackMode] = useState<DetailFeedbackMode>(null);
   const openShare = useCallback(() => {
     playReaction(sharePulse);
     setMoreOpen(false);
@@ -738,18 +741,13 @@ export function DetailScreen() {
           {/* FX-2216：作者行可点 —— 进入公开作者主页（与网页 #/author/<slug> 对齐）。 */}
           {(() => {
             const slug = design.authorSlug || design.authors?.[0]?.slug || '';
-            const open = () => {
-              if (!slug) {
-                toast.show('这位作者还没有公开主页', 'normal');
-                return;
-              }
-              nav.navigate('Author', {slug});
-            };
+            /* FX-2811：没有 slug 的作者（未过审账号的占位名 / 未建档案的旧署名）不再弹
+               「还没有公开主页」—— 已过审作者 0 作品也公开，占位名就不是可点的入口。 */
             return (
               <Pressable
-                onPress={open}
-                scaleTo={0.98}
-                accessibilityLabel={`查看作者 ${design.author ?? ''} 的主页`}
+                onPress={slug ? () => nav.navigate('Author', {slug}) : undefined}
+                scaleTo={slug ? 0.98 : 1}
+                accessibilityLabel={slug ? `查看作者 ${design.author ?? ''} 的主页` : undefined}
                 style={[styles.authorRow, styles.centered]}>
                 <Avatar name={design.author} size={20} uri={design.authors?.[0]?.avatarUrl} />
                 <Text variant="caption" color={slug ? 'accent' : 'muted'} weight={slug ? '600' : undefined} style={styles.authorName}>
@@ -811,6 +809,38 @@ export function DetailScreen() {
               </Animated.View>
               <Text variant="label" weight="700" color="muted">
                 分享
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                if (!account.user) {
+                  openLoginPrompt('登录后才能提交反馈举报（和主站同一个账号）');
+                  return;
+                }
+                setFeedbackMode('feedback');
+              }}
+              scaleTo={0.94}
+              style={styles.actionItem}
+              accessibilityLabel="反馈">
+              <Icon name="pen" size={22} color="ink" />
+              <Text variant="label" weight="700" color="muted">
+                反馈
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                if (!account.user) {
+                  openLoginPrompt('登录后才能提交反馈举报（和主站同一个账号）');
+                  return;
+                }
+                setFeedbackMode('report');
+              }}
+              scaleTo={0.94}
+              style={styles.actionItem}
+              accessibilityLabel="举报">
+              <Icon name="eyeOff" size={22} color="ink" />
+              <Text variant="label" weight="700" color="muted">
+                举报
               </Text>
             </Pressable>
             <Pressable onPress={openMore} scaleTo={0.94} style={styles.actionItem} accessibilityLabel="更多">
@@ -923,6 +953,16 @@ export function DetailScreen() {
           onOpenBrowser={openInBrowser}
         />
 
+        <DetailFeedbackSheet
+          visible={!!feedbackMode}
+          mode={feedbackMode}
+          workKey={String(design.key || design.id || '')}
+          workName={String(design.name || '')}
+          model={String((design as {model?: string; screen?: string}).model || (design as {model?: string; screen?: string}).screen || '')}
+          onClose={() => setFeedbackMode(null)}
+          onSubmitted={msg => toast.show(msg, 'normal')}
+        />
+
         <Sheet visible={moreOpen} onClose={() => setMoreOpen(false)} heightRatio={0.46}>
           <View style={styles.moreSheet}>
             <Text variant="headline" weight="700">更多</Text>
@@ -1028,7 +1068,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.line,
   },
-  actionItem: {alignItems: 'center', gap: 6, minWidth: 64, minHeight: 44, justifyContent: 'center'},
+  actionItem: {alignItems: 'center', gap: 6, minWidth: 48, minHeight: 44, justifyContent: 'center'},
   likeLabelRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 3},
   hero: {alignItems: 'center', backgroundColor: colors.bg, paddingBottom: space.l},
   coverTarget: {alignSelf: 'center'},

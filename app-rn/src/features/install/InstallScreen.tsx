@@ -80,9 +80,12 @@ export function InstallScreen() {
   const conn = useWatchConnection();
   const transport = bleSession.transport;
   const account = useAccount();
-  /* FX-2807：安装完成后打赏弹窗（只有开发者模式里打开开关才弹；已打赏账号不再主动弹）。 */
+  /* FX-2807 / FX-2809：安装完成后不自动弹打赏弹窗；只有开发者模式打开开关且账号未打赏时，
+     用户从完成页返回（左上角返回 / 完成 / 手机返回键 / 侧滑手势）才弹出；关闭弹窗后继续刚才的返回。 */
   const [tipVisible, setTipVisible] = useState(false);
   const tipPromptedRef = useRef(false);
+  const tipCheckRef = useRef(false);
+  const pendingExitRef = useRef<any>(null);
 
   /* FX-2318（站长）：上架作品「上架是什么，安装在用户设备上就是什么样」——
      市场/别人作品安装屏不能改名（只读展示上架名）；只有自己的作品/改编稿允许重命名。 */
@@ -141,19 +144,49 @@ export function InstallScreen() {
   const [selected, setSelected] = useState(0);
   const [stage, setStage] = useState<Stage>('choose');
   useEffect(() => {
-    if (stage !== 'done' || tipPromptedRef.current || account.booting) return undefined;
-    tipPromptedRef.current = true;
-    if (account.user?.hasDonated === true) return undefined;
-    let alive = true;
-    void readShowAfterInstallTip()
-      .then(enabled => {
-        if (alive && enabled) setTipVisible(true);
-      })
-      .catch(() => {});
+    if (stage !== 'done') return undefined;
+    const unsub = (nav as any).addListener('beforeRemove', (event: any) => {
+      if (tipPromptedRef.current) return;
+      event.preventDefault();
+      pendingExitRef.current = event.data?.action ?? null;
+      if (tipCheckRef.current) return;
+      tipCheckRef.current = true;
+      void (async () => {
+        let enabled = false;
+        try {
+          if (account.user?.hasDonated !== true) enabled = await readShowAfterInstallTip();
+        } catch {
+          enabled = false;
+        }
+        tipCheckRef.current = false;
+        if (enabled && account.user?.hasDonated !== true) {
+          tipPromptedRef.current = true;
+          setTipVisible(true);
+          return;
+        }
+        tipPromptedRef.current = true;
+        const action = pendingExitRef.current;
+        pendingExitRef.current = null;
+        if (action) (nav as any).dispatch(action);
+        else nav.goBack();
+      })();
+    });
     return () => {
-      alive = false;
+      try { unsub(); } catch { /* 老导航版本无返回值 */ }
     };
-  }, [stage, account.booting, account.user?.hasDonated]);
+  }, [account.user?.hasDonated, nav, stage]);
+
+  const closeTipAndLeave = useCallback(() => {
+    setTipVisible(false);
+    const action = pendingExitRef.current;
+    pendingExitRef.current = null;
+    if (action) (nav as any).dispatch(action);
+  }, [nav]);
+
+  /* 支付回调到账后弹窗会自动收起（visible 变 false），这里继续未完成的返回。 */
+  useEffect(() => {
+    if (stage === 'done' && tipVisible && account.user?.hasDonated === true) closeTipAndLeave();
+  }, [account.user?.hasDonated, closeTipAndLeave, stage, tipVisible]);
   /* FX-2698：整条安装（准备→资源→编译→文件→连接→传输→确认→完成）共用同一份连续进度；发送页不重置。 */
   const installProgress = useInstallProgress();
   const pct = installProgress.percent;
@@ -612,7 +645,7 @@ export function InstallScreen() {
         {stage === 'done' ? (
           <InstallTipModal
             visible={tipVisible && account.user?.hasDonated !== true}
-            onClose={() => setTipVisible(false)}
+            onClose={closeTipAndLeave}
           />
         ) : null}
       </View>

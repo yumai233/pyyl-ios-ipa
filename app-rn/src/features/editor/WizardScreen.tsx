@@ -45,6 +45,8 @@ import {openLoginPrompt} from '../../app/loginPrompt';
 import {blockMarketUpload} from '../../app/marketUploadGate';
 import {mark} from '../../app/breadcrumb';
 import {markEditorDiagInactive, setEditorDiagContext} from '../../app/diagnostics/context';
+import {collectDiagnosticsBundle} from '../../app/diagnostics/report';
+import {slimDiagnosticsForFeedback} from '../../app/diagnostics/feedbackSlim';
 import {trackInstallStep} from '../../app/appStats';
 import {traceFunction} from '../../app/recorder/recorder';
 import {getDraft, takeDraftTooBig, saveDraft, subscribeDraftName} from '../../data/local/drafts';
@@ -139,6 +141,7 @@ import {recordEditorEvent, recordEditorMetric, recordEditorWait} from '../../edi
 import {AOD_OUTLINE_WIDTH, outlineAodDesign} from '../../editor-core/aodOutline.mjs';
 import {officialKindFor} from '../../../../src/watchfaces/editor/DesignFontExport.mjs';
 import {migrateSourceEditModel, withExplicitSourceDeletions} from '../../editor-core/SourceEditModel.mjs';
+import {pairedSplitMetricLayer} from '../../editor-core/SplitLayerPair.mjs';
 import {
   PREVIEW_STYLE_DEBOUNCE_MS,
   createGenerationGate,
@@ -1719,19 +1722,15 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
     const source = scope === 'aod' ? base.aod.layers : base.layers;
     const one = source.find(l => l.id === id);
     /* FX-2695：所有元素都可删除（简易编辑器不再因为 locked 拦住删除）。 */
-    /* 2026-12-21：拆分指标的「数据层 + 独立图标层」是一个逻辑元素（如控件槽）。
-       同 kind 的配对唯一时，删任一半一起删掉两半，避免删完只剩图标/只剩数字、看起来「删不掉」。 */
+    /* FX-2812：拆分的「数据层 + 独立图标层」是一个逻辑元素（如控件槽）。
+       只丢当前元素的另一半，不再把同 kind 的所有 slot 层一锅端（多套控件槽时会把别的
+       「菜单按钮」一起删掉，画面只剩灰掉的槽位、也没法再选回编辑）。 */
     let sibling: Layer | null = null;
     const siblingIds: string[] = [];
     if (one && SPLIT_METRIC_KINDS.includes(one.kind)) {
-      const opposite = source.filter(l => l && l.kind === one.kind && Boolean(l.iconOnly) !== Boolean(one.iconOnly));
-      if (opposite.length === 1) sibling = opposite[0];
-      /* FX-2714：控件槽在源稿覆盖/拆分后可能不止两块（隐藏源槽 + 新槽 + 图标层）。
-         删控件槽时把同 kind 的数据层与图标层一起清掉，避免删掉一块还剩一块「删不干净」。 */
-      if (one.kind === 'slot') {
-        for (const l of source) {
-          if (l && l.kind === 'slot' && l.id && !siblingIds.includes(String(l.id))) siblingIds.push(String(l.id));
-        }
+      sibling = pairedSplitMetricLayer(source, one, SPLIT_METRIC_KINDS) as Layer | null;
+      if (one.kind === 'slot' && sibling?.id && !siblingIds.includes(String(sibling.id))) {
+        siblingIds.push(String(sibling.id));
       }
     }
     const removeIds = new Set<string>([id, ...(sibling ? [String(sibling.id)] : [])]);
@@ -5125,23 +5124,86 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
           if (layer.imageId && layer.imageData) addPng(String(layer.imageId), layer.imageData);
         }
         const previewUri = brightPreviewRef.current?.uri;
-        const previewPng = typeof previewUri === 'string'
+        const currentPng = typeof previewUri === 'string'
           && /^data:image\/png[;,]/i.test(previewUri)
           && previewUri.length <= 4.2 * 1024 * 1024
           ? previewUri
           : undefined;
+        /* FX-2813：编辑器反馈必须带当前表盘「亮屏 + 息屏」两张预览 + 完整诊断（含蓝牙全链路）。
+           先在后台渲染两张预览；任一步失败只缺图，绝不挡反馈提交。 */
+        try {
+          await prepareDesignFonts(cur as any, undefined, {silent: true});
+        } catch { /* 字体没准备好也继续尝试渲染/编译 */ }
+        const renderFeedbackPreview = async (aod: boolean): Promise<string | undefined> => {
+          try {
+            const screenMeta = editorRenderScreenOf(canvasSize, PixelRatio.get());
+            const previewBuilt = await buildWizardPayload(cur as any, screenMeta, {
+              dropBackground: false,
+              aod,
+              at: isoAtLocalMinutes(previewMinutes, simDayOffset),
+              values: engineValues,
+              controlPage: currentControlPage,
+            });
+            if (!previewBuilt?.payload) return undefined;
+            const out = await renderDesignPreview(previewBuilt.payload);
+            const dataUrl = typeof out?.dataUrl === 'string' ? out.dataUrl : '';
+            return /^data:image\/png[;,]/i.test(dataUrl) ? dataUrl : undefined;
+          } catch {
+            return undefined;
+          }
+        };
+        const brightRendered = await renderFeedbackPreview(false);
+        const aodRendered = await renderFeedbackPreview(true);
+        const previewBright = brightRendered || currentPng || undefined;
+        const previewAod = aodRendered || undefined;
         /* FX-2707：反馈附件改成高驰能读懂、能直接编译/安装的 COROS 表盘 ZIP（与网页反馈包同口径）。
            编译失败或包太大就只带设计源包（archiveBase64 不传），不挡反馈提交。 */
         let archiveBase64 = '';
         try {
           const targetId = cur.targetId || 'pace-4';
-          await prepareDesignFonts(cur as any, undefined, {silent: true});
           const compiled = await compileSimpleDesign({...cur, targetId} as any, targetId, undefined, {includeArchive: true});
           if (compiled.archiveZip?.length && compiled.archiveZip.length <= 12 * 1024 * 1024) {
             archiveBase64 = encodeBase64(compiled.archiveZip);
           }
         } catch {
           archiveBase64 = '';
+        }
+        let diagnostics: Record<string, unknown> | undefined;
+        try {
+          const bundle = await collectDiagnosticsBundle('editor-feedback');
+          const curStep = latest.current.step ?? step;
+          const layerCount = Array.isArray((cur as any)?.layers) ? (cur as any).layers.length : 0;
+          const aodLayers = Array.isArray((cur as any)?.aod?.layers) ? (cur as any).aod.layers.length : 0;
+          diagnostics = slimDiagnosticsForFeedback(bundle, {
+            capturedAt: new Date().toISOString(),
+            editorMode: 'wizard',
+            draftName: cur.name || '我的表盘',
+            draftId: String((cur as any)?.id || ''),
+            targetId: cur.targetId || 'pace-4',
+            targetScreen: editorScreen,
+            currentStep: curStep,
+            currentStageAod: stageAod,
+            selectedLayerId: stageAod ? selectedAod : selectedLight,
+            sourceMode: (cur as any)?.sourceDesign ? 'hybrid' : 'simple',
+            layerCount,
+            aodLayerCount: aodLayers,
+            runtime: {
+              previewMinutes,
+              simDayOffset,
+              controlPage: currentControlPage,
+            },
+            render: {
+              previewBright: Boolean(previewBright),
+              previewAod: Boolean(previewAod),
+              previewBrightFromLiveRender: Boolean(brightRendered),
+              previewBrightFromCurrentFrame: !brightRendered && Boolean(currentPng),
+              previewAodFromLiveRender: Boolean(aodRendered),
+              archiveZip: Boolean(archiveBase64),
+              archiveBytes: archiveBase64 ? Math.round(archiveBase64.length * 3 / 4) : 0,
+            },
+          });
+        } catch {
+          diagnostics = undefined;
         }
         return {
           name: cur.name || '我的表盘',
@@ -5154,7 +5216,9 @@ const [safeAreaOn, setSafeAreaOn] = useState(true);
             createdAt: new Date().toISOString(),
           },
           ...(Object.keys(assets).length ? {assets} : null),
-          ...(previewPng ? {previewPng} : null),
+          ...(previewBright ? {previewBright} : null),
+          ...(previewAod ? {previewAod} : null),
+          ...(diagnostics ? {diagnostics} : null),
         };
       }}
     />

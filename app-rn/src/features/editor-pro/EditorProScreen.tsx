@@ -39,6 +39,7 @@ import {mark} from '../../app/breadcrumb';
 import {EditorTabs, EditorAddBar, type EditorTabId} from './panels/EditorTabs';
 import {FeedbackSheet} from './panels/FeedbackSheet';
 import {collectDiagnosticsBundle} from '../../app/diagnostics/report';
+import {slimDiagnosticsForFeedback} from '../../app/diagnostics/feedbackSlim';
 import {EarlyTestModal} from '../../ui/EarlyTestModal';
 import {InstallPublishPanel, ImportPanel, AutomationPanel} from './panels/ExtrasPanels';
 import {AiPanel} from './panels/AiPanel';
@@ -1359,43 +1360,31 @@ export function EditorProScreen() {
             } catch { /* 息屏预览失败只缺图 */ }
           } catch { /* 忽略 */ }
           try {
-            const bundle = await collectDiagnosticsBundle('editor-feedback') as unknown as Record<string, any>;
-            const trimList = (v: unknown, n: number) => Array.isArray(v) ? v.slice(-n) : v;
-            const slim = {
-              ...bundle,
-              crumbs: trimList(bundle.crumbs, 120),
-              crashes: trimList(bundle.crashes, 30),
-              exits: trimList(bundle.exits, 30),
-              javaCrash: typeof bundle.javaCrash === 'string' ? bundle.javaCrash.slice(0, 12_000) : bundle.javaCrash,
-              drafts: Array.isArray(bundle.drafts) ? bundle.drafts.slice(0, 20) : bundle.drafts,
-              editorFeedback: {
-                capturedAt: new Date().toISOString(),
-                editorMode: 'pro',
-                draftName: name,
-                draftId: String(raw.id || (editor.project as any).id || ''),
-                targetId: String((editor as unknown as {targetId?: string}).targetId || raw.model || 'pace-4'),
-                targetScreen: Number(editor.target) || 0,
-                sample: editor.sample || null,
-                activeTab: tab,
-                componentCount: Array.isArray(raw.components) ? raw.components.length : 0,
-                componentTypes: (Array.isArray(raw.components) ? raw.components : []).reduce((acc: Record<string, number>, c: any) => {
-                  const k = String(c?.type || c?.kind || 'unknown');
-                  acc[k] = (acc[k] || 0) + 1;
-                  return acc;
-                }, {}),
-                aodComponents: Array.isArray(raw?.modeOverrides?.aod?.components) ? raw.modeOverrides.aod.components.length : 0,
-                componentSummary: (Array.isArray(raw.components) ? raw.components : []).slice(0, 120).map((c: any, i: number) => ({
-                  i, id: String(c?.id || ''), type: String(c?.type || c?.kind || ''), name: String(c?.name || c?.label || ''),
-                  x: c?.x ?? c?.left ?? null, y: c?.y ?? c?.top ?? null, w: c?.w ?? c?.width ?? null, h: c?.h ?? c?.height ?? null,
-                  fontSize: c?.style?.fontSize ?? c?.fontSize ?? null, visible: c?.visible !== false && c?.hidden !== true,
-                })),
-                render: { previewBright: !!previewBright, previewAod: !!previewAod, archiveZip: !!archiveBase64, archiveBytes: archiveBase64 ? Math.round(archiveBase64.length * 3 / 4) : 0 },
-              },
-            };
-            const slimJson = JSON.stringify(slim);
-            diagnostics = slimJson.length > 180_000
-              ? {...slim, crumbs: trimList(slim.crumbs, 30), crashes: trimList(slim.crashes, 8), exits: trimList(slim.exits, 8), javaCrash: String(slim.javaCrash || '').slice(0, 4000)}
-              : slim;
+            const bundle = await collectDiagnosticsBundle('editor-feedback');
+            const feedbackPayload = {editorFeedback: {
+              capturedAt: new Date().toISOString(),
+              editorMode: 'pro',
+              draftName: name,
+              draftId: String(raw.id || (editor.project as any).id || ''),
+              targetId: String((editor as unknown as {targetId?: string}).targetId || raw.model || 'pace-4'),
+              targetScreen: Number(editor.target) || 0,
+              sample: editor.sample || null,
+              activeTab: tab,
+              componentCount: Array.isArray(raw.components) ? raw.components.length : 0,
+              componentTypes: (Array.isArray(raw.components) ? raw.components : []).reduce((acc: Record<string, number>, c: any) => {
+                const k = String(c?.type || c?.kind || 'unknown');
+                acc[k] = (acc[k] || 0) + 1;
+                return acc;
+              }, {}),
+              aodComponents: Array.isArray(raw?.modeOverrides?.aod?.components) ? raw.modeOverrides.aod.components.length : 0,
+              componentSummary: (Array.isArray(raw.components) ? raw.components : []).slice(0, 120).map((c: any, i: number) => ({
+                i, id: String(c?.id || ''), type: String(c?.type || c?.kind || ''), name: String(c?.name || c?.label || ''),
+                x: c?.x ?? c?.left ?? null, y: c?.y ?? c?.top ?? null, w: c?.w ?? c?.width ?? null, h: c?.h ?? c?.height ?? null,
+                fontSize: c?.style?.fontSize ?? c?.fontSize ?? null, visible: c?.visible !== false && c?.hidden !== true,
+              })),
+              render: { previewBright: !!previewBright, previewAod: !!previewAod, archiveZip: !!archiveBase64, archiveBytes: archiveBase64 ? Math.round(archiveBase64.length * 3 / 4) : 0 },
+            }};
+            diagnostics = slimDiagnosticsForFeedback(bundle, feedbackPayload.editorFeedback);
           } catch { diagnostics = undefined; }
           return {
             name,

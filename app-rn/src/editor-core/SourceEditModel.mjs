@@ -336,11 +336,27 @@ export function withExplicitSourceDeletions(prev, next) {
   const nextAodIds = new Set((Array.isArray(next?.aod?.layers) ? next.aod.layers : [])
     .map((layer) => String(layer?.id || '')).filter(Boolean));
   for (const id of [...hidden]) if (nextAodIds.has(id)) hidden.delete(id);
-  for (const layer of (Array.isArray(prev?.aod?.layers) ? prev.aod.layers : [])) {
+  const prevLightLayers = Array.isArray(prev?.layers) ? prev.layers : [];
+  const lightIds = new Set(prevLightLayers.map((layer) => String(layer?.id || '')).filter(Boolean));
+  /* FX-2812：息屏默认 follow 模式没有自己的 aod.layers，删除时先 materialize 再提交；
+     这里对比的 prev 仍是 follow 稿（aod.layers 为空），以前会漏记被删层的隐藏墓碑。
+     所以 prev 是 follow 时，把亮屏层（前景图不进息屏）当作「上一份生效的息屏层」。 */
+  const isForeground = (layer) => {
+    if (!layer || typeof layer !== 'object') return false;
+    const kind = String(layer.kind || '');
+    if (kind === 'image') return String(layer.imageLayer || 'foreground') === 'foreground';
+    if (kind === 'bgImage') return String(layer.imageLayer || 'background') === 'foreground';
+    return false;
+  };
+  const prevAodLayers = prev?.aod?.mode === 'custom'
+    ? (Array.isArray(prev?.aod?.layers) ? prev.aod.layers : [])
+    : prevLightLayers.filter((layer) => !isForeground(layer));
+  for (const layer of prevAodLayers) {
     const id = String(layer?.id || '');
     if (!id || nextAodIds.has(id)) continue;
-    /* 只记映射源/亮屏的层；自建 AOD 专属层删掉后直接不在 aod.layers 里，不需要隐藏墓碑。 */
-    if (layer?.sourceRef) hidden.add(id);
+    /* 记住所有「亮屏也有同 id 组件」或带 sourceRef 的层：删掉后必须写显式隐藏覆盖，
+       否则混合稿/编译时亮屏组件会继承回息屏（删了控件槽，表盘页又冒出来且选不中）。 */
+    if (layer?.sourceRef || lightIds.has(id)) hidden.add(id);
   }
   const hiddenChanged = hidden.size !== new Set(oldHidden).size
     || [...hidden].some(id => !oldHidden.includes(id));

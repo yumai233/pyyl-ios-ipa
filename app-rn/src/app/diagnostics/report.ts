@@ -11,6 +11,8 @@ import {getRecorderState} from '../recorder/recorder';
 import {bleSession} from '../../ble/session';
 import {watchConnection} from '../../ble/connection';
 import {auth} from '../../ble/auth';
+import {getBlePermissionDiagnostics} from '../../ble/permissions';
+import {listBondedDevices} from '../../ble/bonded';
 import {readExitInfo, readJavaCrashFile} from '../../data/local/exitInfo';
 import {listDrafts} from '../../data/local/drafts';
 import {getDiagSnapshot} from './context';
@@ -101,7 +103,7 @@ function safeNumber(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-async function readBleState(): Promise<Record<string, unknown>> {
+async function readBleState(nativeDevice: unknown): Promise<Record<string, unknown>> {
   const connected = bleSession.connected;
   let managerState = 'unknown';
   try {
@@ -109,6 +111,18 @@ async function readBleState(): Promise<Record<string, unknown>> {
   } catch (error) {
     managerState = `unknown(${errText(error)})`;
   }
+  const readPart = async <T,>(label: string, work: () => Promise<T> | T, fallback: T): Promise<T | {error: string; label: string}> => {
+    try {
+      return await work();
+    } catch (error) {
+      return {label, error: errText(error)};
+    }
+  };
+  const permissions = await readPart('blePermissions', () => getBlePermissionDiagnostics(), {});
+  const bondedDevices = await readPart('bondedDevices', async () => {
+    const rows = await listBondedDevices();
+    return rows.map(d => ({id: d.id, name: d.name || '', bonded: true, connected: Boolean(d.connected)}));
+  }, []);
   let connection: unknown = null;
   try {
     connection = watchConnection.getDiagnostics();
@@ -121,21 +135,42 @@ async function readBleState(): Promise<Record<string, unknown>> {
   } catch (error) {
     transport = {error: errText(error)};
   }
+  let sessionDiag: unknown = null;
+  try {
+    sessionDiag = bleSession.getDiagnostics();
+  } catch (error) {
+    sessionDiag = {error: errText(error)};
+  }
   let corosAuth: unknown = null;
   try {
     corosAuth = auth.getDiagnostics();
   } catch (error) {
     corosAuth = {error: errText(error)};
   }
+  const native = nativeDevice && typeof nativeDevice === 'object' ? nativeDevice as Record<string, unknown> : {};
+  let bleLogCount = -1;
+  try {
+    bleLogCount = getRuntimeLogs('ble').length;
+  } catch {
+    bleLogCount = -1;
+  }
   return {
     managerState,
     transportConnected: Boolean(bleSession.transport.isConnected),
     busy: Boolean(bleSession.transport.busy),
     scanning: Boolean(bleSession.transport.scanning),
-    /* FX-2801：连接卡住/连不上蓝牙时最关键的现场：连接阶段、传输层等待、账号 keyId 校验。 */
+    /* FX-2813：完整蓝牙现场 —— 系统权限、已配对/GATT 已连设备、原生蓝牙能力、连接/会话/传输/认证状态机；蓝牙全量日志见 runtimeLogs(tag=ble)。 */
+    blePermissions: permissions,
+    bondedAndGattDevices: bondedDevices,
+    bondedAndGattCount: Array.isArray(bondedDevices) ? bondedDevices.length : -1,
+    nativeBluetooth: native.bluetooth ?? null,
+    nativeLocation: native.location ?? null,
+    nativeSettings: native.settings ?? null,
     connection,
+    session: sessionDiag,
     transport,
     corosAuth,
+    bleLogCount,
     connected: connected
       ? {
           id: connected.id,
@@ -144,6 +179,7 @@ async function readBleState(): Promise<Record<string, unknown>> {
           connectedAt: connected.connectedAt,
           connectedAtBeijing: formatBeijingTime(connected.connectedAt),
           target: connected.target || null,
+          magic: connected.magic || null,
           resolvedBy: connected.resolvedBy || null,
           info: connected.info || null,
         }
@@ -181,7 +217,7 @@ export async function collectDiagnosticsBundle(trigger = 'diagnostics-screen'): 
     readDraftSummary(),
   ]);
   const snapshot = getDiagSnapshot();
-  const ble = await readBleState();
+  const ble = await readBleState(nativeDevice);
   const corosApp = await readCorosAppStatus(nativeDevice);
   let recorder: unknown = null;
   try {

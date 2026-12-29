@@ -172,8 +172,17 @@ class WatchConnection {
   private scanDevices = new Map<string, ScannedDevice>();
   private scanFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSilentAt = 0;
-  /** FX-2689：连接/扫描互斥令牌 —— 开始扫描或手动断开会让正在进行的连接立刻作废，防止两套 BLE 操作并发卡死。 */
+  /** FX-2813：连接/扫描互斥令牌 —— 开始扫描或手动断开会让正在进行的连接立刻作废，防止两套 BLE 操作并发卡死。 */
   private connectSeq = 0;
+  /* FX-2813：诊断用 — 最近一轮扫描的完整现场（不截到 UI 的 40 条）。 */
+  private lastScanMeta: {
+    startedAt: number;
+    stoppedAt: number;
+    stopReason: string;
+    systemDevices: Array<{id: string; name: string; bonded: boolean; connected: boolean}>;
+    discovered: ScannedDevice[];
+    error: string;
+  } = {startedAt: 0, stoppedAt: 0, stopReason: '', systemDevices: [], discovered: [], error: ''};
 
   constructor() {
     bleSession.subscribe(() => this.patch({connected: bleSession.connected}));
@@ -287,6 +296,23 @@ class WatchConnection {
        C-LINK `cl2.f()` 在 startScan 之前先枚举系统 GATT 已连接的设备并立刻放进列表，
        这些表被系统/官方 App 连着时不再广播，只靠广播永远找不到。 */
     const systemDevices = await listBondedDevices().catch(() => []);
+    const scanStartedAt = Date.now();
+    this.lastScanMeta = {
+      startedAt: scanStartedAt,
+      stoppedAt: 0,
+      stopReason: '',
+      systemDevices: systemDevices.map(d => ({id: d.id, name: d.name || '', bonded: true, connected: Boolean(d.connected)})),
+      discovered: [],
+      error: '',
+    };
+    logRuntime('ble', 'scan-start', {
+      seq: this.connectSeq,
+      windowMs: SCAN_WINDOW_MS,
+      systemDevices: systemDevices.length,
+      systemConnected: systemDevices.filter(d => d.connected).length,
+      systemNames: systemDevices.map(d => d.name || d.id).slice(0, 30),
+    });
+    const seenScanIds = new Set<string>();
     for (const d of systemDevices) {
       if (!d.connected) continue;
       if (!/coros/i.test(String(d.name || ''))) continue;
@@ -317,6 +343,17 @@ class WatchConnection {
           if (!this.snapshot.scanning) return;
           const name = String(d.name || '').trim();
           if (!/coros/i.test(name)) return;
+          if (!seenScanIds.has(d.id)) {
+            seenScanIds.add(d.id);
+            logRuntime('ble', 'scan-found', {
+              id: d.id,
+              name,
+              rssi: d.rssi,
+              connected: Boolean(d.connected),
+              bonded: Boolean(d.bonded),
+              elapsedMs: Date.now() - scanStartedAt,
+            });
+          }
           const prev = this.scanDevices.get(d.id);
           const row: ScannedDevice = {
             ...d,
@@ -326,6 +363,7 @@ class WatchConnection {
             connected: prev?.connected ?? d.connected,
           };
           this.scanDevices.set(d.id, row);
+          this.lastScanMeta.discovered = [...this.scanDevices.values()];
           this.pendingScanDevices.push(row);
           if (this.scanFlushTimer) return;
           this.scanFlushTimer = setTimeout(() => {
@@ -339,14 +377,27 @@ class WatchConnection {
         msg => {
           if (this.scanTimer) clearTimeout(this.scanTimer);
           this.scanTimer = null;
+          this.lastScanMeta.error = String(msg || '');
+          this.lastScanMeta.stoppedAt = Date.now();
+          this.lastScanMeta.stopReason = 'error';
+          logRuntime('ble', 'scan-error', {
+            message: String(msg || ''),
+            elapsedMs: Date.now() - scanStartedAt,
+            found: this.scanDevices.size,
+          });
           this.patch({scanning: false, scanElapsed: true, error: msg});
         },
       );
     } catch (e) {
+      const message = e instanceof Error ? e.message : '扫描失败（请确认蓝牙已打开）';
+      this.lastScanMeta.error = message;
+      this.lastScanMeta.stoppedAt = Date.now();
+      this.lastScanMeta.stopReason = 'throw';
+      logRuntime('ble', 'scan-throw', {message, elapsedMs: Date.now() - scanStartedAt});
       this.patch({
         scanning: false,
         scanElapsed: true,
-        error: e instanceof Error ? e.message : '扫描失败（请确认蓝牙已打开）',
+        error: message,
       });
       return true;
     }
@@ -361,6 +412,7 @@ class WatchConnection {
   }
 
   stopScan({elapsed = false}: {elapsed?: boolean} = {}): void {
+    const wasScanning = this.snapshot.scanning || Boolean(this.scanTimer);
     if (this.scanTimer) clearTimeout(this.scanTimer);
     this.scanTimer = null;
     if (this.scanFlushTimer) {
@@ -370,6 +422,20 @@ class WatchConnection {
     try {
       bleSession.transport.stopScan();
     } catch {}
+    if (wasScanning) {
+      const now = Date.now();
+      this.lastScanMeta.stoppedAt = now;
+      this.lastScanMeta.stopReason = elapsed ? 'window-timeout' : 'manual';
+      this.lastScanMeta.discovered = [...this.scanDevices.values()];
+      logRuntime('ble', 'scan-stop', {
+        reason: elapsed ? 'window-timeout' : 'manual',
+        found: this.scanDevices.size,
+        elapsedMs: this.lastScanMeta.startedAt ? now - this.lastScanMeta.startedAt : 0,
+        devices: [...this.scanDevices.values()].map(d => ({
+          id: d.id, name: d.name, rssi: d.rssi, connected: Boolean(d.connected), bonded: Boolean(d.bonded),
+        })).slice(0, 50),
+      });
+    }
     const finalDevices = elapsed
       ? [...this.scanDevices.values()]
           .slice()
@@ -549,24 +615,50 @@ class WatchConnection {
     }
   }
 
-  /** FX-2801：诊断导出用（连接排队/记住手表/错误等，不含凭据）。 */
+  /** FX-2801 / FX-2813：诊断导出用（连接排队/记住手表/错误/完整扫描现场等，不含凭据）。 */
   getDiagnostics(): Record<string, unknown> {
     const s = this.snapshot;
+    const scanDevices = [...this.scanDevices.values()].map(d => ({
+      id: d.id, name: d.name, rssi: d.rssi, connected: Boolean(d.connected), bonded: Boolean(d.bonded),
+    }));
     return {
       scanning: s.scanning,
       scanElapsed: s.scanElapsed,
+      scanWindowMs: SCAN_WINDOW_MS,
       connectingId: s.connectingId,
       autoConnecting: s.autoConnecting,
       permissionDenied: s.permissionDenied,
       error: s.error,
       identityMismatch: s.identityMismatch,
       connected: s.connected
-        ? {id: s.connected.id, name: s.connected.name, connectedAt: s.connected.connectedAt, target: s.connected.target || null}
+        ? {
+          id: s.connected.id,
+          name: s.connected.name,
+          battery: s.connected.battery,
+          connectedAt: s.connected.connectedAt,
+          target: s.connected.target || null,
+          magic: s.connected.magic || '',
+          resolvedBy: s.connected.resolvedBy || '',
+          info: s.connected.info || null,
+        }
         : null,
-      known: s.known.slice(0, 10).map(k => ({id: k.id, name: k.name, modelNumber: k.modelNumber || '', serialNumber: k.serialNumber || ''})),
-      devices: s.devices.slice(0, 20).map(d => ({id: d.id, name: d.name, rssi: d.rssi, connected: Boolean(d.connected), bonded: Boolean(d.bonded)})),
+      known: s.known.map(k => ({id: k.id, name: k.name, modelNumber: k.modelNumber || '', serialNumber: k.serialNumber || ''})),
+      knownTotal: s.known.length,
+      devices: s.devices.slice(0, 200).map(d => ({id: d.id, name: d.name, rssi: d.rssi, connected: Boolean(d.connected), bonded: Boolean(d.bonded)})),
+      devicesTotal: s.devices.length,
       connectSeq: this.connectSeq,
       lastSilentAt: this.lastSilentAt,
+      lastScan: {
+        startedAt: this.lastScanMeta.startedAt,
+        stoppedAt: this.lastScanMeta.stoppedAt,
+        stopReason: this.lastScanMeta.stopReason,
+        error: this.lastScanMeta.error,
+        systemDevices: this.lastScanMeta.systemDevices,
+        discoveredCount: Math.max(scanDevices.length, this.lastScanMeta.discovered.length),
+        discovered: (scanDevices.length ? scanDevices : this.lastScanMeta.discovered.map(d => ({
+          id: d.id, name: d.name, rssi: d.rssi, connected: Boolean(d.connected), bonded: Boolean(d.bonded),
+        }))).slice(0, 200),
+      },
     };
   }
 
@@ -677,6 +769,12 @@ class WatchConnection {
   }
 
   async disconnect(): Promise<void> {
+    logRuntime('ble', 'connect-disconnect', {
+      seq: this.connectSeq,
+      connectingId: this.snapshot.connectingId || '',
+      connectedId: this.snapshot.connected?.id || '',
+      transportConnected: bleSession.transport.isConnected,
+    });
     this.stopScan();
     /* FX-2667：用户主动断开后进入冷却，避免马上被「回前台 / 进设备页」又自动连回来。
        FX-2689：同时作废正在进行的连接，避免连接结果回来后又把状态改回已连接。 */

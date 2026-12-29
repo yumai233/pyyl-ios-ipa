@@ -832,6 +832,17 @@ export const auth = {
         ],
         keyCheck: keyCheck ? JSON.parse(JSON.stringify(keyCheck)) : {},
         authEpoch,
+        region: cloudSession?.region || '',
+        accountEmail: maskEmail(watchKey?.accountEmail || cloudSession?.accountEmail) || '',
+        accountIdTail: session?.userId ? String(session.userId).slice(-4) : (cloudSession?.userId ? String(cloudSession.userId).slice(-4) : ''),
+        unit: session?.unit ?? watchKey?.unit ?? null,
+        dataCollectSwitch: watchKey?.dataCollectSwitch ?? null,
+        watchKeySavedAt: watchKey?.savedAt || 0,
+        watchKeyIssuedAt: watchKey?.issuedAt || 0,
+        cloudSessionSavedAt: cloudSession?.savedAt || 0,
+        altKeyCount: watchKey?.altKeys?.length || 0,
+        altKeyIds: (watchKey?.altKeys ?? []).map(k => k.keyId).filter(Boolean),
+        restorePending: Boolean(restorePromise),
       };
     } catch (error) {
       return {error: String((error as {message?: unknown})?.message || error)};

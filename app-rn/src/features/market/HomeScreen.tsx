@@ -613,9 +613,8 @@ export function HomeScreen() {
                 onPress={() => {
                   /* 2026-12-14（站长）：「点谁就进谁的详情页，彻底去掉筛选」——
                      以前是 setAuthor(name) + 切到「全部表盘」做筛选；现在直接进作者主页。
-                     没有 slug 的作者没有公开主页，就如实说一句，不再落到筛选。 */
+                     FX-2811：目录里的作者都已过审，理论上都有 slug；万一旧缓存缺 slug 就不响应，不弹误导提示。 */
                   if (a.slug) nav.navigate('Author', {slug: a.slug});
-                  else toast.show('这位作者还没有作者主页', 'normal');
                 }}
                 scaleTo={0.985}
                 ripple

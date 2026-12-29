@@ -20,6 +20,27 @@ function blePermissions(): Permission[] {
     : [PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION, PermissionsAndroid.PERMISSIONS.ACCESS_COARSE_LOCATION];
 }
 
+export async function getBlePermissionDiagnostics(): Promise<Record<string, unknown>> {
+  if (Platform.OS !== 'android') return {platform: Platform.OS, version: String(Platform.Version ?? ''), required: [], granted: true};
+  const perms = blePermissions();
+  const items: Array<{permission: string; granted: boolean; error?: string}> = [];
+  for (const p of perms) {
+    try {
+      items.push({permission: String(p), granted: await PermissionsAndroid.check(p)});
+    } catch (e) {
+      items.push({permission: String(p), granted: false, error: String((e as {message?: unknown})?.message || e)});
+    }
+  }
+  return {
+    platform: Platform.OS,
+    version: String(Platform.Version ?? ''),
+    required: perms.map(String),
+    items,
+    allGranted: items.every(i => i.granted),
+    requestInflight: Boolean(inflight),
+  };
+}
+
 export async function hasBlePermissions(): Promise<boolean> {
   if (Platform.OS !== 'android') return true;
   try {

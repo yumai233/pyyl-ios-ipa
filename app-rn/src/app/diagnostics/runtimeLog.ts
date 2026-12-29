@@ -1,6 +1,6 @@
 /**
- * 登录 / 引擎舱 / 蓝牙连接运行日志（内存环形缓冲，最多 400 条）。
- * 只给人看的诊断用：不联网、不上传；由用户主动在登录页点 5 下顶部图标分享。
+ * 登录 / 引擎舱 / 蓝牙连接运行日志（内存环形缓冲，最多 2000 条）。
+ * 只给人看的诊断用：不联网、不上传；由用户主动在登录页点 5 下顶部图标 / 设置-诊断分享。
  * 任何写入/读取失败都静默忽略，绝不影响登录或引擎主流程。
  */
 export type RuntimeLogEntry = {
@@ -12,7 +12,7 @@ export type RuntimeLogEntry = {
   data?: Record<string, unknown>;
 };
 
-const MAX_ENTRIES = 400;
+const MAX_ENTRIES = 2000;
 let seq = 0;
 let entries: RuntimeLogEntry[] = [];
 
@@ -50,9 +50,11 @@ export function logRuntime(tag: string, msg: string, data?: Record<string, unkno
   }
 }
 
-export function getRuntimeLogs(): RuntimeLogEntry[] {
+export function getRuntimeLogs(tag?: string): RuntimeLogEntry[] {
   try {
-    return entries.map(e => ({...e, ...(e.data ? {data: {...e.data}} : null)}));
+    const filter = tag ? String(tag) : '';
+    const out = filter ? entries.filter(e => e.tag === filter) : entries;
+    return out.map(e => ({...e, ...(e.data ? {data: {...e.data}} : null)}));
   } catch {
     return [];
   }
