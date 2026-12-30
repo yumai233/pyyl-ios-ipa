@@ -54,6 +54,8 @@ export type CorosWatchKey = {
   /** FX-2775：旧版本可能缺这两个字段；缺失保持 undefined，绝不补 0 去改手表设置。 */
   unit?: number;
   dataCollectSwitch?: number;
+  /** FX-2822：字段由本次真实登录确认（含显式 0）才为 true；旧版落盘的 0 无此标记，一律拒绝写表。 */
+  prefsTrusted?: boolean;
   accountType: number;
   privateKeyDer: string;
   /** 4 位十六进制 key ID（大写）；旧凭据可能为空，恢复时引擎会补算。 */
@@ -184,10 +186,14 @@ function sanitizeWatchKey(src: unknown): CorosWatchKey | null {
       altKeys.push({privateKeyDer: altDer, keyId: altId, keyIdHex: altId, ...(typeof it.source === 'string' && it.source ? {source: it.source.slice(0, 120)} : null)});
     }
   }
+  const prefsTrusted = raw.prefsTrusted === true;
   return {
     userId,
     ...(validUnit(raw.unit) ? {unit: raw.unit} : null),
-    ...(validDataCollectSwitch(raw.dataCollectSwitch) ? {dataCollectSwitch: raw.dataCollectSwitch} : null),
+    /* FX-2822：旧版把缺失的 dataCollectSwitch 落盘成 0；没有 prefsTrusted 标记的 0 不再信任，
+       丢弃后 buildBindProfile 会报“缺少数据采集开关”并要求重新登录，而不是继续写 0。 */
+    ...(validDataCollectSwitch(raw.dataCollectSwitch) && (raw.dataCollectSwitch !== 0 || prefsTrusted) ? {dataCollectSwitch: raw.dataCollectSwitch} : null),
+    ...(prefsTrusted ? {prefsTrusted: true} : null),
     accountType: Number(raw.accountType) || 2,
     privateKeyDer,
     ...(keyId ? {keyId} : null),
@@ -354,6 +360,7 @@ async function readSavedCredential(): Promise<Record<string, unknown> | null> {
           userId: wk.userId,
           ...(validUnit(wk.unit) ? {unit: wk.unit} : null),
           ...(validDataCollectSwitch(wk.dataCollectSwitch) ? {dataCollectSwitch: wk.dataCollectSwitch} : null),
+          ...(wk.prefsTrusted === true ? {prefsTrusted: true} : null),
           accountType: wk.accountType,
           privateKeyDer: wk.privateKeyDer,
           ...(wk.keyId ? {keyId: wk.keyId, keyIdHex: wk.keyId} : null),
@@ -391,6 +398,7 @@ async function syncEngineAfterSplit(key: CorosWatchKey | null, cloud: CorosCloud
             userId: key.userId,
             ...(validUnit(key.unit) ? {unit: key.unit} : null),
             ...(validDataCollectSwitch(key.dataCollectSwitch) ? {dataCollectSwitch: key.dataCollectSwitch} : null),
+            ...(key.prefsTrusted === true ? {prefsTrusted: true} : null),
             accountType: key.accountType,
             privateKeyDer: key.privateKeyDer,
             ...(key.altKeys?.length ? {altKeys: key.altKeys} : null),
@@ -460,6 +468,7 @@ function credentialForEngine(wk: CorosWatchKey | null, cs: CorosCloudSession | n
     userId: wk?.userId || cs?.userId || '',
     ...(wk && validUnit(wk.unit) ? {unit: wk.unit} : null),
     ...(wk && validDataCollectSwitch(wk.dataCollectSwitch) ? {dataCollectSwitch: wk.dataCollectSwitch} : null),
+    ...(wk?.prefsTrusted === true ? {prefsTrusted: true} : null),
     accountType: wk?.accountType ?? 2,
     privateKeyDer: wk?.privateKeyDer || '',
     ...(wk?.altKeys?.length ? {altKeys: wk.altKeys} : null),

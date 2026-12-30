@@ -17,8 +17,8 @@ import {DownloadProgressBar} from '../components/DownloadProgressBar';
 import {RecordModeOverlay} from './recorder/RecordModeOverlay';
 import {hydrateRecorder, setRecorderAppVersion} from './recorder/recorder';
 
-export const APP_VERSION = '26.12.30(2)';
-export const APP_VERSION_CODE = 383;
+export const APP_VERSION = '26.12.30(3)';
+export const APP_VERSION_CODE = 384;
 
 /**
  * App 根：GestureHandlerRootView → SafeAreaProvider → 数据/收藏/Toast → AppGate。
